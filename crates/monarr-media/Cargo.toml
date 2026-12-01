@@ -1,0 +1,37 @@
+[package]
+name = "monarr-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tv", "movies", "music", "books", "subtitles"]
+tv = []
+movies = []
+music = []
+books = []
+subtitles = []
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+monarr-clients.workspace = true
+monarr-core.workspace = true
+monarr-db.workspace = true
+monarr-indexers.workspace = true
+monarr-scoring.workspace = true
+monarr-storage.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

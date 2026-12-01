@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Monarr — Unified Modular Media &amp; Tracker Stack</title>
+  <style>
+    :root {
+      --bg: #0c1017;
+      --panel: #151c27;
+      --border: #253143;
+      --text: #e6edf7;
+      --muted: #8ea0b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 1rem 1.5rem; border-bottom: 1px solid var(--border); background: var(--panel);
+    }
+    header h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.02em; }
+    header span.badge {
+      font-size: 0.78rem; padding: 0.2rem 0.6rem; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    main { max-width: 1200px; margin: 0 auto; padding: 1.25rem; display: grid; gap: 1.25rem; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    .tab {
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      padding: 0.45rem 0.9rem; border-radius: 0.5rem; cursor: pointer; font-size: 0.9rem;
+    }
+    .tab.active { border-color: var(--accent); color: var(--accent); }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 0.75rem;
+      padding: 1rem 1.2rem;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.85rem; }
+    .mod-card {
+      border: 1px solid var(--border); border-radius: 0.6rem; padding: 0.85rem;
+      display: flex; flex-direction: column; justify-content: space-between; gap: 0.5rem;
+      background: rgba(12, 16, 23, 0.55);
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .pill {
+      font-size: 0.72rem; padding: 0.15rem 0.5rem; border-radius: 999px; font-weight: 600;
+    }
+    .pill.running { background: rgba(34, 197, 94, 0.15); color: var(--ok); }
+    .pill.disabled { background: rgba(142, 160, 184, 0.15); color: var(--muted); }
+    .pill.failed { background: rgba(239, 68, 68, 0.18); color: var(--bad); }
+    button.btn {
+      background: #1e293b; color: var(--text); border: 1px solid var(--border);
+      padding: 0.35rem 0.75rem; border-radius: 0.45rem; cursor: pointer; font-size: 0.85rem;
+    }
+    button.btn:hover { border-color: var(--accent); }
+    input, select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      padding: 0.45rem 0.65rem; border-radius: 0.45rem; font-size: 0.9rem;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid var(--border); }
+    pre {
+      background: var(--bg); padding: 0.8rem; border-radius: 0.5rem; overflow: auto;
+      font-size: 0.82rem; border: 1px solid var(--border);
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>MONARR <span class="muted" style="font-weight:400">/ unified single-binary media &amp; tracker engine</span></h1>
+    <div class="row">
+      <span class="badge" id="status-pill">connecting...</span>
+      <span class="badge">MCP: /mcp</span>
+    </div>
+  </header>
+  <main>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('modules', this)">Modules</button>
+      <button class="tab" onclick="showTab('transfers', this)">Transfers</button>
+      <button class="tab" onclick="showTab('library', this)">Library &amp; Scorer</button>
+      <button class="tab" onclick="showTab('guardian', this)">HnR Guardian</button>
+      <button class="tab" onclick="showTab('indexers', this)">Indexers</button>
+      <button class="tab" onclick="showTab('config', this)">Config (Redacted)</button>
+    </div>
+
+    <section id="tab-modules" class="card">
+      <div class="row" style="margin-bottom:0.8rem;">
+        <h2 style="margin:0;font-size:1rem;">Modular Capabilities (Hot Toggleable)</h2>
+        <button class="btn" onclick="loadModules()">Refresh</button>
+      </div>
+      <div id="modules-grid" class="grid"></div>
+    </section>
+
+    <section id="tab-transfers" class="card hidden">
+      <div class="row" style="margin-bottom:0.8rem;">
+        <h2 style="margin:0;font-size:1rem;">Unified Transfers (Native BT + External Adapters + Usenet)</h2>
+        <button class="btn" onclick="loadTransfers()">Refresh</button>
+      </div>
+      <div class="row" style="margin-bottom:0.8rem;justify-content:flex-start;">
+        <input id="magnet-input" placeholder="magnet:?xt=urn:btih:..." style="flex:1;" />
+        <input id="cat-input" placeholder="category" style="width:140px;" />
+        <button class="btn" onclick="addMagnet()">Add Magnet</button>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>Backend</th><th>State</th><th>Tracker</th><th>Progress</th><th>Ratio</th></tr></thead>
+        <tbody id="transfers-body"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-library" class="card hidden">
+      <h2 style="margin-top:0;font-size:1rem;">Release Scorer &amp; Unified *arr Catalog</h2>
+      <div class="row" style="margin-bottom:0.8rem;justify-content:flex-start;">
+        <input id="explain-title" placeholder="Release title e.g. Dune.2024.2160p.UHD.BluRay.REMUX.DV-GRP" style="flex:1;" />
+        <select id="explain-profile">
+          <option value="default">default</option>
+          <option value="uhd-remux">uhd-remux</option>
+          <option value="lossless-flac">lossless-flac</option>
+        </select>
+        <button class="btn" onclick="explainRelease()">Explain Score</button>
+      </div>
+      <pre id="explain-out" class="hidden"></pre>
+      <div class="row" style="margin:1rem 0 0.6rem;justify-content:flex-start;">
+        <select id="add-kind">
+          <option value="movie">movie</option>
+          <option value="tv">tv</option>
+          <option value="music">music</option>
+          <option value="book">book</option>
+        </select>
+        <input id="add-title" placeholder="Add title to catalog..." style="flex:1;" />
+        <input id="add-year" placeholder="Year" style="width:90px;" />
+        <button class="btn" onclick="addLibraryItem()">Add Item</button>
+      </div>
+      <table>
+        <thead><tr><th>Kind</th><th>Title</th><th>Year</th><th>Profile</th><th>Status</th></tr></thead>
+        <tbody id="library-body"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-guardian" class="card hidden">
+      <div class="row" style="margin-bottom:0.8rem;">
+        <h2 style="margin:0;font-size:1rem;">HnR, Ratio &amp; Hardlink Guardian</h2>
+        <div class="row">
+          <button class="btn" onclick="loadGuardian()">Run Audit</button>
+          <button class="btn" onclick="runGuardianDryPrune()">Dry-Run Prune</button>
+        </div>
+      </div>
+      <pre id="guardian-out">Click "Run Audit" to inspect active seeding obligations and orphan files.</pre>
+    </section>
+
+    <section id="tab-indexers" class="card hidden">
+      <div class="row" style="margin-bottom:0.8rem;">
+        <h2 style="margin:0;font-size:1rem;">Indexers &amp; Isolated Search</h2>
+        <button class="btn" onclick="loadIndexers()">Refresh</button>
+      </div>
+      <pre id="indexers-out"></pre>
+    </section>
+
+    <section id="tab-config" class="card hidden">
+      <div class="row" style="margin-bottom:0.8rem;">
+        <h2 style="margin:0;font-size:1rem;">Active Configuration (Secrets Automatically Redacted)</h2>
+        <button class="btn" onclick="loadConfig()">Refresh</button>
+      </div>
+      <pre id="config-out"></pre>
+    </section>
+  </main>
+
+  <script>
+    function showTab(name, btn) {
+      document.querySelectorAll('main > section').forEach(s => s.classList.add('hidden'));
+      document.getElementById('tab-' + name).classList.remove('hidden');
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      if (name === 'modules') loadModules();
+      if (name === 'transfers') loadTransfers();
+      if (name === 'library') loadLibrary();
+      if (name === 'guardian') loadGuardian();
+      if (name === 'indexers') loadIndexers();
+      if (name === 'config') loadConfig();
+    }
+
+    async function loadStatus() {
+      const r = await fetch('/api/v1/status');
+      const d = await r.json();
+      document.getElementById('status-pill').textContent = (d.instance_name || 'monarr') + ' · ' + (d.running_modules ?? 0) + ' modules active';
+    }
+
+    async function loadModules() {
+      const r = await fetch('/api/v1/modules');
+      const d = await r.json();
+      const grid = document.getElementById('modules-grid');
+      grid.innerHTML = '';
+      for (const m of (d.modules || [])) {
+        const div = document.createElement('div');
+        div.className = 'mod-card';
+        const stateCls = m.state === 'running' ? 'running' : (m.state === 'failed' ? 'failed' : 'disabled');
+        div.innerHTML = `
+          <div>
+            <div class="row">
+              <strong>${m.display_name}</strong>
+              <span class="pill ${stateCls}">${m.state}</span>
+            </div>
+            <div class="muted" style="margin-top:0.35rem;">${m.description}</div>
+          </div>
+          <div class="row" style="margin-top:0.5rem;">
+            <span class="muted">${m.id}</span>
+            ${m.compiled ? `<button class="btn" onclick="toggleMod('${m.id}', ${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button>` : '<span class="muted">not compiled</span>'}
+          </div>`;
+        grid.appendChild(div);
+      }
+      loadStatus();
+    }
+
+    async function toggleMod(id, enabled) {
+      await fetch('/api/v1/modules/' + id + '/toggle', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enabled })
+      });
+      loadModules();
+    }
+
+    async function loadTransfers() {
+      const r = await fetch('/api/v1/transfers');
+      const d = await r.json();
+      const tb = document.getElementById('transfers-body');
+      tb.innerHTML = '';
+      for (const t of (d.transfers || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${t.name}</td><td>${t.backend}</td><td>${t.state}</td><td>${t.tracker_domain || '-'}</td><td>${Math.round((t.progress||0)*100)}%</td><td>${(t.ratio||0).toFixed(2)}</td>`;
+        tb.appendChild(tr);
+      }
+    }
+
+    async function addMagnet() {
+      const magnet = document.getElementById('magnet-input').value.trim();
+      const category = document.getElementById('cat-input').value.trim() || null;
+      if (!magnet) return;
+      await fetch('/api/v1/transfers', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ magnet, category })
+      });
+      document.getElementById('magnet-input').value = '';
+      loadTransfers();
+    }
+
+    async function explainRelease() {
+      const title = document.getElementById('explain-title').value.trim();
+      const profile = document.getElementById('explain-profile').value;
+      if (!title) return;
+      const r = await fetch('/api/v1/scoring/explain?title=' + encodeURIComponent(title) + '&profile=' + encodeURIComponent(profile));
+      const d = await r.json();
+      const out = document.getElementById('explain-out');
+      out.textContent = JSON.stringify(d, null, 2);
+      out.classList.remove('hidden');
+    }
+
+    async function loadLibrary() {
+      const r = await fetch('/api/v1/library');
+      const d = await r.json();
+      const tb = document.getElementById('library-body');
+      tb.innerHTML = '';
+      for (const item of (d.items || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${item.kind}</td><td>${item.title}</td><td>${item.year || '-'}</td><td>${item.quality_profile}</td><td>${item.status}</td>`;
+        tb.appendChild(tr);
+      }
+    }
+
+    async function addLibraryItem() {
+      const kind = document.getElementById('add-kind').value;
+      const title = document.getElementById('add-title').value.trim();
+      const yr = parseInt(document.getElementById('add-year').value, 10);
+      if (!title) return;
+      await fetch('/api/v1/library', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ kind, title, year: isNaN(yr) ? null : yr, monitored: true })
+      });
+      document.getElementById('add-title').value = '';
+      loadLibrary();
+    }
+
+    async function loadGuardian() {
+      const r = await fetch('/api/v1/guardian/audit');
+      document.getElementById('guardian-out').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
+    async function runGuardianDryPrune() {
+      const r = await fetch('/api/v1/guardian/prune', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ dry_run: true })
+      });
+      document.getElementById('guardian-out').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
+    async function loadIndexers() {
+      const r = await fetch('/api/v1/indexers');
+      document.getElementById('indexers-out').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
+    async function loadConfig() {
+      const r = await fetch('/api/v1/config');
+      document.getElementById('config-out').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
+    loadModules();
+  </script>
+</body>
+</html>

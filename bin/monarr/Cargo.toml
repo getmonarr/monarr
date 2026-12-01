@@ -1,0 +1,78 @@
+[package]
+name = "monarr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["full"]
+full = [
+    "indexers",
+    "bt-native",
+    "bt-external",
+    "usenet",
+    "media-tv",
+    "media-movies",
+    "media-music",
+    "media-books",
+    "media-subtitles",
+    "crossseed",
+    "guardian",
+    "racer",
+    "unpack",
+    "maker",
+    "mediaserver",
+    "web",
+    "mcp",
+]
+indexers = ["dep:monarr-indexers"]
+bt-native = ["dep:monarr-bt", "dep:monarr-clients"]
+bt-external = ["dep:monarr-clients"]
+usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
+media-tv = ["dep:monarr-media", "monarr-media/tv", "indexers", "bt-external"]
+media-movies = ["dep:monarr-media", "monarr-media/movies", "indexers", "bt-external"]
+media-music = ["dep:monarr-media", "monarr-media/music", "indexers", "bt-external"]
+media-books = ["dep:monarr-media", "monarr-media/books", "indexers", "bt-external"]
+media-subtitles = ["dep:monarr-media", "monarr-media/subtitles", "indexers", "bt-external"]
+crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
+guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
+racer = ["dep:monarr-racer"]
+unpack = ["dep:monarr-unpack"]
+maker = ["dep:monarr-maker"]
+mediaserver = ["dep:monarr-mediaserver"]
+web = ["dep:monarr-web", "dep:monarr-mcp"]
+mcp = ["dep:monarr-mcp"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+monarr-core.workspace = true
+monarr-db.workspace = true
+monarr-kernel.workspace = true
+monarr-scoring.workspace = true
+monarr-storage.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Optional modular capability crates
+monarr-bt = { workspace = true, optional = true }
+monarr-clients = { workspace = true, optional = true }
+monarr-crossseed = { workspace = true, optional = true }
+monarr-guardian = { workspace = true, optional = true }
+monarr-indexers = { workspace = true, optional = true }
+monarr-maker = { workspace = true, optional = true }
+monarr-mcp = { workspace = true, optional = true }
+monarr-media = { workspace = true, optional = true, default-features = false }
+monarr-mediaserver = { workspace = true, optional = true }
+monarr-racer = { workspace = true, optional = true }
+monarr-unpack = { workspace = true, optional = true }
+monarr-usenet = { workspace = true, optional = true }
+monarr-web = { workspace = true, optional = true }

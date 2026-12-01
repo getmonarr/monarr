@@ -1,0 +1,143 @@
+# Monarr Example Configuration (safe defaults, all operational policies configurable)
+
+[general]
+instance_name = "monarr"
+data_dir = "./monarr-data"
+log_level = "info"
+log_json = false
+shutdown_timeout_secs = 15
+
+# Runtime feature toggles — turn any compiled module on or off cleanly.
+[modules]
+indexers = true
+bt_native = true
+bt_external = true
+usenet = false
+media_tv = true
+media_movies = true
+media_music = false
+media_books = false
+media_subtitles = false
+crossseed = true
+guardian = true
+racer = false
+unpack = false
+maker = true
+mediaserver = true
+web = true
+mcp = true
+
+[web]
+bind_addr = "127.0.0.1:8787"
+enable_ui = true
+enable_mcp_http = true
+# auth_token = "set-a-long-random-token-if-binding-lan"
+
+[mcp]
+enable_stdio = true
+enable_http = true
+http_path = "/mcp"
+require_explicit_confirm_for_destructive = true
+
+[storage]
+download_roots = ["./monarr-data/downloads"]
+media_roots = ["./monarr-data/media"]
+staging_dir = "./monarr-data/staging"
+# hardlink | hardlink_or_copy | copy | move
+import_mode = "hardlink_or_copy"
+# safe_hardlink | torrent_only | force_delete
+delete_policy = "safe_hardlink"
+preserve_hardlinks_default = true
+
+[bt_native]
+listen_addr = "0.0.0.0:6881"
+download_dir = "./monarr-data/downloads/bt"
+resume_dir = "./monarr-data/bt-resume"
+max_peers_per_torrent = 50
+peer_id_prefix = "-MN0100-"
+user_agent = "Monarr/0.1.0"
+# BEP-27: private=1 torrents disable DHT/PEX/LSD by default
+allow_private_override = false
+enable_dht_public = true
+enable_pex_public = true
+enable_lsd_public = false
+announce_timeout_secs = 15
+shutdown_announce_timeout_secs = 5
+
+[clients]
+# native_bt | qbittorrent | transmission
+default_backend = "native_bt"
+
+# Route strict-whitelist private trackers to an external whitelisted client:
+[clients.tracker_routes]
+# "passthepopcorn.me" = "qbittorrent"
+# "broadcasthe.net" = "qbittorrent"
+
+# [clients.qbittorrent]
+# url = "http://127.0.0.1:8080"
+# username = "admin"
+# password = "change-me"
+# default_category = "monarr"
+
+# [clients.transmission]
+# url = "http://127.0.0.1:9091/transmission/rpc"
+# username = "transmission"
+# password = "change-me"
+
+# [[indexers]]
+# id = "example-torznab"
+# name = "Example Tracker"
+# kind = "torznab" # torznab | newznab | gazelle | unit3d
+# url = "https://tracker.example/api"
+# api_key = "your-api-key"
+# enabled = true
+# requests_per_minute = 30
+# burst = 5
+# priority = 10
+
+[media]
+tv_root = "./monarr-data/media/tv"
+movie_root = "./monarr-data/media/movies"
+music_root = "./monarr-data/media/music"
+book_root = "./monarr-data/media/books"
+subtitle_languages = ["en"]
+rss_sync_interval_secs = 900
+auto_import_on_complete = true
+
+[crossseed]
+enabled_on_complete = true
+allow_partial_match = true
+verify_pieces_before_inject = true
+inject_paused = false
+skip_hash_check_on_verified = false
+link_dir = "./monarr-data/cross-seeds"
+category = "cross-seed"
+max_size_diff_bytes = 5242880
+
+[guardian]
+dry_run = true
+enforce_hnr = true
+check_interval_secs = 3600
+default_min_seed_hours = 72.0
+default_min_ratio = 1.0
+default_delete_policy = "safe_hardlink"
+prune_unregistered = true
+
+# [[guardian.tracker_rules]]
+# tracker_domain = "passthepopcorn.me"
+# min_seed_hours = 72.0
+# min_ratio = 1.0
+# bonus_point_keep = true
+
+[maker]
+default_private = true
+created_by = "Monarr/0.1.0"
+
+[mediaserver]
+server_name = "Monarr Media"
+enable_web_player = true
+enable_jellyfin_compat = true
+enable_dlna = false
+ffmpeg_bin = "ffmpeg"
+# none | vaapi | qsv | nvenc | video_toolbox
+hw_accel = "none"
