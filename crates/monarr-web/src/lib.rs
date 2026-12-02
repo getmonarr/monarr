@@ -1683,11 +1683,28 @@ async fn api_transcode_plan(
     }
 }
 
-async fn api_integrity_scan(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_integrity_scan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.run_integrity_check().await {
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let limit = payload
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let time_budget_ms = payload.get("time_budget_ms").and_then(|v| v.as_u64());
+    match st
+        .control
+        .run_integrity_check_with_options(limit, time_budget_ms)
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -3924,5 +3941,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ui_html_handlers_and_dom_ids_are_wired() {
+        assert!(
+            !UI_APP_JS.contains(".innerHTML"),
+            "app.js must not use innerHTML"
+        );
+
+        // 1. Every inline HTML on<event>="..." call must resolve to a `window.<fn> =` export.
+        let mut rest = UI_INDEX_HTML;
+        let mut handler_count = 0usize;
+        while let Some(on_pos) = rest.find(" on") {
+            let after_on = &rest[on_pos + 3..];
+            let Some(eq_quote) = after_on.find("=\"") else {
+                rest = after_on;
+                continue;
+            };
+            let attr_name = &after_on[..eq_quote];
+            if attr_name.is_empty() || !attr_name.chars().all(|c| c.is_ascii_alphabetic()) {
+                rest = after_on;
+                continue;
+            }
+            let val_start = &after_on[eq_quote + 2..];
+            let Some(val_end) = val_start.find('"') else {
+                break;
+            };
+            let expr = &val_start[..val_end];
+            rest = &val_start[val_end + 1..];
+
+            // Strip single-quoted string literals so labels like 'Backlog Hunt (Dry-Run)'
+            // are not mistaken for function calls.
+            let mut stripped = String::with_capacity(expr.len());
+            let mut in_sq = false;
+            for ch in expr.chars() {
+                if ch == '\'' {
+                    in_sq = !in_sq;
+                } else if !in_sq {
+                    stripped.push(ch);
+                }
+            }
+
+            let bytes = stripped.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'(' && i > 0 {
+                    let mut start = i;
+                    while start > 0
+                        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+                    {
+                        start -= 1;
+                    }
+                    let ident = &stripped[start..i];
+                    if !ident.is_empty()
+                        && !matches!(ident, "event" | "this" | "if" | "return")
+                        && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.starts_with('_'))
+                    {
+                        handler_count += 1;
+                        let eq_sp = format!("window.{ident} =");
+                        let eq_nosp = format!("window.{ident}=");
+                        assert!(
+                            UI_APP_JS.contains(&eq_sp) || UI_APP_JS.contains(&eq_nosp),
+                            "HTML inline handler `{ident}()` in `{expr}` is missing `window.{ident} = ...` export in app.js"
+                        );
+                    }
+                }
+                i += 1;
+            }
+        }
+        assert!(
+            handler_count >= 35,
+            "expected >=35 inline handlers, found {handler_count}"
+        );
+
+        // 2. Every getElementById('...') in app.js must exist in index.html or app.js dynamic elements.
+        let mut js_rest = UI_APP_JS;
+        let mut id_count = 0usize;
+        while let Some(pos) = js_rest.find("getElementById(") {
+            let after = &js_rest[pos + "getElementById(".len()..];
+            let Some(quote) = after.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+                js_rest = after;
+                continue;
+            };
+            let after_q = &after[1..];
+            let Some(end_q) = after_q.find(quote) else {
+                break;
+            };
+            let id = &after_q[..end_q];
+            let trailing = &after_q[end_q + 1..];
+            js_rest = trailing;
+            // Skip prefix expressions such as getElementById('tab-' + tab).
+            if id.is_empty() || !trailing.trim_start().starts_with(')') {
+                continue;
+            }
+            id_count += 1;
+            let html_pat = format!("id=\"{id}\"");
+            let js_pat1 = format!("id: '{id}'");
+            let js_pat2 = format!("id: \"{id}\"");
+            assert!(
+                UI_INDEX_HTML.contains(&html_pat)
+                    || UI_APP_JS.contains(&js_pat1)
+                    || UI_APP_JS.contains(&js_pat2),
+                "getElementById(`{id}`) in app.js has no matching element id"
+            );
+        }
+        assert!(
+            id_count >= 80,
+            "expected >=80 getElementById references, found {id_count}"
+        );
     }
 }

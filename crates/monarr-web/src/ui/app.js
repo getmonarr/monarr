@@ -333,7 +333,8 @@
     window.refreshActiveTab();
   };
 
-  window.refreshActiveTab = () => {
+  window.refreshActiveTab = (includeBadges = false) => {
+    if (includeBadges) refreshBadges();
     const t = state.activeTab;
     if (t === 'overview') loadOverview();
     if (t === 'tv') loadTv();
@@ -1012,6 +1013,7 @@
       ));
     } catch (_) {}
   }
+  window.loadCalendar = loadCalendar;
 
   function renderCalendarRow(item) {
     const evLbl = item.event_type === 'episode_air'
@@ -1333,6 +1335,7 @@
       }));
     } catch (_) {}
   }
+  window.loadIndexers = loadIndexers;
 
   window.syncIndexers = async () => {
     try {
@@ -1413,6 +1416,7 @@
       renderGuardianTable();
     } catch (_) {}
   }
+  window.loadGuardian = loadGuardian;
 
   window.renderGuardianTable = () => {
     const q = (document.getElementById('guard-search')?.value || '').trim().toLowerCase();
@@ -1479,6 +1483,20 @@
     loadOpsTab();
   }
 
+  function summarizeAutoPreview(res) {
+    const capArray = (arr) => arr.length > 25
+      ? [...arr.slice(0, 25), `... (+${arr.length - 25} more omitted from preview)`]
+      : arr;
+    if (Array.isArray(res)) return capArray(res);
+    if (!res || typeof res !== 'object') return res;
+    const out = {};
+    for (const [k, v] of Object.entries(res)) {
+      if (Array.isArray(v)) out[k] = capArray(v);
+      else out[k] = v;
+    }
+    return out;
+  }
+
   window.runAutoAction = async (path, body, title) => {
     try {
       const res = await apiJson(path, {
@@ -1489,7 +1507,7 @@
       document.getElementById('auto-out').replaceChildren(
         el('div', { class: 'subbox' },
           el('div', { class: 'row', style: 'margin-bottom:6px;' }, el('strong', { text: title }), pill('Dry-Run OK', 'ok')),
-          el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(res, null, 2) })
+          el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(summarizeAutoPreview(res), null, 2) })
         )
       );
     } catch (_) {}
@@ -1519,6 +1537,7 @@
       ));
     } catch (_) {}
   }
+  window.loadPolicyBundles = loadPolicyBundles;
 
   async function loadOpsTab() {
     try {
@@ -1545,6 +1564,7 @@
       );
     } catch (_) {}
   }
+  window.loadOpsTab = loadOpsTab;
 
   window.submitMediaRequest = async () => {
     const title = document.getElementById('req-title').value.trim();
@@ -1622,6 +1642,7 @@
       document.getElementById('naming-editor').value = JSON.stringify(nm || {}, null, 2);
     } catch (_) {}
   }
+  window.loadRulesTab = loadRulesTab;
 
   window.renderRulesCfList = () => {
     const q = (document.getElementById('cf-filter')?.value || '').trim().toLowerCase();
@@ -1762,6 +1783,7 @@
       document.getElementById('config-out').textContent = JSON.stringify(d, null, 2);
     } catch (_) {}
   }
+  window.loadConfig = loadConfig;
 
   window.copyMcpEndpoint = async () => {
     try {

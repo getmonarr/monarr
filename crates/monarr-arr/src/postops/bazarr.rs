@@ -2,12 +2,13 @@ use crate::ArrEcosystemRegistry;
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_core::{
-    ArrModuleMeta, CatalogItem, MediaKind, ModuleId, PostImportProcessor, Result, SafetyVerdict,
-    SubtitleTrackState,
+    ArrModuleMeta, CatalogItem, MediaKind, ModuleId, MonarrError, PostImportProcessor, Result,
+    SafetyVerdict, SubtitleTrackState,
 };
 use monarr_db::{Database, PostprocessJobRow};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,27 +48,14 @@ impl BazarrEngine {
         }
     }
 
-    pub fn detect_sidecars(
-        &self,
+    fn parse_sidecars_from_names(
         media_file_id: &str,
-        video_path: &Path,
+        stem: &str,
+        file_names: &[String],
     ) -> Vec<SubtitleTrackState> {
-        let Some(parent) = video_path.parent() else {
-            return Vec::new();
-        };
-        let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
-            return Vec::new();
-        };
         let mut tracks = Vec::new();
-        let Ok(rd) = std::fs::read_dir(parent) else {
-            return tracks;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let ext = p
+        for fname in file_names {
+            let ext = Path::new(fname)
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
@@ -100,61 +88,109 @@ impl BazarrEngine {
         tracks
     }
 
+    pub fn detect_sidecars(
+        &self,
+        media_file_id: &str,
+        video_path: &Path,
+    ) -> Vec<SubtitleTrackState> {
+        let Some(parent) = video_path.parent() else {
+            return Vec::new();
+        };
+        let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+            return Vec::new();
+        };
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let file_names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        Self::parse_sidecars_from_names(media_file_id, stem, &file_names)
+    }
+
     pub async fn scan_library(&self, dry_run: bool) -> Result<SubtitleScanReport> {
         let files = self.db.list_media_files(None).await?;
         let catalog = self.db.list_catalog_items(None).await?;
-        let mut items = Vec::new();
+        let video_ids: HashSet<String> = catalog
+            .into_iter()
+            .filter(|c| matches!(c.kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult))
+            .map(|c| c.id)
+            .collect();
+        let video_files: Vec<_> = files
+            .into_iter()
+            .filter(|f| video_ids.contains(&f.catalog_item_id))
+            .collect();
+
+        let langs = self.languages.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            let mut dir_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            let mut out = Vec::with_capacity(video_files.len());
+            for f in video_files {
+                let present = match (f.path.parent(), f.path.file_stem().and_then(|s| s.to_str())) {
+                    (Some(parent), Some(stem)) => {
+                        let names = dir_cache.entry(parent.to_path_buf()).or_insert_with(|| {
+                            std::fs::read_dir(parent)
+                                .ok()
+                                .into_iter()
+                                .flat_map(|rd| {
+                                    rd.flatten()
+                                        .filter_map(|e| e.file_name().into_string().ok())
+                                })
+                                .collect()
+                        });
+                        Self::parse_sidecars_from_names(&f.id, stem, names)
+                    }
+                    _ => Vec::new(),
+                };
+                let missing_languages: Vec<String> = langs
+                    .iter()
+                    .filter(|lang| {
+                        !present
+                            .iter()
+                            .any(|t| t.language.eq_ignore_ascii_case(lang))
+                    })
+                    .cloned()
+                    .collect();
+                out.push((f, present, missing_languages));
+            }
+            out
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("subtitle scan task failed: {e}")))?;
+
+        let now = Utc::now();
+        let mut items = Vec::with_capacity(scanned.len());
+        let mut db_jobs = Vec::new();
         let mut missing_count = 0usize;
 
-        for f in &files {
-            let is_video = catalog
-                .iter()
-                .find(|c| c.id == f.catalog_item_id)
-                .is_some_and(|c| {
-                    matches!(c.kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult)
-                });
-            if !is_video {
-                continue;
-            }
-            let present = self.detect_sidecars(&f.id, &f.path);
-            let missing_languages: Vec<String> = self
-                .languages
-                .iter()
-                .filter(|lang| {
-                    !present
-                        .iter()
-                        .any(|t| t.language.eq_ignore_ascii_case(lang))
-                })
-                .cloned()
-                .collect();
+        for (f, present, missing_languages) in scanned {
             if !missing_languages.is_empty() {
                 missing_count += 1;
-                let now = Utc::now();
-                let _ = self
-                    .db
-                    .insert_postprocess_job(&PostprocessJobRow {
-                        id: format!("bazarr:{}", f.id),
-                        module_id: ModuleId::MediaSubtitles.as_str().to_string(),
-                        catalog_item_id: f.catalog_item_id.clone(),
-                        media_file_id: Some(f.id.clone()),
-                        job_kind: "subtitle_fetch".to_string(),
-                        status: if dry_run { "planned" } else { "queued" }.to_string(),
-                        inode_lock_checked: true,
-                        dry_run,
-                        detail_json: serde_json::json!({ "missing_languages": missing_languages }),
-                        created_at: now,
-                        updated_at: now,
-                    })
-                    .await;
+                db_jobs.push(PostprocessJobRow {
+                    id: format!("bazarr:{}", f.id),
+                    module_id: ModuleId::MediaSubtitles.as_str().to_string(),
+                    catalog_item_id: f.catalog_item_id.clone(),
+                    media_file_id: Some(f.id.clone()),
+                    job_kind: "subtitle_fetch".to_string(),
+                    status: if dry_run { "planned" } else { "queued" }.to_string(),
+                    inode_lock_checked: true,
+                    dry_run,
+                    detail_json: serde_json::json!({ "missing_languages": missing_languages }),
+                    created_at: now,
+                    updated_at: now,
+                });
             }
             items.push(SubtitleFileStatus {
-                media_file_id: f.id.clone(),
-                catalog_item_id: f.catalog_item_id.clone(),
+                media_file_id: f.id,
+                catalog_item_id: f.catalog_item_id,
                 path: f.path.to_string_lossy().to_string(),
                 present,
                 missing_languages,
             });
         }
+
+        let _ = self.db.insert_postprocess_jobs_batch(&db_jobs).await;
 
         Ok(SubtitleScanReport {
             scanned_files: items.len(),

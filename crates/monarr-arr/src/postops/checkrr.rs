@@ -3,23 +3,26 @@ use async_trait::async_trait;
 use chrono::Utc;
 use monarr_core::config::IntegrityModuleConfig;
 use monarr_core::{
-    ArrModuleMeta, CatalogItem, EventBus, IntegrityCheckResult, Module, ModuleId, MonarrEvent,
-    PostImportProcessor, Result, SafetyVerdict,
+    ArrModuleMeta, CatalogItem, EventBus, IntegrityCheckResult, Module, ModuleId, MonarrError,
+    MonarrEvent, PostImportProcessor, Result, SafetyVerdict,
 };
 use monarr_db::{Database, PostprocessJobRow};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrityScanReport {
     pub scanned: usize,
+    pub total_library_files: usize,
     pub healthy: usize,
     pub corrupt: usize,
+    pub truncated: bool,
+    pub duration_ms: u64,
     pub results: Vec<IntegrityCheckResult>,
 }
 
@@ -81,41 +84,53 @@ impl IntegrityEngine {
     }
 
     pub async fn scan_all(&self) -> Result<IntegrityScanReport> {
+        self.scan_bounded(None, None).await
+    }
+
+    pub async fn scan_bounded(
+        &self,
+        limit: Option<usize>,
+        time_budget_ms: Option<u64>,
+    ) -> Result<IntegrityScanReport> {
+        let started = Instant::now();
         let files = self.db.list_media_files(None).await?;
-        let mut results = Vec::with_capacity(files.len());
+        let total_library_files = files.len();
+        let target_count = match limit {
+            Some(lim) => files.len().min(lim),
+            None => files.len(),
+        };
+        let selected = files.into_iter().take(target_count).collect::<Vec<_>>();
+        let budget = time_budget_ms.map(Duration::from_millis);
+
+        let probed = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(selected.len());
+            for (idx, f) in selected.into_iter().enumerate() {
+                if idx > 0 {
+                    if let Some(max_dur) = budget {
+                        if started.elapsed() >= max_dur {
+                            break;
+                        }
+                    }
+                }
+                let (healthy, detail) = Self::verify_file_header(&f.path);
+                out.push((f, healthy, detail));
+            }
+            out
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("integrity scan task failed: {e}")))?;
+
+        let now = Utc::now();
+        let mut results = Vec::with_capacity(probed.len());
+        let mut db_jobs = Vec::with_capacity(probed.len());
         let mut healthy_cnt = 0usize;
         let mut corrupt_cnt = 0usize;
-        let now = Utc::now();
 
-        for f in files {
-            let path_clone = f.path.clone();
-            let (healthy, detail) =
-                tokio::task::spawn_blocking(move || Self::verify_file_header(&path_clone))
-                    .await
-                    .unwrap_or((false, "integrity check task failed".to_string()));
+        for (f, healthy, detail) in probed {
             if healthy {
                 healthy_cnt += 1;
             } else {
                 corrupt_cnt += 1;
-            }
-            let _ = self
-                .db
-                .insert_postprocess_job(&PostprocessJobRow {
-                    id: format!("checkrr:{}", f.id),
-                    module_id: ModuleId::Integrity.as_str().to_string(),
-                    catalog_item_id: f.catalog_item_id.clone(),
-                    media_file_id: Some(f.id.clone()),
-                    job_kind: "integrity_check".to_string(),
-                    status: if healthy { "healthy" } else { "corrupt" }.to_string(),
-                    inode_lock_checked: true,
-                    dry_run: true,
-                    detail_json: serde_json::json!({ "detail": detail }),
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await;
-
-            if !healthy {
                 self.events.publish(MonarrEvent::PostProcessCompleted {
                     module: ModuleId::Integrity,
                     catalog_item_id: f.catalog_item_id.clone(),
@@ -126,6 +141,20 @@ impl IntegrityEngine {
                 });
             }
 
+            db_jobs.push(PostprocessJobRow {
+                id: format!("checkrr:{}", f.id),
+                module_id: ModuleId::Integrity.as_str().to_string(),
+                catalog_item_id: f.catalog_item_id,
+                media_file_id: Some(f.id.clone()),
+                job_kind: "integrity_check".to_string(),
+                status: if healthy { "healthy" } else { "corrupt" }.to_string(),
+                inode_lock_checked: true,
+                dry_run: true,
+                detail_json: serde_json::json!({ "detail": detail }),
+                created_at: now,
+                updated_at: now,
+            });
+
             results.push(IntegrityCheckResult {
                 media_file_id: f.id,
                 path: f.path,
@@ -135,10 +164,19 @@ impl IntegrityEngine {
             });
         }
 
+        let _ = self.db.insert_postprocess_jobs_batch(&db_jobs).await;
+        results.sort_by_key(|r| r.healthy);
+        let scanned = results.len();
+        let truncated = scanned < total_library_files;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
         Ok(IntegrityScanReport {
-            scanned: results.len(),
+            scanned,
+            total_library_files,
             healthy: healthy_cnt,
             corrupt: corrupt_cnt,
+            truncated,
+            duration_ms,
             results,
         })
     }

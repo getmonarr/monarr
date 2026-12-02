@@ -9,6 +9,7 @@ use monarr_core::{
 use monarr_db::{Database, PostprocessJobRow};
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -44,30 +45,54 @@ impl TranscodeEngine {
         let effective_dry_run = dry_run.unwrap_or(self.cfg.dry_run);
         let files = self.db.list_media_files(None).await?;
         let catalog = self.db.list_catalog_items(None).await?;
-        let mut jobs = Vec::new();
-        let now = Utc::now();
+        let video_ids: HashSet<String> = catalog
+            .into_iter()
+            .filter(|c| matches!(c.kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult))
+            .map(|c| c.id)
+            .collect();
+        let video_files: Vec<_> = files
+            .into_iter()
+            .filter(|f| video_ids.contains(&f.catalog_item_id))
+            .collect();
 
-        for f in &files {
-            let is_video = catalog
-                .iter()
-                .find(|c| c.id == f.catalog_item_id)
-                .is_some_and(|c| {
-                    matches!(c.kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult)
-                });
-            if !is_video {
-                continue;
+        let mut bindings_cache: HashMap<String, Vec<monarr_core::TransferBinding>> = HashMap::new();
+        for f in &video_files {
+            if f.source_info_hash.is_some() && !bindings_cache.contains_key(&f.catalog_item_id) {
+                let bindings = self
+                    .db
+                    .list_transfer_bindings_for_item(&f.catalog_item_id)
+                    .await?;
+                bindings_cache.insert(f.catalog_item_id.clone(), bindings);
             }
-            let nlink = StorageEngine::inspect_file(&f.path)
-                .map(|id| id.nlink)
-                .unwrap_or(1);
-            let bindings = self
-                .db
-                .list_transfer_bindings_for_item(&f.catalog_item_id)
-                .await?;
+        }
+
+        let inspected = tokio::task::spawn_blocking(move || {
+            video_files
+                .into_iter()
+                .map(|f| {
+                    let nlink = StorageEngine::inspect_file(&f.path)
+                        .map(|id| id.nlink)
+                        .unwrap_or(1);
+                    (f, nlink)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("transcode inspection task failed: {e}")))?;
+
+        let now = Utc::now();
+        let mut jobs = Vec::with_capacity(inspected.len());
+        let mut db_jobs = Vec::with_capacity(inspected.len());
+
+        for (f, nlink) in inspected {
             let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
-                bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+                bindings_cache
+                    .get(&f.catalog_item_id)
+                    .is_some_and(|bindings| {
+                        bindings
+                            .iter()
+                            .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+                    })
             });
             let safety = compute_safety_verdict(nlink, hnr_locked);
             let cow_required = !safety.safe_to_transcode_in_place;
@@ -94,36 +119,36 @@ impl TranscodeEngine {
                 status: status.clone(),
             };
 
-            self.db
-                .insert_postprocess_job(&PostprocessJobRow {
-                    id: job_id,
-                    module_id: ModuleId::Transcode.as_str().to_string(),
-                    catalog_item_id: f.catalog_item_id.clone(),
-                    media_file_id: Some(f.id.clone()),
-                    job_kind: "transcode".to_string(),
-                    status: status.clone(),
-                    inode_lock_checked: true,
-                    dry_run: effective_dry_run,
-                    detail_json: serde_json::json!({
-                        "target_codec": self.cfg.target_codec,
-                        "copy_on_write_required": cow_required,
-                        "safety": safety,
-                    }),
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await?;
+            db_jobs.push(PostprocessJobRow {
+                id: job_id,
+                module_id: ModuleId::Transcode.as_str().to_string(),
+                catalog_item_id: f.catalog_item_id.clone(),
+                media_file_id: Some(f.id.clone()),
+                job_kind: "transcode".to_string(),
+                status: status.clone(),
+                inode_lock_checked: true,
+                dry_run: effective_dry_run,
+                detail_json: serde_json::json!({
+                    "target_codec": self.cfg.target_codec,
+                    "copy_on_write_required": cow_required,
+                    "safety": safety,
+                }),
+                created_at: now,
+                updated_at: now,
+            });
 
             self.events.publish(MonarrEvent::PostProcessCompleted {
                 module: ModuleId::Transcode,
-                catalog_item_id: f.catalog_item_id.clone(),
-                media_file_id: f.id.clone(),
+                catalog_item_id: f.catalog_item_id,
+                media_file_id: f.id,
                 dry_run: effective_dry_run,
                 summary: status,
                 at: now,
             });
             jobs.push(job);
         }
+
+        self.db.insert_postprocess_jobs_batch(&db_jobs).await?;
 
         Ok(TranscodePlanReport {
             dry_run: effective_dry_run,

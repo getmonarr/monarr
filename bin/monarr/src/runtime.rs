@@ -1795,7 +1795,21 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "integrity")]
     async fn run_integrity_check(&self) -> Result<Value> {
-        let rep = self.checkrr.scan_all().await?;
+        self.run_integrity_check_with_options(None, None).await
+    }
+
+    #[cfg(feature = "integrity")]
+    async fn run_integrity_check_with_options(
+        &self,
+        limit: Option<usize>,
+        time_budget_ms: Option<u64>,
+    ) -> Result<Value> {
+        let eff_limit = limit.unwrap_or(100).clamp(1, 2000);
+        let eff_budget = time_budget_ms.unwrap_or(4_000).clamp(250, 10_000);
+        let rep = self
+            .checkrr
+            .scan_bounded(Some(eff_limit), Some(eff_budget))
+            .await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 

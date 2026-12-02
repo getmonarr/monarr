@@ -127,6 +127,13 @@ pub trait ControlPlane: Send + Sync {
     async fn run_integrity_check(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("integrity".into()))
     }
+    async fn run_integrity_check_with_options(
+        &self,
+        _limit: Option<usize>,
+        _time_budget_ms: Option<u64>,
+    ) -> Result<Value> {
+        self.run_integrity_check().await
+    }
     async fn evaluate_collections(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("collections".into()))
     }

@@ -249,8 +249,15 @@ async fn tdarr_hardlink_cow_and_checkrr_and_bazarr_work() {
     let checkrr = IntegrityEngine::new(IntegrityModuleConfig::default(), db.clone(), events);
     let chk_rep = checkrr.scan_all().await.unwrap();
     assert_eq!(chk_rep.scanned, 2);
+    assert_eq!(chk_rep.total_library_files, 2);
     assert_eq!(chk_rep.healthy, 1);
     assert_eq!(chk_rep.corrupt, 1);
+    assert!(!chk_rep.truncated);
+
+    let bounded_rep = checkrr.scan_bounded(Some(1), Some(5_000)).await.unwrap();
+    assert_eq!(bounded_rep.scanned, 1);
+    assert_eq!(bounded_rep.total_library_files, 2);
+    assert!(bounded_rep.truncated);
 }
 
 #[tokio::test]

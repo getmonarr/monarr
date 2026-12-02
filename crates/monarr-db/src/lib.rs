@@ -1974,6 +1974,56 @@ impl Database {
         .await
     }
 
+    pub async fn insert_postprocess_jobs_batch(&self, jobs: &[PostprocessJobRow]) -> Result<usize> {
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let batch = jobs.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO postprocess_jobs (
+                            id, module_id, catalog_item_id, media_file_id, job_kind,
+                            status, inode_lock_checked, dry_run, detail_json, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         ON CONFLICT(id) DO UPDATE SET
+                            status = excluded.status,
+                            detail_json = excluded.detail_json,
+                            updated_at = excluded.updated_at",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for j in &batch {
+                    let detail_s = serde_json::to_string(&j.detail_json)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    stmt.execute(params![
+                        j.id,
+                        j.module_id,
+                        j.catalog_item_id,
+                        j.media_file_id,
+                        j.job_kind,
+                        j.status,
+                        i64::from(j.inode_lock_checked),
+                        i64::from(j.dry_run),
+                        detail_s,
+                        j.created_at.to_rfc3339(),
+                        j.updated_at.to_rfc3339(),
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    count += 1;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(count)
+        })
+        .await
+    }
+
     pub async fn list_postprocess_jobs(
         &self,
         item_filter: Option<String>,
@@ -3400,5 +3450,68 @@ mod tests {
             db.list_item_tags(&item.id).await.unwrap(),
             vec!["4k", "anime"]
         );
+    }
+
+    #[tokio::test]
+    async fn insert_postprocess_jobs_batch_inserts_and_updates_on_conflict() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "mv-batch-1".into(),
+            kind: MediaKind::Movie,
+            title: "Batch Test".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/movies/batch"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+
+        let jobs = vec![
+            PostprocessJobRow {
+                id: "checkrr:mf-1".into(),
+                module_id: "integrity".into(),
+                catalog_item_id: item.id.clone(),
+                media_file_id: None,
+                job_kind: "integrity_check".into(),
+                status: "healthy".into(),
+                inode_lock_checked: true,
+                dry_run: true,
+                detail_json: serde_json::json!({ "detail": "ok-1" }),
+                created_at: now,
+                updated_at: now,
+            },
+            PostprocessJobRow {
+                id: "checkrr:mf-2".into(),
+                module_id: "integrity".into(),
+                catalog_item_id: item.id.clone(),
+                media_file_id: None,
+                job_kind: "integrity_check".into(),
+                status: "corrupt".into(),
+                inode_lock_checked: true,
+                dry_run: true,
+                detail_json: serde_json::json!({ "detail": "bad-2" }),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        assert_eq!(db.insert_postprocess_jobs_batch(&[]).await.unwrap(), 0);
+        assert_eq!(db.insert_postprocess_jobs_batch(&jobs).await.unwrap(), 2);
+
+        let mut updated = jobs;
+        updated[1].status = "healthy".into();
+        updated[1].detail_json = serde_json::json!({ "detail": "reverified" });
+        assert_eq!(db.insert_postprocess_jobs_batch(&updated).await.unwrap(), 2);
+
+        let rows = db.list_postprocess_jobs(Some(item.id)).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let row2 = rows.iter().find(|r| r.id == "checkrr:mf-2").unwrap();
+        assert_eq!(row2.status, "healthy");
+        assert_eq!(row2.detail_json["detail"], "reverified");
     }
 }
