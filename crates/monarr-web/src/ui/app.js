@@ -57,6 +57,7 @@
     ws: null,
     wsRetryMs: 1500,
     events: [],
+    overview: { modules: [], filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting' },
     tv: { q: '', monitored: '', offset: 0, limit: 48, total: 0, view: 'grid' },
     movies: { sub: 'movies', q: '', status: '', offset: 0, limit: 48, total: 0, view: 'grid', collections: null },
     wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
@@ -149,6 +150,29 @@
   function fmtDate(iso) {
     if (!iso) return '-';
     return String(iso).slice(0, 10);
+  }
+
+  function fmtLocalTime(iso) {
+    if (!iso) return '--:--:--';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso).slice(11, 19) || '--:--:--';
+    return dt.toLocaleTimeString([], { hour12: false });
+  }
+
+  const SLUG_LABELS = {
+    planned_copy_on_write: 'Copy-on-write required (hardlink/HnR)',
+    blocked_hardlink_or_hnr: 'Blocked by hardlink / HnR lock',
+    planned_in_place_dry_run: 'In-place plan (dry-run)',
+    queued_in_place: 'Queued for in-place transcode',
+    copy_on_write_required: 'Copy-on-write required',
+    safe_in_place: 'Safe for in-place transcode',
+  };
+
+  function humanizeSlug(s) {
+    if (!s) return '';
+    const key = String(s).trim();
+    if (SLUG_LABELS[key]) return SLUG_LABELS[key];
+    return /^[a-z0-9_]+$/.test(key) ? key.replace(/_/g, ' ') : key;
   }
 
   function fmtRelative(iso) {
@@ -321,8 +345,50 @@
     cb.replaceChildren(...items);
   }
 
+  function updateWsStatusUi() {
+    const dot = document.getElementById('ws-dot');
+    const lbl = document.getElementById('ws-label');
+    const ovPill = document.getElementById('overview-ws-pill');
+    const mode = state.overview.wsState;
+    if (dot && lbl) {
+      if (mode === 'live') {
+        dot.className = 'dot ok';
+        lbl.textContent = 'Live WS';
+      } else if (mode === 'reconnecting') {
+        dot.className = 'dot warn';
+        lbl.textContent = 'WS reconnecting';
+      } else {
+        dot.className = 'dot';
+        lbl.textContent = 'Connecting...';
+      }
+    }
+    if (ovPill) {
+      if (state.overview.paused) {
+        const pendingCount = state.overview.pending.length;
+        ovPill.className = 'pill warn';
+        ovPill.textContent = pendingCount > 0 ? `Paused (+${pendingCount})` : 'Paused';
+      } else if (mode === 'live') {
+        ovPill.className = 'pill ok';
+        ovPill.textContent = 'Live';
+      } else if (mode === 'reconnecting') {
+        ovPill.className = 'pill warn';
+        ovPill.textContent = 'Reconnecting';
+      } else {
+        ovPill.className = 'pill muted';
+        ovPill.textContent = 'Connecting';
+      }
+    }
+  }
+
+  function makeEventRecord(parsed) {
+    const atIso = parsed?.at || new Date().toISOString();
+    return { id: `${atIso}:${JSON.stringify(parsed)}`, atIso, data: parsed };
+  }
+
   function connectWs() {
     if (state.ws || !state.unlocked) return;
+    state.overview.wsState = 'connecting';
+    updateWsStatusUi();
     const tok = getStoredToken();
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     const url = proto + location.host + '/ws/events' + (tok ? '?token=' + encodeURIComponent(tok) : '');
@@ -331,21 +397,29 @@
       state.ws = ws;
       ws.onopen = () => {
         state.wsRetryMs = 1500;
-        document.getElementById('ws-dot').className = 'dot ok';
-        document.getElementById('ws-label').textContent = 'Live WS';
+        state.overview.wsState = 'live';
+        updateWsStatusUi();
       };
       ws.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(ev.data);
-          state.events.unshift({ at: new Date().toISOString().slice(11, 19), data: parsed });
-          if (state.events.length > 30) state.events.length = 30;
+          const rec = makeEventRecord(parsed);
+          if (state.overview.paused) {
+            state.overview.pending.unshift(rec);
+            if (state.overview.pending.length > 100) state.overview.pending.length = 100;
+            updateWsStatusUi();
+            if (state.activeTab === 'overview') renderOverviewEventsToolbar();
+            return;
+          }
+          state.events.unshift(rec);
+          if (state.events.length > 100) state.events.length = 100;
           if (state.activeTab === 'overview') renderOverviewEvents();
         } catch (_) {}
       };
       ws.onclose = () => {
         state.ws = null;
-        document.getElementById('ws-dot').className = 'dot warn';
-        document.getElementById('ws-label').textContent = 'WS reconnecting';
+        state.overview.wsState = 'reconnecting';
+        updateWsStatusUi();
         if (state.unlocked) {
           setTimeout(connectWs, state.wsRetryMs);
           state.wsRetryMs = Math.min(state.wsRetryMs * 1.8, 15000);
@@ -422,7 +496,8 @@
     const kpiBox = document.getElementById('overview-kpis');
     const upBox = document.getElementById('overview-upcoming');
     try {
-      const [status, tv, mv, tr, wm, wu, wc, cal, idx] = await Promise.all([
+      const shouldHydrate = !state.overview.hydrated || state.events.length === 0;
+      const [status, tv, mv, tr, wm, wu, wc, cal, idx, mods, recent] = await Promise.all([
         apiJson('/api/v1/status'),
         apiJson('/api/v1/library?kind=tv&limit=1'),
         apiJson('/api/v1/library?kind=movie&limit=1'),
@@ -432,8 +507,19 @@
         apiJson('/api/v1/wanted/cutoff?limit=1&offset=0'),
         apiJson('/api/v1/calendar'),
         apiJson('/api/v1/indexers'),
+        apiJson('/api/v1/modules').catch(() => null),
+        shouldHydrate ? apiJson('/api/v1/events/recent?limit=50').catch(() => null) : Promise.resolve(null),
       ]);
       applyStatusHeader(status);
+      if (mods && Array.isArray(mods.modules)) {
+        state.overview.modules = mods.modules;
+      }
+      if (recent && Array.isArray(recent.events)) {
+        const seen = new Set(state.events.map(e => e.id));
+        const hydrated = recent.events.map(makeEventRecord).filter(r => !seen.has(r.id));
+        state.events = state.events.concat(hydrated).slice(0, 100);
+        state.overview.hydrated = true;
+      }
       const idxs = idx.indexers || [];
       const openCircuits = idxs.filter(i => i.circuit_open_until).length;
       const missingCount = wm.total ?? wm.count ?? 0;
@@ -473,23 +559,492 @@
         upBox.replaceChildren(...calItems.map(c => renderCalendarRow(c)));
       }
       document.getElementById('overview-runtime-meta').textContent =
-        `v${status.version} · WAL ${status.db_journal_mode} · ${status.running_modules}/${status.compiled_modules} active`;
+        `v${status.version} · SQLite ${String(status.db_journal_mode || 'unknown').toUpperCase()} · ${status.running_modules}/${status.compiled_modules} active`;
+      updateWsStatusUi();
+      renderActiveStack();
       renderOverviewEvents();
     } catch (_) {}
   }
 
-  function renderOverviewEvents() {
-    const box = document.getElementById('overview-events');
-    if (state.events.length === 0) {
-      box.replaceChildren(el('div', { class: 'small muted', text: 'Connected to live WebSocket event bus. Waiting for daemon events (discoveries, guardian passes, grabs, imports)...' }));
+  const MODULE_TAB_MAP = {
+    indexers: 'indexers',
+    'bt-external': 'transfers',
+    'bt-native': 'transfers',
+    usenet: 'transfers',
+    'media-tv': 'tv',
+    'media-movies': 'movies',
+    guardian: 'guardian',
+    web: 'config',
+    mcp: 'config',
+  };
+
+  function renderActiveStack() {
+    const box = document.getElementById('overview-stack');
+    if (!box) return;
+    const mods = state.overview.modules || [];
+    if (mods.length === 0) {
+      box.replaceChildren(el('span', { class: 'small muted', text: 'Loading module stack...' }));
       return;
     }
-    box.replaceChildren(...state.events.slice(0, 8).map(ev =>
-      el('div', { class: 'subbox row', style: 'padding:8px 12px;' },
-        el('span', { class: 'mono small soft', text: JSON.stringify(ev.data).slice(0, 120) }),
-        el('span', { class: 'mono small muted', text: ev.at })
+    const failed = mods.filter(m => m.state === 'failed');
+    const running = mods.filter(m => m.state === 'running');
+    const disabledCount = mods.filter(m => m.state !== 'running' && m.state !== 'failed').length;
+    const nodes = [];
+    for (const m of failed) {
+      nodes.push(el('button', {
+        type: 'button',
+        class: 'stack-chip failed',
+        title: m.last_error ? `${m.id} failed: ${m.last_error}` : `${m.id} failed`,
+        onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
+      },
+        el('span', { class: 'dot bad' }),
+        el('span', { text: `${m.display_name || m.id} (Fault)` })
+      ));
+    }
+    for (const m of running) {
+      nodes.push(el('button', {
+        type: 'button',
+        class: 'stack-chip',
+        title: `${m.id}: ${m.description || 'Running'}`,
+        onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
+      },
+        el('span', { class: 'dot ok' }),
+        el('span', { text: m.display_name || m.id })
+      ));
+    }
+    if (disabledCount > 0) {
+      nodes.push(el('button', {
+        type: 'button',
+        class: 'stack-chip muted',
+        title: 'View all modules in Modules & *arr Port',
+        onclick: () => window.showTab('modules'),
+      }, el('span', { text: `+${disabledCount} disabled` })));
+    }
+    box.replaceChildren(...nodes);
+  }
+
+  function formatEvent(d) {
+    if (!d || typeof d !== 'object') {
+      return { category: 'system', tone: 'muted', badge: 'Event', headline: 'Raw event', detail: String(d ?? ''), catalogId: null, dryRun: false, groupKey: 'raw' };
+    }
+    const t = d.type || 'unknown';
+    const dryRun = Boolean(d.dry_run);
+    switch (t) {
+      case 'post_process_completed': {
+        const mod = String(d.module || 'postops');
+        const isRollup = d.catalog_item_id === 'library';
+        const sum = humanizeSlug(d.summary || '');
+        if (mod === 'integrity') {
+          const allHealthy = isRollup && /\b0 failed\b/i.test(String(d.summary || ''));
+          return {
+            category: 'postops',
+            secondaryWarn: !allHealthy,
+            tone: allHealthy ? 'ok' : 'warn',
+            badge: allHealthy ? 'Integrity OK' : 'Integrity Issue',
+            headline: isRollup ? 'Library integrity scan completed' : 'Container header check failed',
+            detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
+            catalogId: isRollup ? null : d.catalog_item_id || null,
+            dryRun,
+            groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
+          };
+        }
+        if (mod === 'transcode') {
+          const blocked = String(d.summary || '').includes('blocked');
+          return {
+            category: 'postops',
+            secondaryWarn: blocked,
+            tone: blocked ? 'warn' : 'info',
+            badge: 'Transcode Plan',
+            headline: isRollup ? 'Library transcode plan generated' : 'Transcode job planned',
+            detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
+            catalogId: isRollup ? null : d.catalog_item_id || null,
+            dryRun,
+            groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
+          };
+        }
+        return {
+          category: 'postops',
+          tone: 'info',
+          badge: `Post-Op · ${mod}`,
+          headline: `${mod} completed`,
+          detail: `${d.media_file_id || ''} ${sum}`.trim(),
+          catalogId: isRollup ? null : d.catalog_item_id || null,
+          dryRun,
+          groupKey: `post:${mod}:${d.catalog_item_id || ''}:${d.summary || ''}`,
+        };
+      }
+      case 'module_state_changed': {
+        const st = String(d.state || 'unknown');
+        const isFailed = st === 'failed';
+        return {
+          category: 'system',
+          secondaryWarn: isFailed,
+          tone: isFailed ? 'bad' : (st === 'running' ? 'ok' : 'muted'),
+          badge: isFailed ? 'Module Fault' : 'Module State',
+          headline: `${d.module || 'module'} → ${st}`,
+          detail: d.detail || '',
+          catalogId: null,
+          dryRun: false,
+          groupKey: `mod:${d.module}:${st}`,
+        };
+      }
+      case 'indexer_health_changed': {
+        const healthy = Boolean(d.healthy);
+        return {
+          category: 'system',
+          secondaryWarn: !healthy,
+          tone: healthy ? 'ok' : 'bad',
+          badge: healthy ? 'Indexer Healthy' : 'Indexer Down',
+          headline: d.indexer_id || 'Indexer',
+          detail: d.reason || (healthy ? 'Recovered and accepting queries' : 'Circuit opened'),
+          catalogId: null,
+          dryRun: false,
+          groupKey: `idx:${d.indexer_id}:${healthy}`,
+        };
+      }
+      case 'file_imported':
+        return {
+          category: 'activity',
+          tone: 'ok',
+          badge: d.hardlinked ? 'Imported · Hardlink' : 'Imported · Copy',
+          headline: `Imported ${d.kind || 'media'}`,
+          detail: d.dest_path || d.source_path || '',
+          catalogId: d.catalog_item_id || null,
+          dryRun: false,
+          groupKey: `imp:${d.catalog_item_id || ''}`,
+        };
+      case 'transfer_added':
+        return {
+          category: 'activity',
+          tone: 'info',
+          badge: 'Transfer Added',
+          headline: d.name || d.info_hash || 'Transfer',
+          detail: `${d.backend || ''} (${String(d.info_hash || '').slice(0, 8)})`.trim(),
+          catalogId: null,
+          dryRun: false,
+          groupKey: `txadd:${d.info_hash || ''}`,
+        };
+      case 'transfer_completed':
+        return {
+          category: 'activity',
+          tone: 'ok',
+          badge: 'Transfer Complete',
+          headline: d.name || d.info_hash || 'Transfer',
+          detail: d.save_path || '',
+          catalogId: null,
+          dryRun: false,
+          groupKey: `txdone:${d.info_hash || ''}`,
+        };
+      case 'transfer_bound':
+        return {
+          category: 'activity',
+          tone: 'info',
+          badge: 'Transfer Bound',
+          headline: `Bound ${String(d.info_hash || '').slice(0, 8)}`,
+          detail: `${d.state || ''}${d.indexer_id ? ' via ' + d.indexer_id : ''}`.trim(),
+          catalogId: d.catalog_item_id || null,
+          dryRun: false,
+          groupKey: `txbind:${d.catalog_item_id || ''}:${d.state || ''}`,
+        };
+      case 'release_announced':
+        return {
+          category: 'activity',
+          tone: d.is_freeleech ? 'ok' : 'info',
+          badge: d.is_freeleech ? 'Freeleech' : 'Release',
+          headline: d.title || 'Release announced',
+          detail: `${d.tracker || d.source || ''} · ${fmtBytes(d.size_bytes)}`,
+          catalogId: null,
+          dryRun: false,
+          groupKey: `rel:${d.tracker || ''}`,
+        };
+      case 'cross_seed_matched':
+        return {
+          category: 'activity',
+          tone: d.injected ? 'ok' : 'info',
+          badge: d.injected ? 'Cross-Seed Injected' : 'Cross-Seed Match',
+          headline: d.tracker || 'Cross-seed match',
+          detail: `${String(d.source_info_hash || '').slice(0, 8)} -> ${String(d.candidate_info_hash || '').slice(0, 8)}`,
+          catalogId: null,
+          dryRun: false,
+          groupKey: `xseed:${d.tracker || ''}:${Boolean(d.injected)}`,
+        };
+      case 'guardian_action':
+        return {
+          category: 'activity',
+          tone: 'warn',
+          badge: `Guardian · ${d.action || 'Action'}`,
+          headline: String(d.info_hash || '').slice(0, 12),
+          detail: d.reason || '',
+          catalogId: null,
+          dryRun,
+          groupKey: `guard:${d.action || ''}:${d.reason || ''}`,
+        };
+      case 'release_blocklisted':
+        return {
+          category: 'warn',
+          secondaryWarn: true,
+          tone: 'bad',
+          badge: 'Blocklisted',
+          headline: d.release_title || String(d.info_hash || '').slice(0, 12),
+          detail: d.reason || '',
+          catalogId: d.catalog_item_id || null,
+          dryRun: false,
+          groupKey: `blk:${d.reason || ''}`,
+        };
+      case 'hunt_triggered':
+        return {
+          category: 'activity',
+          tone: 'violet',
+          badge: 'Backlog Hunt',
+          headline: `Searched ${d.indexer_count ?? 0} indexers`,
+          detail: d.module ? `Module: ${d.module}` : '',
+          catalogId: d.catalog_item_id || null,
+          dryRun: false,
+          groupKey: `hunt:${d.module || ''}`,
+        };
+      case 'media_requested':
+        return {
+          category: 'activity',
+          tone: 'violet',
+          badge: 'Requested',
+          headline: d.title || 'Media request',
+          detail: `By ${d.requested_by || 'user'} (${d.kind || 'media'})`,
+          catalogId: null,
+          dryRun: false,
+          groupKey: `req:${d.kind || ''}`,
+        };
+      case 'retention_evaluated':
+        return {
+          category: 'postops',
+          secondaryWarn: Boolean(d.blocked_by_safety),
+          tone: d.blocked_by_safety ? 'warn' : 'info',
+          badge: d.blocked_by_safety ? 'Retention Blocked' : 'Retention',
+          headline: d.blocked_by_safety ? 'Protected from deletion' : 'Retention evaluated',
+          detail: d.reason || '',
+          catalogId: d.catalog_item_id || null,
+          dryRun,
+          groupKey: `ret:${Boolean(d.blocked_by_safety)}:${d.reason || ''}`,
+        };
+      case 'watch_event_recorded':
+        return {
+          category: 'activity',
+          tone: d.completed ? 'ok' : 'info',
+          badge: d.completed ? 'Watched' : 'Playback',
+          headline: d.profile_name || 'Viewer',
+          detail: d.media_file_id || '',
+          catalogId: d.catalog_item_id || null,
+          dryRun: false,
+          groupKey: `watch:${d.catalog_item_id || ''}`,
+        };
+      case 'policy_bundle_synced':
+        return {
+          category: 'postops',
+          tone: 'info',
+          badge: 'Policy Sync',
+          headline: d.bundle_id || 'Policy bundle',
+          detail: `${d.changes ?? 0} changes`,
+          catalogId: null,
+          dryRun,
+          groupKey: `pol:${d.bundle_id || ''}`,
+        };
+      case 'notification_dispatched':
+        return {
+          category: 'system',
+          tone: 'muted',
+          badge: 'Notification',
+          headline: d.channel || 'Channel',
+          detail: d.event_kind || '',
+          catalogId: null,
+          dryRun,
+          groupKey: `notif:${d.channel || ''}:${d.event_kind || ''}`,
+        };
+      case 'stream_lagged':
+        return {
+          category: 'system',
+          secondaryWarn: true,
+          tone: 'warn',
+          badge: 'Stream Lagged',
+          headline: `Skipped ${d.skipped ?? 0} burst events`,
+          detail: 'Broadcast buffer overflowed during a high-volume burst; WebSocket stayed connected.',
+          catalogId: null,
+          dryRun: false,
+          groupKey: 'stream_lagged',
+        };
+      default:
+        return {
+          category: 'system',
+          tone: 'muted',
+          badge: humanizeSlug(t),
+          headline: d.summary || d.title || d.name || t,
+          detail: JSON.stringify(d),
+          catalogId: d.catalog_item_id || null,
+          dryRun,
+          groupKey: `other:${t}`,
+        };
+    }
+  }
+
+  function matchesEventFilter(meta, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'warn') return meta.category === 'warn' || Boolean(meta.secondaryWarn);
+    return meta.category === filter;
+  }
+
+  function renderOverviewEventsToolbar() {
+    const bar = document.getElementById('overview-events-toolbar');
+    if (!bar) return;
+    const decorated = state.events.map(ev => ({ ev, meta: formatEvent(ev.data) }));
+    const counts = {
+      all: decorated.length,
+      warn: decorated.filter(x => matchesEventFilter(x.meta, 'warn')).length,
+      postops: decorated.filter(x => matchesEventFilter(x.meta, 'postops')).length,
+      activity: decorated.filter(x => matchesEventFilter(x.meta, 'activity')).length,
+      system: decorated.filter(x => matchesEventFilter(x.meta, 'system')).length,
+    };
+    const filters = [
+      ['all', 'All'],
+      ['warn', 'Warnings'],
+      ['postops', 'Post-Ops'],
+      ['activity', 'Activity'],
+      ['system', 'System'],
+    ];
+    const pendingN = state.overview.pending.length;
+    bar.replaceChildren(
+      el('div', { class: 'chip-bar' }, ...filters.map(([key, label]) =>
+        el('button', {
+          type: 'button',
+          class: 'chip' + (state.overview.filter === key ? ' active' : ''),
+          text: `${label} (${counts[key]})`,
+          onclick: () => {
+            state.overview.filter = key;
+            renderOverviewEvents();
+          },
+        })
+      )),
+      el('div', { class: 'flex' },
+        el('button', {
+          type: 'button',
+          class: state.overview.paused ? 'btn sm primary' : 'btn sm',
+          text: state.overview.paused
+            ? (pendingN > 0 ? `Resume (+${pendingN})` : 'Resume')
+            : 'Pause',
+          onclick: () => {
+            state.overview.paused = !state.overview.paused;
+            if (!state.overview.paused && state.overview.pending.length > 0) {
+              state.events = state.overview.pending.concat(state.events).slice(0, 100);
+              state.overview.pending = [];
+            }
+            updateWsStatusUi();
+            renderOverviewEvents();
+          },
+        }),
+        state.events.length > 0
+          ? el('button', {
+              type: 'button',
+              class: 'btn sm',
+              text: 'Clear',
+              onclick: () => {
+                state.events = [];
+                state.overview.pending = [];
+                updateWsStatusUi();
+                renderOverviewEvents();
+              },
+            })
+          : null
       )
-    ));
+    );
+  }
+
+  function renderCatalogLink(catalogId) {
+    if (!catalogId || catalogId === 'library') return null;
+    if (catalogId.startsWith('sonarr:')) {
+      return el('button', {
+        type: 'button',
+        class: 'event-link',
+        title: 'Open TV series detail',
+        text: catalogId,
+        onclick: (e) => { e.stopPropagation(); openItemDrawer('tv', catalogId); },
+      });
+    }
+    if (catalogId.startsWith('radarr:')) {
+      return el('button', {
+        type: 'button',
+        class: 'event-link',
+        title: 'Open movie detail',
+        text: catalogId,
+        onclick: (e) => { e.stopPropagation(); openItemDrawer('movie', catalogId); },
+      });
+    }
+    return el('span', { class: 'mono small muted', text: catalogId });
+  }
+
+  function renderOverviewEvents() {
+    renderOverviewEventsToolbar();
+    const box = document.getElementById('overview-events');
+    if (!box) return;
+    const filtered = state.events
+      .map(ev => ({ ev, meta: formatEvent(ev.data) }))
+      .filter(x => matchesEventFilter(x.meta, state.overview.filter));
+
+    if (filtered.length === 0) {
+      const msg = state.events.length === 0
+        ? 'Live stream ready — waiting for daemon activity (imports, grabs, guardian audits, post-ops)...'
+        : 'No matching events in the current filter.';
+      box.replaceChildren(el('div', { class: 'small muted', style: 'padding:10px 2px;', text: msg }));
+      return;
+    }
+
+    const groups = [];
+    for (const item of filtered) {
+      const prev = groups[groups.length - 1];
+      if (prev && prev.meta.groupKey === item.meta.groupKey) {
+        prev.items.push(item.ev);
+      } else {
+        groups.push({ primary: item.ev, meta: item.meta, items: [item.ev] });
+      }
+    }
+
+    box.replaceChildren(...groups.slice(0, 30).map(group => {
+      const { primary, meta, items } = group;
+      const detailNode = el('div', { class: 'event-detail hidden' },
+        el('pre', {
+          class: 'code-out',
+          text: JSON.stringify(items.length > 1 ? items.map(i => i.data) : primary.data, null, 2),
+        })
+      );
+      const expandBtn = el('button', {
+        type: 'button',
+        class: 'event-expand-btn',
+        'aria-expanded': 'false',
+        title: 'Inspect raw event JSON',
+        text: '▸',
+      });
+      const toggle = (e) => {
+        if (e) e.stopPropagation();
+        const isHidden = detailNode.classList.toggle('hidden');
+        expandBtn.textContent = isHidden ? '▸' : '▾';
+        expandBtn.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
+      };
+      expandBtn.addEventListener('click', toggle);
+
+      return el('div', { class: `event-item tone-${meta.tone}` },
+        el('div', { class: 'event-row', onclick: toggle },
+          el('div', { class: 'event-main' },
+            pill(meta.badge, meta.tone),
+            meta.dryRun ? pill('Dry-Run', 'muted') : null,
+            items.length > 1 ? pill(`×${items.length}`, 'info') : null,
+            el('span', { class: 'event-headline', text: meta.headline }),
+            renderCatalogLink(meta.catalogId),
+            meta.detail ? el('span', { class: 'event-detail-text', text: meta.detail }) : null
+          ),
+          el('div', { class: 'event-meta' },
+            el('span', { class: 'mono small muted', title: primary.atIso, text: fmtLocalTime(primary.atIso) }),
+            expandBtn
+          )
+        ),
+        detailNode
+      );
+    }));
   }
 
   window.runOverviewScorer = async () => {

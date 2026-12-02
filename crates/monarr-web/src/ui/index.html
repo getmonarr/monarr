@@ -124,10 +124,18 @@
           </div>
           <div class="card">
             <div class="card-head">
-              <h2>Active Stack &amp; Live Events</h2>
-              <span class="small muted" id="overview-runtime-meta"></span>
+              <div class="flex">
+                <h2>Active Stack &amp; Live Events</h2>
+                <span id="overview-ws-pill" class="pill muted">Connecting</span>
+              </div>
+              <div class="flex">
+                <span class="small muted mono" id="overview-runtime-meta"></span>
+                <button class="btn sm" type="button" onclick="showTab('modules')">Manage Modules</button>
+              </div>
             </div>
-            <div id="overview-events" class="view-stack" style="gap:6px;"></div>
+            <div id="overview-stack" class="stack-strip" aria-label="Active modules"></div>
+            <div id="overview-events-toolbar" class="event-toolbar"></div>
+            <div id="overview-events" class="event-feed" role="log" aria-live="polite"></div>
           </div>
         </section>
 

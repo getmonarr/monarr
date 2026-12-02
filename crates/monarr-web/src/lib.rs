@@ -130,6 +130,11 @@ struct KindQueryParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct RecentEventsParams {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct WantedParams {
     kind: Option<String>,
     stage: Option<String>,
@@ -441,6 +446,7 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             "/api/v1/horizon/titles/{id}/state",
             post(api_horizon_set_title_state),
         )
+        .route("/api/v1/events/recent", get(api_events_recent))
         .route("/ws/events", get(ws_events))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
@@ -2306,6 +2312,18 @@ async fn mcp_http_handler(
     }
 }
 
+async fn api_events_recent(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(params): Query<RecentEventsParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = params.limit.unwrap_or(40).clamp(1, 64);
+    Json(json!({ "events": st.events.recent(limit) })).into_response()
+}
+
 async fn ws_events(
     ws: std::result::Result<
         WebSocketUpgrade,
@@ -2326,11 +2344,30 @@ async fn ws_events(
 
 async fn handle_ws(mut socket: WebSocket, events: EventBus) {
     let mut rx = events.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        if let Ok(txt) = serde_json::to_string(&ev) {
-            if socket.send(Message::Text(txt.into())).await.is_err() {
-                break;
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                if let Ok(txt) = serde_json::to_string(&ev) {
+                    if socket.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
             }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                let notice = json!({
+                    "type": "stream_lagged",
+                    "skipped": skipped,
+                    "at": chrono::Utc::now(),
+                });
+                if socket
+                    .send(Message::Text(notice.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -2690,6 +2727,65 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn api_events_recent_enforces_auth_and_returns_newest_first() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let events = EventBus::default();
+        events.publish(monarr_core::MonarrEvent::NotificationDispatched {
+            channel: "discord".into(),
+            event_kind: "first".into(),
+            dry_run: true,
+            at: chrono::Utc::now(),
+        });
+        events.publish(monarr_core::MonarrEvent::NotificationDispatched {
+            channel: "discord".into(),
+            event_kind: "second".into(),
+            dry_run: false,
+            at: chrono::Utc::now(),
+        });
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-token")),
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events,
+        };
+        let app = build_router(state, None);
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events/recent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events/recent?limit=10")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r_ok.into_body(), 65536).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        let list = json["events"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["event_kind"], "second");
+        assert_eq!(list[1]["event_kind"], "first");
     }
 
     #[tokio::test]
