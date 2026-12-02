@@ -120,25 +120,31 @@ impl IntegrityEngine {
         .await
         .map_err(|e| MonarrError::Internal(format!("integrity scan task failed: {e}")))?;
 
+        const MAX_FAILURE_EVENTS: usize = 10;
+
         let now = Utc::now();
         let mut results = Vec::with_capacity(probed.len());
         let mut db_jobs = Vec::with_capacity(probed.len());
         let mut healthy_cnt = 0usize;
         let mut corrupt_cnt = 0usize;
+        let mut emitted_failures = 0usize;
 
         for (f, healthy, detail) in probed {
             if healthy {
                 healthy_cnt += 1;
             } else {
                 corrupt_cnt += 1;
-                self.events.publish(MonarrEvent::PostProcessCompleted {
-                    module: ModuleId::Integrity,
-                    catalog_item_id: f.catalog_item_id.clone(),
-                    media_file_id: f.id.clone(),
-                    dry_run: true,
-                    summary: detail.clone(),
-                    at: now,
-                });
+                if emitted_failures < MAX_FAILURE_EVENTS {
+                    emitted_failures += 1;
+                    self.events.publish(MonarrEvent::PostProcessCompleted {
+                        module: ModuleId::Integrity,
+                        catalog_item_id: f.catalog_item_id.clone(),
+                        media_file_id: f.id.clone(),
+                        dry_run: true,
+                        summary: detail.clone(),
+                        at: now,
+                    });
+                }
             }
 
             db_jobs.push(PostprocessJobRow {
@@ -169,6 +175,19 @@ impl IntegrityEngine {
         let scanned = results.len();
         let truncated = scanned < total_library_files;
         let duration_ms = started.elapsed().as_millis() as u64;
+
+        if scanned > 0 {
+            self.events.publish(MonarrEvent::PostProcessCompleted {
+                module: ModuleId::Integrity,
+                catalog_item_id: "library".to_string(),
+                media_file_id: format!("{scanned} scanned"),
+                dry_run: true,
+                summary: format!(
+                    "scanned {scanned} files: {healthy_cnt} healthy, {corrupt_cnt} failed"
+                ),
+                at: Utc::now(),
+            });
+        }
 
         Ok(IntegrityScanReport {
             scanned,

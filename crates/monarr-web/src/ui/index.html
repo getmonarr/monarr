@@ -48,6 +48,7 @@
           <div class="nav-group-title">Command</div>
           <button class="nav-item active" data-tab="overview" onclick="showTab('overview', this)"><span>Overview</span></button>
           <button class="nav-item" data-tab="calendar" onclick="showTab('calendar', this)"><span>Calendar</span><span class="nav-badge hidden" id="nav-badge-calendar">0</span></button>
+          <button class="nav-item" data-tab="horizon" onclick="showTab('horizon', this)"><span>Horizon</span><span class="nav-badge hidden" id="nav-badge-horizon">0</span></button>
         </div>
         <div>
           <div class="nav-group-title">Media</div>
@@ -195,20 +196,142 @@
 
         <!-- CALENDAR -->
         <section id="tab-calendar" class="view-stack hidden">
+          <div class="card cal-shell">
+            <div class="cal-topbar">
+              <div class="cal-topbar-left">
+                <div class="cal-nav-group" role="group" aria-label="Calendar period navigation">
+                  <button class="btn sm" id="cal-prev-btn" type="button" onclick="stepCalendarPeriod(-1)" title="Previous period (Left arrow)">&lsaquo; Prev</button>
+                  <button class="btn sm" id="cal-today-btn" type="button" onclick="jumpCalendarToday()" title="Jump to today (T)">Today</button>
+                  <button class="btn sm" id="cal-next-btn" type="button" onclick="stepCalendarPeriod(1)" title="Next period (Right arrow)">Next &rsaquo;</button>
+                </div>
+                <div class="cal-title-block">
+                  <h2 id="cal-period-title" class="cal-period-title">Release Calendar</h2>
+                  <span class="small muted" id="cal-summary">Loading schedule...</span>
+                </div>
+                <input id="cal-date-jump" class="cal-date-input" type="date" aria-label="Jump to date" onchange="jumpCalendarToDate(this.value)" />
+              </div>
+              <div class="cal-topbar-right">
+                <div class="segmented" id="cal-view-switch" role="tablist" aria-label="Calendar views">
+                  <button class="seg-btn active" data-cal-view="month" type="button" onclick="setCalendarView('month')" title="Month Grid + Day Inspector (1)">Month</button>
+                  <button class="seg-btn" data-cal-view="week" type="button" onclick="setCalendarView('week')" title="7-Day Release Board (2)">Week</button>
+                  <button class="seg-btn" data-cal-view="agenda" type="button" onclick="setCalendarView('agenda')" title="Today-Anchored Agenda (3)">Agenda</button>
+                  <button class="seg-btn" data-cal-view="forecast" type="button" onclick="setCalendarView('forecast')" title="Actionable Triage Forecast (4)">Forecast</button>
+                </div>
+                <button class="btn sm" id="cal-week-start-btn" type="button" onclick="toggleCalendarWeekStart()" title="Toggle start of week">Mon Start</button>
+                <button class="btn sm" type="button" onclick="exportCalendarIcs()" title="Export visible events as .ics calendar file">Export .ics</button>
+                <button class="btn sm" type="button" onclick="loadCalendar(true)">Refresh</button>
+              </div>
+            </div>
+
+            <div class="cal-filterbar">
+              <div id="cal-status-chips" class="cal-pulse-strip" role="group" aria-label="Filter by status"></div>
+              <div class="cal-filter-controls">
+                <div class="segmented" id="cal-kind-switch" role="group" aria-label="Media type">
+                  <button class="seg-btn active" data-cal-kind="" type="button" onclick="setCalendarKind('')">All</button>
+                  <button class="seg-btn" data-cal-kind="tv" type="button" onclick="setCalendarKind('tv')">TV</button>
+                  <button class="seg-btn" data-cal-kind="movie" type="button" onclick="setCalendarKind('movie')">Movies</button>
+                </div>
+                <select id="cal-milestone-filter" onchange="onCalendarFilterChange()" aria-label="Release type">
+                  <option value="">All Releases</option>
+                  <option value="episode">Episodes</option>
+                  <option value="cinema">In Cinemas</option>
+                  <option value="digital">Digital / VOD</option>
+                  <option value="physical">Physical / Disc</option>
+                  <option value="streaming">Streaming</option>
+                </select>
+                <input id="cal-search" type="text" placeholder="Filter title, episode, network..." oninput="onCalendarSearchInput()" style="width:215px;" aria-label="Filter calendar releases" />
+                <label class="check-label">
+                  <input type="checkbox" id="cal-include-unmonitored" onchange="onCalendarUnmonitoredChange()" /> Include unmonitored
+                </label>
+              </div>
+            </div>
+
+            <div id="cal-stage" class="cal-stage"></div>
+
+            <div id="cal-legend" class="cal-legend">
+              <div class="cal-legend-items">
+                <span class="cal-legend-item"><span class="cal-dot downloaded"></span>Downloaded</span>
+                <span class="cal-legend-item"><span class="cal-dot missing"></span>Missing (Aired)</span>
+                <span class="cal-legend-item"><span class="cal-dot today"></span>Today</span>
+                <span class="cal-legend-item"><span class="cal-dot upcoming-tv"></span>Upcoming TV</span>
+                <span class="cal-legend-item"><span class="cal-dot upcoming-movie"></span>Upcoming Movie</span>
+                <span class="cal-legend-item"><span class="cal-dot unmonitored"></span>Unmonitored</span>
+              </div>
+              <div class="cal-shortcuts small muted">
+                <span><kbd>&larr;</kbd> <kbd>&rarr;</kbd> Navigate</span>
+                <span><kbd>T</kbd> Today</span>
+                <span><kbd>1</kbd>&ndash;<kbd>4</kbd> Views</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- HORIZON -->
+        <section id="tab-horizon" class="view-stack hidden">
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Release Calendar</h2>
-                <span class="small muted" id="cal-summary">Chronological episode air dates and movie cinema / digital / physical windows</span>
+                <h2>Horizon — Multi-Source Release Radar &amp; Curator</h2>
+                <span class="small muted" id="horizon-summary">TV Premieres &amp; Returning, Recent Additions, and Movie release milestones</span>
               </div>
               <div class="flex">
-                <label class="check-label">
-                  <input type="checkbox" id="cal-include-unmonitored" onchange="loadCalendar()" /> Include unmonitored
-                </label>
-                <button class="btn sm" type="button" onclick="loadCalendar()">Refresh</button>
+                <div class="segmented" id="horizon-subtabs">
+                  <button class="seg-btn active" data-dsub="premieres" type="button" onclick="setHorizonSub('premieres')">Premieres &amp; Returning</button>
+                  <button class="seg-btn" data-dsub="recent" type="button" onclick="setHorizonSub('recent')">Recent Additions</button>
+                  <button class="seg-btn" data-dsub="next" type="button" onclick="setHorizonSub('next')">Next Airing &amp; Releasing</button>
+                  <button class="seg-btn" data-dsub="conflicts" type="button" onclick="setHorizonSub('conflicts')">Conflicts Queue</button>
+                  <button class="seg-btn" data-dsub="sources" type="button" onclick="setHorizonSub('sources')">Sources &amp; Audit</button>
+                </div>
+                <button class="btn sm primary" type="button" onclick="syncHorizonNow()">Sync Now</button>
+                <button class="btn sm" type="button" onclick="curateHorizon(true)">Curate (Dry-Run)</button>
+                <button class="btn sm" type="button" onclick="curateHorizon(false)">Curate (Apply)</button>
               </div>
             </div>
-            <div id="calendar-timeline" class="view-stack" style="gap:12px;"></div>
+            <div class="horizon-month-bar" id="horizon-month-bar">
+              <div class="flex" style="gap:8px;align-items:center;">
+                <button class="btn sm" type="button" onclick="stepHorizonMonth(-1)">&larr; Prev Month</button>
+                <strong id="horizon-month-label">Current Month</strong>
+                <button class="btn sm" type="button" onclick="stepHorizonMonth(1)">Next Month &rarr;</button>
+              </div>
+              <div class="flex" style="gap:8px;align-items:center;">
+                <label class="small muted" for="horizon-month-input">Jump to month</label>
+                <input id="horizon-month-input" type="month" onchange="setHorizonMonth(this.value)" />
+              </div>
+            </div>
+            <div class="flex" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;" id="horizon-filter-bar">
+              <input id="horizon-search" type="text" placeholder="Filter by title, synopsis, or network..." oninput="onHorizonFilterChange()" style="flex:1;min-width:200px;max-width:320px;" />
+              <select id="horizon-kind" onchange="onHorizonFilterChange()">
+                <option value="">All Kinds</option>
+                <option value="tv">TV Shows</option>
+                <option value="movie">Movies</option>
+              </select>
+              <select id="horizon-milestone" onchange="onHorizonFilterChange()">
+                <option value="">All Milestones</option>
+                <option value="episode_air">Episode Air</option>
+                <option value="theatrical">Theatrical</option>
+                <option value="digital">Digital / VOD</option>
+                <option value="streaming">Streaming</option>
+                <option value="physical_bluray">Blu-ray</option>
+                <option value="physical_4k">4K UHD</option>
+              </select>
+              <select id="horizon-network" onchange="onHorizonFilterChange()">
+                <option value="">All Networks</option>
+              </select>
+              <select id="horizon-genre" onchange="onHorizonFilterChange()">
+                <option value="">All Genres</option>
+              </select>
+              <select id="horizon-sort" onchange="onHorizonFilterChange()">
+                <option value="date">Sort: Release / Added Date</option>
+                <option value="popularity">Sort: Most Popular</option>
+              </select>
+              <label class="check-label" id="horizon-in-library-wrap">
+                <input type="checkbox" id="horizon-in-library" onchange="onHorizonFilterChange()" /> Library Only
+              </label>
+              <label class="check-label" id="horizon-hide-in-library-wrap">
+                <input type="checkbox" id="horizon-hide-in-library" onchange="onHorizonFilterChange()" /> Hide In Library
+              </label>
+            </div>
+            <div id="horizon-container" class="view-stack" style="gap:10px;"></div>
           </div>
         </section>
 

@@ -1,0 +1,1431 @@
+pub mod curator;
+pub mod http;
+pub mod reconcile;
+pub mod sources;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use curator::{
+    apply_decision_to_db, build_backend, run_curator_pass, CurateRunReport, CuratorDecision,
+};
+use http::PoliteHttpClient;
+use monarr_core::config::{HorizonConfig, HorizonCuratorConfig};
+use monarr_core::{Module, ModuleId, MonarrConfig, MonarrError, Result};
+use monarr_db::horizon::{
+    HorizonAuditRow, HorizonCardView, HorizonConflictRow, HorizonMonthlyPremieresView,
+    HorizonNextEventView, HorizonNextQuery, HorizonPremieresQuery, HorizonRecentQuery,
+    HorizonSourceStateRow, HorizonTitleRow,
+};
+use monarr_db::Database;
+use reconcile::{reconcile_sightings, record_parser_drift_if_needed, ReconcileSummary};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sources::{EpguidesEntry, RawSighting, SourceBatchResult};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceSyncReport {
+    pub source: String,
+    pub status: String, // "ok" | "not_modified" | "skipped" | "error"
+    pub items: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonSyncReport {
+    pub sources: Vec<SourceSyncReport>,
+    pub observations_upserted: usize,
+    pub titles_touched: usize,
+    pub events_upserted: usize,
+    pub conflicts_opened: usize,
+    pub library_linked: usize,
+    pub library_writeback_skipped_reason: Option<String>,
+    pub synced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonStatusView {
+    pub module: String,
+    pub curator_enabled: bool,
+    pub curator_backend: String,
+    pub stats: monarr_db::horizon::HorizonStats,
+    pub sources: Vec<HorizonSourceStateRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveConflictInput {
+    pub decision: String,
+    pub chosen_observation_id: Option<String>,
+    pub source_title_id: Option<String>,
+    pub target_title_id: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+pub struct HorizonEngine {
+    config: Arc<RwLock<MonarrConfig>>,
+    db: Database,
+    http: PoliteHttpClient,
+    sync_lock: tokio::sync::Mutex<()>,
+}
+
+impl HorizonEngine {
+    pub fn new(config: Arc<RwLock<MonarrConfig>>, db: Database) -> Result<Self> {
+        let (ua, max_bytes) = if let Ok(cfg) = config.try_read() {
+            (cfg.horizon.user_agent.clone(), cfg.horizon.max_body_bytes)
+        } else {
+            let d = HorizonConfig::default();
+            (d.user_agent, d.max_body_bytes)
+        };
+        let http = PoliteHttpClient::new(ua, max_bytes)?;
+        Ok(Self {
+            config,
+            db,
+            http,
+            sync_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub async fn status(&self) -> Result<HorizonStatusView> {
+        let cfg = self.config.read().await;
+        let stats = self.db.horizon_stats().await?;
+        let sources = self.db.horizon_list_source_states().await?;
+        Ok(HorizonStatusView {
+            module: "horizon".to_string(),
+            curator_enabled: cfg.horizon.curator.enabled,
+            curator_backend: cfg.horizon.curator.backend.clone(),
+            stats,
+            sources,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_next(
+        &self,
+        kind: Option<String>,
+        milestone: Option<String>,
+        in_library_only: bool,
+        days: Option<u16>,
+        q: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<HorizonNextEventView>, usize)> {
+        let now = Utc::now();
+        let from_utc = Some(now - Duration::hours(6));
+        let to_utc = days.map(|d| now + Duration::days(i64::from(d.clamp(1, 365))));
+        self.db
+            .horizon_list_next_events(HorizonNextQuery {
+                kind,
+                milestone,
+                in_library_only,
+                from_utc,
+                to_utc,
+                q,
+                limit,
+                offset,
+            })
+            .await
+    }
+
+    pub async fn list_recent_additions(
+        &self,
+        q: HorizonRecentQuery,
+    ) -> Result<(Vec<HorizonCardView>, usize, Vec<String>, Vec<String>)> {
+        self.db.horizon_list_recent_additions(q).await
+    }
+
+    pub async fn list_monthly_premieres(
+        &self,
+        q: HorizonPremieresQuery,
+    ) -> Result<HorizonMonthlyPremieresView> {
+        self.db.horizon_list_monthly_premieres(q).await
+    }
+
+    pub async fn get_title(&self, title_id: &str) -> Result<Option<HorizonTitleRow>> {
+        self.db.horizon_get_title(title_id).await
+    }
+
+    pub async fn link_title_to_catalog(&self, title_id: &str, catalog_item_id: &str) -> Result<()> {
+        self.db
+            .horizon_link_single_title_to_catalog(title_id, catalog_item_id)
+            .await
+    }
+
+    pub async fn set_title_curation_state(&self, title_id: &str, state: &str) -> Result<()> {
+        if state != "active" && state != "ignored" {
+            return Err(MonarrError::Parse(format!(
+                "invalid curation_state '{state}' (expected active|ignored)"
+            )));
+        }
+        self.db
+            .horizon_set_title_curation_state(title_id, state)
+            .await
+    }
+
+    pub async fn list_conflicts(&self, status: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+        let rows = self.db.horizon_list_conflicts(status, limit).await?;
+        let mut enriched = Vec::with_capacity(rows.len());
+        for row in rows {
+            let observations = self
+                .db
+                .horizon_get_observations_by_ids(&row.observation_ids)
+                .await?;
+            let mut candidates = Vec::new();
+            for tid in &row.candidate_title_ids {
+                if let Some(t) = self.db.horizon_get_title(tid).await? {
+                    candidates.push(t);
+                }
+            }
+            enriched.push(json!({
+                "id": row.id,
+                "conflict_kind": row.conflict_kind,
+                "status": row.status,
+                "title_id": row.title_id,
+                "event_id": row.event_id,
+                "summary": row.summary,
+                "observation_ids": row.observation_ids,
+                "candidate_title_ids": row.candidate_title_ids,
+                "observations": observations,
+                "candidates": candidates,
+                "resolution_json": row.resolution_json,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+            }));
+        }
+        Ok(enriched)
+    }
+
+    pub async fn audit_log(&self, limit: usize) -> Result<Vec<HorizonAuditRow>> {
+        self.db.horizon_list_audit(limit).await
+    }
+
+    pub async fn sync_all(&self, filter_sources: Option<Vec<String>>) -> Result<HorizonSyncReport> {
+        let _guard = self.sync_lock.lock().await;
+        let (dcfg, tmdb_key, tvdb_key, lock_mutations) = {
+            let cfg = self.config.read().await;
+            let tmdb = cfg
+                .media
+                .tmdb_api_key
+                .as_ref()
+                .map(|s| s.expose_secret().to_string())
+                .or_else(|| std::env::var("TMDB_API_KEY").ok())
+                .filter(|s| !s.trim().is_empty());
+            let tvdb = cfg
+                .media
+                .tvdb_api_key
+                .as_ref()
+                .map(|s| s.expose_secret().to_string())
+                .or_else(|| std::env::var("TVDB_API_KEY").ok())
+                .filter(|s| !s.trim().is_empty());
+            (
+                cfg.horizon.clone(),
+                tmdb,
+                tvdb,
+                cfg.general.lock_runtime_mutations,
+            )
+        };
+
+        let wants = |name: &str, enabled: bool| -> bool {
+            if !enabled {
+                return false;
+            }
+            match &filter_sources {
+                Some(list) if !list.is_empty() => list.iter().any(|s| s.eq_ignore_ascii_case(name)),
+                _ => true,
+            }
+        };
+
+        let mut source_reports = Vec::new();
+        let mut all_sightings: Vec<RawSighting> = Vec::new();
+        let mut epguides_entries: Vec<EpguidesEntry> = Vec::new();
+        let mut drift_conflicts = 0usize;
+
+        // Collect enabled sources sequentially/politely (respecting 256 MB memory cap & per-host buckets)
+        if wants("epguides", dcfg.sources.epguides) {
+            let res = sources::epguides::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "epguides",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("tvmaze", dcfg.sources.tvmaze) {
+            let res = sources::tvmaze::collect(
+                &self.http,
+                &self.db,
+                &dcfg.tv_countries,
+                dcfg.lookahead_days,
+            )
+            .await;
+            self.handle_source_outcome(
+                "tvmaze",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("pogdesign", dcfg.sources.pogdesign) {
+            let res = sources::pogdesign::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "pogdesign",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("dvdsreleasedates", dcfg.sources.dvdsreleasedates) {
+            let res = sources::dvdsreleasedates::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "dvdsreleasedates",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("bluray_rss", dcfg.sources.bluray_rss) {
+            let res = sources::bluray_rss::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "bluray_rss",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("the_numbers", dcfg.sources.the_numbers) {
+            let res = sources::the_numbers::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "the_numbers",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("wikipedia", dcfg.sources.wikipedia) {
+            let res = sources::wikipedia::collect(&self.http, &self.db).await;
+            self.handle_source_outcome(
+                "wikipedia",
+                res,
+                &mut source_reports,
+                &mut all_sightings,
+                &mut epguides_entries,
+                &mut drift_conflicts,
+            )
+            .await;
+        }
+        if wants("tmdb", dcfg.sources.tmdb) {
+            if let Some(ref key) = tmdb_key {
+                let res = sources::tmdb_tvdb::collect_tmdb(&self.http, &self.db, key).await;
+                self.handle_source_outcome(
+                    "tmdb",
+                    res,
+                    &mut source_reports,
+                    &mut all_sightings,
+                    &mut epguides_entries,
+                    &mut drift_conflicts,
+                )
+                .await;
+            } else {
+                source_reports.push(SourceSyncReport {
+                    source: "tmdb".to_string(),
+                    status: "skipped".to_string(),
+                    items: 0,
+                    error: Some("no TMDB API key configured".to_string()),
+                });
+            }
+        }
+        if wants("tvdb", dcfg.sources.tvdb) {
+            if let Some(ref key) = tvdb_key {
+                let res = sources::tmdb_tvdb::collect_tvdb(&self.http, &self.db, key).await;
+                self.handle_source_outcome(
+                    "tvdb",
+                    res,
+                    &mut source_reports,
+                    &mut all_sightings,
+                    &mut epguides_entries,
+                    &mut drift_conflicts,
+                )
+                .await;
+            } else {
+                source_reports.push(SourceSyncReport {
+                    source: "tvdb".to_string(),
+                    status: "skipped".to_string(),
+                    items: 0,
+                    error: Some("no TVDB API key configured".to_string()),
+                });
+            }
+        }
+
+        let summary: ReconcileSummary = reconcile_sightings(
+            &self.db,
+            all_sightings,
+            &epguides_entries,
+            dcfg.conflict_threshold_hours,
+            dcfg.enrich_library,
+            lock_mutations,
+        )
+        .await?;
+
+        let writeback_skipped = if lock_mutations && dcfg.enrich_library {
+            Some("runtime mutations locked; skipped catalog_items.metadata_json writeback".into())
+        } else {
+            None
+        };
+
+        Ok(HorizonSyncReport {
+            sources: source_reports,
+            observations_upserted: summary.observations_upserted,
+            titles_touched: summary.titles_touched,
+            events_upserted: summary.events_upserted,
+            conflicts_opened: summary.conflicts_opened + drift_conflicts,
+            library_linked: summary.library_linked,
+            library_writeback_skipped_reason: writeback_skipped,
+            synced_at: Utc::now(),
+        })
+    }
+
+    async fn handle_source_outcome(
+        &self,
+        source: &str,
+        res: Result<SourceBatchResult>,
+        reports: &mut Vec<SourceSyncReport>,
+        all_sightings: &mut Vec<RawSighting>,
+        epguides_entries: &mut Vec<EpguidesEntry>,
+        drift_conflicts: &mut usize,
+    ) {
+        let prev_count = self
+            .db
+            .horizon_get_source_state(source)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.last_item_count)
+            .unwrap_or(0);
+
+        match res {
+            Ok(batch) if batch.not_modified => {
+                self.http
+                    .record_source_result(&self.db, source, None, None, None, None)
+                    .await;
+                reports.push(SourceSyncReport {
+                    source: source.to_string(),
+                    status: "not_modified".to_string(),
+                    items: 0,
+                    error: None,
+                });
+            }
+            Ok(batch) => {
+                let count = batch.sightings.len() + batch.epguides_entries.len();
+                self.http
+                    .record_source_result(
+                        &self.db,
+                        source,
+                        batch.etag,
+                        batch.last_modified,
+                        Some(count as u32),
+                        None,
+                    )
+                    .await;
+                if batch.http_fetched {
+                    if let Ok(true) =
+                        record_parser_drift_if_needed(&self.db, source, prev_count, count as u32)
+                            .await
+                    {
+                        *drift_conflicts += 1;
+                    }
+                }
+                all_sightings.extend(batch.sightings);
+                epguides_entries.extend(batch.epguides_entries);
+                reports.push(SourceSyncReport {
+                    source: source.to_string(),
+                    status: "ok".to_string(),
+                    items: count,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                warn!(source, error = %msg, "horizon source collection failed");
+                self.http
+                    .record_source_result(&self.db, source, None, None, None, Some(&msg))
+                    .await;
+                reports.push(SourceSyncReport {
+                    source: source.to_string(),
+                    status: "error".to_string(),
+                    items: 0,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    pub async fn curate_open_conflicts(
+        &self,
+        dry_run: bool,
+        limit: Option<usize>,
+        backend_override: Option<String>,
+    ) -> Result<CurateRunReport> {
+        let mut curator_cfg: HorizonCuratorConfig = {
+            let cfg = self.config.read().await;
+            cfg.horizon.curator.clone()
+        };
+        if let Some(b) = backend_override {
+            curator_cfg.backend = b;
+            curator_cfg.enabled = true;
+        } else if !curator_cfg.enabled {
+            return Err(MonarrError::Policy(
+                "horizon curator is disabled in config (set [horizon.curator] enabled = true or pass --backend)".into(),
+            ));
+        }
+
+        let backend = build_backend(&curator_cfg)?;
+        let max_c = limit.unwrap_or(curator_cfg.max_conflicts_per_run);
+        run_curator_pass(
+            &self.db,
+            backend.as_ref(),
+            curator_cfg.min_confidence_to_apply,
+            max_c,
+            dry_run,
+        )
+        .await
+    }
+
+    pub async fn resolve_conflict_human(
+        &self,
+        conflict_id: &str,
+        req: ResolveConflictInput,
+    ) -> Result<HorizonConflictRow> {
+        let conflict = self
+            .db
+            .horizon_get_conflict(conflict_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("conflict '{conflict_id}' not found")))?;
+
+        let decision = CuratorDecision {
+            decision: req.decision.clone(),
+            chosen_observation_id: req.chosen_observation_id.clone(),
+            source_title_id: req.source_title_id.clone(),
+            target_title_id: req.target_title_id.clone(),
+            confidence: 1.0,
+            reasoning: req
+                .reasoning
+                .unwrap_or_else(|| "Manual resolution".to_string()),
+        };
+
+        let status = if decision.decision == "dismiss" {
+            self.db
+                .horizon_resolve_conflict(
+                    &conflict.id,
+                    "dismissed",
+                    &json!({ "decision": "dismiss", "reasoning": decision.reasoning }),
+                )
+                .await?;
+            self.db
+                .horizon_append_audit(
+                    Some(&conflict.id),
+                    "human",
+                    "dismiss",
+                    "dismissed",
+                    Some(1.0),
+                    Some(&decision.reasoning),
+                    &json!({}),
+                )
+                .await?;
+            return self
+                .db
+                .horizon_get_conflict(conflict_id)
+                .await?
+                .ok_or_else(|| MonarrError::NotFound("conflict disappeared".into()));
+        } else {
+            "resolved_human"
+        };
+
+        // Strict validation even for human pick/merge
+        if decision.decision == "pick_observation" {
+            let obs_id = decision
+                .chosen_observation_id
+                .as_ref()
+                .ok_or_else(|| MonarrError::Parse("chosen_observation_id required".into()))?;
+            if !conflict.observation_ids.is_empty()
+                && !conflict.observation_ids.iter().any(|id| id == obs_id)
+            {
+                return Err(MonarrError::Parse(format!(
+                    "observation '{obs_id}' does not belong to conflict '{}'",
+                    conflict.id
+                )));
+            }
+        }
+
+        apply_decision_to_db(&self.db, &conflict, &decision, "human", status).await?;
+        self.db
+            .horizon_get_conflict(conflict_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("conflict disappeared".into()))
+    }
+
+    pub async fn calendar_entries_for_window(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        include_unmonitored: bool,
+    ) -> Result<Vec<Value>> {
+        let (items, _) = self
+            .db
+            .horizon_list_next_events(HorizonNextQuery {
+                kind: None,
+                milestone: None,
+                in_library_only: !include_unmonitored,
+                from_utc: Some(start),
+                to_utc: Some(end),
+                q: None,
+                limit: 250,
+                offset: 0,
+            })
+            .await?;
+
+        Ok(items
+            .into_iter()
+            .map(|it| {
+                json!({
+                    "id": it.event_id,
+                    "catalog_item_id": it.catalog_item_id,
+                    "kind": it.kind,
+                    "event_type": it.milestone,
+                    "milestone": it.milestone,
+                    "series_title": if it.kind == "tv" { Some(it.title.clone()) } else { None },
+                    "title": if it.kind == "tv" {
+                        it.episode_title.clone().unwrap_or_else(|| it.title.clone())
+                    } else {
+                        it.title.clone()
+                    },
+                    "season": it.season,
+                    "episode": it.episode,
+                    "release_date": it.release_time_utc.format("%Y-%m-%d").to_string(),
+                    "release_time_utc": it.release_time_utc,
+                    "has_exact_time": it.has_exact_time,
+                    "network": it.network,
+                    "primary_source": it.primary_source,
+                    "source_count": it.source_count,
+                    "confidence": it.confidence,
+                    "in_library": it.in_library,
+                    "source": "horizon",
+                    "has_file": false,
+                    "status": "upcoming",
+                })
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl Module for HorizonEngine {
+    fn id(&self) -> ModuleId {
+        ModuleId::Horizon
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Horizon Release Radar"
+    }
+
+    fn description(&self) -> &'static str {
+        "Multi-source TV & Movie schedule scraper, deterministic reconciler, and bounded LLM curator"
+    }
+
+    async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let (sync_secs, curate_secs) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.horizon.sync_interval_secs.max(300),
+                cfg.horizon.curator.auto_curate_interval_secs,
+            )
+        };
+
+        let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(sync_secs));
+        sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume initial immediate tick so daemon startup doesn't stampede external sites synchronously
+        sync_tick.tick().await;
+
+        let mut curate_tick = if curate_secs > 0 {
+            let mut t = tokio::time::interval(std::time::Duration::from_secs(curate_secs.max(300)));
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            t.tick().await;
+            Some(t)
+        } else {
+            None
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!("horizon module stopping");
+                    break;
+                }
+                _ = sync_tick.tick() => {
+                    match self.sync_all(None).await {
+                        Ok(rep) => info!(
+                            obs = rep.observations_upserted,
+                            events = rep.events_upserted,
+                            conflicts = rep.conflicts_opened,
+                            "horizon periodic sync complete"
+                        ),
+                        Err(e) => warn!(error = %e, "horizon periodic sync failed"),
+                    }
+                }
+                _ = async {
+                    match curate_tick.as_mut() {
+                        Some(t) => t.tick().await,
+                        None => std::future::pending::<tokio::time::Instant>().await,
+                    }
+                } => {
+                    let enabled = self.config.read().await.horizon.curator.enabled;
+                    let locked = self.config.read().await.general.lock_runtime_mutations;
+                    if enabled && !locked {
+                        match self.curate_open_conflicts(false, None, None).await {
+                            Ok(rep) => info!(applied = rep.applied, deferred = rep.deferred, rejected = rep.rejected, "horizon periodic curate complete"),
+                            Err(e) => warn!(error = %e, "horizon periodic curate failed"),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curator::{
+        parse_and_validate_decision, CliCuratorBackend, CuratorBackend, OllamaHttpBackend,
+    };
+    use crate::sources::{
+        bluray_rss::parse_bluray_rss, dvdsreleasedates::parse_dvdsreleasedates_page,
+        epguides::parse_epguides_csv, pogdesign::parse_pogdesign_next_airing,
+        the_numbers::parse_the_numbers_schedule, tmdb_tvdb::parse_tmdb_movie_detail,
+        tvmaze::parse_tvmaze_schedule, wikipedia::parse_wikipedia_films_wikitext,
+    };
+    use chrono::TimeZone;
+
+    #[test]
+    fn offline_tvmaze_parser_extracts_exact_airstamp_and_ids() {
+        let json = r#"[
+          {
+            "id": 999,
+            "name": "One Hundred",
+            "season": 6,
+            "number": 7,
+            "airdate": "2026-12-03",
+            "airstamp": "2026-12-03T01:31:00+00:00",
+            "summary": "<p>The Abbott crew head to Disneyland.</p>",
+            "url": "https://www.tvmaze.com/episodes/999",
+            "show": {
+              "id": 50001,
+              "name": "Abbott Elementary",
+              "type": "Scripted",
+              "premiered": "2021-12-07",
+              "externals": { "imdb": "tt14218830", "thetvdb": 402389 },
+              "network": { "name": "ABC" }
+            }
+          }
+        ]"#;
+        let res = parse_tvmaze_schedule(json, false).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].title, "Abbott Elementary");
+        assert_eq!(res[0].imdb_id.as_deref(), Some("tt14218830"));
+        assert_eq!(res[0].tvdb_id, Some(402389));
+        assert_eq!(res[0].tvmaze_id, Some(50001));
+        assert!(res[0].has_exact_time);
+        assert_eq!(res[0].season, Some(6));
+        assert_eq!(res[0].episode, Some(7));
+        assert_eq!(
+            res[0].excerpt.as_deref(),
+            Some("The Abbott crew head to Disneyland.")
+        );
+    }
+
+    #[test]
+    fn offline_pogdesign_parser_computes_countdown_utc() {
+        let html = r#"
+        <div class="showlist altrow">
+           <div class="shwdeets">
+              <div class="theshowname"><strong><a href="Survivor-summary">Survivor</a></strong></div>
+              <div><em>s51e11</em> <a href="Survivor/Season-51/Episode-11" class="theshowlink22">My Fangs Feel a Little Sharp Today</a></div>
+           </div>
+           <div class="datdeets ">
+              <div>3<sup>rd</sup> Dec '26</div>
+              <div class="unt">11 hours 30 minutes </div>
+           </div>
+        </div>"#;
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 13, 30, 0).unwrap();
+        let res = parse_pogdesign_next_airing(html, now).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].title, "Survivor");
+        assert_eq!(res[0].season, Some(51));
+        assert_eq!(res[0].episode, Some(11));
+        assert!(res[0].has_exact_time);
+        assert_eq!(
+            res[0].observed_time_utc,
+            Some(Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn offline_pogdesign_recent_and_starting_month_parsers() {
+        use crate::sources::pogdesign::{
+            parse_pogdesign_recent_additions, parse_pogdesign_starting_month,
+        };
+
+        let recent_html = r#"
+        <div class="contbox prembox removed" id="1">
+          <a href="/cat/Harry-Potter-summary" style="background-image: url(https://pogd.es/assets/sibox/Harry-Potter.jpg);"><h2>Harry Potter</h2> <span style="display: block;">HBO // Fantasy</span> <strong><em>NEW!</em></strong></a>
+          <span class="shwtxt">There is nothing special about Harry Potter.</span>
+          <span class="hil selby"><!--New Series |-->Monday, 11:59 pm </span>
+        </div>
+        <div class="contbox prembox removed" id="2">
+          <a href="/cat/Trinity-summary" style="background-image: url(https://pogd.es/assets/sibox/Trinity.jpg);"><h2>Trinity</h2> <span style="display: block;">Netflix // Thriller</span> <strong><em>NEW!</em></strong></a>
+          <span class="shwtxt">Geopolitical tensions escalate.</span>
+          <span class="hil selby"><!--New Series |-->Tuesday, 11:59 pm </span>
+        </div>"#;
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 14, 0, 0).unwrap();
+        let rec = parse_pogdesign_recent_additions(recent_html, now);
+        assert_eq!(rec.len(), 2);
+        assert_eq!(rec[0].title, "Harry Potter");
+        assert_eq!(rec[0].network.as_deref(), Some("HBO"));
+        assert_eq!(rec[0].genre.as_deref(), Some("Fantasy"));
+        assert!(rec[0].is_new_series);
+        assert_eq!(
+            rec[0].backdrop_url.as_deref(),
+            Some("https://pogd.es/assets/sibox/Harry-Potter.jpg")
+        );
+        assert_eq!(rec[0].air_schedule.as_deref(), Some("Monday, 11:59 pm"));
+        assert!(rec[0].source_added_at > rec[1].source_added_at);
+
+        let starting_html = r#"
+        <h2 class="midtitle">New TV Shows Starting December 2026</h2>
+        <div class="contbox prembox removed">
+          <a href="/cat/Trinity-summary" data-original="https://pogd.es/assets/new/sibox/Trinity.avif"><h2>Trinity</h2> <span class="startz">Starts 1st Dec <span>11:59pm On Netflix</span></span> <strong><em>NEW!</em></strong></a>
+          <span class="shwtxt">Geopolitical thriller.</span>
+          <span class="hil selby">Selected by <strong>2033 Users</strong></span>
+        </div>
+        <h2 class="midtitle">Returning TV Shows in December 2026</h2>
+        <div class="contbox prembox removed">
+          <a href="/cat/Bad-Monkey-summary" data-original="https://pogd.es/assets/new/sibox/Bad-Monkey.avif"><h2>Bad Monkey</h2> <span class="startz">Returns 2nd Dec <span>11:59pm On Apple TV+</span> </a>
+          <span class="shwtxt">Andrew Yancy returns.</span>
+          <span class="hil selby">Selected by <strong>4233 Users</strong></span>
+        </div>"#;
+        let st = parse_pogdesign_starting_month(starting_html, 2026, 12);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st[0].premiere_kind.as_deref(), Some("new_series"));
+        assert_eq!(st[0].popularity_users, 2033);
+        assert_eq!(st[0].network.as_deref(), Some("Netflix"));
+        assert_eq!(st[1].premiere_kind.as_deref(), Some("returning_season"));
+        assert_eq!(st[1].popularity_users, 4233);
+        assert_eq!(st[1].network.as_deref(), Some("Apple TV+"));
+        assert_eq!(
+            st[1].observed_time_utc,
+            Some(Utc.with_ymd_and_hms(2026, 12, 2, 23, 59, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn offline_epguides_csv_parser_reads_tvmaze_bridge() {
+        let csv = "title,directory,tvrage,TVmaze,start date,end date,number of episodes,run time,network,country,onhiatus,onhiatusdesc\n\"Severance\",Severance,,44933,2022-02-18,,19,50,Apple TV+,US,n,\n";
+        let rows = parse_epguides_csv(csv);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tvmaze_id, Some(44933));
+        assert_eq!(rows[0].normalized_title, "severance");
+        assert_eq!(rows[0].network.as_deref(), Some("Apple TV+"));
+    }
+
+    #[test]
+    fn offline_dvdsreleasedates_parser_extracts_imdb_and_dates() {
+        let html = r#"
+        <table class='fieldtable-inner'><tr><td colspan='5' class='reldate '><a id='week50'></a>Tuesday December 8, 2026<div class='distance'>(next week)</div></td></tr>
+        <tr><td class='dvdcell'><a href='/movies/12534/clayface'><img class='movieimg' src='/posters/110/C/Clayface.jpg'/></a><br/><a style='color:#000;' href='/movies/12534/clayface'>Clayface</a><br/><table class='celldiscs'><tr><td class='imdblink left'>imdb: <a href='http://www.imdb.com/title/tt31456607/'>6.7</a></td><td class='imdblink right'>R&nbsp;&nbsp;</td></tr></table></td></tr></table></td>
+        "#;
+        let res = parse_dvdsreleasedates_page(
+            html,
+            "digital",
+            "https://www.dvdsreleasedates.com/digital-releases/",
+        );
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].title, "Clayface");
+        assert_eq!(res[0].imdb_id.as_deref(), Some("tt31456607"));
+        assert_eq!(res[0].milestone, "digital");
+        assert_eq!(
+            res[0].observed_time_utc,
+            Some(Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn offline_bluray_rss_distinguishes_4k_and_standard_bluray() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Coyote vs. Acme (Blu-ray)</title>
+            <link>https://www.blu-ray.com/movies/Coyote-vs-Acme-Blu-ray/420784/</link>
+            <guid>https://www.blu-ray.com/movies/Coyote-vs-Acme-Blu-ray/420784/</guid>
+            <description>&lt;b&gt;Ketchup | 2026 | 103 mins&lt;/b&gt; Summary here.</description>
+            <pubDate>Tue, 01 Dec 2026 00:00:00 -0500</pubDate>
+          </item>
+          <item>
+            <title>Coyote vs. Acme 4K (Blu-ray)</title>
+            <link>https://www.blu-ray.com/movies/Coyote-vs-Acme-4K-Blu-ray/420785/</link>
+            <guid>https://www.blu-ray.com/movies/Coyote-vs-Acme-4K-Blu-ray/420785/</guid>
+            <description>Ketchup | 2026 | 103 mins</description>
+            <pubDate>Tue, 01 Dec 2026 00:00:00 -0500</pubDate>
+          </item>
+        </channel></rss>"#;
+        let res = parse_bluray_rss(xml).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].title, "Coyote vs. Acme");
+        assert_eq!(res[0].milestone, "physical_bluray");
+        assert_eq!(res[1].title, "Coyote vs. Acme");
+        assert_eq!(res[1].milestone, "physical_4k");
+    }
+
+    #[test]
+    fn offline_the_numbers_and_wikipedia_and_tmdb_parsers() {
+        let tn_html = r#"
+        <table>
+        <tr class="highlight" id="2026-12-04">
+          <td>December 4</td>
+          <td><b><a href="/movie/Flavia-(2026)">Flavia</a></b> (Wide)</td>
+          <td>Netflix</td>
+        </tr>
+        <tr class="highlight">
+          <td></td>
+          <td><b><a href="/movie/Gallerist-The-(2026)">The Gallerist</a></b> (Wide)</td>
+          <td>Roadside Attractions</td>
+        </tr>
+        </table>"#;
+        let tn = parse_the_numbers_schedule(tn_html);
+        assert_eq!(tn.len(), 2);
+        assert_eq!(tn[0].milestone, "streaming");
+        assert_eq!(tn[1].milestone, "theatrical");
+
+        let wt = r#"
+        ! rowspan="5" data-sort-value="12" | December
+        | '''4'''
+        | ''[[Dune: Part Three]]'' || [[Warner Bros. Pictures]] || Denis Villeneuve
+        | '''11'''
+        | ''[[Glass Onion 3|Wake Up Dead Man]]'' || [[Netflix]] || Rian Johnson
+        "#;
+        let wk = parse_wikipedia_films_wikitext(wt, 2026);
+        assert_eq!(wk.len(), 2);
+        assert_eq!(wk[0].milestone, "theatrical");
+        assert_eq!(wk[1].title, "Wake Up Dead Man");
+        assert_eq!(wk[1].milestone, "streaming");
+
+        let tmdb_det = json!({
+            "release_date": "2026-12-18",
+            "external_ids": { "imdb_id": "tt9999999" },
+            "release_dates": {
+                "results": [{
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        { "type": 3, "release_date": "2026-12-18T00:00:00.000Z" },
+                        { "type": 4, "release_date": "2027-01-19T00:00:00.000Z" }
+                    ]
+                }]
+            }
+        });
+        let tm = parse_tmdb_movie_detail(&tmdb_det, 777, "Sample Film", None, None);
+        assert_eq!(tm.len(), 2);
+        assert_eq!(tm[0].milestone, "theatrical");
+        assert_eq!(tm[1].milestone, "digital");
+    }
+
+    #[tokio::test]
+    async fn reconciler_consensus_conflict_ambiguity_and_drift() {
+        let db = Database::open_in_memory().unwrap();
+        let t_dec3 = Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap();
+        let t_feb9 = Utc.with_ymd_and_hms(2027, 2, 9, 3, 0, 0).unwrap();
+
+        // Two sources agree on Survivor -> high confidence, 0 conflicts
+        let s1 = RawSighting {
+            source: "tvmaze".into(),
+            source_key: "tvmaze:114".into(),
+            kind: "tv".into(),
+            title: "Survivor".into(),
+            year: Some(2000),
+            imdb_id: Some("tt0239195".into()),
+            tmdb_id: None,
+            tvdb_id: Some(71474),
+            tvmaze_id: Some(114),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(51),
+            episode: Some(11),
+            episode_title: Some("My Fangs".into()),
+            observed_time_utc: Some(t_dec3),
+            has_exact_time: true,
+            network: Some("CBS".into()),
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://tvmaze.com".into(),
+            excerpt: None,
+        };
+        let s2 = RawSighting {
+            source: "pogdesign".into(),
+            source_key: "pogdesign:Survivor".into(),
+            kind: "tv".into(),
+            title: "Survivor".into(),
+            year: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(51),
+            episode: Some(11),
+            episode_title: None,
+            observed_time_utc: Some(t_dec3),
+            has_exact_time: true,
+            network: None,
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://pogdesign.co.uk".into(),
+            excerpt: None,
+        };
+
+        // Two sources disagree by > 12h on Shark Tank -> date_discrepancy conflict
+        let st1 = RawSighting {
+            source: "tvmaze".into(),
+            source_key: "tvmaze:500".into(),
+            kind: "tv".into(),
+            title: "Shark Tank".into(),
+            year: Some(2009),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: Some(500),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(18),
+            episode: Some(8),
+            episode_title: None,
+            observed_time_utc: Some(t_feb9),
+            has_exact_time: true,
+            network: Some("ABC".into()),
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://tvmaze.com".into(),
+            excerpt: None,
+        };
+        let st2 = RawSighting {
+            source: "pogdesign".into(),
+            source_key: "pogdesign:Shark-Tank".into(),
+            kind: "tv".into(),
+            title: "Shark Tank".into(),
+            year: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(18),
+            episode: Some(8),
+            episode_title: None,
+            observed_time_utc: Some(t_dec3),
+            has_exact_time: true,
+            network: None,
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://pogdesign.co.uk".into(),
+            excerpt: None,
+        };
+
+        let rep = reconcile_sightings(&db, vec![s1, s2, st1, st2], &[], 12, false, false)
+            .await
+            .unwrap();
+        assert_eq!(rep.conflicts_opened, 1);
+
+        // Entity ambiguity: same normalized title, distinct years > 1, no shared external ID
+        let amb = RawSighting {
+            source: "pogdesign".into(),
+            source_key: "pogdesign:Scrubs-2026".into(),
+            kind: "tv".into(),
+            title: "Survivor (2026)".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "episode_air".into(),
+            premiere_kind: Some("new_series".into()),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: None,
+            observed_time_utc: Some(t_dec3),
+            has_exact_time: true,
+            network: None,
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: true,
+            source_added_at: None,
+            source_url: "https://pogdesign.co.uk".into(),
+            excerpt: None,
+        };
+        let rep2 = reconcile_sightings(&db, vec![amb], &[], 12, false, false)
+            .await
+            .unwrap();
+        assert_eq!(rep2.conflicts_opened, 1);
+
+        // Parser drift: previous > 0 -> new 0
+        assert!(record_parser_drift_if_needed(&db, "pogdesign", 130, 0)
+            .await
+            .unwrap());
+        let conflicts = db.horizon_list_conflicts(Some("open"), 20).await.unwrap();
+        assert_eq!(conflicts.len(), 3);
+    }
+
+    struct MockCurator {
+        reply: String,
+    }
+    #[async_trait]
+    impl CuratorBackend for MockCurator {
+        fn backend_label(&self) -> String {
+            "llm:mock".into()
+        }
+        async fn adjudicate(&self, _prompt: &str) -> Result<String> {
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn cli_presets_and_ollama_payload_match_verified_flags() {
+        let cfg = HorizonCuratorConfig {
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+
+        let agy = CliCuratorBackend::for_preset("agy", &cfg).unwrap();
+        assert_eq!(agy.program, "agy");
+        assert_eq!(
+            agy.args,
+            vec![
+                "-p",
+                "--disable-slash-commands",
+                "--output-format",
+                "text",
+                "--model",
+                "sonnet"
+            ]
+        );
+
+        let claude = CliCuratorBackend::for_preset("claude", &cfg).unwrap();
+        assert_eq!(claude.program, "claude");
+        assert_eq!(
+            claude.args,
+            vec![
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--model",
+                "sonnet"
+            ]
+        );
+
+        let codex = CliCuratorBackend::for_preset("codex", &cfg).unwrap();
+        assert_eq!(codex.program, "codex");
+        assert_eq!(codex.args, vec!["exec", "-c", "model=\"sonnet\"", "-"]);
+
+        let ollama = OllamaHttpBackend::new("ollama", &HorizonCuratorConfig::default()).unwrap();
+        assert_eq!(ollama.url, "http://127.0.0.1:11434/api/chat");
+        let payload = ollama.build_request_body("test prompt");
+        assert_eq!(payload["model"], "qwen2.5:7b");
+        assert_eq!(payload["stream"], false);
+        assert_eq!(payload["format"], "json");
+    }
+
+    #[tokio::test]
+    async fn curator_rejects_hallucinated_ids_and_applies_valid_decision() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2027, 2, 9, 3, 0, 0).unwrap();
+
+        let o1 = RawSighting {
+            source: "tvmaze".into(),
+            source_key: "tvmaze:500".into(),
+            kind: "tv".into(),
+            title: "Shark Tank".into(),
+            year: Some(2009),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: Some(500),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(18),
+            episode: Some(8),
+            episode_title: None,
+            observed_time_utc: Some(t2),
+            has_exact_time: true,
+            network: Some("ABC".into()),
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://tvmaze.com".into(),
+            excerpt: None,
+        };
+        let o2 = RawSighting {
+            source: "pogdesign".into(),
+            source_key: "pogdesign:Shark-Tank".into(),
+            kind: "tv".into(),
+            title: "Shark Tank".into(),
+            year: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "episode_air".into(),
+            premiere_kind: Some("episode".into()),
+            season: Some(18),
+            episode: Some(8),
+            episode_title: None,
+            observed_time_utc: Some(t1),
+            has_exact_time: true,
+            network: None,
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://pogdesign.co.uk".into(),
+            excerpt: None,
+        };
+        let o2_id = o2.observation_id();
+
+        reconcile_sightings(&db, vec![o1, o2], &[], 12, false, false)
+            .await
+            .unwrap();
+
+        // 1) Hallucinated ID must be rejected & conflict stays open
+        let bad_mock = MockCurator {
+            reply: r#"{"decision":"pick_observation","chosen_observation_id":"obs:hallucinated","confidence":0.95,"reasoning":"made up"}"#.into(),
+        };
+        let bad_rep = run_curator_pass(&db, &bad_mock, 0.8, 10, false)
+            .await
+            .unwrap();
+        assert_eq!(bad_rep.rejected, 1);
+        assert_eq!(bad_rep.applied, 0);
+        assert_eq!(
+            db.horizon_list_conflicts(Some("open"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2) Valid ID resolves conflict and pins chosen observation timestamp
+        let good_mock = MockCurator {
+            reply: format!(
+                r#"```json
+                {{"decision":"pick_observation","chosen_observation_id":"{o2_id}","confidence":0.92,"reasoning":"PoGDesign matches ABC schedule"}}
+                ```"#
+            ),
+        };
+        let good_rep = run_curator_pass(&db, &good_mock, 0.8, 10, false)
+            .await
+            .unwrap();
+        assert_eq!(good_rep.applied, 1);
+        assert_eq!(
+            db.horizon_list_conflicts(Some("open"), 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        let ev = db
+            .horizon_get_event("tv:tvmaze:500:s18e08")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.pinned_observation_id.as_deref(), Some(o2_id.as_str()));
+        assert_eq!(ev.release_time_utc, t1);
+        assert!(db.horizon_list_audit(10).await.unwrap().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn cli_backend_spawns_subprocess_and_enforces_timeout() {
+        // Test real subprocess execution via `cat` (echoes stdin prompt back)
+        let backend = CliCuratorBackend {
+            label: "llm:test".into(),
+            program: "cat".into(),
+            args: vec![],
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let out = backend.adjudicate("hello-curator").await.unwrap();
+        assert_eq!(out, "hello-curator");
+
+        // Verify malformed output rejection
+        let dummy_conflict = HorizonConflictRow {
+            id: "c1".into(),
+            conflict_kind: "date_discrepancy".into(),
+            status: "open".into(),
+            title_id: None,
+            event_id: None,
+            summary: "test".into(),
+            observation_ids: vec!["obs:1".into()],
+            candidate_title_ids: vec![],
+            resolution_json: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(parse_and_validate_decision(&out, &dummy_conflict).is_err());
+
+        // Test timeout enforcement using `sleep`
+        let slow = CliCuratorBackend {
+            label: "llm:slow".into(),
+            program: "sleep".into(),
+            args: vec!["5".into()],
+            timeout: std::time::Duration::from_millis(100),
+        };
+        let err = slow.adjudicate("hi").await.unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn reconciler_merges_returning_season_without_duplicate_cards() {
+        let db = Database::open_in_memory().unwrap();
+        let t_ret = Utc.with_ymd_and_hms(2026, 12, 2, 23, 59, 0).unwrap();
+
+        let tvm = RawSighting {
+            source: "tvmaze".into(),
+            source_key: "tvmaze:666".into(),
+            kind: "tv".into(),
+            title: "Bad Monkey".into(),
+            year: Some(2024),
+            imdb_id: Some("tt15203646".into()),
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: Some(666),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("returning_season".into()),
+            season: Some(2),
+            episode: Some(1),
+            episode_title: Some("Season 2 Premiere".into()),
+            observed_time_utc: Some(t_ret),
+            has_exact_time: true,
+            network: Some("Apple TV+".into()),
+            genre: Some("Crime, Comedy".into()),
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 75,
+            air_schedule: None,
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://tvmaze.com".into(),
+            excerpt: None,
+        };
+        let pog = RawSighting {
+            source: "pogdesign".into(),
+            source_key: "pogdesign:premiere:2026-12:Bad-Monkey".into(),
+            kind: "tv".into(),
+            title: "Bad Monkey".into(),
+            year: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "episode_air".into(),
+            premiere_kind: Some("returning_season".into()),
+            season: None,
+            episode: Some(1),
+            episode_title: None,
+            observed_time_utc: Some(t_ret),
+            has_exact_time: true,
+            network: Some("Apple TV+".into()),
+            genre: None,
+            poster_url: None,
+            backdrop_url: Some("https://pogd.es/assets/new/sibox/Bad-Monkey.avif".into()),
+            popularity_users: 4233,
+            air_schedule: Some("11:59pm On Apple TV+".into()),
+            is_new_series: false,
+            source_added_at: None,
+            source_url: "https://pogdesign.co.uk".into(),
+            excerpt: Some("Andrew Yancy returns.".into()),
+        };
+
+        reconcile_sightings(&db, vec![tvm, pog], &[], 12, false, false)
+            .await
+            .unwrap();
+
+        let premieres = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                hide_in_library: false,
+                sort: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(premieres.returning_tv.len(), 1);
+        assert_eq!(premieres.returning_tv[0].season, Some(2));
+        assert_eq!(premieres.returning_tv[0].popularity_users, 4233);
+        assert_eq!(premieres.returning_tv[0].source_count, 2);
+        assert_eq!(
+            premieres.returning_tv[0].backdrop_url.as_deref(),
+            Some("https://pogd.es/assets/new/sibox/Bad-Monkey.avif")
+        );
+    }
+}

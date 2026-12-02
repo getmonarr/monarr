@@ -1126,6 +1126,7 @@ dependencies = [
  "monarr-crossseed",
  "monarr-db",
  "monarr-guardian",
+ "monarr-horizon",
  "monarr-indexers",
  "monarr-kernel",
  "monarr-maker",
@@ -1285,6 +1286,29 @@ dependencies = [
  "tokio-util",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "monarr-horizon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hex",
+ "monarr-core",
+ "monarr-db",
+ "monarr-kernel",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

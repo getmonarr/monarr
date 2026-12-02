@@ -11,6 +11,7 @@ members = [
     "crates/monarr-usenet",
     "crates/monarr-scoring",
     "crates/monarr-media",
+    "crates/monarr-horizon",
     "crates/monarr-arr",
     "crates/monarr-crossseed",
     "crates/monarr-guardian",
@@ -49,6 +50,7 @@ monarr-clients = { path = "crates/monarr-clients" }
 monarr-usenet = { path = "crates/monarr-usenet" }
 monarr-scoring = { path = "crates/monarr-scoring" }
 monarr-media = { path = "crates/monarr-media", default-features = false }
+monarr-horizon = { path = "crates/monarr-horizon" }
 monarr-arr = { path = "crates/monarr-arr", default-features = false }
 monarr-crossseed = { path = "crates/monarr-crossseed" }
 monarr-guardian = { path = "crates/monarr-guardian" }

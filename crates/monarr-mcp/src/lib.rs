@@ -517,6 +517,104 @@ impl McpServer {
                         "kind": { "type": "string", "enum": ["tv", "movie"] }
                     }
                 }
+            },
+            {
+                "name": "monarr_horizon_status",
+                "description": "Inspect Horizon TV & Movie schedule radar statistics, curator backend config, and per-source sync health.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_horizon_recent",
+                "description": "List newly discovered TV & Movie additions with backdrop, network, genre, popularity, synopsis, and upcoming milestones.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["tv", "movie"] },
+                        "genre": { "type": "string" },
+                        "network": { "type": "string" },
+                        "sort": { "type": "string", "enum": ["recent", "popularity"] },
+                        "q": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_premieres",
+                "description": "List monthly New TV Series, Returning TV Shows, and Movies Releasing (theatrical, digital, streaming, Blu-ray, 4K) for a given YYYY-MM month.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "month": { "type": "string", "description": "YYYY-MM month (defaults to current month)" },
+                        "kind": { "type": "string", "enum": ["tv", "movie"] },
+                        "milestone": { "type": "string" },
+                        "sort": { "type": "string", "enum": ["date", "popularity"] },
+                        "q": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_next",
+                "description": "List upcoming TV episodes and Movie milestones (theatrical, digital, streaming, Blu-ray, 4K) with countdowns and source provenance.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["tv", "movie"] },
+                        "milestone": { "type": "string", "enum": ["episode_air", "theatrical", "digital", "streaming", "physical_bluray", "physical_4k"] },
+                        "in_library": { "type": "boolean" },
+                        "days": { "type": "integer" },
+                        "q": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_conflicts",
+                "description": "List open or resolved Horizon schedule conflicts (date discrepancies, entity ambiguities, parser drift) with candidate observations.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string", "enum": ["open", "resolved_llm", "resolved_human", "dismissed", "all"] },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_sync",
+                "description": "Trigger a polite multi-source Horizon scrape & deterministic reconciliation pass.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sources": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_curate",
+                "description": "Run the bounded LLM curator (agy | claude | codex | ollama) over open Horizon conflicts (defaults to dry_run=true).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dry_run": { "type": "boolean", "default": true },
+                        "backend": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_horizon_resolve",
+                "description": "Resolve a Horizon conflict by picking an observation ID, merging candidate titles, or dismissing.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["conflict_id", "decision"],
+                    "properties": {
+                        "conflict_id": { "type": "string" },
+                        "decision": { "type": "string", "enum": ["pick_observation", "merge_entities", "keep_separate", "ignore_noise", "dismiss"] },
+                        "chosen_observation_id": { "type": "string" },
+                        "source_title_id": { "type": "string" },
+                        "target_title_id": { "type": "string" },
+                        "reasoning": { "type": "string" }
+                    }
+                }
             }
         ]) {
             base.extend(eco);
@@ -1405,6 +1503,77 @@ impl McpServer {
                     "naming": naming,
                 })))
             }
+            "monarr_horizon_status" => self.control.horizon_status().await,
+            "monarr_horizon_recent" => {
+                let res = self.control.horizon_recent(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_horizon_premieres" => {
+                let res = self.control.horizon_premieres(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_horizon_next" => {
+                let res = self.control.horizon_next(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_horizon_conflicts" => {
+                let status = args.get("status").and_then(|v| v.as_str());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(50);
+                let res = self.control.horizon_conflicts(status, limit).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_horizon_sync" => {
+                self.check_read_only(name, "horizon_sync").await?;
+                let sources = args.get("sources").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                });
+                let res = self.control.horizon_sync(sources).await?;
+                self.audit(name, "horizon_sync", false, true, "ok", "sync complete")
+                    .await;
+                Ok(res)
+            }
+            "monarr_horizon_curate" => {
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !dry_run {
+                    self.check_read_only(name, "horizon_curate_apply").await?;
+                }
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let backend = args
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let res = self.control.horizon_curate(dry_run, limit, backend).await?;
+                self.audit(name, "horizon_curate", dry_run, !dry_run, "ok", "curated")
+                    .await;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_horizon_resolve" => {
+                let cid = args
+                    .get("conflict_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'conflict_id'".into()))?;
+                self.check_read_only(name, &format!("horizon_resolve:{cid}"))
+                    .await?;
+                let res = self
+                    .control
+                    .horizon_resolve_conflict(cid, args.clone())
+                    .await?;
+                self.audit(name, "horizon_resolve", false, true, "ok", cid)
+                    .await;
+                Ok(res)
+            }
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -2004,6 +2173,14 @@ mod tests {
             "monarr_blocklist_list",
             "monarr_rename_preview",
             "monarr_profiles_list",
+            "monarr_horizon_status",
+            "monarr_horizon_recent",
+            "monarr_horizon_premieres",
+            "monarr_horizon_next",
+            "monarr_horizon_conflicts",
+            "monarr_horizon_sync",
+            "monarr_horizon_curate",
+            "monarr_horizon_resolve",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
@@ -2044,5 +2221,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied_tv_mon["result"]["isError"], true);
+
+        let denied_horizon_sync = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_horizon_sync",
+                    "arguments": {}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_horizon_sync["result"]["isError"], true);
     }
 }

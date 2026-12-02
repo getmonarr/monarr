@@ -77,6 +77,54 @@ struct CalendarParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct HorizonNextParams {
+    kind: Option<String>,
+    milestone: Option<String>,
+    in_library: Option<bool>,
+    days: Option<u16>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonConflictsParams {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonAuditParams {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonRecentParams {
+    kind: Option<String>,
+    genre: Option<String>,
+    network: Option<String>,
+    in_library: Option<bool>,
+    hide_in_library: Option<bool>,
+    include_ignored: Option<bool>,
+    q: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonPremieresParams {
+    month: Option<String>,
+    kind: Option<String>,
+    milestone: Option<String>,
+    network: Option<String>,
+    genre: Option<String>,
+    hide_in_library: Option<bool>,
+    sort: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct KindQueryParams {
     kind: Option<String>,
 }
@@ -373,6 +421,26 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
+        .route("/api/v1/horizon/status", get(api_horizon_status))
+        .route("/api/v1/horizon/recent", get(api_horizon_recent))
+        .route("/api/v1/horizon/premieres", get(api_horizon_premieres))
+        .route("/api/v1/horizon/next", get(api_horizon_next))
+        .route("/api/v1/horizon/conflicts", get(api_horizon_conflicts))
+        .route("/api/v1/horizon/audit", get(api_horizon_audit))
+        .route("/api/v1/horizon/sync", post(api_horizon_sync))
+        .route("/api/v1/horizon/curate", post(api_horizon_curate))
+        .route(
+            "/api/v1/horizon/conflicts/{id}/resolve",
+            post(api_horizon_resolve_conflict),
+        )
+        .route(
+            "/api/v1/horizon/titles/{id}/track",
+            post(api_horizon_track_title),
+        )
+        .route(
+            "/api/v1/horizon/titles/{id}/state",
+            post(api_horizon_set_title_state),
+        )
         .route("/ws/events", get(ws_events))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
@@ -2002,6 +2070,222 @@ async fn api_livetv_xmltv(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
 }
 
+async fn api_horizon_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.horizon_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_recent(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HorizonRecentParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query = json!({
+        "kind": q.kind,
+        "genre": q.genre,
+        "network": q.network,
+        "in_library": q.in_library.unwrap_or(false),
+        "hide_in_library": q.hide_in_library.unwrap_or(false),
+        "include_ignored": q.include_ignored.unwrap_or(false),
+        "q": q.q,
+        "sort": q.sort,
+        "limit": q.limit.unwrap_or(48),
+        "offset": q.offset.unwrap_or(0),
+    });
+    match st.control.horizon_recent(query).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_premieres(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HorizonPremieresParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query = json!({
+        "month": q.month,
+        "kind": q.kind,
+        "milestone": q.milestone,
+        "network": q.network,
+        "genre": q.genre,
+        "hide_in_library": q.hide_in_library.unwrap_or(false),
+        "sort": q.sort,
+        "q": q.q,
+    });
+    match st.control.horizon_premieres(query).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_track_title(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.horizon_track_title(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_set_title_state(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let state = body
+        .get("curation_state")
+        .and_then(Value::as_str)
+        .unwrap_or("ignored");
+    match st.control.horizon_set_title_state(&id, state).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_next(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HorizonNextParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query = json!({
+        "kind": q.kind,
+        "milestone": q.milestone,
+        "in_library": q.in_library.unwrap_or(false),
+        "days": q.days,
+        "q": q.q,
+        "limit": q.limit.unwrap_or(100),
+        "offset": q.offset.unwrap_or(0),
+    });
+    match st.control.horizon_next(query).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_conflicts(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HorizonConflictsParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st
+        .control
+        .horizon_conflicts(q.status.as_deref(), q.limit.unwrap_or(50))
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_audit(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HorizonAuditParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.horizon_audit(q.limit.unwrap_or(50)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_sync(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sources = payload.get("sources").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    match st.control.horizon_sync(sources).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_curate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let backend = payload
+        .get("backend")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match st.control.horizon_curate(dry_run, limit, backend).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_horizon_resolve_conflict(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.horizon_resolve_conflict(&id, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn mcp_http_handler(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -3319,6 +3603,24 @@ mod tests {
             async fn wanted_cutoff(&self, kind: Option<MediaKind>) -> Result<Value> {
                 Ok(json!({ "kind": kind, "count": 2, "items": [] }))
             }
+            async fn storage_stats(&self) -> Result<Value> {
+                Ok(json!({
+                    "stats": {
+                        "total_files": 16867,
+                        "unique_inodes": 15200,
+                        "shared_hardlink_files": 3334,
+                        "total_bytes": 1000000,
+                        "unique_bytes": 800000,
+                        "saved_bytes": 200000
+                    }
+                }))
+            }
+            async fn storage_scan(&self, req: Value) -> Result<Value> {
+                Ok(json!({
+                    "files_indexed": 16867,
+                    "req": req,
+                }))
+            }
             async fn activity_queue(&self) -> Result<Value> {
                 Ok(json!({ "count": 1, "items": [] }))
             }
@@ -3372,6 +3674,41 @@ mod tests {
             }
             async fn naming_config_set(&self, _kind: MediaKind, req: Value) -> Result<Value> {
                 Ok(req)
+            }
+            async fn horizon_status(&self) -> Result<Value> {
+                Ok(json!({ "module": "horizon", "stats": { "open_conflicts": 1 } }))
+            }
+            async fn horizon_next(&self, query: Value) -> Result<Value> {
+                Ok(
+                    json!({ "total": 1, "count": 1, "query": query, "items": [{ "title": "Severance", "milestone": "episode_air" }] }),
+                )
+            }
+            async fn horizon_recent(&self, query: Value) -> Result<Value> {
+                Ok(
+                    json!({ "total": 1, "count": 1, "query": query, "items": [{ "title": "Harry Potter", "kind": "tv" }], "available_networks": ["HBO"], "available_genres": ["Fantasy"] }),
+                )
+            }
+            async fn horizon_premieres(&self, query: Value) -> Result<Value> {
+                Ok(json!({
+                    "month": query.get("month").and_then(|v| v.as_str()).unwrap_or("2026-12"),
+                    "month_label": "December 2026",
+                    "prev_month": "2026-11",
+                    "next_month": "2027-01",
+                    "new_tv": [{ "title": "Trinity", "kind": "tv" }],
+                    "returning_tv": [{ "title": "Bad Monkey", "kind": "tv" }],
+                    "movies": [],
+                    "available_networks": ["Netflix"],
+                    "available_genres": ["Drama"]
+                }))
+            }
+            async fn horizon_conflicts(
+                &self,
+                status: Option<&str>,
+                _limit: usize,
+            ) -> Result<Value> {
+                Ok(
+                    json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
+                )
             }
         }
 
@@ -3686,6 +4023,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn horizon_endpoints_require_auth_and_return_next_and_conflicts() {
+        struct HorizonMockControl;
+        #[async_trait]
+        impl ControlPlane for HorizonMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("noop".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn horizon_next(&self, query: Value) -> Result<Value> {
+                Ok(
+                    json!({ "total": 1, "count": 1, "query": query, "items": [{ "title": "Severance", "milestone": "episode_air" }] }),
+                )
+            }
+            async fn horizon_recent(&self, query: Value) -> Result<Value> {
+                Ok(
+                    json!({ "total": 1, "count": 1, "query": query, "items": [{ "title": "Harry Potter", "kind": "tv" }], "available_networks": ["HBO"], "available_genres": ["Fantasy"] }),
+                )
+            }
+            async fn horizon_premieres(&self, query: Value) -> Result<Value> {
+                Ok(json!({
+                    "month": query.get("month").and_then(|v| v.as_str()).unwrap_or("2026-12"),
+                    "month_label": "December 2026",
+                    "prev_month": "2026-11",
+                    "next_month": "2027-01",
+                    "new_tv": [{ "title": "Trinity", "kind": "tv" }],
+                    "returning_tv": [{ "title": "Bad Monkey", "kind": "tv" }],
+                    "movies": [],
+                    "available_networks": ["Netflix"],
+                    "available_genres": ["Drama"]
+                }))
+            }
+            async fn horizon_conflicts(
+                &self,
+                status: Option<&str>,
+                _limit: usize,
+            ) -> Result<Value> {
+                Ok(
+                    json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
+                )
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("dop-secret")),
+                    ..Default::default()
+                },
+                control: Arc::new(HorizonMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/next")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/next?kind=tv")
+                    .header(header::AUTHORIZATION, "Bearer dop-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_next.status(), StatusCode::OK);
+        let next_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_next.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next_body["items"][0]["title"], "Severance");
+        assert_eq!(next_body["query"]["kind"], "tv");
+
+        let r_conf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/conflicts?status=open")
+                    .header(header::AUTHORIZATION, "Bearer dop-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_conf.status(), StatusCode::OK);
+        let conf_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_conf.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conf_body["items"][0]["id"], "conf-1");
+
+        let r_rec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/recent?kind=tv")
+                    .header(header::AUTHORIZATION, "Bearer dop-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rec.status(), StatusCode::OK);
+        let rec_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_rec.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec_body["items"][0]["title"], "Harry Potter");
+
+        let r_prem = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/premieres?month=2026-12")
+                    .header(header::AUTHORIZATION, "Bearer dop-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_prem.status(), StatusCode::OK);
+        let prem_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_prem.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prem_body["new_tv"][0]["title"], "Trinity");
+        assert_eq!(prem_body["returning_tv"][0]["title"], "Bad Monkey");
+    }
+
+    #[tokio::test]
     async fn storage_stats_and_scan_routes_honor_auth() {
         let app = build_router(
             WebAppState {
@@ -3724,8 +4226,10 @@ mod tests {
             )
             .await
             .unwrap();
+        // Default TestControl does not override storage_stats -> 503 ModuleUnavailable.
         assert_eq!(stats_res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
+        // Authorized POST with empty body parses cleanly.
         let scan_res = app
             .oneshot(
                 Request::builder()
@@ -4050,5 +4554,27 @@ mod tests {
             id_count >= 80,
             "expected >=80 getElementById references, found {id_count}"
         );
+    }
+
+    #[test]
+    fn rendered_dashboard_contains_multi_view_calendar_and_inlined_assets() {
+        let html = RENDERED_DASHBOARD_HTML.as_str();
+        assert!(!html.contains("/*__MONARR_CSS__*/"));
+        assert!(!html.contains("/*__MONARR_JS__*/"));
+        for marker in [
+            r#"data-cal-view="month""#,
+            r#"data-cal-view="week""#,
+            r#"data-cal-view="agenda""#,
+            r#"data-cal-view="forecast""#,
+            r#"id="cal-stage""#,
+            r#"id="cal-status-chips""#,
+            ".cal-month-layout",
+            "function classifyCalendarItem",
+        ] {
+            assert!(
+                html.contains(marker),
+                "expected rendered dashboard HTML to contain '{marker}'"
+            );
+        }
     }
 }

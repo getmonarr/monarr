@@ -1,7 +1,9 @@
 use crate::types::{MediaKind, ModuleId, ModuleState, TransferBackendKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,20 +128,42 @@ pub enum MonarrEvent {
     },
 }
 
+pub const RECENT_HISTORY_CAP: usize = 64;
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<MonarrEvent>,
+    recent: Arc<RwLock<VecDeque<MonarrEvent>>>,
 }
 
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(64));
-        Self { tx }
+        Self {
+            tx,
+            recent: Arc::new(RwLock::new(VecDeque::with_capacity(RECENT_HISTORY_CAP))),
+        }
     }
 
     pub fn publish(&self, event: MonarrEvent) {
+        if let Ok(mut buf) = self.recent.write() {
+            while buf.len() >= RECENT_HISTORY_CAP {
+                buf.pop_front();
+            }
+            buf.push_back(event.clone());
+        }
         // Best effort: no subscribers is normal during boot or headless CLI runs.
         let _ = self.tx.send(event);
+    }
+
+    pub fn recent(&self, limit: usize) -> Vec<MonarrEvent> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(buf) = self.recent.read() else {
+            return Vec::new();
+        };
+        buf.iter().rev().take(limit).cloned().collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MonarrEvent> {
@@ -149,6 +173,42 @@ impl EventBus {
 
 impl Default for EventBus {
     fn default() -> Self {
-        Self::new(512)
+        Self::new(1024)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_history_is_newest_first_and_bounded() {
+        let bus = EventBus::default();
+        for idx in 0..(RECENT_HISTORY_CAP + 12) {
+            bus.publish(MonarrEvent::NotificationDispatched {
+                channel: "test".to_string(),
+                event_kind: format!("ev-{idx}"),
+                dry_run: true,
+                at: Utc::now(),
+            });
+        }
+
+        let all = bus.recent(100);
+        assert_eq!(all.len(), RECENT_HISTORY_CAP);
+        match &all[0] {
+            MonarrEvent::NotificationDispatched { event_kind, .. } => {
+                assert_eq!(event_kind, &format!("ev-{}", RECENT_HISTORY_CAP + 11));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &all[RECENT_HISTORY_CAP - 1] {
+            MonarrEvent::NotificationDispatched { event_kind, .. } => {
+                assert_eq!(event_kind, "ev-12");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        assert_eq!(bus.recent(5).len(), 5);
+        assert!(bus.recent(0).is_empty());
     }
 }

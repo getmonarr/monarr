@@ -286,4 +286,47 @@ pub trait ControlPlane: Send + Sync {
     async fn naming_config_set(&self, _kind: MediaKind, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
+
+    // -------------------------------------------------------------------------
+    // Horizon Multi-Source TV & Movie Schedule Radar + Bounded Curator
+    // -------------------------------------------------------------------------
+
+    async fn horizon_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_recent(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_premieres(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_next(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_conflicts(&self, _status: Option<&str>, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_sync(&self, _sources: Option<Vec<String>>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_curate(
+        &self,
+        _dry_run: bool,
+        _limit: Option<usize>,
+        _backend_override: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_resolve_conflict(&self, _conflict_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_track_title(&self, _title_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_set_title_state(&self, _title_id: &str, _state: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+    async fn horizon_audit(&self, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
 }

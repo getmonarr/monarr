@@ -38,6 +38,7 @@ pub enum ModuleId {
     Notifications,
     Invites,
     LiveTv,
+    Horizon,
     MediaServer,
     Web,
     Mcp,
@@ -74,6 +75,7 @@ impl ModuleId {
         ModuleId::Notifications,
         ModuleId::Invites,
         ModuleId::LiveTv,
+        ModuleId::Horizon,
         ModuleId::MediaServer,
         ModuleId::Web,
         ModuleId::Mcp,
@@ -110,6 +112,7 @@ impl ModuleId {
             Self::Notifications => "notifications",
             Self::Invites => "invites",
             Self::LiveTv => "live-tv",
+            Self::Horizon => "horizon",
             Self::MediaServer => "mediaserver",
             Self::Web => "web",
             Self::Mcp => "mcp",
@@ -161,6 +164,7 @@ impl ModuleId {
             "notifications" | "notifiarr" => Some(Self::Notifications),
             "invites" | "wizarr" => Some(Self::Invites),
             "live-tv" | "live_tv" | "dispatcharr" | "tunarr" => Some(Self::LiveTv),
+            "horizon" => Some(Self::Horizon),
             "mediaserver" | "media-server" | "stream" => Some(Self::MediaServer),
             "web" | "ui" => Some(Self::Web),
             "mcp" => Some(Self::Mcp),
@@ -178,7 +182,9 @@ impl ModuleId {
             | Self::MediaManga
             | Self::MediaAdult
             | Self::MediaFeeds => ArrArchetype::CatalogAcquisition,
-            Self::Indexers | Self::Racer | Self::Hunter => ArrArchetype::DiscoveryAndSignal,
+            Self::Indexers | Self::Racer | Self::Hunter | Self::Horizon => {
+                ArrArchetype::DiscoveryAndSignal
+            }
             Self::BtNative
             | Self::BtExternal
             | Self::Usenet

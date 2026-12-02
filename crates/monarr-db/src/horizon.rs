@@ -1,0 +1,2095 @@
+use crate::Database;
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use monarr_core::{MonarrError, Result};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonTitleRow {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub normalized_title: String,
+    pub year: Option<u16>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub tvmaze_id: Option<u64>,
+    pub network: Option<String>,
+    pub genre: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub popularity_users: u32,
+    pub air_schedule: Option<String>,
+    pub is_new_series: bool,
+    pub first_seen_at: DateTime<Utc>,
+    pub source_added_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub curation_state: String,
+    pub catalog_item_id: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonEventRow {
+    pub id: String,
+    pub title_id: String,
+    pub kind: String,
+    pub milestone: String,
+    pub premiere_kind: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_title: Option<String>,
+    pub release_time_utc: DateTime<Utc>,
+    pub has_exact_time: bool,
+    pub overview: Option<String>,
+    pub primary_source: String,
+    pub source_count: u32,
+    pub confidence: f64,
+    pub pinned_observation_id: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonNextEventView {
+    pub event_id: String,
+    pub title_id: String,
+    pub kind: String,
+    pub title: String,
+    pub year: Option<u16>,
+    pub milestone: String,
+    pub premiere_kind: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_title: Option<String>,
+    pub release_time_utc: DateTime<Utc>,
+    pub has_exact_time: bool,
+    pub network: Option<String>,
+    pub genre: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub popularity_users: u32,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub tvmaze_id: Option<u64>,
+    pub primary_source: String,
+    pub source_count: u32,
+    pub confidence: f64,
+    pub pinned_observation_id: Option<String>,
+    pub in_library: bool,
+    pub catalog_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonMilestoneChip {
+    pub event_id: String,
+    pub milestone: String,
+    pub premiere_kind: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_title: Option<String>,
+    pub release_time_utc: DateTime<Utc>,
+    pub has_exact_time: bool,
+    pub primary_source: String,
+    pub source_count: u32,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonCardView {
+    pub title_id: String,
+    pub kind: String,
+    pub title: String,
+    pub year: Option<u16>,
+    pub genre: Option<String>,
+    pub network: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub popularity_users: u32,
+    pub air_schedule: Option<String>,
+    pub is_new_series: bool,
+    pub curation_state: String,
+    pub first_seen_at: DateTime<Utc>,
+    pub source_added_at: Option<DateTime<Utc>>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub tvmaze_id: Option<u64>,
+    pub in_library: bool,
+    pub catalog_item_id: Option<String>,
+    pub premiere_kind: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_title: Option<String>,
+    pub release_time_utc: Option<DateTime<Utc>>,
+    pub has_exact_time: bool,
+    pub milestone: Option<String>,
+    pub primary_source: Option<String>,
+    pub source_count: u32,
+    pub confidence: f64,
+    pub milestones: Vec<HorizonMilestoneChip>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HorizonRecentQuery {
+    pub kind: Option<String>,
+    pub genre: Option<String>,
+    pub network: Option<String>,
+    pub in_library_only: bool,
+    pub hide_in_library: bool,
+    pub include_ignored: bool,
+    pub q: Option<String>,
+    pub sort: Option<String>, // "recent" | "popularity"
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct HorizonPremieresQuery {
+    pub year: i32,
+    pub month: u32,
+    pub kind: Option<String>,
+    pub milestone: Option<String>,
+    pub network: Option<String>,
+    pub genre: Option<String>,
+    pub hide_in_library: bool,
+    pub sort: Option<String>, // "date" | "popularity"
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonMonthlyPremieresView {
+    pub month: String,
+    pub month_label: String,
+    pub prev_month: String,
+    pub next_month: String,
+    pub new_tv: Vec<HorizonCardView>,
+    pub returning_tv: Vec<HorizonCardView>,
+    pub movies: Vec<HorizonCardView>,
+    pub available_networks: Vec<String>,
+    pub available_genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonObservationRow {
+    pub id: String,
+    pub source: String,
+    pub kind: String,
+    pub raw_title: String,
+    pub normalized_title: String,
+    pub year: Option<u16>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub tvmaze_id: Option<u64>,
+    pub milestone: String,
+    pub premiere_kind: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episode_title: Option<String>,
+    pub observed_time_utc: Option<DateTime<Utc>>,
+    pub has_exact_time: bool,
+    pub network: Option<String>,
+    pub genre: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub popularity_users: u32,
+    pub air_schedule: Option<String>,
+    pub source_url: String,
+    pub excerpt: Option<String>,
+    pub content_hash: String,
+    pub matched_title_id: Option<String>,
+    pub matched_event_id: Option<String>,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonConflictRow {
+    pub id: String,
+    pub conflict_kind: String,
+    pub status: String,
+    pub title_id: Option<String>,
+    pub event_id: Option<String>,
+    pub summary: String,
+    pub observation_ids: Vec<String>,
+    pub candidate_title_ids: Vec<String>,
+    pub resolution_json: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonSourceStateRow {
+    pub source: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_item_count: u32,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonAuditRow {
+    pub id: i64,
+    pub conflict_id: Option<String>,
+    pub actor: String,
+    pub decision: String,
+    pub outcome: String,
+    pub confidence: Option<f64>,
+    pub reasoning: Option<String>,
+    pub detail_json: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HorizonNextQuery {
+    pub kind: Option<String>,
+    pub milestone: Option<String>,
+    pub in_library_only: bool,
+    pub from_utc: Option<DateTime<Utc>>,
+    pub to_utc: Option<DateTime<Utc>>,
+    pub q: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonStats {
+    pub titles_total: u64,
+    pub tv_titles: u64,
+    pub movie_titles: u64,
+    pub upcoming_events: u64,
+    pub open_conflicts: u64,
+    pub in_library_titles: u64,
+}
+
+fn parse_dt(raw: String) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn parse_opt_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+const TITLE_SELECT_COLS: &str = "id, kind, title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id, \
+    network, genre, overview, poster_url, backdrop_url, popularity_users, air_schedule, is_new_series, \
+    first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at";
+
+fn map_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonTitleRow> {
+    Ok(HorizonTitleRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        normalized_title: row.get(3)?,
+        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
+        imdb_id: row.get(5)?,
+        tmdb_id: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        tvdb_id: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+        tvmaze_id: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        network: row.get(9)?,
+        genre: row.get(10)?,
+        overview: row.get(11)?,
+        poster_url: row.get(12)?,
+        backdrop_url: row.get(13)?,
+        popularity_users: row.get::<_, i64>(14).unwrap_or(0).max(0) as u32,
+        air_schedule: row.get(15)?,
+        is_new_series: row.get::<_, i64>(16).unwrap_or(0) != 0,
+        first_seen_at: parse_dt(row.get(17)?),
+        source_added_at: parse_opt_dt(row.get(18)?),
+        status: row.get(19)?,
+        curation_state: row.get(20)?,
+        catalog_item_id: row.get(21)?,
+        updated_at: parse_dt(row.get(22)?),
+    })
+}
+
+fn map_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonObservationRow> {
+    Ok(HorizonObservationRow {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        kind: row.get(2)?,
+        raw_title: row.get(3)?,
+        normalized_title: row.get(4)?,
+        year: row.get::<_, Option<i64>>(5)?.map(|y| y as u16),
+        imdb_id: row.get(6)?,
+        tmdb_id: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+        tvdb_id: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        tvmaze_id: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        milestone: row.get(10)?,
+        premiere_kind: row.get(11)?,
+        season: row.get(12)?,
+        episode: row.get(13)?,
+        episode_title: row.get(14)?,
+        observed_time_utc: parse_opt_dt(row.get(15)?),
+        has_exact_time: row.get::<_, i64>(16)? != 0,
+        network: row.get(17)?,
+        genre: row.get(18)?,
+        backdrop_url: row.get(19)?,
+        popularity_users: row.get::<_, i64>(20).unwrap_or(0).max(0) as u32,
+        air_schedule: row.get(21)?,
+        source_url: row.get(22)?,
+        excerpt: row.get(23)?,
+        content_hash: row.get(24)?,
+        matched_title_id: row.get(25)?,
+        matched_event_id: row.get(26)?,
+        observed_at: parse_dt(row.get(27)?),
+    })
+}
+
+const OBS_SELECT_COLS: &str = "id, source, kind, raw_title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id, \
+    milestone, premiere_kind, season, episode, episode_title, observed_time_utc, has_exact_time, \
+    network, genre, backdrop_url, popularity_users, air_schedule, source_url, excerpt, content_hash, \
+    matched_title_id, matched_event_id, observed_at";
+
+fn map_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonConflictRow> {
+    let obs_json: String = row.get(6)?;
+    let cand_json: String = row.get(7)?;
+    let res_json: Option<String> = row.get(8)?;
+    Ok(HorizonConflictRow {
+        id: row.get(0)?,
+        conflict_kind: row.get(1)?,
+        status: row.get(2)?,
+        title_id: row.get(3)?,
+        event_id: row.get(4)?,
+        summary: row.get(5)?,
+        observation_ids: serde_json::from_str(&obs_json).unwrap_or_default(),
+        candidate_title_ids: serde_json::from_str(&cand_json).unwrap_or_default(),
+        resolution_json: res_json.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: parse_dt(row.get(9)?),
+        updated_at: parse_dt(row.get(10)?),
+    })
+}
+
+fn load_milestones_for_titles(
+    conn: &rusqlite::Connection,
+    title_ids: &[String],
+) -> Result<HashMap<String, Vec<HorizonMilestoneChip>>> {
+    let mut map: HashMap<String, Vec<HorizonMilestoneChip>> = HashMap::new();
+    if title_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, milestone, premiere_kind, season, episode, episode_title,
+                    release_time_utc, has_exact_time, primary_source, source_count, confidence
+             FROM horizon_events
+             WHERE title_id = ?1
+             ORDER BY release_time_utc ASC
+             LIMIT 10",
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+    for tid in title_ids {
+        let rows = stmt
+            .query_map(params![tid], |r| {
+                Ok(HorizonMilestoneChip {
+                    event_id: r.get(0)?,
+                    milestone: r.get(1)?,
+                    premiere_kind: r.get(2)?,
+                    season: r.get(3)?,
+                    episode: r.get(4)?,
+                    episode_title: r.get(5)?,
+                    release_time_utc: parse_dt(r.get(6)?),
+                    has_exact_time: r.get::<_, i64>(7)? != 0,
+                    primary_source: r.get(8)?,
+                    source_count: r.get::<_, i64>(9)? as u32,
+                    confidence: r.get(10)?,
+                })
+            })
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        map.insert(tid.clone(), rows);
+    }
+    Ok(map)
+}
+
+impl Database {
+    pub async fn horizon_upsert_title(&self, row: &HorizonTitleRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO horizon_titles (
+                    id, kind, title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id,
+                    network, genre, overview, poster_url, backdrop_url, popularity_users, air_schedule,
+                    is_new_series, first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = COALESCE(NULLIF(excluded.title, ''), horizon_titles.title),
+                    normalized_title = COALESCE(NULLIF(excluded.normalized_title, ''), horizon_titles.normalized_title),
+                    year = COALESCE(excluded.year, horizon_titles.year),
+                    imdb_id = COALESCE(excluded.imdb_id, horizon_titles.imdb_id),
+                    tmdb_id = COALESCE(excluded.tmdb_id, horizon_titles.tmdb_id),
+                    tvdb_id = COALESCE(excluded.tvdb_id, horizon_titles.tvdb_id),
+                    tvmaze_id = COALESCE(excluded.tvmaze_id, horizon_titles.tvmaze_id),
+                    network = COALESCE(excluded.network, horizon_titles.network),
+                    genre = COALESCE(excluded.genre, horizon_titles.genre),
+                    overview = COALESCE(excluded.overview, horizon_titles.overview),
+                    poster_url = COALESCE(excluded.poster_url, horizon_titles.poster_url),
+                    backdrop_url = COALESCE(excluded.backdrop_url, horizon_titles.backdrop_url),
+                    popularity_users = MAX(horizon_titles.popularity_users, excluded.popularity_users),
+                    air_schedule = COALESCE(excluded.air_schedule, horizon_titles.air_schedule),
+                    is_new_series = MAX(horizon_titles.is_new_series, excluded.is_new_series),
+                    source_added_at = COALESCE(excluded.source_added_at, horizon_titles.source_added_at),
+                    status = excluded.status,
+                    catalog_item_id = COALESCE(excluded.catalog_item_id, horizon_titles.catalog_item_id),
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.kind,
+                    row.title,
+                    row.normalized_title,
+                    row.year.map(|y| y as i64),
+                    row.imdb_id,
+                    row.tmdb_id.map(|v| v as i64),
+                    row.tvdb_id.map(|v| v as i64),
+                    row.tvmaze_id.map(|v| v as i64),
+                    row.network,
+                    row.genre,
+                    row.overview,
+                    row.poster_url,
+                    row.backdrop_url,
+                    i64::from(row.popularity_users),
+                    row.air_schedule,
+                    i64::from(row.is_new_series),
+                    row.first_seen_at.to_rfc3339(),
+                    row.source_added_at.map(|d| d.to_rfc3339()),
+                    row.status,
+                    row.curation_state,
+                    row.catalog_item_id,
+                    row.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_set_title_curation_state(
+        &self,
+        title_id: &str,
+        state: &str,
+    ) -> Result<()> {
+        let title_id = title_id.to_string();
+        let state = state.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE horizon_titles SET curation_state = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![title_id, state, Utc::now().to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if changed == 0 {
+                return Err(MonarrError::NotFound(format!(
+                    "horizon title '{title_id}' not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_link_single_title_to_catalog(
+        &self,
+        title_id: &str,
+        catalog_item_id: &str,
+    ) -> Result<()> {
+        let tid = title_id.to_string();
+        let cid = catalog_item_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE horizon_titles SET catalog_item_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![tid, cid, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_get_title(&self, title_id: &str) -> Result<Option<HorizonTitleRow>> {
+        let title_id = title_id.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!("SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE id = ?1");
+            conn.query_row(&sql, params![title_id], map_title_row)
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_find_title_by_external_id(
+        &self,
+        kind: &str,
+        imdb_id: Option<&str>,
+        tmdb_id: Option<u64>,
+        tvdb_id: Option<u64>,
+        tvmaze_id: Option<u64>,
+    ) -> Result<Option<HorizonTitleRow>> {
+        let kind = kind.to_string();
+        let imdb_id = imdb_id.map(str::to_string);
+        self.with_conn(move |conn| {
+            if let Some(ref imdb) = imdb_id {
+                let sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE kind = ?1 AND imdb_id = ?2 LIMIT 1"
+                );
+                if let Some(found) = conn
+                    .query_row(&sql, params![kind, imdb], map_title_row)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            if let Some(tvm) = tvmaze_id {
+                let sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE kind = ?1 AND tvmaze_id = ?2 LIMIT 1"
+                );
+                if let Some(found) = conn
+                    .query_row(&sql, params![kind, tvm as i64], map_title_row)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            if let Some(tvdb) = tvdb_id {
+                let sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE kind = ?1 AND tvdb_id = ?2 LIMIT 1"
+                );
+                if let Some(found) = conn
+                    .query_row(&sql, params![kind, tvdb as i64], map_title_row)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            if let Some(tmdb) = tmdb_id {
+                let sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1"
+                );
+                if let Some(found) = conn
+                    .query_row(&sql, params![kind, tmdb as i64], map_title_row)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    pub async fn horizon_find_titles_by_normalized(
+        &self,
+        kind: &str,
+        normalized_title: &str,
+    ) -> Result<Vec<HorizonTitleRow>> {
+        let kind = kind.to_string();
+        let norm = normalized_title.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE kind = ?1 AND normalized_title = ?2"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![kind, norm], map_title_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_find_matching_premiere_event(
+        &self,
+        title_id: &str,
+        target_time: DateTime<Utc>,
+    ) -> Result<Option<HorizonEventRow>> {
+        let tid = title_id.to_string();
+        let lo = (target_time - chrono::Duration::days(10)).to_rfc3339();
+        let hi = (target_time + chrono::Duration::days(10)).to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
+                        release_time_utc, has_exact_time, overview, primary_source,
+                        source_count, confidence, pinned_observation_id, updated_at
+                 FROM horizon_events
+                 WHERE title_id = ?1
+                   AND release_time_utc >= ?2
+                   AND release_time_utc <= ?3
+                   AND (premiere_kind IN ('returning_season', 'new_series') OR episode = 1)
+                 ORDER BY release_time_utc ASC
+                 LIMIT 1",
+                params![tid, lo, hi],
+                |row| {
+                    Ok(HorizonEventRow {
+                        id: row.get(0)?,
+                        title_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        milestone: row.get(3)?,
+                        premiere_kind: row.get(4)?,
+                        season: row.get(5)?,
+                        episode: row.get(6)?,
+                        episode_title: row.get(7)?,
+                        release_time_utc: parse_dt(row.get(8)?),
+                        has_exact_time: row.get::<_, i64>(9)? != 0,
+                        overview: row.get(10)?,
+                        primary_source: row.get(11)?,
+                        source_count: row.get::<_, i64>(12)? as u32,
+                        confidence: row.get(13)?,
+                        pinned_observation_id: row.get(14)?,
+                        updated_at: parse_dt(row.get(15)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_get_event(&self, event_id: &str) -> Result<Option<HorizonEventRow>> {
+        let event_id = event_id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
+                        release_time_utc, has_exact_time, overview, primary_source,
+                        source_count, confidence, pinned_observation_id, updated_at
+                 FROM horizon_events WHERE id = ?1",
+                params![event_id],
+                |row| {
+                    Ok(HorizonEventRow {
+                        id: row.get(0)?,
+                        title_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        milestone: row.get(3)?,
+                        premiere_kind: row.get(4)?,
+                        season: row.get(5)?,
+                        episode: row.get(6)?,
+                        episode_title: row.get(7)?,
+                        release_time_utc: parse_dt(row.get(8)?),
+                        has_exact_time: row.get::<_, i64>(9)? != 0,
+                        overview: row.get(10)?,
+                        primary_source: row.get(11)?,
+                        source_count: row.get::<_, i64>(12)? as u32,
+                        confidence: row.get(13)?,
+                        pinned_observation_id: row.get(14)?,
+                        updated_at: parse_dt(row.get(15)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_upsert_event(&self, row: &HorizonEventRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO horizon_events (
+                    id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
+                    release_time_utc, has_exact_time, overview, primary_source,
+                    source_count, confidence, pinned_observation_id, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ON CONFLICT(id) DO UPDATE SET
+                    premiere_kind = COALESCE(excluded.premiere_kind, horizon_events.premiere_kind),
+                    season = COALESCE(excluded.season, horizon_events.season),
+                    episode = COALESCE(excluded.episode, horizon_events.episode),
+                    episode_title = COALESCE(NULLIF(excluded.episode_title, ''), horizon_events.episode_title),
+                    release_time_utc = excluded.release_time_utc,
+                    has_exact_time = excluded.has_exact_time,
+                    overview = COALESCE(excluded.overview, horizon_events.overview),
+                    primary_source = excluded.primary_source,
+                    source_count = excluded.source_count,
+                    confidence = excluded.confidence,
+                    pinned_observation_id = COALESCE(excluded.pinned_observation_id, horizon_events.pinned_observation_id),
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.title_id,
+                    row.kind,
+                    row.milestone,
+                    row.premiere_kind,
+                    row.season,
+                    row.episode,
+                    row.episode_title,
+                    row.release_time_utc.to_rfc3339(),
+                    i64::from(row.has_exact_time),
+                    row.overview,
+                    row.primary_source,
+                    row.source_count as i64,
+                    row.confidence,
+                    row.pinned_observation_id,
+                    row.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_upsert_observation(&self, row: &HorizonObservationRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO horizon_observations (
+                    id, source, kind, raw_title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id,
+                    milestone, premiere_kind, season, episode, episode_title, observed_time_utc, has_exact_time,
+                    network, genre, backdrop_url, popularity_users, air_schedule, source_url, excerpt, content_hash,
+                    matched_title_id, matched_event_id, observed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                ON CONFLICT(id) DO UPDATE SET
+                    raw_title = excluded.raw_title,
+                    normalized_title = excluded.normalized_title,
+                    year = COALESCE(excluded.year, horizon_observations.year),
+                    imdb_id = COALESCE(excluded.imdb_id, horizon_observations.imdb_id),
+                    tmdb_id = COALESCE(excluded.tmdb_id, horizon_observations.tmdb_id),
+                    tvdb_id = COALESCE(excluded.tvdb_id, horizon_observations.tvdb_id),
+                    tvmaze_id = COALESCE(excluded.tvmaze_id, horizon_observations.tvmaze_id),
+                    premiere_kind = COALESCE(excluded.premiere_kind, horizon_observations.premiere_kind),
+                    episode_title = COALESCE(excluded.episode_title, horizon_observations.episode_title),
+                    observed_time_utc = COALESCE(excluded.observed_time_utc, horizon_observations.observed_time_utc),
+                    has_exact_time = excluded.has_exact_time,
+                    network = COALESCE(excluded.network, horizon_observations.network),
+                    genre = COALESCE(excluded.genre, horizon_observations.genre),
+                    backdrop_url = COALESCE(excluded.backdrop_url, horizon_observations.backdrop_url),
+                    popularity_users = MAX(horizon_observations.popularity_users, excluded.popularity_users),
+                    air_schedule = COALESCE(excluded.air_schedule, horizon_observations.air_schedule),
+                    source_url = excluded.source_url,
+                    excerpt = COALESCE(excluded.excerpt, horizon_observations.excerpt),
+                    content_hash = excluded.content_hash,
+                    matched_title_id = COALESCE(excluded.matched_title_id, horizon_observations.matched_title_id),
+                    matched_event_id = COALESCE(excluded.matched_event_id, horizon_observations.matched_event_id),
+                    observed_at = excluded.observed_at",
+                params![
+                    row.id,
+                    row.source,
+                    row.kind,
+                    row.raw_title,
+                    row.normalized_title,
+                    row.year.map(|y| y as i64),
+                    row.imdb_id,
+                    row.tmdb_id.map(|v| v as i64),
+                    row.tvdb_id.map(|v| v as i64),
+                    row.tvmaze_id.map(|v| v as i64),
+                    row.milestone,
+                    row.premiere_kind,
+                    row.season,
+                    row.episode,
+                    row.episode_title,
+                    row.observed_time_utc.map(|d| d.to_rfc3339()),
+                    i64::from(row.has_exact_time),
+                    row.network,
+                    row.genre,
+                    row.backdrop_url,
+                    i64::from(row.popularity_users),
+                    row.air_schedule,
+                    row.source_url,
+                    row.excerpt,
+                    row.content_hash,
+                    row.matched_title_id,
+                    row.matched_event_id,
+                    row.observed_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_observations_for_event(
+        &self,
+        event_id: &str,
+    ) -> Result<Vec<HorizonObservationRow>> {
+        let event_id = event_id.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE matched_event_id = ?1 ORDER BY observed_at DESC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![event_id], map_observation_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_get_observations_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<HorizonObservationRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = ids.to_vec();
+        self.with_conn(move |conn| {
+            let mut out = Vec::with_capacity(ids.len());
+            let sql = format!("SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE id = ?1");
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            for id in &ids {
+                if let Some(row) = stmt
+                    .query_row(params![id], map_observation_row)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn horizon_list_next_events(
+        &self,
+        q: HorizonNextQuery,
+    ) -> Result<(Vec<HorizonNextEventView>, usize)> {
+        self.with_conn(move |conn| {
+            let mut clauses = vec!["t.curation_state != 'ignored'".to_string()];
+            let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+            if let Some(ref kind) = q.kind {
+                if !kind.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                    clauses.push(format!("e.kind = ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref milestone) = q.milestone {
+                if !milestone.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
+                    clauses.push(format!("e.milestone = ?{}", sql_params.len()));
+                }
+            }
+            if q.in_library_only {
+                clauses.push("t.catalog_item_id IS NOT NULL".to_string());
+            }
+            if let Some(from) = q.from_utc {
+                sql_params.push(rusqlite::types::Value::Text(from.to_rfc3339()));
+                clauses.push(format!("e.release_time_utc >= ?{}", sql_params.len()));
+            }
+            if let Some(to) = q.to_utc {
+                sql_params.push(rusqlite::types::Value::Text(to.to_rfc3339()));
+                clauses.push(format!("e.release_time_utc <= ?{}", sql_params.len()));
+            }
+            if let Some(ref search) = q.q {
+                let s = search.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                    let idx = sql_params.len();
+                    clauses.push(format!(
+                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.episode_title, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
+                    ));
+                }
+            }
+
+            let where_sql = clauses.join(" AND ");
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM horizon_events e JOIN horizon_titles t ON t.id = e.title_id WHERE {where_sql}"
+            );
+            let total: usize = conn
+                .query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(sql_params.iter()),
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
+
+            let limit = q.limit.clamp(1, 500);
+            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+            let lim_idx = sql_params.len();
+            sql_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+            let off_idx = sql_params.len();
+
+            let data_sql = format!(
+                "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind, e.season, e.episode,
+                        e.episode_title, e.release_time_utc, e.has_exact_time, t.network, t.genre,
+                        COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url, t.popularity_users,
+                        t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id,
+                        e.primary_source, e.source_count, e.confidence, e.pinned_observation_id,
+                        t.catalog_item_id
+                 FROM horizon_events e
+                 JOIN horizon_titles t ON t.id = e.title_id
+                 WHERE {where_sql}
+                 ORDER BY e.release_time_utc ASC, t.title ASC
+                 LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+            );
+
+            let mut stmt = conn
+                .prepare(&data_sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                    let cat_id: Option<String> = row.get(26)?;
+                    Ok(HorizonNextEventView {
+                        event_id: row.get(0)?,
+                        title_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        title: row.get(3)?,
+                        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
+                        milestone: row.get(5)?,
+                        premiere_kind: row.get(6)?,
+                        season: row.get(7)?,
+                        episode: row.get(8)?,
+                        episode_title: row.get(9)?,
+                        release_time_utc: parse_dt(row.get(10)?),
+                        has_exact_time: row.get::<_, i64>(11)? != 0,
+                        network: row.get(12)?,
+                        genre: row.get(13)?,
+                        overview: row.get(14)?,
+                        poster_url: row.get(15)?,
+                        backdrop_url: row.get(16)?,
+                        popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
+                        imdb_id: row.get(18)?,
+                        tmdb_id: row.get::<_, Option<i64>>(19)?.map(|v| v as u64),
+                        tvdb_id: row.get::<_, Option<i64>>(20)?.map(|v| v as u64),
+                        tvmaze_id: row.get::<_, Option<i64>>(21)?.map(|v| v as u64),
+                        primary_source: row.get(22)?,
+                        source_count: row.get::<_, i64>(23)? as u32,
+                        confidence: row.get(24)?,
+                        pinned_observation_id: row.get(25)?,
+                        in_library: cat_id.is_some(),
+                        catalog_item_id: cat_id,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let items = rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok((items, total))
+        })
+        .await
+    }
+
+    pub async fn horizon_list_recent_additions(
+        &self,
+        q: HorizonRecentQuery,
+    ) -> Result<(Vec<HorizonCardView>, usize, Vec<String>, Vec<String>)> {
+        self.with_conn(move |conn| {
+            let mut clauses = Vec::new();
+            if !q.include_ignored {
+                clauses.push("t.curation_state != 'ignored'".to_string());
+            } else {
+                clauses.push("1=1".to_string());
+            }
+            let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+            if let Some(ref kind) = q.kind {
+                if !kind.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                    clauses.push(format!("t.kind = ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref genre) = q.genre {
+                let g = genre.trim().to_ascii_lowercase();
+                if !g.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
+                    clauses.push(format!("LOWER(COALESCE(t.genre, '')) LIKE ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref network) = q.network {
+                let n = network.trim().to_ascii_lowercase();
+                if !n.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
+                    clauses.push(format!("LOWER(COALESCE(t.network, '')) LIKE ?{}", sql_params.len()));
+                }
+            }
+            if q.in_library_only {
+                clauses.push("t.catalog_item_id IS NOT NULL".to_string());
+            }
+            if q.hide_in_library {
+                clauses.push("t.catalog_item_id IS NULL".to_string());
+            }
+            if let Some(ref search) = q.q {
+                let s = search.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                    let idx = sql_params.len();
+                    clauses.push(format!(
+                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx} OR LOWER(COALESCE(t.genre, '')) LIKE ?{idx})"
+                    ));
+                }
+            }
+
+            let where_sql = clauses.join(" AND ");
+            let count_sql = format!("SELECT COUNT(*) FROM horizon_titles t WHERE {where_sql}");
+            let total: usize = conn
+                .query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(sql_params.iter()),
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
+
+            let order_sql = match q.sort.as_deref() {
+                Some("popularity") => {
+                    "t.popularity_users DESC, COALESCE(t.source_added_at, t.first_seen_at) DESC, t.title ASC"
+                }
+                _ => "COALESCE(t.source_added_at, t.first_seen_at) DESC, t.popularity_users DESC, t.title ASC",
+            };
+
+            let limit = q.limit.clamp(1, 200);
+            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
+            let lim_idx = sql_params.len();
+            sql_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+            let off_idx = sql_params.len();
+
+            let data_sql = format!(
+                "SELECT {TITLE_SELECT_COLS} FROM horizon_titles t WHERE {where_sql} ORDER BY {order_sql} LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+            );
+            let mut stmt = conn
+                .prepare(&data_sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let titles: Vec<HorizonTitleRow> = stmt
+                .query_map(rusqlite::params_from_iter(sql_params.iter()), map_title_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let title_ids: Vec<String> = titles.iter().map(|t| t.id.clone()).collect();
+            let mut milestone_map = load_milestones_for_titles(conn, &title_ids)?;
+
+            // Collect filter facets across non-ignored titles
+            let mut networks = BTreeSet::new();
+            let mut genres = BTreeSet::new();
+            if let Ok(mut n_stmt) = conn.prepare(
+                "SELECT DISTINCT network FROM horizon_titles WHERE network IS NOT NULL AND network != '' ORDER BY network ASC LIMIT 120",
+            ) {
+                if let Ok(rows) = n_stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for n in rows.flatten() {
+                        networks.insert(n);
+                    }
+                }
+            }
+            if let Ok(mut g_stmt) = conn.prepare(
+                "SELECT DISTINCT genre FROM horizon_titles WHERE genre IS NOT NULL AND genre != '' LIMIT 200",
+            ) {
+                if let Ok(rows) = g_stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for g in rows.flatten() {
+                        for part in g.split([',', '/']) {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                genres.insert(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let cards = titles
+                .into_iter()
+                .map(|t| {
+                    let chips = milestone_map.remove(&t.id).unwrap_or_default();
+                    let first = chips.first();
+                    HorizonCardView {
+                        title_id: t.id,
+                        kind: t.kind,
+                        title: t.title,
+                        year: t.year,
+                        genre: t.genre,
+                        network: t.network,
+                        overview: t.overview,
+                        poster_url: t.poster_url,
+                        backdrop_url: t.backdrop_url,
+                        popularity_users: t.popularity_users,
+                        air_schedule: t.air_schedule,
+                        is_new_series: t.is_new_series,
+                        curation_state: t.curation_state,
+                        first_seen_at: t.first_seen_at,
+                        source_added_at: t.source_added_at,
+                        imdb_id: t.imdb_id,
+                        tmdb_id: t.tmdb_id,
+                        tvdb_id: t.tvdb_id,
+                        tvmaze_id: t.tvmaze_id,
+                        in_library: t.catalog_item_id.is_some(),
+                        catalog_item_id: t.catalog_item_id,
+                        premiere_kind: first
+                            .and_then(|c| c.premiere_kind.clone())
+                            .or_else(|| if t.is_new_series { Some("new_series".into()) } else { None }),
+                        season: first.and_then(|c| c.season),
+                        episode: first.and_then(|c| c.episode),
+                        episode_title: first.and_then(|c| c.episode_title.clone()),
+                        release_time_utc: first.map(|c| c.release_time_utc),
+                        has_exact_time: first.is_some_and(|c| c.has_exact_time),
+                        milestone: first.map(|c| c.milestone.clone()),
+                        primary_source: first.map(|c| c.primary_source.clone()),
+                        source_count: first.map(|c| c.source_count).unwrap_or(0),
+                        confidence: first.map(|c| c.confidence).unwrap_or(0.0),
+                        milestones: chips,
+                    }
+                })
+                .collect();
+
+            Ok((
+                cards,
+                total,
+                networks.into_iter().collect(),
+                genres.into_iter().collect(),
+            ))
+        })
+        .await
+    }
+
+    pub async fn horizon_list_monthly_premieres(
+        &self,
+        q: HorizonPremieresQuery,
+    ) -> Result<HorizonMonthlyPremieresView> {
+        let month = q.month.clamp(1, 12);
+        let year = q.year.clamp(1970, 2100);
+        let start_nd = NaiveDate::from_ymd_opt(year, month, 1)
+            .ok_or_else(|| MonarrError::Parse("invalid month".into()))?;
+        let (next_y, next_m) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        let (prev_y, prev_m) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let end_nd = NaiveDate::from_ymd_opt(next_y, next_m, 1)
+            .ok_or_else(|| MonarrError::Parse("invalid next month".into()))?;
+        let start_utc = Utc.from_utc_datetime(&start_nd.and_hms_opt(0, 0, 0).expect("midnight"));
+        let end_utc = Utc.from_utc_datetime(&end_nd.and_hms_opt(0, 0, 0).expect("midnight"));
+        let month_label = start_nd.format("%B %Y").to_string();
+        let month_str = format!("{year:04}-{month:02}");
+        let prev_month = format!("{prev_y:04}-{prev_m:02}");
+        let next_month = format!("{next_y:04}-{next_m:02}");
+
+        self.with_conn(move |conn| {
+            let mut clauses = vec![
+                "t.curation_state != 'ignored'".to_string(),
+                "e.release_time_utc >= ?1".to_string(),
+                "e.release_time_utc < ?2".to_string(),
+            ];
+            let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(start_utc.to_rfc3339()),
+                rusqlite::types::Value::Text(end_utc.to_rfc3339()),
+            ];
+
+            if let Some(ref kind) = q.kind {
+                if !kind.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                    clauses.push(format!("e.kind = ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref milestone) = q.milestone {
+                if !milestone.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
+                    clauses.push(format!("e.milestone = ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref network) = q.network {
+                let n = network.trim().to_ascii_lowercase();
+                if !n.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
+                    clauses.push(format!("LOWER(COALESCE(t.network, '')) LIKE ?{}", sql_params.len()));
+                }
+            }
+            if let Some(ref genre) = q.genre {
+                let g = genre.trim().to_ascii_lowercase();
+                if !g.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
+                    clauses.push(format!("LOWER(COALESCE(t.genre, '')) LIKE ?{}", sql_params.len()));
+                }
+            }
+            if q.hide_in_library {
+                clauses.push("t.catalog_item_id IS NULL".to_string());
+            }
+            if let Some(ref search) = q.q {
+                let s = search.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                    let idx = sql_params.len();
+                    clauses.push(format!(
+                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.overview, t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
+                    ));
+                }
+            }
+
+            let where_sql = clauses.join(" AND ");
+            let sql = format!(
+                "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind,
+                        e.season, e.episode, e.episode_title, e.release_time_utc, e.has_exact_time,
+                        t.network, t.genre, COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url,
+                        t.popularity_users, t.air_schedule, t.is_new_series, t.first_seen_at, t.source_added_at,
+                        t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id, t.curation_state, t.catalog_item_id,
+                        e.primary_source, e.source_count, e.confidence
+                 FROM horizon_events e
+                 JOIN horizon_titles t ON t.id = e.title_id
+                 WHERE {where_sql}
+                 ORDER BY e.release_time_utc ASC, t.popularity_users DESC, t.title ASC
+                 LIMIT 600"
+            );
+
+            struct JoinedRow {
+                event_id: String,
+                title_id: String,
+                kind: String,
+                title: String,
+                year: Option<u16>,
+                milestone: String,
+                premiere_kind: Option<String>,
+                season: Option<i32>,
+                episode: Option<i32>,
+                episode_title: Option<String>,
+                release_time_utc: DateTime<Utc>,
+                has_exact_time: bool,
+                network: Option<String>,
+                genre: Option<String>,
+                overview: Option<String>,
+                poster_url: Option<String>,
+                backdrop_url: Option<String>,
+                popularity_users: u32,
+                air_schedule: Option<String>,
+                is_new_series: bool,
+                first_seen_at: DateTime<Utc>,
+                source_added_at: Option<DateTime<Utc>>,
+                imdb_id: Option<String>,
+                tmdb_id: Option<u64>,
+                tvdb_id: Option<u64>,
+                tvmaze_id: Option<u64>,
+                curation_state: String,
+                catalog_item_id: Option<String>,
+                primary_source: String,
+                source_count: u32,
+                confidence: f64,
+            }
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let joined: Vec<JoinedRow> = stmt
+                .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                    Ok(JoinedRow {
+                        event_id: row.get(0)?,
+                        title_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        title: row.get(3)?,
+                        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
+                        milestone: row.get(5)?,
+                        premiere_kind: row.get(6)?,
+                        season: row.get(7)?,
+                        episode: row.get(8)?,
+                        episode_title: row.get(9)?,
+                        release_time_utc: parse_dt(row.get(10)?),
+                        has_exact_time: row.get::<_, i64>(11)? != 0,
+                        network: row.get(12)?,
+                        genre: row.get(13)?,
+                        overview: row.get(14)?,
+                        poster_url: row.get(15)?,
+                        backdrop_url: row.get(16)?,
+                        popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
+                        air_schedule: row.get(18)?,
+                        is_new_series: row.get::<_, i64>(19).unwrap_or(0) != 0,
+                        first_seen_at: parse_dt(row.get(20)?),
+                        source_added_at: parse_opt_dt(row.get(21)?),
+                        imdb_id: row.get(22)?,
+                        tmdb_id: row.get::<_, Option<i64>>(23)?.map(|v| v as u64),
+                        tvdb_id: row.get::<_, Option<i64>>(24)?.map(|v| v as u64),
+                        tvmaze_id: row.get::<_, Option<i64>>(25)?.map(|v| v as u64),
+                        curation_state: row.get(26)?,
+                        catalog_item_id: row.get(27)?,
+                        primary_source: row.get(28)?,
+                        source_count: row.get::<_, i64>(29)? as u32,
+                        confidence: row.get(30)?,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut networks = BTreeSet::new();
+            let mut genres = BTreeSet::new();
+            let mut new_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
+            let mut ret_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
+            let mut movie_map: HashMap<String, HorizonCardView> = HashMap::new();
+            let mut movie_order: Vec<String> = Vec::new();
+            let mut new_tv_order: Vec<String> = Vec::new();
+            let mut ret_tv_order: Vec<String> = Vec::new();
+
+            for r in joined {
+                if let Some(ref net) = r.network {
+                    if !net.trim().is_empty() {
+                        networks.insert(net.trim().to_string());
+                    }
+                }
+                if let Some(ref gen) = r.genre {
+                    for part in gen.split([',', '/']) {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            genres.insert(p.to_string());
+                        }
+                    }
+                }
+
+                let chip = HorizonMilestoneChip {
+                    event_id: r.event_id.clone(),
+                    milestone: r.milestone.clone(),
+                    premiere_kind: r.premiere_kind.clone(),
+                    season: r.season,
+                    episode: r.episode,
+                    episode_title: r.episode_title.clone(),
+                    release_time_utc: r.release_time_utc,
+                    has_exact_time: r.has_exact_time,
+                    primary_source: r.primary_source.clone(),
+                    source_count: r.source_count,
+                    confidence: r.confidence,
+                };
+
+                if r.kind == "tv" {
+                    let is_new = r.premiere_kind.as_deref() == Some("new_series")
+                        || (r.season == Some(1) && r.episode == Some(1))
+                        || (r.is_new_series && r.episode == Some(1));
+                    let is_returning = !is_new
+                        && (r.premiere_kind.as_deref() == Some("returning_season")
+                            || (r.season.unwrap_or(0) > 1 && r.episode == Some(1)));
+
+                    if !is_new && !is_returning {
+                        continue;
+                    }
+
+                    let (target_map, target_order) = if is_new {
+                        (&mut new_tv_map, &mut new_tv_order)
+                    } else {
+                        (&mut ret_tv_map, &mut ret_tv_order)
+                    };
+
+                    if let Some(card) = target_map.get_mut(&r.title_id) {
+                        card.milestones.push(chip);
+                    } else {
+                        target_order.push(r.title_id.clone());
+                        target_map.insert(
+                            r.title_id.clone(),
+                            HorizonCardView {
+                                title_id: r.title_id,
+                                kind: r.kind,
+                                title: r.title,
+                                year: r.year,
+                                genre: r.genre,
+                                network: r.network,
+                                overview: r.overview,
+                                poster_url: r.poster_url,
+                                backdrop_url: r.backdrop_url,
+                                popularity_users: r.popularity_users,
+                                air_schedule: r.air_schedule,
+                                is_new_series: is_new,
+                                curation_state: r.curation_state,
+                                first_seen_at: r.first_seen_at,
+                                source_added_at: r.source_added_at,
+                                imdb_id: r.imdb_id,
+                                tmdb_id: r.tmdb_id,
+                                tvdb_id: r.tvdb_id,
+                                tvmaze_id: r.tvmaze_id,
+                                in_library: r.catalog_item_id.is_some(),
+                                catalog_item_id: r.catalog_item_id,
+                                premiere_kind: Some(
+                                    if is_new { "new_series" } else { "returning_season" }.to_string(),
+                                ),
+                                season: r.season,
+                                episode: r.episode,
+                                episode_title: r.episode_title,
+                                release_time_utc: Some(r.release_time_utc),
+                                has_exact_time: r.has_exact_time,
+                                milestone: Some(r.milestone),
+                                primary_source: Some(r.primary_source),
+                                source_count: r.source_count,
+                                confidence: r.confidence,
+                                milestones: vec![chip],
+                            },
+                        );
+                    }
+                } else if r.kind == "movie" {
+                    if let Some(card) = movie_map.get_mut(&r.title_id) {
+                        card.milestones.push(chip);
+                    } else {
+                        movie_order.push(r.title_id.clone());
+                        movie_map.insert(
+                            r.title_id.clone(),
+                            HorizonCardView {
+                                title_id: r.title_id,
+                                kind: r.kind,
+                                title: r.title,
+                                year: r.year,
+                                genre: r.genre,
+                                network: r.network,
+                                overview: r.overview,
+                                poster_url: r.poster_url,
+                                backdrop_url: r.backdrop_url,
+                                popularity_users: r.popularity_users,
+                                air_schedule: r.air_schedule,
+                                is_new_series: false,
+                                curation_state: r.curation_state,
+                                first_seen_at: r.first_seen_at,
+                                source_added_at: r.source_added_at,
+                                imdb_id: r.imdb_id,
+                                tmdb_id: r.tmdb_id,
+                                tvdb_id: r.tvdb_id,
+                                tvmaze_id: r.tvmaze_id,
+                                in_library: r.catalog_item_id.is_some(),
+                                catalog_item_id: r.catalog_item_id,
+                                premiere_kind: Some(r.milestone.clone()),
+                                season: None,
+                                episode: None,
+                                episode_title: None,
+                                release_time_utc: Some(r.release_time_utc),
+                                has_exact_time: r.has_exact_time,
+                                milestone: Some(r.milestone),
+                                primary_source: Some(r.primary_source),
+                                source_count: r.source_count,
+                                confidence: r.confidence,
+                                milestones: vec![chip],
+                            },
+                        );
+                    }
+                }
+            }
+
+            let mut new_tv: Vec<HorizonCardView> = new_tv_order
+                .into_iter()
+                .filter_map(|id| new_tv_map.remove(&id))
+                .collect();
+            let mut returning_tv: Vec<HorizonCardView> = ret_tv_order
+                .into_iter()
+                .filter_map(|id| ret_tv_map.remove(&id))
+                .collect();
+            let mut movies: Vec<HorizonCardView> = movie_order
+                .into_iter()
+                .filter_map(|id| movie_map.remove(&id))
+                .collect();
+
+            if q.sort.as_deref() == Some("popularity") {
+                let cmp_pop = |a: &HorizonCardView, b: &HorizonCardView| {
+                    b.popularity_users
+                        .cmp(&a.popularity_users)
+                        .then_with(|| a.release_time_utc.cmp(&b.release_time_utc))
+                        .then_with(|| a.title.cmp(&b.title))
+                };
+                new_tv.sort_by(cmp_pop);
+                returning_tv.sort_by(cmp_pop);
+                movies.sort_by(cmp_pop);
+            }
+
+            Ok(HorizonMonthlyPremieresView {
+                month: month_str,
+                month_label,
+                prev_month,
+                next_month,
+                new_tv,
+                returning_tv,
+                movies,
+                available_networks: networks.into_iter().collect(),
+                available_genres: genres.into_iter().collect(),
+            })
+        })
+        .await
+    }
+
+    pub async fn horizon_upsert_conflict(&self, row: &HorizonConflictRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            let obs_json = serde_json::to_string(&row.observation_ids)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let cand_json = serde_json::to_string(&row.candidate_title_ids)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let res_json = row
+                .resolution_json
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO horizon_conflicts (
+                    id, conflict_kind, status, title_id, event_id, summary,
+                    observation_ids_json, candidate_title_ids_json, resolution_json,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    summary = excluded.summary,
+                    observation_ids_json = excluded.observation_ids_json,
+                    candidate_title_ids_json = excluded.candidate_title_ids_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.conflict_kind,
+                    row.status,
+                    row.title_id,
+                    row.event_id,
+                    row.summary,
+                    obs_json,
+                    cand_json,
+                    res_json,
+                    row.created_at.to_rfc3339(),
+                    row.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_list_conflicts(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HorizonConflictRow>> {
+        let status = status.map(str::to_string);
+        let limit = limit.clamp(1, 500) as i64;
+        self.with_conn(move |conn| {
+            if let Some(st) = status.filter(|s| !s.is_empty() && s != "all") {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, conflict_kind, status, title_id, event_id, summary,
+                                observation_ids_json, candidate_title_ids_json, resolution_json,
+                                created_at, updated_at
+                         FROM horizon_conflicts WHERE status = ?1
+                         ORDER BY created_at DESC LIMIT ?2",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![st, limit], map_conflict_row)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, conflict_kind, status, title_id, event_id, summary,
+                                observation_ids_json, candidate_title_ids_json, resolution_json,
+                                created_at, updated_at
+                         FROM horizon_conflicts
+                         ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![limit], map_conflict_row)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            }
+        })
+        .await
+    }
+
+    pub async fn horizon_get_conflict(&self, id: &str) -> Result<Option<HorizonConflictRow>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, conflict_kind, status, title_id, event_id, summary,
+                        observation_ids_json, candidate_title_ids_json, resolution_json,
+                        created_at, updated_at
+                 FROM horizon_conflicts WHERE id = ?1",
+                params![id],
+                map_conflict_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_resolve_conflict(
+        &self,
+        id: &str,
+        new_status: &str,
+        resolution: &Value,
+    ) -> Result<()> {
+        let id = id.to_string();
+        let new_status = new_status.to_string();
+        let res_str =
+            serde_json::to_string(resolution).map_err(|e| MonarrError::Database(e.to_string()))?;
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE horizon_conflicts
+                     SET status = ?2, resolution_json = ?3, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id, new_status, res_str, Utc::now().to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if changed == 0 {
+                return Err(MonarrError::NotFound(format!(
+                    "horizon conflict '{id}' not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_get_source_state(
+        &self,
+        source: &str,
+    ) -> Result<Option<HorizonSourceStateRow>> {
+        let source = source.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT source, etag, last_modified, last_sync_at, last_success_at,
+                        last_item_count, consecutive_failures, last_error
+                 FROM horizon_source_state WHERE source = ?1",
+                params![source],
+                |row| {
+                    Ok(HorizonSourceStateRow {
+                        source: row.get(0)?,
+                        etag: row.get(1)?,
+                        last_modified: row.get(2)?,
+                        last_sync_at: parse_opt_dt(row.get(3)?),
+                        last_success_at: parse_opt_dt(row.get(4)?),
+                        last_item_count: row.get::<_, i64>(5)? as u32,
+                        consecutive_failures: row.get::<_, i64>(6)? as u32,
+                        last_error: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_list_source_states(&self) -> Result<Vec<HorizonSourceStateRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source, etag, last_modified, last_sync_at, last_success_at,
+                            last_item_count, consecutive_failures, last_error
+                     FROM horizon_source_state ORDER BY source ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(HorizonSourceStateRow {
+                        source: row.get(0)?,
+                        etag: row.get(1)?,
+                        last_modified: row.get(2)?,
+                        last_sync_at: parse_opt_dt(row.get(3)?),
+                        last_success_at: parse_opt_dt(row.get(4)?),
+                        last_item_count: row.get::<_, i64>(5)? as u32,
+                        consecutive_failures: row.get::<_, i64>(6)? as u32,
+                        last_error: row.get(7)?,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_record_source_state(&self, row: &HorizonSourceStateRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO horizon_source_state (
+                    source, etag, last_modified, last_sync_at, last_success_at,
+                    last_item_count, consecutive_failures, last_error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(source) DO UPDATE SET
+                    etag = COALESCE(excluded.etag, horizon_source_state.etag),
+                    last_modified = COALESCE(excluded.last_modified, horizon_source_state.last_modified),
+                    last_sync_at = excluded.last_sync_at,
+                    last_success_at = COALESCE(excluded.last_success_at, horizon_source_state.last_success_at),
+                    last_item_count = excluded.last_item_count,
+                    consecutive_failures = excluded.consecutive_failures,
+                    last_error = excluded.last_error",
+                params![
+                    row.source,
+                    row.etag,
+                    row.last_modified,
+                    row.last_sync_at.map(|d| d.to_rfc3339()),
+                    row.last_success_at.map(|d| d.to_rfc3339()),
+                    row.last_item_count as i64,
+                    row.consecutive_failures as i64,
+                    row.last_error,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn horizon_append_audit(
+        &self,
+        conflict_id: Option<&str>,
+        actor: &str,
+        decision: &str,
+        outcome: &str,
+        confidence: Option<f64>,
+        reasoning: Option<&str>,
+        detail_json: &Value,
+    ) -> Result<()> {
+        let conflict_id = conflict_id.map(str::to_string);
+        let actor = actor.to_string();
+        let decision = decision.to_string();
+        let outcome = outcome.to_string();
+        let reasoning = reasoning.map(str::to_string);
+        let detail_str =
+            serde_json::to_string(detail_json).map_err(|e| MonarrError::Database(e.to_string()))?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO horizon_audit_log (
+                    conflict_id, actor, decision, outcome, confidence, reasoning, detail_json, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    conflict_id,
+                    actor,
+                    decision,
+                    outcome,
+                    confidence,
+                    reasoning,
+                    detail_str,
+                    Utc::now().to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_list_audit(&self, limit: usize) -> Result<Vec<HorizonAuditRow>> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, conflict_id, actor, decision, outcome, confidence, reasoning, detail_json, created_at
+                     FROM horizon_audit_log ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![limit], |row| {
+                    let detail_str: String = row.get(7)?;
+                    Ok(HorizonAuditRow {
+                        id: row.get(0)?,
+                        conflict_id: row.get(1)?,
+                        actor: row.get(2)?,
+                        decision: row.get(3)?,
+                        outcome: row.get(4)?,
+                        confidence: row.get(5)?,
+                        reasoning: row.get(6)?,
+                        detail_json: serde_json::from_str(&detail_str).unwrap_or(Value::Null),
+                        created_at: parse_dt(row.get(8)?),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn horizon_stats(&self) -> Result<HorizonStats> {
+        let now_str = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            let titles_total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM horizon_titles", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let tv_titles: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM horizon_titles WHERE kind = 'tv'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let movie_titles: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM horizon_titles WHERE kind = 'movie'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let upcoming_events: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM horizon_events WHERE release_time_utc >= ?1",
+                    params![now_str],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let open_conflicts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM horizon_conflicts WHERE status = 'open'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let in_library_titles: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM horizon_titles WHERE catalog_item_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(HorizonStats {
+                titles_total: titles_total as u64,
+                tv_titles: tv_titles as u64,
+                movie_titles: movie_titles as u64,
+                upcoming_events: upcoming_events as u64,
+                open_conflicts: open_conflicts as u64,
+                in_library_titles: in_library_titles as u64,
+            })
+        })
+        .await
+    }
+
+    /// Link `horizon_titles.catalog_item_id` against existing `catalog_items` by external IDs or normalized title.
+    /// Optionally enriches `catalog_items.metadata_json["horizon"]` when `write_catalog_metadata` is true.
+    pub async fn horizon_link_catalog_items(&self, write_catalog_metadata: bool) -> Result<usize> {
+        struct CatalogLinkRow {
+            id: String,
+            kind: String,
+            title: String,
+            year: Option<i64>,
+            external_id: Option<String>,
+            metadata_json: String,
+        }
+
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, kind, title, year, external_id, metadata_json FROM catalog_items WHERE kind IN ('tv', 'movie')")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let cat_rows: Vec<CatalogLinkRow> = stmt
+                .query_map([], |r| {
+                    Ok(CatalogLinkRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        year: r.get(3)?,
+                        external_id: r.get(4)?,
+                        metadata_json: r.get(5)?,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut linked = 0usize;
+            for cat in cat_rows {
+                let CatalogLinkRow {
+                    id: cat_id,
+                    kind,
+                    title,
+                    year,
+                    external_id: ext_id,
+                    metadata_json: meta_str,
+                } = cat;
+                let meta: Value = serde_json::from_str(&meta_str).unwrap_or(Value::Null);
+                let imdb = meta.get("imdb_id").and_then(Value::as_str).map(str::to_string).or_else(|| {
+                    ext_id.as_deref().and_then(|s| s.strip_prefix("imdb:").map(str::to_string))
+                });
+                let tmdb = meta.get("tmdb_id").and_then(Value::as_u64).or_else(|| {
+                    ext_id.as_deref().and_then(|s| s.strip_prefix("tmdb:")).and_then(|v| v.parse().ok())
+                });
+                let tvdb = meta.get("tvdb_id").and_then(Value::as_u64).or_else(|| {
+                    ext_id.as_deref().and_then(|s| s.strip_prefix("tvdb:")).and_then(|v| v.parse().ok())
+                });
+                let tvmaze = meta.get("tvmaze_id").and_then(Value::as_u64);
+                let norm = normalize_title_key(&title);
+
+                let matched_title_id: Option<String> = if let Some(ref im) = imdb {
+                    conn.query_row(
+                        "SELECT id FROM horizon_titles WHERE kind = ?1 AND imdb_id = ?2 LIMIT 1",
+                        params![kind, im],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    tvdb.and_then(|id| {
+                        conn.query_row(
+                            "SELECT id FROM horizon_titles WHERE kind = ?1 AND tvdb_id = ?2 LIMIT 1",
+                            params![kind, id as i64],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                })
+                .or_else(|| {
+                    tmdb.and_then(|id| {
+                        conn.query_row(
+                            "SELECT id FROM horizon_titles WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1",
+                            params![kind, id as i64],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                })
+                .or_else(|| {
+                    tvmaze.and_then(|id| {
+                        conn.query_row(
+                            "SELECT id FROM horizon_titles WHERE kind = ?1 AND tvmaze_id = ?2 LIMIT 1",
+                            params![kind, id as i64],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                })
+                .or_else(|| {
+                    if let Some(y) = year {
+                        conn.query_row(
+                            "SELECT id FROM horizon_titles WHERE kind = ?1 AND normalized_title = ?2 AND year = ?3 LIMIT 1",
+                            params![kind, norm, y],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    } else {
+                        conn.query_row(
+                            "SELECT id FROM horizon_titles WHERE kind = ?1 AND normalized_title = ?2 LIMIT 1",
+                            params![kind, norm],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    }
+                });
+
+                if let Some(title_id) = matched_title_id {
+                    conn.execute(
+                        "UPDATE horizon_titles SET catalog_item_id = ?2 WHERE id = ?1",
+                        params![title_id, cat_id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    linked += 1;
+
+                    if write_catalog_metadata {
+                        let mut ev_stmt = conn
+                            .prepare(
+                                "SELECT milestone, release_time_utc, has_exact_time, primary_source, confidence
+                                 FROM horizon_events WHERE title_id = ?1 ORDER BY release_time_utc ASC LIMIT 12",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let milestones: Vec<Value> = ev_stmt
+                            .query_map(params![title_id], |r| {
+                                Ok(serde_json::json!({
+                                    "milestone": r.get::<_, String>(0)?,
+                                    "release_time_utc": r.get::<_, String>(1)?,
+                                    "has_exact_time": r.get::<_, i64>(2)? != 0,
+                                    "source": r.get::<_, String>(3)?,
+                                    "confidence": r.get::<_, f64>(4)?,
+                                }))
+                            })
+                            .map_err(|e| MonarrError::Database(e.to_string()))?
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                        if !milestones.is_empty() {
+                            let mut meta_obj = meta.as_object().cloned().unwrap_or_default();
+                            meta_obj.insert(
+                                "horizon".to_string(),
+                                serde_json::json!({
+                                    "title_id": title_id,
+                                    "milestones": milestones,
+                                    "synced_at": Utc::now().to_rfc3339(),
+                                }),
+                            );
+                            let updated_meta = serde_json::to_string(&Value::Object(meta_obj))
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            conn.execute(
+                                "UPDATE catalog_items SET metadata_json = ?2, updated_at = ?3 WHERE id = ?1",
+                                params![cat_id, updated_meta, Utc::now().to_rfc3339()],
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+            Ok(linked)
+        })
+        .await
+    }
+
+    pub async fn horizon_merge_titles(
+        &self,
+        source_title_id: &str,
+        target_title_id: &str,
+    ) -> Result<()> {
+        let src = source_title_id.to_string();
+        let dst = target_title_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let dst_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM horizon_titles WHERE id = ?1",
+                    params![dst],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if dst_exists.is_none() {
+                return Err(MonarrError::NotFound(format!(
+                    "target horizon title '{dst}' not found"
+                )));
+            }
+            tx.execute(
+                "UPDATE horizon_observations SET matched_title_id = ?2 WHERE matched_title_id = ?1",
+                params![src, dst],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute(
+                "UPDATE OR IGNORE horizon_events SET title_id = ?2 WHERE title_id = ?1",
+                params![src, dst],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute("DELETE FROM horizon_titles WHERE id = ?1", params![src])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+pub fn normalize_title_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(lower.len());
+    let mut prev_space = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch);
+            prev_space = false;
+        } else if !prev_space && !cleaned.is_empty() {
+            cleaned.push(' ');
+            prev_space = true;
+        }
+    }
+    let trimmed = cleaned.trim();
+    let stripped = trimmed
+        .strip_prefix("the ")
+        .or_else(|| trimmed.strip_prefix("a "))
+        .or_else(|| trimmed.strip_prefix("an "))
+        .unwrap_or(trimmed);
+    stripped.trim().to_string()
+}

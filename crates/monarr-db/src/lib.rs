@@ -1,3 +1,5 @@
+pub mod horizon;
+
 use chrono::{DateTime, Utc};
 use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, GrabHistoryRecord,
@@ -14,6 +16,7 @@ use uuid::Uuid;
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_arr_ecosystem.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_sonarr_radarr_fidelity.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_horizon.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -292,6 +295,25 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("migration 0003 failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v4: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 4",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v4.is_none() {
+            conn.execute_batch(MIGRATION_0004)
+                .map_err(|e| MonarrError::Database(format!("migration 0004 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3513,5 +3535,315 @@ mod tests {
         let row2 = rows.iter().find(|r| r.id == "checkrr:mf-2").unwrap();
         assert_eq!(row2.status, "healthy");
         assert_eq!(row2.detail_json["detail"], "reverified");
+    }
+
+    #[tokio::test]
+    async fn horizon_migration_and_crud_roundtrip() {
+        use crate::horizon::{
+            normalize_title_key, HorizonConflictRow, HorizonEventRow, HorizonNextQuery,
+            HorizonObservationRow, HorizonPremieresQuery, HorizonRecentQuery,
+            HorizonSourceStateRow, HorizonTitleRow,
+        };
+        use chrono::TimeZone;
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+
+        let title = HorizonTitleRow {
+            id: "movie:imdb:tt1234567".into(),
+            kind: "movie".into(),
+            title: "The Test Movie".into(),
+            normalized_title: normalize_title_key("The Test Movie"),
+            year: Some(2026),
+            imdb_id: Some("tt1234567".into()),
+            tmdb_id: Some(42),
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: Some("Netflix".into()),
+            genre: Some("Sci-Fi".into()),
+            overview: Some("Overview".into()),
+            poster_url: None,
+            backdrop_url: Some("https://example.com/backdrop.jpg".into()),
+            popularity_users: 2500,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: Some(now),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&title).await.unwrap();
+        assert!(db
+            .horizon_find_title_by_external_id("movie", Some("tt1234567"), None, None, None)
+            .await
+            .unwrap()
+            .is_some());
+
+        let obs = HorizonObservationRow {
+            id: "obs-1".into(),
+            source: "dvdsreleasedates".into(),
+            kind: "movie".into(),
+            raw_title: "The Test Movie".into(),
+            normalized_title: "test movie".into(),
+            year: Some(2026),
+            imdb_id: Some("tt1234567".into()),
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            milestone: "digital".into(),
+            premiere_kind: Some("digital".into()),
+            season: None,
+            episode: None,
+            episode_title: None,
+            observed_time_utc: Some(now + chrono::Duration::days(2)),
+            has_exact_time: false,
+            network: Some("Netflix".into()),
+            genre: Some("Sci-Fi".into()),
+            backdrop_url: None,
+            popularity_users: 2500,
+            air_schedule: None,
+            source_url: "https://www.dvdsreleasedates.com/digital-releases/".into(),
+            excerpt: None,
+            content_hash: "abc".into(),
+            matched_title_id: Some(title.id.clone()),
+            matched_event_id: Some("movie:imdb:tt1234567:digital".into()),
+            observed_at: now,
+        };
+        db.horizon_upsert_observation(&obs).await.unwrap();
+
+        let ev = HorizonEventRow {
+            id: "movie:imdb:tt1234567:digital".into(),
+            title_id: title.id.clone(),
+            kind: "movie".into(),
+            milestone: "digital".into(),
+            premiere_kind: Some("digital".into()),
+            season: None,
+            episode: None,
+            episode_title: None,
+            release_time_utc: now + chrono::Duration::days(2),
+            has_exact_time: false,
+            overview: None,
+            primary_source: "dvdsreleasedates".into(),
+            source_count: 1,
+            confidence: 0.9,
+            pinned_observation_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_event(&ev).await.unwrap();
+
+        // Add TV new series + returning season in Dec 2026
+        let tv_new = HorizonTitleRow {
+            id: "tv:slug:trinity".into(),
+            kind: "tv".into(),
+            title: "Trinity".into(),
+            normalized_title: "trinity".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: Some("Netflix".into()),
+            genre: Some("Thriller".into()),
+            overview: Some("Naval officer conspiracy".into()),
+            poster_url: None,
+            backdrop_url: Some("https://pogd.es/assets/sibox/Trinity.jpg".into()),
+            popularity_users: 2033,
+            air_schedule: Some("Tuesday, 11:59 pm".into()),
+            is_new_series: true,
+            first_seen_at: now,
+            source_added_at: Some(now + chrono::Duration::minutes(1)),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&tv_new).await.unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:slug:trinity:s01e01".into(),
+            title_id: tv_new.id.clone(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("new_series".into()),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: Some("Pilot".into()),
+            release_time_utc: now + chrono::Duration::days(1),
+            has_exact_time: true,
+            overview: Some("Pilot episode".into()),
+            primary_source: "pogdesign".into(),
+            source_count: 2,
+            confidence: 0.94,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let tv_ret = HorizonTitleRow {
+            id: "tv:tvmaze:555".into(),
+            kind: "tv".into(),
+            title: "Bad Monkey".into(),
+            normalized_title: "bad monkey".into(),
+            year: Some(2024),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: Some(555),
+            network: Some("Apple TV+".into()),
+            genre: Some("Crime".into()),
+            overview: Some("Andrew Yancy returns".into()),
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 4233,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now - chrono::Duration::days(1),
+            source_added_at: None,
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&tv_ret).await.unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:tvmaze:555:s02e01".into(),
+            title_id: tv_ret.id.clone(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("returning_season".into()),
+            season: Some(2),
+            episode: Some(1),
+            episode_title: Some("Return".into()),
+            release_time_utc: now + chrono::Duration::days(3),
+            has_exact_time: true,
+            overview: None,
+            primary_source: "tvmaze".into(),
+            source_count: 2,
+            confidence: 0.94,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let (rows, total) = db
+            .horizon_list_next_events(HorizonNextQuery {
+                kind: Some("movie".into()),
+                milestone: Some("digital".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].title, "The Test Movie");
+        assert_eq!(rows[0].imdb_id.as_deref(), Some("tt1234567"));
+
+        // Recent additions sorted by recent (Trinity newest) vs popularity (Bad Monkey highest)
+        let (recent_cards, recent_total, nets, gens) = db
+            .horizon_list_recent_additions(HorizonRecentQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(recent_total, 3);
+        assert_eq!(recent_cards[0].title, "Trinity");
+        assert!(nets.contains(&"Netflix".to_string()));
+        assert!(gens.contains(&"Thriller".to_string()));
+
+        let (pop_cards, _, _, _) = db
+            .horizon_list_recent_additions(HorizonRecentQuery {
+                sort: Some("popularity".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pop_cards[0].title, "Bad Monkey");
+
+        // Monthly premieres for 2026-12 splits cleanly into new_tv, returning_tv, movies
+        let premieres = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                hide_in_library: false,
+                sort: Some("popularity".into()),
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(premieres.month, "2026-12");
+        assert_eq!(premieres.prev_month, "2026-11");
+        assert_eq!(premieres.next_month, "2027-01");
+        assert_eq!(premieres.new_tv.len(), 1);
+        assert_eq!(premieres.new_tv[0].title, "Trinity");
+        assert_eq!(premieres.returning_tv.len(), 1);
+        assert_eq!(premieres.returning_tv[0].title, "Bad Monkey");
+        assert_eq!(premieres.returning_tv[0].season, Some(2));
+        assert_eq!(premieres.movies.len(), 1);
+        assert_eq!(premieres.movies[0].title, "The Test Movie");
+
+        let conflict = HorizonConflictRow {
+            id: "conf-1".into(),
+            conflict_kind: "date_discrepancy".into(),
+            status: "open".into(),
+            title_id: Some(title.id.clone()),
+            event_id: Some(ev.id.clone()),
+            summary: "Digital date differs".into(),
+            observation_ids: vec!["obs-1".into()],
+            candidate_title_ids: vec![],
+            resolution_json: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.horizon_upsert_conflict(&conflict).await.unwrap();
+        assert_eq!(
+            db.horizon_list_conflicts(Some("open"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        db.horizon_record_source_state(&HorizonSourceStateRow {
+            source: "dvdsreleasedates".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            last_sync_at: Some(now),
+            last_success_at: Some(now),
+            last_item_count: 25,
+            consecutive_failures: 0,
+            last_error: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.horizon_get_source_state("dvdsreleasedates")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_item_count,
+            25
+        );
+
+        db.horizon_append_audit(
+            Some("conf-1"),
+            "human",
+            "pick_observation",
+            "applied",
+            Some(1.0),
+            Some("verified"),
+            &serde_json::json!({"chosen_observation_id": "obs-1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.horizon_list_audit(10).await.unwrap().len(), 1);
     }
 }

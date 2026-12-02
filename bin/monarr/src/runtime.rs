@@ -83,6 +83,8 @@ use monarr_clients::{
 use monarr_crossseed::CrossSeedEngine;
 #[cfg(feature = "guardian")]
 use monarr_guardian::GuardianEngine;
+#[cfg(feature = "horizon")]
+use monarr_horizon::{HorizonEngine, ResolveConflictInput};
 #[cfg(feature = "indexers")]
 use monarr_indexers::IndexerHub;
 #[cfg(feature = "maker")]
@@ -171,6 +173,8 @@ pub struct MonarrRuntime {
     pub wizarr: InvitesEngine,
     #[cfg(feature = "live-tv")]
     pub dispatcharr: LiveTvEngine,
+    #[cfg(feature = "horizon")]
+    pub horizon: Arc<HorizonEngine>,
 }
 
 impl MonarrRuntime {
@@ -530,8 +534,20 @@ impl MonarrRuntime {
             )
             .await;
 
+        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
+        #[cfg(feature = "horizon")]
+        let horizon = Arc::new(HorizonEngine::new(Arc::clone(&shared_cfg), db.clone())?);
+        #[cfg(feature = "horizon")]
+        registry
+            .register(
+                Arc::clone(&horizon) as Arc<dyn monarr_core::Module>,
+                cfg.modules.is_enabled(ModuleId::Horizon),
+            )
+            .await;
+
         let runtime = Arc::new(Self {
-            config: Arc::new(RwLock::new(cfg.clone())),
+            config: shared_cfg,
             db,
             storage,
             registry: registry.clone(),
@@ -583,6 +599,8 @@ impl MonarrRuntime {
             wizarr,
             #[cfg(feature = "live-tv")]
             dispatcharr,
+            #[cfg(feature = "horizon")]
+            horizon,
         });
 
         #[cfg(feature = "mcp")]
@@ -2215,12 +2233,17 @@ impl ControlPlane for MonarrRuntime {
         end: Option<&str>,
         include_unmonitored: bool,
     ) -> Result<Value> {
-        let parse_dt = |s: &str| -> Result<chrono::DateTime<chrono::Utc>> {
+        let parse_dt = |s: &str, end_of_day: bool| -> Result<chrono::DateTime<chrono::Utc>> {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
                 return Ok(dt.with_timezone(&chrono::Utc));
             }
             if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
+                let opt = if end_of_day {
+                    d.and_hms_opt(23, 59, 59)
+                } else {
+                    d.and_hms_opt(0, 0, 0)
+                };
+                if let Some(ndt) = opt {
                     return Ok(chrono::DateTime::from_naive_utc_and_offset(
                         ndt,
                         chrono::Utc,
@@ -2231,11 +2254,68 @@ impl ControlPlane for MonarrRuntime {
                 "invalid calendar timestamp: {s}"
             )))
         };
-        let start_dt = start.map(parse_dt).transpose()?;
-        let end_dt = end.map(parse_dt).transpose()?;
-        self.media
+        let start_dt = start.map(|s| parse_dt(s, false)).transpose()?;
+        let end_dt = end.map(|s| parse_dt(s, true)).transpose()?;
+        let mut cal = self
+            .media
             .get_calendar_events(start_dt, end_dt, include_unmonitored)
-            .await
+            .await?;
+
+        #[cfg(feature = "horizon")]
+        {
+            let (merge_cal, dop_enabled) = {
+                let cfg = self.config.read().await;
+                (
+                    cfg.horizon.merge_into_calendar,
+                    cfg.modules.is_enabled(ModuleId::Horizon),
+                )
+            };
+            if merge_cal && dop_enabled {
+                let s_dt =
+                    start_dt.unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::days(1));
+                let e_dt =
+                    end_dt.unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::days(14));
+                if let Ok(extra) = self
+                    .horizon
+                    .calendar_entries_for_window(s_dt, e_dt, include_unmonitored)
+                    .await
+                {
+                    if let Some(items) = cal.get_mut("items").and_then(Value::as_array_mut) {
+                        let existing_keys: std::collections::HashSet<(String, String)> = items
+                            .iter()
+                            .filter_map(|it| {
+                                let cid = it.get("catalog_item_id")?.as_str()?.to_string();
+                                let rd = it.get("release_date")?.as_str()?.to_string();
+                                Some((cid, rd))
+                            })
+                            .collect();
+                        for ev in extra {
+                            let dup = ev
+                                .get("catalog_item_id")
+                                .and_then(Value::as_str)
+                                .zip(ev.get("release_date").and_then(Value::as_str))
+                                .is_some_and(|(c, d)| {
+                                    existing_keys.contains(&(c.to_string(), d.to_string()))
+                                });
+                            if !dup {
+                                items.push(ev);
+                            }
+                        }
+                        items.sort_by(|a, b| {
+                            let da = a.get("release_date").and_then(Value::as_str).unwrap_or("");
+                            let db_s = b.get("release_date").and_then(Value::as_str).unwrap_or("");
+                            da.cmp(db_s)
+                        });
+                        let new_len = items.len();
+                        if let Some(obj) = cal.as_object_mut() {
+                            obj.insert("count".to_string(), Value::from(new_len));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(cal)
     }
 
     #[cfg(any(
@@ -2396,5 +2476,276 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("naming_config_set").await?;
         self.db.upsert_naming_config(kind, &req).await?;
         Ok(req)
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_status(&self) -> Result<Value> {
+        let st = self.horizon.status().await?;
+        serde_json::to_value(st).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_next(&self, query: Value) -> Result<Value> {
+        let kind = query
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let milestone = query
+            .get("milestone")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let in_library_only = query
+            .get("in_library")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let days = query.get("days").and_then(Value::as_u64).map(|d| d as u16);
+        let q = query.get("q").and_then(Value::as_str).map(str::to_string);
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(100);
+        let offset = query
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+
+        let (items, total) = self
+            .horizon
+            .list_next(kind, milestone, in_library_only, days, q, limit, offset)
+            .await?;
+        Ok(json!({
+            "total": total,
+            "count": items.len(),
+            "limit": limit,
+            "offset": offset,
+            "items": items,
+        }))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_conflicts(&self, status: Option<&str>, limit: usize) -> Result<Value> {
+        let items = self.horizon.list_conflicts(status, limit).await?;
+        Ok(json!({ "count": items.len(), "items": items }))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_sync(&self, sources: Option<Vec<String>>) -> Result<Value> {
+        if !self
+            .config
+            .read()
+            .await
+            .modules
+            .is_enabled(ModuleId::Horizon)
+        {
+            return Err(MonarrError::ModuleUnavailable("horizon".into()));
+        }
+        let rep = self.horizon.sync_all(sources).await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_curate(
+        &self,
+        dry_run: bool,
+        limit: Option<usize>,
+        backend_override: Option<String>,
+    ) -> Result<Value> {
+        if !dry_run {
+            self.ensure_mutations_allowed("horizon_curate").await?;
+        }
+        let rep = self
+            .horizon
+            .curate_open_conflicts(dry_run, limit, backend_override)
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_resolve_conflict(&self, conflict_id: &str, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("horizon_resolve_conflict")
+            .await?;
+        let parsed: ResolveConflictInput = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid resolve payload: {e}")))?;
+        let updated = self
+            .horizon
+            .resolve_conflict_human(conflict_id, parsed)
+            .await?;
+        serde_json::to_value(updated).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_audit(&self, limit: usize) -> Result<Value> {
+        let rows = self.horizon.audit_log(limit).await?;
+        Ok(json!({ "count": rows.len(), "items": rows }))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_recent(&self, query: Value) -> Result<Value> {
+        use monarr_db::horizon::HorizonRecentQuery;
+        let q_struct = HorizonRecentQuery {
+            kind: query
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            genre: query
+                .get("genre")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            network: query
+                .get("network")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            in_library_only: query
+                .get("in_library")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hide_in_library: query
+                .get("hide_in_library")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            include_ignored: query
+                .get("include_ignored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            q: query.get("q").and_then(Value::as_str).map(str::to_string),
+            sort: query
+                .get("sort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            limit: query
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(48),
+            offset: query
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(0),
+        };
+        let (items, total, networks, genres) = self.horizon.list_recent_additions(q_struct).await?;
+        Ok(json!({
+            "total": total,
+            "count": items.len(),
+            "items": items,
+            "available_networks": networks,
+            "available_genres": genres,
+        }))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_premieres(&self, query: Value) -> Result<Value> {
+        use chrono::Datelike;
+        use monarr_db::horizon::HorizonPremieresQuery;
+        let now = chrono::Utc::now();
+        let (year, month) = if let Some(m_str) = query.get("month").and_then(Value::as_str) {
+            let parts: Vec<&str> = m_str.trim().split('-').collect();
+            if parts.len() == 2 {
+                let y = parts[0]
+                    .parse::<i32>()
+                    .map_err(|_| MonarrError::Parse(format!("invalid month '{m_str}'")))?;
+                let m = parts[1]
+                    .parse::<u32>()
+                    .map_err(|_| MonarrError::Parse(format!("invalid month '{m_str}'")))?;
+                (y, m)
+            } else {
+                (now.year(), now.month())
+            }
+        } else {
+            (now.year(), now.month())
+        };
+        let pq = HorizonPremieresQuery {
+            year,
+            month,
+            kind: query
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            milestone: query
+                .get("milestone")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            network: query
+                .get("network")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            genre: query
+                .get("genre")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            hide_in_library: query
+                .get("hide_in_library")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            sort: query
+                .get("sort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            q: query.get("q").and_then(Value::as_str).map(str::to_string),
+        };
+        let view = self.horizon.list_monthly_premieres(pq).await?;
+        serde_json::to_value(view).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_track_title(&self, title_id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("horizon_track_title").await?;
+        let t = self.horizon.get_title(title_id).await?.ok_or_else(|| {
+            MonarrError::NotFound(format!("horizon title '{title_id}' not found"))
+        })?;
+        if let Some(ref existing_cat) = t.catalog_item_id {
+            return Ok(json!({
+                "already_tracked": true,
+                "title_id": t.id,
+                "catalog_item_id": existing_cat,
+            }));
+        }
+        let external_id = if t.kind == "tv" {
+            t.tvdb_id
+                .map(|id| format!("tvdb:{id}"))
+                .or_else(|| t.imdb_id.as_ref().map(|id| format!("imdb:{id}")))
+                .or_else(|| t.tmdb_id.map(|id| format!("tmdb:{id}")))
+        } else {
+            t.tmdb_id
+                .map(|id| format!("tmdb:{id}"))
+                .or_else(|| t.imdb_id.as_ref().map(|id| format!("imdb:{id}")))
+        };
+        let item = self
+            .add_library_item(json!({
+                "kind": t.kind,
+                "title": t.title,
+                "year": t.year,
+                "external_id": external_id,
+                "monitored": true,
+            }))
+            .await?;
+        self.horizon.link_title_to_catalog(&t.id, &item.id).await?;
+        Ok(json!({
+            "tracked": true,
+            "title_id": t.id,
+            "catalog_item_id": item.id,
+            "item": item,
+        }))
+    }
+
+    #[cfg(feature = "horizon")]
+    async fn horizon_set_title_state(&self, title_id: &str, state: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("horizon_set_title_state")
+            .await?;
+        self.horizon
+            .set_title_curation_state(title_id, state)
+            .await?;
+        Ok(json!({ "ok": true, "title_id": title_id, "curation_state": state }))
     }
 }

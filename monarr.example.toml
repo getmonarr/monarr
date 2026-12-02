@@ -40,6 +40,7 @@ telemetry = false
 notifications = false
 invites = false
 live_tv = false
+horizon = true
 mediaserver = true
 web = true
 mcp = true
@@ -291,3 +292,42 @@ prefer_cbz = true
 root_path = "./monarr-data/media/feeds"
 poll_interval_secs = 3600
 retention_days = 90
+
+# ---- Horizon Multi-Source TV & Movie Schedule Radar + Bounded Curator ----
+
+[horizon]
+sync_interval_secs = 3600
+lookahead_days = 14
+tv_countries = ["US", "GB"]
+enrich_library = true
+merge_into_calendar = true
+conflict_threshold_hours = 12
+
+[horizon.sources]
+tvmaze = true
+pogdesign = true
+epguides = true
+dvdsreleasedates = true
+bluray_rss = true
+the_numbers = true
+wikipedia = true
+# Auto-activates when media.tmdb_api_key / TMDB_API_KEY or media.tvdb_api_key / TVDB_API_KEY are set:
+tmdb = true
+tvdb = true
+
+[horizon.curator]
+enabled = false
+# Backends: "disabled" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
+backend = "disabled"
+auto_curate_interval_secs = 0
+min_confidence_to_apply = 0.80
+max_conflicts_per_run = 25
+timeout_secs = 45
+# Local CLI presets (Mac/desktop):
+#   backend = "agy"    # runs: agy -p --disable-slash-commands --output-format text [--model <model>]
+#   backend = "claude" # runs: claude -p --output-format text --no-session-persistence [--model <model>]
+#   backend = "codex"  # runs: codex exec [-c model="<model>"] -
+# Locally hosted model preset (works from NAS 256 MB container over LAN too):
+#   backend = "ollama"
+#   http_url = "http://127.0.0.1:11434/api/chat"
+#   model = "qwen2.5:7b"

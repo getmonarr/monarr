@@ -745,7 +745,6 @@ impl MediaManager {
             })
         });
     }
-
     pub async fn list_wanted_missing(&self, kind: Option<MediaKind>) -> Result<Value> {
         let now = Utc::now();
         let mut records = Vec::new();
@@ -1150,10 +1149,13 @@ impl MediaManager {
                         "episode": n.secondary_index,
                         "monitored": n.monitored,
                         "has_file": n.status == NodeStatus::Available,
+                        "cutoff_met": n.cutoff_met,
                         "status": n.status.as_str(),
                         "release_date": air_dt.format("%Y-%m-%d").to_string(),
                         "air_date_utc": air_dt,
                         "quality_profile": item.quality_profile,
+                        "network": item.metadata_json.get("network").and_then(|v| v.as_str()),
+                        "runtime": item.metadata_json.get("runtime").and_then(|v| v.as_u64()),
                     }),
                 ));
             }
@@ -1186,6 +1188,10 @@ impl MediaManager {
                                 "release_date": dt.format("%Y-%m-%d").to_string(),
                                 "air_date_utc": dt,
                                 "quality_profile": m.quality_profile,
+                                "studio": meta.studio.as_deref(),
+                                "runtime": if meta.runtime > 0 { Some(meta.runtime) } else { None },
+                                "minimum_availability": meta.minimum_availability,
+                                "certification": meta.certification.as_deref(),
                             }),
                         ));
                     }

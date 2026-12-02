@@ -40,6 +40,7 @@ full = [
     "notifications",
     "invites",
     "live-tv",
+    "horizon",
     "mediaserver",
     "web",
     "mcp",
@@ -91,6 +92,7 @@ notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
 invites = ["dep:monarr-arr", "monarr-arr/wizarr"]
 live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
 mediaserver = ["dep:monarr-mediaserver"]
+horizon = ["dep:monarr-horizon"]
 web = ["dep:monarr-web", "dep:monarr-mcp"]
 mcp = ["dep:monarr-mcp"]
 
@@ -116,6 +118,7 @@ monarr-arr = { workspace = true, optional = true, default-features = false }
 monarr-bt = { workspace = true, optional = true }
 monarr-clients = { workspace = true, optional = true }
 monarr-crossseed = { workspace = true, optional = true }
+monarr-horizon = { workspace = true, optional = true }
 monarr-guardian = { workspace = true, optional = true }
 monarr-indexers = { workspace = true, optional = true }
 monarr-maker = { workspace = true, optional = true }

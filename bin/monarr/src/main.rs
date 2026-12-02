@@ -93,6 +93,96 @@ enum Commands {
         #[arg(long)]
         public: bool,
     },
+    /// Horizon multi-source TV & Movie schedule radar and bounded LLM curator
+    Horizon {
+        #[command(subcommand)]
+        action: HorizonCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum HorizonCommands {
+    /// Print Horizon title/event/conflict stats and source health as JSON
+    Status,
+    /// List newly added TV & Movie titles (PoGDesign Recent Additions equivalent + Movies)
+    Recent {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        genre: Option<String>,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long, default_value = "recent")]
+        sort: String,
+        #[arg(long, default_value_t = 24)]
+        limit: usize,
+    },
+    /// List monthly New & Returning TV Shows and Movies releasing in YYYY-MM
+    Premieres {
+        #[arg(long)]
+        month: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long, default_value = "date")]
+        sort: String,
+        #[arg(long)]
+        q: Option<String>,
+    },
+    /// Scrape enabled TV & Movie schedule sources and reconcile into SQLite
+    Sync {
+        /// Restrict sync to specific source(s), repeatable (e.g. --source tvmaze --source pogdesign)
+        #[arg(long = "source")]
+        sources: Vec<String>,
+    },
+    /// Query upcoming TV episodes and Movie release milestones with countdowns
+    Next {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long)]
+        in_library: bool,
+        #[arg(long)]
+        days: Option<u16>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    /// List Horizon reconciliation conflicts (date discrepancies, entity ambiguities, parser drift)
+    Conflicts {
+        #[arg(long, default_value = "open")]
+        status: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Run bounded LLM curator over open Horizon conflicts (dry-run by default; pass --apply to write)
+    Curate {
+        /// Apply validated high-confidence decisions to SQLite (omit for safe dry-run)
+        #[arg(long)]
+        apply: bool,
+        /// One-shot backend override (agy | claude | codex | ollama | cli | http)
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Manually resolve an open Horizon conflict
+    Resolve {
+        conflict_id: String,
+        #[arg(long)]
+        decision: String,
+        #[arg(long)]
+        observation_id: Option<String>,
+        #[arg(long)]
+        source_title_id: Option<String>,
+        #[arg(long)]
+        target_title_id: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 fn init_logging(level: &str, json: bool, stderr_only: bool) {
@@ -377,6 +467,101 @@ async fn main() -> Result<()> {
             info!("shutdown signal received; flushing active modules and announces");
             rt.registry.shutdown_all(shutdown_timeout).await;
             info!("monarr exited cleanly");
+            return Ok(());
+        }
+        Commands::Horizon { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                HorizonCommands::Status => rt.horizon_status().await?,
+                HorizonCommands::Recent {
+                    kind,
+                    genre,
+                    network,
+                    sort,
+                    limit,
+                } => {
+                    rt.horizon_recent(serde_json::json!({
+                        "kind": kind,
+                        "genre": genre,
+                        "network": network,
+                        "sort": sort,
+                        "limit": limit,
+                    }))
+                    .await?
+                }
+                HorizonCommands::Premieres {
+                    month,
+                    kind,
+                    milestone,
+                    sort,
+                    q,
+                } => {
+                    rt.horizon_premieres(serde_json::json!({
+                        "month": month,
+                        "kind": kind,
+                        "milestone": milestone,
+                        "sort": sort,
+                        "q": q,
+                    }))
+                    .await?
+                }
+                HorizonCommands::Sync { sources } => {
+                    let filter = if sources.is_empty() {
+                        None
+                    } else {
+                        Some(sources)
+                    };
+                    rt.horizon_sync(filter).await?
+                }
+                HorizonCommands::Next {
+                    kind,
+                    milestone,
+                    in_library,
+                    days,
+                    q,
+                    limit,
+                } => {
+                    rt.horizon_next(serde_json::json!({
+                        "kind": kind,
+                        "milestone": milestone,
+                        "in_library": in_library,
+                        "days": days,
+                        "q": q,
+                        "limit": limit,
+                    }))
+                    .await?
+                }
+                HorizonCommands::Conflicts { status, limit } => {
+                    rt.horizon_conflicts(Some(&status), limit).await?
+                }
+                HorizonCommands::Curate {
+                    apply,
+                    backend,
+                    limit,
+                } => rt.horizon_curate(!apply, limit, backend).await?,
+                HorizonCommands::Resolve {
+                    conflict_id,
+                    decision,
+                    observation_id,
+                    source_title_id,
+                    target_title_id,
+                    reason,
+                } => {
+                    rt.horizon_resolve_conflict(
+                        &conflict_id,
+                        serde_json::json!({
+                            "decision": decision,
+                            "chosen_observation_id": observation_id,
+                            "source_title_id": source_title_id,
+                            "target_title_id": target_title_id,
+                            "reasoning": reason,
+                        }),
+                    )
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
     }

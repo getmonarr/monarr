@@ -709,6 +709,32 @@ impl ArrEcosystemRegistry {
                     safety_badges: vec!["confirm_token", "untrusted_fenced"],
                 },
             },
+            ArrModuleMeta {
+                id: ModuleId::Horizon,
+                archetype: ArrArchetype::RequestsAndOps,
+                upstream_projects: vec![
+                    "PoGDesign",
+                    "TVMaze",
+                    "DVDsReleaseDates",
+                    "Blu-ray.com",
+                    "The Numbers",
+                ],
+                display_name: "Horizon Release Radar & Curator",
+                shared_foundation: "SQLite 0004_horizon + Polite HTTP Scrapers + Multi-Source Reconciler + Bounded LLM Curator",
+                dissimilar_axes: vec![
+                    "Multi-milestone tracking (episode_air, theatrical, digital, streaming, bluray, 4k)",
+                    "Monthly Premieres & Returning + Recent Additions discovery",
+                    "Deterministic conflict resolution with bounded LLM tie-breaking",
+                ],
+                supported_kinds: vec![MediaKind::Tv, MediaKind::Movie],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "horizon",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["polite_http", "bounded_llm"],
+                },
+            },
         ]
     }
 

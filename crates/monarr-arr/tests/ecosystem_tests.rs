@@ -244,15 +244,41 @@ async fn tdarr_hardlink_cow_and_checkrr_and_bazarr_work() {
         .unwrap();
     assert!(good_job.copy_on_write_required);
     assert_eq!(good_job.status, "planned_copy_on_write");
+    let recent_after_tc = events.recent(10);
+    assert_eq!(
+        recent_after_tc
+            .iter()
+            .filter(|ev| matches!(
+                ev,
+                monarr_core::MonarrEvent::PostProcessCompleted {
+                    module: monarr_core::ModuleId::Transcode,
+                    catalog_item_id,
+                    ..
+                } if catalog_item_id == "library"
+            ))
+            .count(),
+        1
+    );
 
     // Checkrr detects magic header mismatch on Corrupt.mkv while passing Arrival.
-    let checkrr = IntegrityEngine::new(IntegrityModuleConfig::default(), db.clone(), events);
+    let checkrr =
+        IntegrityEngine::new(IntegrityModuleConfig::default(), db.clone(), events.clone());
     let chk_rep = checkrr.scan_all().await.unwrap();
     assert_eq!(chk_rep.scanned, 2);
     assert_eq!(chk_rep.total_library_files, 2);
     assert_eq!(chk_rep.healthy, 1);
     assert_eq!(chk_rep.corrupt, 1);
     assert!(!chk_rep.truncated);
+    let recent_after_chk = events.recent(10);
+    assert!(recent_after_chk.iter().any(|ev| matches!(
+        ev,
+        monarr_core::MonarrEvent::PostProcessCompleted {
+            module: monarr_core::ModuleId::Integrity,
+            catalog_item_id,
+            summary,
+            ..
+        } if catalog_item_id == "library" && summary.contains("1 healthy, 1 failed")
+    )));
 
     let bounded_rep = checkrr.scan_bounded(Some(1), Some(5_000)).await.unwrap();
     assert_eq!(bounded_rep.scanned, 1);
@@ -458,5 +484,5 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
 
     // Registry JSON sanity.
     let json = ArrEcosystemRegistry::ecosystem_json(&[]);
-    assert_eq!(json["total_modules"], 32);
+    assert_eq!(json["total_modules"], monarr_core::ModuleId::ALL.len());
 }

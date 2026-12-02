@@ -8,6 +8,7 @@
     tv: 'TV Shows',
     movies: 'Movies & Collections',
     calendar: 'Release Calendar',
+    horizon: 'Horizon Release Radar',
     wanted: 'Wanted & Activity',
     transfers: 'Transfers',
     indexers: 'Indexers & Scorer Lab',
@@ -17,6 +18,37 @@
     modules: 'Modules & *arr Port',
     config: 'Config & MCP',
   };
+
+  const CAL_PREFS_KEY = 'monarr_cal_prefs';
+
+  function localTodayKey() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function loadCalendarPrefs() {
+    try {
+      const raw = localStorage.getItem(CAL_PREFS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveCalendarPrefs() {
+    try {
+      localStorage.setItem(CAL_PREFS_KEY, JSON.stringify({
+        view: state.calendar.view,
+        weekStart: state.calendar.weekStart,
+        includeUnmonitored: state.calendar.includeUnmonitored,
+      }));
+    } catch (_) {}
+  }
+
+  const savedCalPrefs = loadCalendarPrefs();
+  const initialToday = localTodayKey();
 
   const state = {
     activeTab: 'overview',
@@ -28,6 +60,31 @@
     tv: { q: '', monitored: '', offset: 0, limit: 48, total: 0, view: 'grid' },
     movies: { sub: 'movies', q: '', status: '', offset: 0, limit: 48, total: 0, view: 'grid', collections: null },
     wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
+    calendar: {
+      view: ['month', 'week', 'agenda', 'forecast'].includes(savedCalPrefs.view) ? savedCalPrefs.view : 'month',
+      weekStart: savedCalPrefs.weekStart === 0 ? 0 : 1,
+      anchorDate: initialToday,
+      selectedDate: initialToday,
+      statusFilter: 'all',
+      kind: '',
+      milestone: '',
+      q: '',
+      includeUnmonitored: Boolean(savedCalPrefs.includeUnmonitored),
+      items: [],
+      loadedRange: null,
+    },
+    horizon: {
+      sub: 'premieres',
+      month: new Date().toISOString().slice(0, 7),
+      kind: '',
+      milestone: '',
+      network: '',
+      genre: '',
+      sort: 'date',
+      inLibrary: false,
+      hideInLibrary: false,
+      q: '',
+    },
     transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
     guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
     rules: { kind: 'tv', cfs: [] },
@@ -299,13 +356,14 @@
 
   async function refreshBadges() {
     try {
-      const [tv, mv, tr, wm, wc, cal] = await Promise.all([
+      const [tv, mv, tr, wm, wc, cal, dop] = await Promise.all([
         apiJson('/api/v1/library?kind=tv&limit=1').catch(() => null),
         apiJson('/api/v1/library?kind=movie&limit=1').catch(() => null),
         apiJson('/api/v1/transfers?limit=1').catch(() => null),
         apiJson('/api/v1/wanted/missing?limit=1&offset=0').catch(() => null),
         apiJson('/api/v1/wanted/cutoff?limit=1&offset=0').catch(() => null),
         apiJson('/api/v1/calendar').catch(() => null),
+        apiJson('/api/v1/horizon/status').catch(() => null),
       ]);
       const setB = (id, val) => {
         const node = document.getElementById(id);
@@ -318,6 +376,12 @@
       if (tr) setB('nav-badge-transfers', tr.total ?? 0);
       if (wm && wc) setB('nav-badge-wanted', (wm.total ?? wm.count ?? 0) + (wc.total ?? wc.count ?? 0));
       if (cal) setB('nav-badge-calendar', cal.count ?? (cal.items || []).length);
+      if (dop && dop.stats && dop.stats.open_conflicts > 0) {
+        setB('nav-badge-horizon', dop.stats.open_conflicts);
+      } else {
+        const b = document.getElementById('nav-badge-horizon');
+        if (b) b.classList.add('hidden');
+      }
     } catch (_) {}
   }
 
@@ -325,6 +389,8 @@
     state.activeTab = tab;
     window.toggleMobileSidebar(false);
     document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
+    const mainContent = document.querySelector('main.content');
+    if (mainContent) mainContent.classList.toggle('cal-wide', tab === 'calendar');
     const target = document.getElementById('tab-' + tab);
     if (target) target.classList.remove('hidden');
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.tab === tab));
@@ -340,6 +406,7 @@
     if (t === 'tv') loadTv();
     if (t === 'movies') loadMovies();
     if (t === 'calendar') loadCalendar();
+    if (t === 'horizon') loadHorizon();
     if (t === 'wanted') loadWanted();
     if (t === 'transfers') loadTransfers();
     if (t === 'indexers') loadIndexers();
@@ -396,7 +463,10 @@
         )
       ));
 
-      const calItems = (cal.items || []).slice(0, 7);
+      const todayKey = localTodayKey();
+      const allCalItems = cal.items || [];
+      const upcomingCal = allCalItems.filter(it => !it.release_date || String(it.release_date).slice(0, 10) >= todayKey);
+      const calItems = (upcomingCal.length > 0 ? upcomingCal : allCalItems.slice(-7)).slice(0, 7);
       if (calItems.length === 0) {
         upBox.replaceChildren(el('div', { class: 'empty-state', text: 'No upcoming calendar events in window.' }));
       } else {
@@ -980,64 +1050,1404 @@
     } catch (_) {}
   }
 
-  // ---- CALENDAR ----
-  async function loadCalendar() {
-    const timeline = document.getElementById('calendar-timeline');
-    const inc = document.getElementById('cal-include-unmonitored').checked ? 'true' : 'false';
-    try {
-      const d = await apiJson('/api/v1/calendar?include_unmonitored=' + inc);
-      const items = d.items || [];
-      document.getElementById('cal-summary').textContent = `${items.length} events in window`;
-      if (items.length === 0) {
-        timeline.replaceChildren(el('div', { class: 'empty-state', text: 'No releases scheduled in window.' }));
-        return;
-      }
-      const groups = new Map();
-      for (const it of items) {
-        const key = it.release_date || 'Unknown Date';
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(it);
-      }
-      const today = new Date().toISOString().slice(0, 10);
-      timeline.replaceChildren(...Array.from(groups.entries()).map(([dateStr, rows]) =>
-        el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-          el('div', { class: 'row' },
-            el('div', { class: 'flex' },
-              el('strong', { class: 'mono', text: dateStr }),
-              dateStr === today ? pill('TODAY', 'info') : null
-            ),
-            el('span', { class: 'small muted', text: `${rows.length} release(s)` })
-          ),
-          ...rows.map(renderCalendarRow)
-        )
-      ));
-    } catch (_) {}
+  // ---- CALENDAR (HUMAN-FACTORS MULTI-VIEW WORKSPACE) ----
+  function parseDateKey(ymd) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').slice(0, 10));
+    if (!m) return null;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
   }
   window.loadCalendar = loadCalendar;
 
-  function renderCalendarRow(item) {
-    const evLbl = item.event_type === 'episode_air'
-      ? `S${String(item.season ?? 0).padStart(2, '0')}E${String(item.episode ?? 0).padStart(2, '0')}`
-      : (item.event_type || item.kind || '-');
-    const titleText = item.series_title ? `${item.series_title} — ${item.title}` : (item.title || '-');
-    const id = item.catalog_item_id || item.id;
+  function toDateKey(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function addDays(ymd, delta) {
+    const d = parseDateKey(ymd) || new Date();
+    d.setDate(d.getDate() + delta);
+    return toDateKey(d);
+  }
+
+  function startOfMonth(ymd) {
+    const d = parseDateKey(ymd) || new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  }
+
+  function addMonths(ymd, delta) {
+    const d = parseDateKey(ymd) || new Date();
+    const day = d.getDate();
+    const target = new Date(d.getFullYear(), d.getMonth() + delta, 1);
+    const maxDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    target.setDate(Math.min(day, maxDay));
+    return toDateKey(target);
+  }
+
+  function startOfWeek(ymd, weekStart) {
+    const d = parseDateKey(ymd) || new Date();
+    const dow = d.getDay();
+    const diff = (dow - weekStart + 7) % 7;
+    d.setDate(d.getDate() - diff);
+    return toDateKey(d);
+  }
+
+  function daysBetween(aYmd, bYmd) {
+    const ma = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(aYmd || ''));
+    const mb = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(bYmd || ''));
+    if (!ma || !mb) return 0;
+    const ua = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+    const ub = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+    return Math.round((ub - ua) / 86400000);
+  }
+
+  function formatRelativeDay(ymd, todayKey) {
+    const diff = daysBetween(todayKey, ymd);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Tomorrow';
+    if (diff === -1) return 'Yesterday';
+    if (diff > 1) return `in ${diff}d`;
+    return `${Math.abs(diff)}d ago`;
+  }
+
+  function formatHumanDay(ymd, includeWeekday = true) {
+    const d = parseDateKey(ymd);
+    if (!d) return ymd || '-';
+    return d.toLocaleDateString(undefined, includeWeekday
+      ? { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+
+  function extractAirTimeLocal(item) {
+    const raw = item.air_date_utc || item.release_time_utc;
+    if (!raw) return null;
+    const s = String(raw);
+    const dt = new Date(s);
+    if (Number.isNaN(dt.getTime())) return null;
+    const isUtcMidnight = dt.getUTCHours() === 0 && dt.getUTCMinutes() === 0 && dt.getUTCSeconds() === 0;
+    if (item.has_exact_time === false || (item.has_exact_time == null && isUtcMidnight)) return null;
+    return dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function classifyCalendarItem(item, todayKey) {
+    const dateKey = String(item.release_date || item.air_date_utc || item.release_time_utc || '').slice(0, 10);
     const kind = item.kind === 'movie' ? 'movie' : 'tv';
-    return el('div', {
-      class: 'row',
-      style: 'padding:7px 10px;border-radius:6px;background:var(--panel);border:1px solid var(--border);cursor:pointer;',
-      onclick: () => id && openItemDrawer(kind, id),
+    const evType = item.event_type || item.milestone || (kind === 'tv' ? 'episode_air' : 'digital_release');
+
+    let milestoneGroup = 'episode';
+    let shortBadge = 'EP';
+    let badgeText = 'Episode';
+    if (kind === 'tv' && (evType === 'episode_air' || item.season != null || item.episode != null)) {
+      milestoneGroup = 'episode';
+      const s = String(item.season ?? 0).padStart(2, '0');
+      const e = String(item.episode ?? 0).padStart(2, '0');
+      shortBadge = item.season != null && item.episode != null ? `S${s}E${e}` : 'TV';
+      badgeText = shortBadge;
+    } else if (evType === 'in_cinemas' || evType === 'theatrical') {
+      milestoneGroup = 'cinema';
+      shortBadge = 'Cinema';
+      badgeText = 'In Cinemas';
+    } else if (evType === 'digital_release' || evType === 'digital') {
+      milestoneGroup = 'digital';
+      shortBadge = 'Digital';
+      badgeText = 'Digital / VOD';
+    } else if (evType === 'physical_release' || evType === 'physical_bluray' || evType === 'physical_4k') {
+      milestoneGroup = 'physical';
+      shortBadge = evType === 'physical_4k' ? '4K UHD' : 'Disc';
+      badgeText = evType === 'physical_4k' ? '4K UHD' : 'Physical / Disc';
+    } else if (evType === 'streaming') {
+      milestoneGroup = 'streaming';
+      shortBadge = 'Stream';
+      badgeText = 'Streaming';
+    } else if (kind === 'movie') {
+      milestoneGroup = 'digital';
+      shortBadge = 'Movie';
+      badgeText = 'Movie Release';
+    }
+
+    const monitored = item.monitored !== false;
+    let stateKey = 'upcoming';
+    let label = 'Upcoming';
+    let tone = kind === 'movie' ? 'violet' : 'info';
+    let rail = kind === 'movie' ? 'cal-rail-upcoming-movie' : 'cal-rail-upcoming-tv';
+
+    if (!monitored) {
+      stateKey = 'unmonitored';
+      label = 'Unmonitored';
+      tone = 'muted';
+      rail = 'cal-rail-unmonitored';
+    } else if (item.has_file) {
+      stateKey = 'downloaded';
+      if (item.cutoff_met === false) {
+        label = 'Upgradeable';
+        tone = 'info';
+        rail = 'cal-rail-upgrade';
+      } else {
+        label = 'Downloaded';
+        tone = 'ok';
+        rail = 'cal-rail-downloaded';
+      }
+    } else if (dateKey && dateKey === todayKey) {
+      stateKey = 'today';
+      label = kind === 'tv' ? 'Airs Today' : 'Releases Today';
+      tone = 'warn';
+      rail = 'cal-rail-today';
+    } else if (dateKey && dateKey < todayKey) {
+      stateKey = 'missing';
+      label = 'Missing';
+      tone = 'bad';
+      rail = 'cal-rail-missing';
+    }
+
+    const primaryTitle = kind === 'tv'
+      ? (item.series_title || item.title || 'Untitled Series')
+      : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`;
+    const secondaryTitle = kind === 'tv'
+      ? (item.series_title && item.title && item.title !== item.series_title ? item.title : '')
+      : [badgeText, item.certification].filter(Boolean).join(' · ');
+    const airTimeLocal = extractAirTimeLocal(item);
+    const metaParts = [
+      item.network || item.studio,
+      airTimeLocal,
+      item.runtime ? `${item.runtime}m` : null,
+      item.quality_profile,
+    ].filter(Boolean);
+
+    return {
+      dateKey,
+      kind,
+      monitored,
+      stateKey,
+      label,
+      tone,
+      rail,
+      milestoneGroup,
+      shortBadge,
+      badgeText,
+      airTimeLocal,
+      primaryTitle,
+      secondaryTitle,
+      metaText: metaParts.join(' · '),
+    };
+  }
+
+  function computeCalendarWindow(view, anchorDate, weekStart) {
+    if (view === 'month') {
+      const firstOfMonth = startOfMonth(anchorDate);
+      const d = parseDateKey(firstOfMonth);
+      const lastOfMonth = toDateKey(new Date(d.getFullYear(), d.getMonth() + 1, 0));
+      const gridStart = startOfWeek(firstOfMonth, weekStart);
+      const endWeekStart = startOfWeek(lastOfMonth, weekStart);
+      const gridEnd = addDays(endWeekStart, 6);
+      return { start: gridStart, end: gridEnd, firstOfMonth, lastOfMonth };
+    }
+    if (view === 'week') {
+      const ws = startOfWeek(anchorDate, weekStart);
+      return { start: ws, end: addDays(ws, 6) };
+    }
+    return { start: addDays(anchorDate, -14), end: addDays(anchorDate, 45) };
+  }
+
+  function formatCalendarPeriodTitle(view, anchorDate, win) {
+    if (view === 'month') {
+      const d = parseDateKey(startOfMonth(anchorDate));
+      return d ? d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : anchorDate;
+    }
+    if (view === 'week') {
+      const s = parseDateKey(win.start);
+      const e = parseDateKey(win.end);
+      if (!s || !e) return `${win.start} – ${win.end}`;
+      const sameMonth = s.getMonth() === e.getMonth() && s.getFullYear() === e.getFullYear();
+      const sStr = s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      const eStr = e.toLocaleDateString(undefined, sameMonth
+        ? { day: 'numeric', year: 'numeric' }
+        : { month: 'short', day: 'numeric', year: 'numeric' });
+      return `${sStr} – ${eStr}`;
+    }
+    if (view === 'agenda') return 'Release Agenda';
+    return 'Release Forecast & Triage';
+  }
+
+  function syncCalendarControls() {
+    const cal = state.calendar;
+    document.querySelectorAll('#cal-view-switch .seg-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.calView === cal.view);
+    });
+    document.querySelectorAll('#cal-kind-switch .seg-btn').forEach(b => {
+      b.classList.toggle('active', (b.dataset.calKind || '') === cal.kind);
+    });
+    const wkBtn = document.getElementById('cal-week-start-btn');
+    if (wkBtn) {
+      wkBtn.classList.toggle('hidden', cal.view !== 'month' && cal.view !== 'week');
+      wkBtn.textContent = cal.weekStart === 1 ? 'Mon Start' : 'Sun Start';
+    }
+    const msSel = document.getElementById('cal-milestone-filter');
+    if (msSel) msSel.value = cal.milestone;
+    const searchInp = document.getElementById('cal-search');
+    if (searchInp && searchInp.value !== cal.q) searchInp.value = cal.q;
+    const unmon = document.getElementById('cal-include-unmonitored');
+    if (unmon) unmon.checked = cal.includeUnmonitored;
+    const dateInp = document.getElementById('cal-date-jump');
+    if (dateInp) dateInp.value = cal.selectedDate || cal.anchorDate;
+  }
+
+  window.setCalendarView = (view) => {
+    if (!['month', 'week', 'agenda', 'forecast'].includes(view)) return;
+    state.calendar.view = view;
+    saveCalendarPrefs();
+    loadCalendar(false);
+  };
+
+  window.setCalendarKind = (kind) => {
+    state.calendar.kind = kind || '';
+    renderCalendar();
+  };
+
+  window.setCalendarStatusFilter = (status) => {
+    state.calendar.statusFilter = status || 'all';
+    renderCalendar();
+  };
+
+  window.onCalendarFilterChange = () => {
+    state.calendar.milestone = document.getElementById('cal-milestone-filter')?.value || '';
+    renderCalendar();
+  };
+
+  window.onCalendarSearchInput = () => debounce('cal-search', () => {
+    state.calendar.q = document.getElementById('cal-search')?.value.trim() || '';
+    renderCalendar();
+  }, 120);
+
+  window.onCalendarUnmonitoredChange = () => {
+    state.calendar.includeUnmonitored = Boolean(document.getElementById('cal-include-unmonitored')?.checked);
+    saveCalendarPrefs();
+    loadCalendar(true);
+  };
+
+  window.toggleCalendarWeekStart = () => {
+    state.calendar.weekStart = state.calendar.weekStart === 1 ? 0 : 1;
+    saveCalendarPrefs();
+    loadCalendar(false);
+  };
+
+  window.stepCalendarPeriod = (delta) => {
+    const cal = state.calendar;
+    if (cal.view === 'month') cal.anchorDate = addMonths(cal.anchorDate, delta);
+    else if (cal.view === 'week') cal.anchorDate = addDays(cal.anchorDate, delta * 7);
+    else cal.anchorDate = addDays(cal.anchorDate, delta * 14);
+    cal.selectedDate = cal.anchorDate;
+    loadCalendar(false);
+  };
+
+  window.jumpCalendarToday = () => {
+    const today = localTodayKey();
+    state.calendar.anchorDate = today;
+    state.calendar.selectedDate = today;
+    loadCalendar(false);
+  };
+
+  window.jumpCalendarToDate = (ymd) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd || '')) return;
+    state.calendar.anchorDate = ymd;
+    state.calendar.selectedDate = ymd;
+    loadCalendar(false);
+  };
+
+  window.selectCalendarDay = (ymd) => {
+    if (!ymd) return;
+    state.calendar.selectedDate = ymd;
+    if (state.calendar.view === 'month') {
+      const mAnchor = startOfMonth(state.calendar.anchorDate).slice(0, 7);
+      if (ymd.slice(0, 7) !== mAnchor) {
+        state.calendar.anchorDate = ymd;
+        loadCalendar(false);
+        return;
+      }
+    }
+    renderCalendar();
+  };
+
+  async function loadCalendar(force = false) {
+    syncCalendarControls();
+    const cal = state.calendar;
+    const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
+    const covered = !force
+      && cal.loadedRange
+      && cal.loadedRange.includeUnmonitored === cal.includeUnmonitored
+      && cal.loadedRange.start <= win.start
+      && cal.loadedRange.end >= win.end;
+
+    if (!covered) {
+      const stage = document.getElementById('cal-stage');
+      if (stage && cal.items.length === 0) {
+        stage.replaceChildren(el('div', { class: 'empty-state', text: 'Loading calendar releases...' }));
+      }
+      try {
+        const fetchStart = cal.view === 'month' ? addDays(win.start, -7) : win.start;
+        const fetchEnd = cal.view === 'month' ? addDays(win.end, 7) : win.end;
+        const url = `/api/v1/calendar?start=${encodeURIComponent(fetchStart + 'T00:00:00Z')}`
+          + `&end=${encodeURIComponent(fetchEnd + 'T23:59:59Z')}`
+          + `&include_unmonitored=${cal.includeUnmonitored ? 'true' : 'false'}`;
+        const d = await apiJson(url);
+        cal.items = d.items || [];
+        cal.loadedRange = { start: fetchStart, end: fetchEnd, includeUnmonitored: cal.includeUnmonitored };
+        const badge = document.getElementById('nav-badge-calendar');
+        if (badge) {
+          badge.textContent = String(cal.items.length);
+          badge.classList.remove('hidden');
+        }
+      } catch (_) {
+        return;
+      }
+    }
+    renderCalendar();
+  }
+
+  function getFilteredCalendarItems() {
+    const cal = state.calendar;
+    const todayKey = localTodayKey();
+    const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
+    const qNeedle = cal.q.toLowerCase();
+
+    const inWindow = [];
+    for (const raw of cal.items) {
+      const meta = classifyCalendarItem(raw, todayKey);
+      if (!meta.dateKey) continue;
+      if (meta.dateKey < win.start || meta.dateKey > win.end) continue;
+      if (cal.kind && meta.kind !== cal.kind) continue;
+      if (cal.milestone && meta.milestoneGroup !== cal.milestone) continue;
+      if (qNeedle) {
+        const hay = `${meta.primaryTitle} ${meta.secondaryTitle} ${meta.metaText} ${meta.badgeText}`.toLowerCase();
+        if (!hay.includes(qNeedle)) continue;
+      }
+      inWindow.push({ raw, meta });
+    }
+
+    const counts = { all: inWindow.length, missing: 0, today: 0, upcoming: 0, downloaded: 0 };
+    for (const entry of inWindow) {
+      if (entry.meta.stateKey === 'missing') counts.missing++;
+      else if (entry.meta.stateKey === 'today') counts.today++;
+      else if (entry.meta.stateKey === 'upcoming') counts.upcoming++;
+      else if (entry.meta.stateKey === 'downloaded') counts.downloaded++;
+    }
+
+    const visible = cal.statusFilter === 'all'
+      ? inWindow
+      : inWindow.filter(entry => entry.meta.stateKey === cal.statusFilter);
+
+    return { win, todayKey, counts, visible };
+  }
+
+  function renderCalendarStatusChips(counts) {
+    const box = document.getElementById('cal-status-chips');
+    if (!box) return;
+    const defs = [
+      { id: 'all', label: 'All', dot: 'all', count: counts.all },
+      { id: 'missing', label: 'Missing', dot: 'missing', count: counts.missing },
+      { id: 'today', label: 'Today', dot: 'today', count: counts.today },
+      { id: 'upcoming', label: 'Upcoming', dot: 'upcoming', count: counts.upcoming },
+      { id: 'downloaded', label: 'Downloaded', dot: 'downloaded', count: counts.downloaded },
+    ];
+    box.replaceChildren(...defs.map(d =>
+      el('button', {
+        class: 'cal-pulse-chip' + (state.calendar.statusFilter === d.id ? ' active' : ''),
+        type: 'button',
+        onclick: () => window.setCalendarStatusFilter(d.id),
+      },
+        el('span', { class: 'cal-dot ' + d.dot }),
+        el('span', { text: d.label }),
+        el('span', { class: 'cal-pulse-count', text: d.count })
+      )
+    ));
+  }
+
+  function renderCalendarCard(entry, opts = {}) {
+    const { raw, meta } = entry;
+    const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+    const showDatePill = Boolean(opts.showDate);
+    const todayKey = opts.todayKey || localTodayKey();
+
+    return el('article', {
+      class: `cal-card ${meta.rail}`,
+      onclick: () => catId && openItemDrawer(meta.kind, catId),
     },
-      el('div', { class: 'flex', style: 'min-width:0;' },
-        el('span', { class: 'mono small muted', text: item.release_date || '-' }),
-        pill(evLbl, kind === 'tv' ? 'info' : 'violet'),
-        el('span', { class: 'soft trunc', text: titleText })
+      el('div', { class: 'cal-card-top' },
+        el('div', { style: 'min-width:0;display:flex;flex-direction:column;gap:3px;' },
+          el('div', { class: 'flex', style: 'gap:6px;' },
+            pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+            showDatePill ? pill(`${meta.dateKey} (${formatRelativeDay(meta.dateKey, todayKey)})`, 'muted') : null
+          ),
+          el('div', { class: 'cal-card-title', text: meta.primaryTitle }),
+          meta.secondaryTitle ? el('div', { class: 'cal-card-sub', text: meta.secondaryTitle }) : null
+        ),
+        pill(meta.label, meta.tone)
       ),
-      el('div', { class: 'flex' },
-        el('span', { class: 'small muted', text: item.quality_profile || '' }),
-        pill(item.has_file ? 'Downloaded' : (item.status || 'Wanted'), item.has_file ? 'ok' : 'warn')
+      el('div', { class: 'cal-card-meta' },
+        el('span', { class: 'small muted trunc', text: meta.metaText || (meta.kind === 'tv' ? 'TV Series' : 'Movie') }),
+        catId ? el('div', { class: 'flex', style: 'gap:6px;' },
+          el('button', {
+            class: 'btn sm',
+            type: 'button',
+            onclick: (ev) => {
+              ev.stopPropagation();
+              window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
+            },
+          }, 'Search')
+        ) : null
       )
     );
   }
+
+  function renderCalendar() {
+    syncCalendarControls();
+    const cal = state.calendar;
+    const { win, todayKey, counts, visible } = getFilteredCalendarItems();
+
+    const titleEl = document.getElementById('cal-period-title');
+    if (titleEl) titleEl.textContent = formatCalendarPeriodTitle(cal.view, cal.anchorDate, win);
+
+    const summaryEl = document.getElementById('cal-summary');
+    if (summaryEl) {
+      summaryEl.textContent = `${visible.length} of ${counts.all} event(s) · ${win.start} to ${win.end}`;
+    }
+
+    renderCalendarStatusChips(counts);
+
+    const stage = document.getElementById('cal-stage');
+    if (!stage) return;
+
+    if (cal.view === 'month') renderCalendarMonth(stage, win, todayKey, visible);
+    else if (cal.view === 'week') renderCalendarWeek(stage, win, todayKey, visible);
+    else if (cal.view === 'agenda') renderCalendarAgenda(stage, todayKey, visible);
+    else renderCalendarForecast(stage, todayKey, visible);
+  }
+
+  function renderCalendarMonth(stage, win, todayKey, visible) {
+    const cal = state.calendar;
+    if (cal.selectedDate < win.start || cal.selectedDate > win.end) {
+      cal.selectedDate = (todayKey >= win.start && todayKey <= win.end)
+        ? todayKey
+        : (win.firstOfMonth || win.start);
+    }
+
+    const byDate = new Map();
+    for (const entry of visible) {
+      if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
+      byDate.get(entry.meta.dateKey).push(entry);
+    }
+
+    const weekdayNames = cal.weekStart === 1
+      ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+      : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+    const headRow = el('div', { class: 'cal-weekday-row' },
+      ...weekdayNames.map((name, idx) => {
+        const dow = (cal.weekStart + idx) % 7;
+        const isWknd = dow === 0 || dow === 6;
+        return el('div', { class: 'cal-weekday-head' + (isWknd ? ' is-weekend' : ''), text: name });
+      })
+    );
+
+    const cells = [];
+    const totalDays = daysBetween(win.start, win.end) + 1;
+    const monthPrefix = (win.firstOfMonth || cal.anchorDate).slice(0, 7);
+
+    for (let i = 0; i < totalDays; i++) {
+      const ymd = addDays(win.start, i);
+      const d = parseDateKey(ymd);
+      const dow = d.getDay();
+      const isWknd = dow === 0 || dow === 6;
+      const isOutside = ymd.slice(0, 7) !== monthPrefix;
+      const isToday = ymd === todayKey;
+      const isSelected = ymd === cal.selectedDate;
+      const dayEntries = byDate.get(ymd) || [];
+
+      const dotStates = [];
+      if (dayEntries.some(e => e.meta.stateKey === 'missing')) dotStates.push('missing');
+      if (dayEntries.some(e => e.meta.stateKey === 'today')) dotStates.push('today');
+      if (dayEntries.some(e => e.meta.stateKey === 'upcoming')) dotStates.push('upcoming');
+      if (dayEntries.some(e => e.meta.stateKey === 'downloaded')) dotStates.push('downloaded');
+
+      const maxShown = 3;
+      const shown = dayEntries.slice(0, maxShown);
+      const overflow = dayEntries.length - shown.length;
+
+      cells.push(el('div', {
+        class: 'cal-day-cell'
+          + (isWknd ? ' is-weekend' : '')
+          + (isOutside ? ' is-outside' : '')
+          + (isToday ? ' is-today' : '')
+          + (isSelected ? ' is-selected' : ''),
+        onclick: () => window.selectCalendarDay(ymd),
+      },
+        el('div', { class: 'cal-day-head' },
+          el('span', { class: 'cal-day-num', text: d.getDate() }),
+          el('div', { class: 'cal-day-dots' },
+            ...dotStates.slice(0, 3).map(st => el('span', { class: 'cal-dot ' + st })),
+            dayEntries.length > 0 ? el('span', { class: 'cal-micro-count', text: dayEntries.length }) : null
+          )
+        ),
+        el('div', { class: 'cal-cell-events' },
+          ...shown.map(({ raw, meta }) => {
+            const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+            return el('button', {
+              class: `cal-cell-ev ${meta.rail}`,
+              type: 'button',
+              title: `${meta.primaryTitle}${meta.secondaryTitle ? ' — ' + meta.secondaryTitle : ''} (${meta.label})`,
+              onclick: (ev) => {
+                ev.stopPropagation();
+                state.calendar.selectedDate = ymd;
+                if (catId) openItemDrawer(meta.kind, catId);
+                else renderCalendar();
+              },
+            },
+              el('span', { class: 'cal-cell-tag', text: meta.shortBadge }),
+              el('span', { class: 'cal-cell-title', text: meta.primaryTitle })
+            );
+          }),
+          overflow > 0 ? el('button', {
+            class: 'cal-cell-more',
+            type: 'button',
+            text: `+${overflow} more`,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              window.selectCalendarDay(ymd);
+            },
+          }) : null
+        )
+      ));
+    }
+
+    const selectedEntries = byDate.get(cal.selectedDate) || [];
+    const inspector = el('aside', { class: 'cal-inspector', 'aria-label': 'Selected day inspector' },
+      el('div', { class: 'cal-inspector-head' },
+        el('div', { style: 'min-width:0;' },
+          el('div', { class: 'flex', style: 'gap:6px;' },
+            el('strong', { text: formatHumanDay(cal.selectedDate, true) }),
+            pill(formatRelativeDay(cal.selectedDate, todayKey), cal.selectedDate === todayKey ? 'warn' : 'muted')
+          ),
+          el('div', { class: 'small muted', text: `${selectedEntries.length} release(s) scheduled` })
+        ),
+        el('div', { class: 'flex', style: 'gap:4px;' },
+          el('button', {
+            class: 'btn sm',
+            type: 'button',
+            title: 'Previous day',
+            onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, -1)),
+          }, '‹'),
+          el('button', {
+            class: 'btn sm',
+            type: 'button',
+            title: 'Next day',
+            onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, 1)),
+          }, '›')
+        )
+      ),
+      el('div', { class: 'cal-inspector-list' },
+        ...(selectedEntries.length === 0
+          ? [el('div', { class: 'empty-state', style: 'padding:24px 12px;', text: 'No releases match filters for this day.' })]
+          : selectedEntries.map(entry => renderCalendarCard(entry, { todayKey })))
+      )
+    );
+
+    stage.replaceChildren(
+      el('div', { class: 'cal-month-layout' },
+        el('div', { class: 'cal-month-surface' }, headRow, el('div', { class: 'cal-month-grid' }, ...cells)),
+        inspector
+      )
+    );
+  }
+
+  function renderCalendarWeek(stage, win, todayKey, visible) {
+    const byDate = new Map();
+    for (const entry of visible) {
+      if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
+      byDate.get(entry.meta.dateKey).push(entry);
+    }
+
+    const cols = [];
+    for (let i = 0; i < 7; i++) {
+      const ymd = addDays(win.start, i);
+      const d = parseDateKey(ymd);
+      const isToday = ymd === todayKey;
+      const dayEntries = byDate.get(ymd) || [];
+      const wkLabel = d.toLocaleDateString(undefined, { weekday: 'short' });
+      const dateLabel = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+
+      cols.push(el('div', { class: 'cal-week-col' + (isToday ? ' is-today' : '') },
+        el('div', { class: 'cal-week-col-head' },
+          el('div', {},
+            el('div', { class: 'cal-week-dayname', text: wkLabel }),
+            el('div', { class: 'cal-week-daydate', text: dateLabel })
+          ),
+          isToday ? pill('TODAY', 'warn') : pill(String(dayEntries.length), 'muted')
+        ),
+        el('div', { class: 'cal-week-col-body' },
+          ...(dayEntries.length === 0
+            ? [el('div', { class: 'cal-week-empty', text: 'Quiet day' })]
+            : dayEntries.map(({ raw, meta }) => {
+              const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+              return el('article', {
+                class: `cal-week-card ${meta.rail}`,
+                onclick: () => catId && openItemDrawer(meta.kind, catId),
+              },
+                el('div', { class: 'row', style: 'gap:4px;' },
+                  pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+                  pill(meta.label, meta.tone)
+                ),
+                el('div', { class: 'cal-week-card-title', text: meta.primaryTitle }),
+                meta.secondaryTitle ? el('div', { class: 'small muted trunc', text: meta.secondaryTitle }) : null,
+                el('div', { class: 'row', style: 'margin-top:auto;padding-top:4px;' },
+                  el('span', { class: 'small muted trunc', text: meta.airTimeLocal || meta.metaText || '' }),
+                  catId ? el('button', {
+                    class: 'btn sm',
+                    type: 'button',
+                    onclick: (ev) => {
+                      ev.stopPropagation();
+                      window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
+                    },
+                  }, 'Search') : null
+                )
+              );
+            }))
+        )
+      ));
+    }
+
+    stage.replaceChildren(el('div', { class: 'cal-week-board' }, ...cols));
+  }
+
+  function renderAgendaDayBlock(dateStr, rows, todayKey) {
+    const d = parseDateKey(dateStr);
+    const mon = d ? d.toLocaleDateString(undefined, { month: 'short' }) : '-';
+    const dayNum = d ? String(d.getDate()).padStart(2, '0') : '--';
+    const isToday = dateStr === todayKey;
+    const rel = formatRelativeDay(dateStr, todayKey);
+    const dlCount = rows.filter(r => r.meta.stateKey === 'downloaded').length;
+    const missCount = rows.filter(r => r.meta.stateKey === 'missing').length;
+
+    return el('div', { class: 'cal-agenda-day' + (isToday ? ' is-today' : '') },
+      el('div', { class: 'cal-agenda-day-head' },
+        el('div', { class: 'flex', style: 'gap:10px;' },
+          el('div', { class: 'cal-date-badge' },
+            el('span', { class: 'cal-date-badge-mon', text: mon }),
+            el('span', { class: 'cal-date-badge-num', text: dayNum })
+          ),
+          el('div', {},
+            el('div', { class: 'flex', style: 'gap:8px;' },
+              el('strong', { text: formatHumanDay(dateStr, true) }),
+              pill(rel, isToday ? 'warn' : (dateStr < todayKey ? 'muted' : 'info'))
+            ),
+            el('div', { class: 'small muted', text: `${rows.length} release(s)` })
+          )
+        ),
+        el('div', { class: 'flex', style: 'gap:6px;' },
+          missCount > 0 ? pill(`${missCount} missing`, 'bad') : null,
+          dlCount > 0 ? pill(`${dlCount} downloaded`, 'ok') : null
+        )
+      ),
+      el('div', { class: 'cal-cards-grid' }, ...rows.map(r => renderCalendarCard(r, { todayKey })))
+    );
+  }
+
+  function renderCalendarAgenda(stage, todayKey, visible) {
+    if (visible.length === 0) {
+      stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
+      return;
+    }
+
+    const groups = new Map();
+    for (const entry of visible) {
+      if (!groups.has(entry.meta.dateKey)) groups.set(entry.meta.dateKey, []);
+      groups.get(entry.meta.dateKey).push(entry);
+    }
+
+    const pastDays = [];
+    const currentAndFutureDays = [];
+    for (const [dateStr, rows] of groups.entries()) {
+      if (dateStr < todayKey) pastDays.push([dateStr, rows]);
+      else currentAndFutureDays.push([dateStr, rows]);
+    }
+
+    const nodes = [];
+    if (pastDays.length > 0) {
+      const expandPastByDefault = currentAndFutureDays.length === 0
+        || state.calendar.statusFilter === 'missing'
+        || state.calendar.statusFilter === 'downloaded';
+      const pastEventsCount = pastDays.reduce((acc, [, r]) => acc + r.length, 0);
+      const pastMissing = pastDays.reduce((acc, [, r]) => acc + r.filter(x => x.meta.stateKey === 'missing').length, 0);
+      nodes.push(
+        el('details', { class: 'cal-collapse-group', open: expandPastByDefault },
+          el('summary', {},
+            el('div', { class: 'flex', style: 'gap:8px;' },
+              el('span', { text: `Earlier in Window (${pastDays.length} days · ${pastEventsCount} releases)` }),
+              pastMissing > 0 ? pill(`${pastMissing} missing`, 'bad') : null
+            ),
+            el('span', { class: 'small muted', text: 'Click to toggle history' })
+          ),
+          el('div', { class: 'cal-collapse-body' }, ...pastDays.map(([dt, rows]) => renderAgendaDayBlock(dt, rows, todayKey)))
+        )
+      );
+    }
+
+    for (const [dt, rows] of currentAndFutureDays) {
+      nodes.push(renderAgendaDayBlock(dt, rows, todayKey));
+    }
+
+    stage.replaceChildren(el('div', { class: 'cal-agenda-wrap' }, ...nodes));
+  }
+
+  function renderCalendarForecast(stage, todayKey, visible) {
+    if (visible.length === 0) {
+      stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
+      return;
+    }
+
+    const weekHorizon = addDays(todayKey, 7);
+    const missing = [];
+    const todayItems = [];
+    const next7 = [];
+    const later = [];
+    const acquired = [];
+
+    for (const entry of visible) {
+      const { dateKey, stateKey } = entry.meta;
+      if (stateKey === 'missing') missing.push(entry);
+      else if (stateKey === 'downloaded') acquired.push(entry);
+      else if (dateKey === todayKey) todayItems.push(entry);
+      else if (dateKey > todayKey && dateKey <= weekHorizon) next7.push(entry);
+      else if (dateKey > weekHorizon) later.push(entry);
+      else acquired.push(entry);
+    }
+
+    // Newest missing releases first for immediate triage
+    missing.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
+    acquired.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
+
+    const makeSection = (title, tone, entries, extraCls = '') => {
+      if (entries.length === 0) return null;
+      return el('section', { class: `cal-forecast-section ${extraCls}` },
+        el('div', { class: 'cal-forecast-head' },
+          el('div', { class: 'flex', style: 'gap:8px;' },
+            el('strong', { text: title }),
+            pill(String(entries.length), tone)
+          )
+        ),
+        el('div', { class: 'cal-cards-grid' }, ...entries.map(e => renderCalendarCard(e, { showDate: true, todayKey })))
+      );
+    };
+
+    const sections = [
+      makeSection('Needs Attention — Aired & Missing', 'bad', missing, 'is-urgent'),
+      makeSection('Dropping Today', 'warn', todayItems, 'is-today'),
+      makeSection('Next 7 Days', 'info', next7),
+      makeSection('Later in Window', 'muted', later),
+    ].filter(Boolean);
+
+    if (acquired.length > 0) {
+      sections.push(
+        el('details', { class: 'cal-collapse-group', open: sections.length === 0 || state.calendar.statusFilter === 'downloaded' },
+          el('summary', {},
+            el('div', { class: 'flex', style: 'gap:8px;' },
+              el('span', { text: 'Completed & Past Unmonitored' }),
+              pill(String(acquired.length), 'ok')
+            ),
+            el('span', { class: 'small muted', text: 'Click to toggle' })
+          ),
+          el('div', { class: 'cal-collapse-body' },
+            el('div', { class: 'cal-cards-grid' }, ...acquired.map(e => renderCalendarCard(e, { showDate: true, todayKey })))
+          )
+        )
+      );
+    }
+
+    stage.replaceChildren(el('div', { class: 'cal-forecast-wrap' }, ...sections));
+  }
+
+  window.exportCalendarIcs = () => {
+    const { visible } = getFilteredCalendarItems();
+    if (!visible.length) {
+      toast('No visible calendar events to export.', 'warn');
+      return;
+    }
+    const escIcs = (s) => String(s || '')
+      .replace(/\\/g, '\\\\')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,')
+      .replace(/\r?\n/g, '\\n');
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Monarr//Release Calendar//EN',
+      'CALSCALE:GREGORIAN',
+      'X-WR-CALNAME:Monarr Release Calendar',
+    ];
+    visible.forEach(({ raw, meta }, idx) => {
+      const dCompact = meta.dateKey.replace(/-/g, '');
+      const nextCompact = addDays(meta.dateKey, 1).replace(/-/g, '');
+      const uid = `${raw.node_id || raw.catalog_item_id || raw.id || idx}-${dCompact}@monarr.local`;
+      const summary = meta.secondaryTitle
+        ? `${meta.primaryTitle} (${meta.shortBadge}) - ${meta.secondaryTitle}`
+        : `${meta.primaryTitle} (${meta.shortBadge})`;
+      const desc = [meta.badgeText, meta.label, meta.metaText].filter(Boolean).join(' | ');
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:${escIcs(uid)}`,
+        `DTSTAMP:${stamp}`,
+        `DTSTART;VALUE=DATE:${dCompact}`,
+        `DTEND;VALUE=DATE:${nextCompact}`,
+        `SUMMARY:${escIcs(summary)}`,
+        `DESCRIPTION:${escIcs(desc)}`,
+        'END:VEVENT'
+      );
+    });
+    lines.push('END:VCALENDAR');
+    const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `monarr-calendar-${state.calendar.anchorDate}.ics`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    toast(`Exported ${visible.length} event(s) to .ics`, 'ok');
+  };
+
+  function renderCalendarRow(item) {
+    const todayKey = localTodayKey();
+    const meta = classifyCalendarItem(item, todayKey);
+    const id = item.catalog_item_id || (item.source !== 'horizon' ? item.id : null);
+    return el('div', {
+      class: `row ${meta.rail}`,
+      style: 'padding:8px 11px;border-radius:6px;background:var(--panel);border:1px solid var(--border);cursor:pointer;',
+      onclick: () => id && openItemDrawer(meta.kind, id),
+    },
+      el('div', { class: 'flex', style: 'min-width:0;' },
+        el('span', { class: 'mono small muted', text: meta.dateKey || '-' }),
+        pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+        el('span', {
+          class: 'soft trunc',
+          text: meta.secondaryTitle ? `${meta.primaryTitle} — ${meta.secondaryTitle}` : meta.primaryTitle,
+        })
+      ),
+      el('div', { class: 'flex' },
+        meta.metaText ? el('span', { class: 'small muted', text: meta.metaText }) : null,
+        pill(meta.label, meta.tone)
+      )
+    );
+  }
+
+  // ---- HORIZON ----
+  function syncHorizonControls() {
+    const sub = state.horizon.sub;
+    document.querySelectorAll('#horizon-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.dsub === sub));
+    const showFilters = sub === 'premieres' || sub === 'recent' || sub === 'next';
+    document.getElementById('horizon-month-bar').classList.toggle('hidden', sub !== 'premieres');
+    document.getElementById('horizon-filter-bar').classList.toggle('hidden', !showFilters);
+    document.getElementById('horizon-milestone').classList.toggle('hidden', sub !== 'premieres' && sub !== 'next');
+    document.getElementById('horizon-network').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
+    document.getElementById('horizon-genre').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
+    document.getElementById('horizon-sort').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
+    document.getElementById('horizon-hide-in-library-wrap').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
+    document.getElementById('horizon-in-library-wrap').classList.toggle('hidden', sub !== 'next');
+    const monthInput = document.getElementById('horizon-month-input');
+    if (monthInput && state.horizon.month) monthInput.value = state.horizon.month;
+  }
+
+  function populateHorizonSelect(selectId, values, currentVal, allLabel) {
+    const sel = document.getElementById(selectId);
+    if (!sel) return;
+    const opts = [el('option', { value: '', text: allLabel })];
+    const seen = new Set();
+    for (const val of (values || [])) {
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      opts.push(el('option', { value: val, text: val }));
+    }
+    if (currentVal && !seen.has(currentVal)) {
+      opts.push(el('option', { value: currentVal, text: currentVal }));
+    }
+    sel.replaceChildren(...opts);
+    sel.value = currentVal || '';
+  }
+
+  window.setHorizonSub = (sub) => {
+    state.horizon.sub = sub;
+    syncHorizonControls();
+    loadHorizon();
+  };
+
+  window.onHorizonFilterChange = () => {
+    state.horizon.kind = document.getElementById('horizon-kind').value;
+    state.horizon.milestone = document.getElementById('horizon-milestone').value;
+    state.horizon.network = document.getElementById('horizon-network').value;
+    state.horizon.genre = document.getElementById('horizon-genre').value;
+    state.horizon.sort = document.getElementById('horizon-sort').value || 'date';
+    state.horizon.inLibrary = document.getElementById('horizon-in-library').checked;
+    state.horizon.hideInLibrary = document.getElementById('horizon-hide-in-library').checked;
+    state.horizon.q = document.getElementById('horizon-search').value;
+    debounce('horizon', loadHorizon, 180);
+  };
+
+  window.stepHorizonMonth = (delta) => {
+    const m = /^(\d{4})-(\d{2})$/.exec(state.horizon.month || '');
+    const now = new Date();
+    const y = m ? Number(m[1]) : now.getUTCFullYear();
+    const mo = m ? Number(m[2]) - 1 : now.getUTCMonth();
+    const shifted = new Date(Date.UTC(y, mo + delta, 1));
+    const ym = shifted.getUTCFullYear() + '-' + String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    state.horizon.month = ym;
+    const inp = document.getElementById('horizon-month-input');
+    if (inp) inp.value = ym;
+    loadHorizon();
+  };
+
+  window.setHorizonMonth = (ym) => {
+    if (!/^\d{4}-\d{2}$/.test(ym || '')) return;
+    state.horizon.month = ym;
+    loadHorizon();
+  };
+
+  window.trackHorizonTitle = async (titleId) => {
+    try {
+      await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/track`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      toast('Added title to Monarr tracking', 'ok');
+      refreshBadges();
+      loadHorizon();
+    } catch (_) {}
+  };
+
+  window.hideHorizonTitle = async (titleId) => {
+    try {
+      await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ curation_state: 'ignored' }),
+      });
+      toast('Hidden from Horizon views', 'ok');
+      loadHorizon();
+    } catch (_) {}
+  };
+
+  function fmtCountdown(isoUtc, hasExact) {
+    if (!isoUtc) return '-';
+    const diffMs = new Date(isoUtc).getTime() - Date.now();
+    if (!Number.isFinite(diffMs)) return '-';
+    if (!hasExact) {
+      const days = Math.ceil(diffMs / 86400000);
+      if (days === 0) return 'Today';
+      if (days === 1) return 'Tomorrow';
+      if (days < 0) return `${Math.abs(days)}d ago`;
+      return `in ${days}d`;
+    }
+    const mins = Math.round(diffMs / 60000);
+    if (mins <= 0) return `${Math.abs(mins)}m ago`;
+    const d = Math.floor(mins / 1440);
+    const h = Math.floor((mins % 1440) / 60);
+    const m = mins % 60;
+    if (d > 0) return `${d}d ${h}h`;
+    return `${h}h ${m}m`;
+  }
+
+  function milestoneLabel(m) {
+    const map = {
+      episode_air: ['Air', 'info'],
+      theatrical: ['Theatrical', 'violet'],
+      digital: ['Digital / VOD', 'ok'],
+      streaming: ['Streaming', 'info'],
+      physical_bluray: ['Blu-ray', 'muted'],
+      physical_4k: ['4K UHD', 'warn'],
+    };
+    return map[m] || [m || '-', 'muted'];
+  }
+
+  function safeHttpsUrl(url) {
+    return typeof url === 'string' && url.startsWith('https://') ? url : null;
+  }
+
+  function makeBackdropFallback(card) {
+    return el('div', {
+      class: 'horizon-backdrop-fallback',
+      style: `background:${bannerGradient(card.title || card.title_id || 'horizon')};`,
+      text: card.network || (card.kind === 'movie' ? 'Movie' : 'TV Series'),
+    });
+  }
+
+  function renderHorizonCard(card) {
+    const imgUrl = safeHttpsUrl(card.backdrop_url) || safeHttpsUrl(card.poster_url);
+    const backdropEl = el('div', { class: 'horizon-backdrop' });
+    if (imgUrl) {
+      const img = el('img', {
+        src: imgUrl,
+        alt: card.title || 'Backdrop',
+        loading: 'lazy',
+        onerror: () => {
+          img.replaceWith(makeBackdropFallback(card));
+        },
+      });
+      backdropEl.appendChild(img);
+    } else {
+      backdropEl.appendChild(makeBackdropFallback(card));
+    }
+
+    const leftBadges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' });
+    if (card.kind === 'movie') {
+      leftBadges.appendChild(pill('MOVIE', 'violet'));
+      if (card.milestone) {
+        const [mLbl, mTone] = milestoneLabel(card.milestone);
+        leftBadges.appendChild(pill(mLbl, mTone));
+      }
+    } else if (card.premiere_kind === 'new_series' || card.is_new_series) {
+      leftBadges.appendChild(pill('NEW!', 'ok'));
+    } else if (card.premiere_kind === 'returning_season') {
+      const retLbl = card.season != null ? `RETURNING S${String(card.season).padStart(2, '0')}` : 'RETURNING';
+      leftBadges.appendChild(pill(retLbl, 'info'));
+    } else {
+      leftBadges.appendChild(pill('TV', 'info'));
+    }
+
+    const rightBadges = el('div', { class: 'flex', style: 'gap:4px;' });
+    if (card.popularity_users != null && card.popularity_users > 0) {
+      rightBadges.appendChild(pill(`\u2605 ${Number(card.popularity_users).toLocaleString()} users`, 'warn'));
+    }
+
+    backdropEl.appendChild(el('div', { class: 'horizon-badges-top' }, leftBadges, rightBadges));
+
+    const titleLine = `${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`;
+    const subLine = [card.network, card.genre].filter(Boolean).join(' // ');
+    backdropEl.appendChild(
+      el('div', { class: 'horizon-backdrop-overlay' },
+        el('strong', { style: 'color:#fff;font-size:14.5px;line-height:1.25;', text: titleLine }),
+        subLine ? el('span', { class: 'small', style: 'color:rgba(255,255,255,.78);', text: subLine }) : null
+      )
+    );
+
+    const epTag = card.kind === 'tv' && card.season != null && card.episode != null
+      ? `S${String(card.season).padStart(2, '0')}E${String(card.episode).padStart(2, '0')}`
+      : null;
+    const schedText = card.air_schedule
+      || (card.release_time_utc
+        ? `${fmtDate(card.release_time_utc)}${epTag ? ' \u2022 ' + epTag : ''}${card.episode_title ? ' \u2014 ' + card.episode_title : ''}`
+        : 'Schedule TBA');
+
+    const schedRow = el('div', { class: 'row', style: 'gap:6px;' },
+      el('span', { class: 'small soft trunc', text: schedText }),
+      card.release_time_utc ? pill(fmtCountdown(card.release_time_utc, card.has_exact_time), card.has_exact_time ? 'info' : 'muted') : null
+    );
+
+    const chips = el('div', { class: 'horizon-chips' });
+    for (const ms of (card.milestones || [])) {
+      const [mLbl, mTone] = milestoneLabel(ms.milestone);
+      const dt = ms.release_time_utc ? ` ${fmtDate(ms.release_time_utc)}` : '';
+      chips.appendChild(pill(`${mLbl}${dt}`, mTone));
+    }
+    if (card.primary_source) {
+      chips.appendChild(pill(`${card.primary_source} (${card.source_count || 1}x)`, (card.confidence || 0) >= 0.85 ? 'ok' : 'warn'));
+    }
+
+    const synEl = card.overview
+      ? el('div', {
+          class: 'horizon-syn',
+          text: card.overview,
+          title: 'Click to expand synopsis',
+          onclick: (ev) => ev.currentTarget.classList.toggle('expanded'),
+        })
+      : el('div', { class: 'small muted', text: 'No synopsis available yet.' });
+
+    const leftAction = card.in_library && card.catalog_item_id
+      ? el('button', {
+          class: 'btn sm',
+          type: 'button',
+          text: 'In Library',
+          onclick: () => openItemDrawer(card.kind === 'movie' ? 'movie' : 'tv', card.catalog_item_id),
+        })
+      : el('button', {
+          class: 'btn sm primary',
+          type: 'button',
+          text: '+ Track in Monarr',
+          onclick: () => trackHorizonTitle(card.title_id),
+        });
+
+    const rightAction = el('div', { class: 'flex', style: 'gap:6px;' });
+    if (card.imdb_id && /^tt\d+$/.test(card.imdb_id)) {
+      rightAction.appendChild(el('a', {
+        class: 'btn sm',
+        href: `https://www.imdb.com/title/${encodeURIComponent(card.imdb_id)}/`,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: 'IMDb',
+      }));
+    }
+    rightAction.appendChild(el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Hide',
+      onclick: () => hideHorizonTitle(card.title_id),
+    }));
+
+    return el('article', { class: 'horizon-card' },
+      backdropEl,
+      el('div', { class: 'horizon-card-body' },
+        schedRow,
+        chips,
+        synEl,
+        el('div', { class: 'horizon-card-foot' }, leftAction, rightAction)
+      )
+    );
+  }
+
+  function renderHorizonSection(heading, cards) {
+    if (!cards || !cards.length) return null;
+    return el('div', { class: 'view-stack', style: 'gap:8px;margin-bottom:8px;' },
+      el('div', { class: 'horizon-section-head' },
+        el('strong', { text: heading }),
+        pill(String(cards.length), 'muted')
+      ),
+      el('div', { class: 'horizon-grid' }, ...cards.map(renderHorizonCard))
+    );
+  }
+
+  async function loadHorizon() {
+    syncHorizonControls();
+    const box = document.getElementById('horizon-container');
+    const summary = document.getElementById('horizon-summary');
+    try {
+      if (state.horizon.sub === 'premieres') {
+        const params = new URLSearchParams();
+        if (state.horizon.month) params.set('month', state.horizon.month);
+        if (state.horizon.kind) params.set('kind', state.horizon.kind);
+        if (state.horizon.milestone) params.set('milestone', state.horizon.milestone);
+        if (state.horizon.network) params.set('network', state.horizon.network);
+        if (state.horizon.genre) params.set('genre', state.horizon.genre);
+        if (state.horizon.hideInLibrary) params.set('hide_in_library', 'true');
+        params.set('sort', state.horizon.sort || 'date');
+        if (state.horizon.q) params.set('q', state.horizon.q);
+        const d = await apiJson('/api/v1/horizon/premieres?' + params.toString());
+        if (d.month) {
+          state.horizon.month = d.month;
+          const inp = document.getElementById('horizon-month-input');
+          if (inp) inp.value = d.month;
+        }
+        const monthLbl = document.getElementById('horizon-month-label');
+        if (monthLbl) monthLbl.textContent = d.month_label || d.month || 'Current Month';
+        populateHorizonSelect('horizon-network', d.available_networks, state.horizon.network, 'All Networks');
+        populateHorizonSelect('horizon-genre', d.available_genres, state.horizon.genre, 'All Genres');
+        const newTv = d.new_tv || [];
+        const retTv = d.returning_tv || [];
+        const movies = d.movies || [];
+        const total = newTv.length + retTv.length + movies.length;
+        summary.textContent = `${d.month_label || d.month}: ${newTv.length} new TV, ${retTv.length} returning TV, ${movies.length} movie releases`;
+        if (!total) {
+          box.replaceChildren(el('div', { class: 'empty-state', text: 'No premieres or movie releases found for this month & filter. Try another month or click "Sync Now".' }));
+          return;
+        }
+        const sections = [
+          renderHorizonSection('New TV Series', newTv),
+          renderHorizonSection('Returning TV Seasons', retTv),
+          renderHorizonSection('Movie Releases', movies),
+        ].filter(Boolean);
+        box.replaceChildren(...sections);
+      } else if (state.horizon.sub === 'recent') {
+        const params = new URLSearchParams();
+        if (state.horizon.kind) params.set('kind', state.horizon.kind);
+        if (state.horizon.network) params.set('network', state.horizon.network);
+        if (state.horizon.genre) params.set('genre', state.horizon.genre);
+        if (state.horizon.hideInLibrary) params.set('hide_in_library', 'true');
+        params.set('sort', state.horizon.sort === 'popularity' ? 'popularity' : 'recent');
+        if (state.horizon.q) params.set('q', state.horizon.q);
+        params.set('limit', '60');
+        const d = await apiJson('/api/v1/horizon/recent?' + params.toString());
+        populateHorizonSelect('horizon-network', d.available_networks, state.horizon.network, 'All Networks');
+        populateHorizonSelect('horizon-genre', d.available_genres, state.horizon.genre, 'All Genres');
+        const items = d.items || [];
+        summary.textContent = `${d.total ?? items.length} recently added TV & Movie titles`;
+        if (!items.length) {
+          box.replaceChildren(el('div', { class: 'empty-state', text: 'No recent Horizon additions match the current filters. Click "Sync Now" to collect releases.' }));
+          return;
+        }
+        box.replaceChildren(el('div', { class: 'horizon-grid' }, ...items.map(renderHorizonCard)));
+      } else if (state.horizon.sub === 'next') {
+        const params = new URLSearchParams();
+        if (state.horizon.kind) params.set('kind', state.horizon.kind);
+        if (state.horizon.milestone) params.set('milestone', state.horizon.milestone);
+        if (state.horizon.inLibrary) params.set('in_library', 'true');
+        if (state.horizon.q) params.set('q', state.horizon.q);
+        params.set('limit', '120');
+        const d = await apiJson('/api/v1/horizon/next?' + params.toString());
+        const items = d.items || [];
+        summary.textContent = `${d.total ?? items.length} upcoming events tracked`;
+        if (!items.length) {
+          box.replaceChildren(el('div', { class: 'empty-state', text: 'No upcoming Horizon events yet. Click "Sync Now" to collect TV & Movie schedules.' }));
+          return;
+        }
+        box.replaceChildren(...items.map(it => {
+          const [mLbl, mTone] = milestoneLabel(it.milestone);
+          const epTag = it.kind === 'tv' && it.season != null && it.episode != null
+            ? `S${String(it.season).padStart(2, '0')}E${String(it.episode).padStart(2, '0')}`
+            : null;
+          const titleText = epTag
+            ? `${it.title} (${epTag})${it.episode_title ? ' — ' + it.episode_title : ''}`
+            : `${it.title}${it.year ? ' (' + it.year + ')' : ''}`;
+          return el('div', {
+            class: 'row',
+            style: 'padding:8px 12px;border-radius:6px;background:var(--panel);border:1px solid var(--border);',
+          },
+            el('div', { class: 'flex', style: 'min-width:0;gap:8px;' },
+              el('span', { class: 'mono small muted', text: fmtDate(it.release_time_utc) }),
+              pill(fmtCountdown(it.release_time_utc, it.has_exact_time), it.has_exact_time ? 'info' : 'muted'),
+              pill(mLbl, mTone),
+              el('span', { class: 'soft trunc', text: titleText }),
+              it.network ? el('span', { class: 'small muted', text: it.network }) : null
+            ),
+            el('div', { class: 'flex', style: 'gap:6px;' },
+              it.in_library ? pill('In Library', 'ok') : null,
+              pill(`${it.primary_source} (${it.source_count}x)`, it.confidence >= 0.85 ? 'ok' : 'warn')
+            )
+          );
+        }));
+      } else if (state.horizon.sub === 'conflicts') {
+        const d = await apiJson('/api/v1/horizon/conflicts?status=open&limit=50');
+        const items = d.items || [];
+        summary.textContent = `${items.length} open conflict(s) needing review`;
+        if (!items.length) {
+          box.replaceChildren(el('div', { class: 'empty-state', text: 'No open Horizon conflicts.' }));
+          return;
+        }
+        box.replaceChildren(...items.map(c =>
+          el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+            el('div', { class: 'row' },
+              el('div', { class: 'flex' },
+                pill(c.conflict_kind, 'warn'),
+                el('strong', { text: c.summary })
+              ),
+              el('button', {
+                class: 'btn sm',
+                type: 'button',
+                text: 'Dismiss',
+                onclick: () => resolveHorizonConflict(c.id, { decision: 'dismiss', reasoning: 'Dismissed in UI' }),
+              })
+            ),
+            ...(c.observations || []).map(obs =>
+              el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
+                el('div', { class: 'flex', style: 'min-width:0;gap:8px;' },
+                  pill(obs.source, 'info'),
+                  el('span', { class: 'mono small', text: fmtDate(obs.observed_time_utc) + (obs.has_exact_time ? ' ' + String(obs.observed_time_utc).slice(11, 16) + 'Z' : '') }),
+                  el('span', { class: 'soft trunc', text: obs.raw_title + (obs.episode_title ? ' — ' + obs.episode_title : '') })
+                ),
+                el('button', {
+                  class: 'btn sm primary',
+                  type: 'button',
+                  text: 'Pick This Source',
+                  onclick: () => resolveHorizonConflict(c.id, {
+                    decision: 'pick_observation',
+                    chosen_observation_id: obs.id,
+                    reasoning: 'Selected in UI',
+                  }),
+                })
+              )
+            ),
+            ...(c.candidates || []).map(cand =>
+              el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
+                el('div', { class: 'flex', style: 'gap:8px;' },
+                  pill(cand.kind, 'muted'),
+                  el('span', { text: `${cand.title}${cand.year ? ' (' + cand.year + ')' : ''}` }),
+                  el('span', { class: 'mono small muted', text: cand.id })
+                ),
+                cand.id !== c.title_id ? el('button', {
+                  class: 'btn sm primary',
+                  type: 'button',
+                  text: 'Merge Into This',
+                  onclick: () => resolveHorizonConflict(c.id, {
+                    decision: 'merge_entities',
+                    source_title_id: c.title_id,
+                    target_title_id: cand.id,
+                    reasoning: 'Merged in UI',
+                  }),
+                }) : pill('New Candidate', 'warn')
+              )
+            )
+          )
+        ));
+      } else {
+        const [st, aud] = await Promise.all([
+          apiJson('/api/v1/horizon/status'),
+          apiJson('/api/v1/horizon/audit?limit=30'),
+        ]);
+        const srcs = st.sources || [];
+        const logs = aud.items || [];
+        summary.textContent = `Titles: ${st.stats?.titles_total ?? 0} | Curator: ${st.curator_backend} (${st.curator_enabled ? 'enabled' : 'disabled'})`;
+        box.replaceChildren(
+          el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+            el('strong', { text: 'Source Sync Health' }),
+            ...(srcs.length ? srcs.map(s =>
+              el('div', { class: 'row' },
+                el('div', { class: 'flex', style: 'gap:8px;' },
+                  pill(s.source, s.consecutive_failures > 0 ? 'err' : 'ok'),
+                  el('span', { class: 'small muted', text: `${s.last_item_count} items` }),
+                  s.last_error ? el('span', { class: 'small err', text: s.last_error }) : null
+                ),
+                el('span', { class: 'mono small muted', text: fmtDate(s.last_success_at || s.last_sync_at) })
+              )
+            ) : [el('div', { class: 'small muted', text: 'No sources synced yet.' })])
+          ),
+          el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+            el('strong', { text: 'Curator & Resolution Audit Log' }),
+            ...(logs.length ? logs.map(l =>
+              el('div', { class: 'row' },
+                el('div', { class: 'flex', style: 'gap:8px;min-width:0;' },
+                  pill(l.actor, 'info'),
+                  pill(l.decision, 'muted'),
+                  pill(l.outcome, l.outcome === 'applied' ? 'ok' : (l.outcome === 'rejected_invalid_output' ? 'err' : 'warn')),
+                  el('span', { class: 'small trunc muted', text: l.reasoning || '' })
+                ),
+                el('span', { class: 'mono small muted', text: fmtDate(l.created_at) })
+              )
+            ) : [el('div', { class: 'small muted', text: 'No audit entries yet.' })])
+          )
+        );
+      }
+    } catch (_) {}
+  }
+
+  window.syncHorizonNow = async () => {
+    toast('Running Horizon multi-source sync...', 'info');
+    try {
+      const res = await apiJson('/api/v1/horizon/sync', { method: 'POST', body: '{}' });
+      toast(`Synced ${res.observations_upserted ?? 0} sightings (${res.events_upserted ?? 0} events, ${res.conflicts_opened ?? 0} conflicts)`, 'ok');
+      refreshBadges();
+      loadHorizon();
+    } catch (_) {}
+  };
+
+  window.curateHorizon = async (dryRun) => {
+    try {
+      const res = await apiJson('/api/v1/horizon/curate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: dryRun }),
+      });
+      toast(`Curator (${res.backend}, ${dryRun ? 'dry-run' : 'applied'}): ${res.applied} ok, ${res.deferred} deferred, ${res.rejected} rejected`, 'ok');
+      refreshBadges();
+      loadHorizon();
+    } catch (_) {}
+  };
+
+  window.resolveHorizonConflict = async (id, body) => {
+    try {
+      await apiJson(`/api/v1/horizon/conflicts/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      toast('Conflict resolved', 'ok');
+      refreshBadges();
+      loadHorizon();
+    } catch (_) {}
+  };
 
   // ---- WANTED & ACTIVITY ----
   window.setWantedSub = (sub) => {
@@ -2028,6 +3438,23 @@
       window.closeInteractiveSearch();
       window.closeDrawer();
       window.closeAddModal();
+      return;
+    }
+    if (state.activeTab === 'calendar' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const tag = (e.target && e.target.tagName) || '';
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+      const modalOpen = !document.getElementById('detail-drawer').classList.contains('hidden')
+        || !document.getElementById('interactive-search-modal').classList.contains('hidden')
+        || !document.getElementById('add-modal').classList.contains('hidden');
+      if (!isTyping && !modalOpen) {
+        if (e.key === '1') window.setCalendarView('month');
+        else if (e.key === '2') window.setCalendarView('week');
+        else if (e.key === '3') window.setCalendarView('agenda');
+        else if (e.key === '4') window.setCalendarView('forecast');
+        else if (e.key === 'ArrowLeft' || e.key === '[') { e.preventDefault(); window.stepCalendarPeriod(-1); }
+        else if (e.key === 'ArrowRight' || e.key === ']') { e.preventDefault(); window.stepCalendarPeriod(1); }
+        else if (e.key.toLowerCase() === 't') window.jumpCalendarToday();
+      }
     }
   });
 

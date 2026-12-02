@@ -83,6 +83,10 @@ impl TranscodeEngine {
         let now = Utc::now();
         let mut jobs = Vec::with_capacity(inspected.len());
         let mut db_jobs = Vec::with_capacity(inspected.len());
+        let mut cow_cnt = 0usize;
+        let mut in_place_cnt = 0usize;
+        let mut blocked_cnt = 0usize;
+        let mut single_catalog_item_id: Option<String> = None;
 
         for (f, nlink) in inspected {
             let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
@@ -98,14 +102,19 @@ impl TranscodeEngine {
             let cow_required = !safety.safe_to_transcode_in_place;
             let status = if cow_required {
                 if self.cfg.copy_on_write_on_hardlink {
+                    cow_cnt += 1;
                     "planned_copy_on_write".to_string()
                 } else {
+                    blocked_cnt += 1;
                     "blocked_hardlink_or_hnr".to_string()
                 }
-            } else if effective_dry_run {
-                "planned_in_place_dry_run".to_string()
             } else {
-                "queued_in_place".to_string()
+                in_place_cnt += 1;
+                if effective_dry_run {
+                    "planned_in_place_dry_run".to_string()
+                } else {
+                    "queued_in_place".to_string()
+                }
             };
 
             let job_id = format!("tdarr:{}", f.id);
@@ -137,18 +146,42 @@ impl TranscodeEngine {
                 updated_at: now,
             });
 
-            self.events.publish(MonarrEvent::PostProcessCompleted {
-                module: ModuleId::Transcode,
-                catalog_item_id: f.catalog_item_id,
-                media_file_id: f.id,
-                dry_run: effective_dry_run,
-                summary: status,
-                at: now,
-            });
+            if jobs.is_empty() {
+                single_catalog_item_id = Some(f.catalog_item_id);
+            }
             jobs.push(job);
         }
 
         self.db.insert_postprocess_jobs_batch(&db_jobs).await?;
+
+        if jobs.len() == 1 {
+            if let (Some(catalog_item_id), Some(job)) = (single_catalog_item_id, jobs.first()) {
+                self.events.publish(MonarrEvent::PostProcessCompleted {
+                    module: ModuleId::Transcode,
+                    catalog_item_id,
+                    media_file_id: job.media_file_id.clone(),
+                    dry_run: effective_dry_run,
+                    summary: job.status.clone(),
+                    at: Utc::now(),
+                });
+            }
+        } else if jobs.len() > 1 {
+            self.events.publish(MonarrEvent::PostProcessCompleted {
+                module: ModuleId::Transcode,
+                catalog_item_id: "library".to_string(),
+                media_file_id: format!("{} files", jobs.len()),
+                dry_run: effective_dry_run,
+                summary: format!(
+                    "planned {} video files ({} copy-on-write, {} in-place, {} blocked) -> {}",
+                    jobs.len(),
+                    cow_cnt,
+                    in_place_cnt,
+                    blocked_cnt,
+                    self.cfg.target_codec
+                ),
+                at: Utc::now(),
+            });
+        }
 
         Ok(TranscodePlanReport {
             dry_run: effective_dry_run,

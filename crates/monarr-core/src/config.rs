@@ -26,6 +26,7 @@ pub struct MonarrConfig {
     pub maker: MakerConfig,
     pub mediaserver: MediaServerConfig,
     pub arr: ArrEcosystemConfig,
+    pub horizon: HorizonConfig,
 }
 
 impl MonarrConfig {
@@ -174,6 +175,10 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         &mut updated.arr.adult.stashdb_api_key,
         &prev.arr.adult.stashdb_api_key,
     );
+    keep_if_redacted(
+        &mut updated.horizon.curator.api_key,
+        &prev.horizon.curator.api_key,
+    );
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +240,7 @@ pub struct ModulesConfig {
     pub notifications: bool,
     pub invites: bool,
     pub live_tv: bool,
+    pub horizon: bool,
     pub mediaserver: bool,
     pub web: bool,
     pub mcp: bool,
@@ -272,6 +278,7 @@ impl Default for ModulesConfig {
             notifications: false,
             invites: false,
             live_tv: false,
+            horizon: true,
             mediaserver: true,
             web: true,
             mcp: true,
@@ -311,6 +318,7 @@ impl ModulesConfig {
             ModuleId::Notifications => self.notifications,
             ModuleId::Invites => self.invites,
             ModuleId::LiveTv => self.live_tv,
+            ModuleId::Horizon => self.horizon,
             ModuleId::MediaServer => self.mediaserver,
             ModuleId::Web => self.web,
             ModuleId::Mcp => self.mcp,
@@ -348,6 +356,7 @@ impl ModulesConfig {
             ModuleId::Notifications => self.notifications = enabled,
             ModuleId::Invites => self.invites = enabled,
             ModuleId::LiveTv => self.live_tv = enabled,
+            ModuleId::Horizon => self.horizon = enabled,
             ModuleId::MediaServer => self.mediaserver = enabled,
             ModuleId::Web => self.web = enabled,
             ModuleId::Mcp => self.mcp = enabled,
@@ -1225,6 +1234,103 @@ impl Default for FeedsDomainConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HorizonConfig {
+    pub sync_interval_secs: u64,
+    pub lookahead_days: u16,
+    pub tv_countries: Vec<String>,
+    pub enrich_library: bool,
+    pub merge_into_calendar: bool,
+    pub user_agent: String,
+    pub max_body_bytes: usize,
+    pub conflict_threshold_hours: i64,
+    pub sources: HorizonSourcesConfig,
+    pub curator: HorizonCuratorConfig,
+}
+
+impl Default for HorizonConfig {
+    fn default() -> Self {
+        Self {
+            sync_interval_secs: 3600,
+            lookahead_days: 14,
+            tv_countries: vec!["US".to_string(), "GB".to_string()],
+            enrich_library: true,
+            merge_into_calendar: true,
+            user_agent: "MonarrHorizon/0.1 (+https://github.com/getmonarr/monarr)".to_string(),
+            max_body_bytes: 4 * 1024 * 1024,
+            conflict_threshold_hours: 12,
+            sources: HorizonSourcesConfig::default(),
+            curator: HorizonCuratorConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HorizonSourcesConfig {
+    pub tvmaze: bool,
+    pub pogdesign: bool,
+    pub epguides: bool,
+    pub dvdsreleasedates: bool,
+    pub bluray_rss: bool,
+    pub the_numbers: bool,
+    pub wikipedia: bool,
+    pub tmdb: bool,
+    pub tvdb: bool,
+}
+
+impl Default for HorizonSourcesConfig {
+    fn default() -> Self {
+        Self {
+            tvmaze: true,
+            pogdesign: true,
+            epguides: true,
+            dvdsreleasedates: true,
+            bluray_rss: true,
+            the_numbers: true,
+            wikipedia: true,
+            tmdb: true,
+            tvdb: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HorizonCuratorConfig {
+    pub enabled: bool,
+    /// Curator backend: "disabled" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
+    pub backend: String,
+    pub auto_curate_interval_secs: u64,
+    pub min_confidence_to_apply: f32,
+    pub max_conflicts_per_run: usize,
+    pub timeout_secs: u64,
+    pub model: Option<String>,
+    pub cli_program: Option<String>,
+    pub cli_args: Vec<String>,
+    pub http_url: Option<String>,
+    pub api_key: Option<SecretString>,
+}
+
+impl Default for HorizonCuratorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: "disabled".to_string(),
+            auto_curate_interval_secs: 0,
+            min_confidence_to_apply: 0.80,
+            max_conflicts_per_run: 25,
+            timeout_secs: 45,
+            model: None,
+            cli_program: None,
+            cli_args: Vec::new(),
+            http_url: None,
+            api_key: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,14 +1339,17 @@ mod tests {
     fn config_patch_preserves_redacted_secrets() {
         let mut cfg = MonarrConfig::default();
         cfg.web.auth_token = Some(SecretString::new("top-secret-token"));
+        cfg.horizon.curator.api_key = Some(SecretString::new("curator-secret-key"));
         cfg.modules.racer = false;
 
         let redacted = cfg.to_redacted_json().unwrap();
         assert_eq!(redacted["web"]["auth_token"], "[REDACTED]");
+        assert_eq!(redacted["horizon"]["curator"]["api_key"], "[REDACTED]");
 
         let patch = serde_json::json!({
             "modules": { "racer": true },
-            "web": { "auth_token": "[REDACTED]", "bind_addr": "0.0.0.0:9000" }
+            "web": { "auth_token": "[REDACTED]", "bind_addr": "0.0.0.0:9000" },
+            "horizon": { "curator": { "api_key": "[REDACTED]", "enabled": true, "backend": "ollama" } }
         });
         cfg.apply_json_patch(&patch).unwrap();
         assert!(cfg.modules.racer);
@@ -1249,5 +1358,25 @@ mod tests {
             cfg.web.auth_token.as_ref().unwrap().expose_secret(),
             "top-secret-token"
         );
+        assert!(cfg.horizon.curator.enabled);
+        assert_eq!(cfg.horizon.curator.backend, "ollama");
+        assert_eq!(
+            cfg.horizon
+                .curator
+                .api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "curator-secret-key"
+        );
+    }
+
+    #[test]
+    fn example_toml_parses_cleanly() {
+        let raw = include_str!("../../../monarr.example.toml");
+        let parsed: MonarrConfig = toml::from_str(raw).expect("monarr.example.toml should parse");
+        assert!(parsed.modules.horizon);
+        assert_eq!(parsed.horizon.lookahead_days, 14);
+        assert!(!parsed.horizon.curator.enabled);
     }
 }
