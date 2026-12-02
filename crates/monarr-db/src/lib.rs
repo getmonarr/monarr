@@ -91,6 +91,32 @@ pub struct QualityProfileRow {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WantedTvNodeRow {
+    pub node_id: String,
+    pub catalog_item_id: String,
+    pub series_title: String,
+    pub quality_profile: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub title: String,
+    pub air_or_release_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WantedCutoffTvNodeRow {
+    pub node_id: String,
+    pub catalog_item_id: String,
+    pub series_title: String,
+    pub quality_profile: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub title: String,
+    pub air_or_release_at: Option<DateTime<Utc>>,
+    pub current_quality: Option<String>,
+    pub current_score: Option<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomFormatRow {
     pub id: String,
@@ -224,6 +250,7 @@ impl Database {
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 0;
              PRAGMA journal_size_limit = 8388608;",
         )
         .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
@@ -1520,6 +1547,108 @@ impl Database {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(params![kind_s], map_catalog_node_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn query_wanted_tv_nodes(&self, require_air_date: bool) -> Result<Vec<WantedTvNodeRow>> {
+        self.with_conn(move |conn| {
+            let air_clause = if require_air_date {
+                " AND n.air_or_release_at IS NOT NULL"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                        n.index_number, n.secondary_index, n.title, n.air_or_release_at
+                 FROM catalog_nodes n
+                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                 WHERE c.kind = 'tv' AND c.monitored = 1
+                   AND n.node_kind = 'episode' AND n.monitored = 1
+                   AND n.status != 'available'{air_clause}
+                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let air_s: Option<String> = row.get(7)?;
+                    Ok(WantedTvNodeRow {
+                        node_id: row.get(0)?,
+                        catalog_item_id: row.get(1)?,
+                        series_title: row.get(2)?,
+                        quality_profile: row.get(3)?,
+                        season: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
+                        episode: row.get::<_, Option<i64>>(5)?.map(|v| v as i32),
+                        title: row.get(6)?,
+                        air_or_release_at: air_s.and_then(|s| {
+                            DateTime::parse_from_rfc3339(&s)
+                                .ok()
+                                .map(|d| d.with_timezone(&Utc))
+                        }),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn list_wanted_missing_tv_nodes(&self) -> Result<Vec<WantedTvNodeRow>> {
+        self.query_wanted_tv_nodes(true).await
+    }
+
+    pub async fn list_wanted_unreleased_tv_nodes(&self) -> Result<Vec<WantedTvNodeRow>> {
+        self.query_wanted_tv_nodes(false).await
+    }
+
+    pub async fn list_wanted_cutoff_tv_nodes(&self) -> Result<Vec<WantedCutoffTvNodeRow>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                            n.index_number, n.secondary_index, n.title, n.air_or_release_at,
+                            mf.quality_label, mf.score
+                     FROM catalog_nodes n
+                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                     LEFT JOIN media_files mf ON mf.id = json_extract(n.domain_meta_json, '$.episode_file_id')
+                     WHERE c.kind = 'tv' AND c.monitored = 1
+                       AND n.node_kind = 'episode' AND n.monitored = 1
+                       AND n.status = 'available' AND n.cutoff_met = 0
+                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let air_s: Option<String> = row.get(7)?;
+                    Ok(WantedCutoffTvNodeRow {
+                        node_id: row.get(0)?,
+                        catalog_item_id: row.get(1)?,
+                        series_title: row.get(2)?,
+                        quality_profile: row.get(3)?,
+                        season: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
+                        episode: row.get::<_, Option<i64>>(5)?.map(|v| v as i32),
+                        title: row.get(6)?,
+                        air_or_release_at: air_s.and_then(|s| {
+                            DateTime::parse_from_rfc3339(&s)
+                                .ok()
+                                .map(|d| d.with_timezone(&Utc))
+                        }),
+                        current_quality: row.get(8)?,
+                        current_score: row.get::<_, Option<i64>>(9)?.map(|v| v as i32),
+                    })
+                })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for r in rows {

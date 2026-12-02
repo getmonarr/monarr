@@ -749,17 +749,8 @@ impl MediaManager {
         let now = Utc::now();
         let mut records = Vec::new();
         if kind.is_none() || kind == Some(MediaKind::Tv) {
-            let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-            let item_map: HashMap<String, CatalogItem> =
-                items.into_iter().map(|i| (i.id.clone(), i)).collect();
-            let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
+            let nodes = self.db.list_wanted_missing_tv_nodes().await?;
             for n in nodes {
-                if n.node_kind != CatalogNodeKind::Episode
-                    || !n.monitored
-                    || n.status == NodeStatus::Available
-                {
-                    continue;
-                }
                 // Match upstream Sonarr Wanted -> Missing: exclude unscheduled TBA episodes.
                 let Some(air_dt) = n.air_or_release_at else {
                     continue;
@@ -767,23 +758,18 @@ impl MediaManager {
                 if air_dt > now {
                     continue;
                 }
-                if let Some(series) = item_map.get(&n.catalog_item_id) {
-                    if !series.monitored {
-                        continue;
-                    }
-                    records.push(json!({
-                        "kind": "tv",
-                        "catalog_item_id": series.id,
-                        "series_title": series.title,
-                        "node_id": n.id,
-                        "season": n.index_number,
-                        "episode": n.secondary_index,
-                        "title": n.title,
-                        "air_date": n.air_or_release_at,
-                        "availability_state": "missing_released",
-                        "quality_profile": series.quality_profile,
-                    }));
-                }
+                records.push(json!({
+                    "kind": "tv",
+                    "catalog_item_id": n.catalog_item_id,
+                    "series_title": n.series_title,
+                    "node_id": n.node_id,
+                    "season": n.season,
+                    "episode": n.episode,
+                    "title": n.title,
+                    "air_date": n.air_or_release_at,
+                    "availability_state": "missing_released",
+                    "quality_profile": n.quality_profile,
+                }));
             }
         }
         if kind.is_none() || kind == Some(MediaKind::Movie) {
@@ -836,23 +822,8 @@ impl MediaManager {
         let mut tba_count = 0usize;
 
         if kind.is_none() || kind == Some(MediaKind::Tv) {
-            let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-            let item_map: HashMap<String, CatalogItem> =
-                items.into_iter().map(|i| (i.id.clone(), i)).collect();
-            let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
+            let nodes = self.db.list_wanted_unreleased_tv_nodes().await?;
             for n in nodes {
-                if n.node_kind != CatalogNodeKind::Episode
-                    || !n.monitored
-                    || n.status == NodeStatus::Available
-                {
-                    continue;
-                }
-                let Some(series) = item_map.get(&n.catalog_item_id) else {
-                    continue;
-                };
-                if !series.monitored {
-                    continue;
-                }
                 let (avail_state, avail_label) = match n.air_or_release_at {
                     None => {
                         tba_count += 1;
@@ -869,16 +840,16 @@ impl MediaManager {
                 }
                 records.push(json!({
                     "kind": "tv",
-                    "catalog_item_id": series.id,
-                    "series_title": series.title,
-                    "node_id": n.id,
-                    "season": n.index_number,
-                    "episode": n.secondary_index,
+                    "catalog_item_id": n.catalog_item_id,
+                    "series_title": n.series_title,
+                    "node_id": n.node_id,
+                    "season": n.season,
+                    "episode": n.episode,
                     "title": n.title,
                     "air_date": n.air_or_release_at,
                     "availability_state": avail_state,
                     "availability_label": avail_label,
-                    "quality_profile": series.quality_profile,
+                    "quality_profile": n.quality_profile,
                 }));
             }
         }
@@ -959,43 +930,21 @@ impl MediaManager {
     pub async fn list_wanted_cutoff(&self, kind: Option<MediaKind>) -> Result<Value> {
         let mut records = Vec::new();
         if kind.is_none() || kind == Some(MediaKind::Tv) {
-            let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-            let item_map: HashMap<String, CatalogItem> =
-                items.into_iter().map(|i| (i.id.clone(), i)).collect();
-            let all_files = self.db.list_media_files(None).await.unwrap_or_default();
-            let file_info_map: HashMap<String, (String, i32)> = all_files
-                .into_iter()
-                .map(|f| (f.id, (f.quality_label, f.score)))
-                .collect();
-            let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
+            let nodes = self.db.list_wanted_cutoff_tv_nodes().await?;
             for n in nodes {
-                if n.node_kind != CatalogNodeKind::Episode
-                    || !n.monitored
-                    || n.status != NodeStatus::Available
-                    || n.cutoff_met
-                {
-                    continue;
-                }
-                if let Some(series) = item_map.get(&n.catalog_item_id) {
-                    if !series.monitored {
-                        continue;
-                    }
-                    let ef_id = n.domain_meta.get("episode_file_id").and_then(Value::as_str);
-                    let file_info = ef_id.and_then(|id| file_info_map.get(id));
-                    records.push(json!({
-                        "kind": "tv",
-                        "catalog_item_id": series.id,
-                        "series_title": series.title,
-                        "node_id": n.id,
-                        "season": n.index_number,
-                        "episode": n.secondary_index,
-                        "title": n.title,
-                        "air_date": n.air_or_release_at,
-                        "current_quality": file_info.map(|(q, _)| q.as_str()),
-                        "current_score": file_info.map(|(_, s)| *s),
-                        "quality_profile": series.quality_profile,
-                    }));
-                }
+                records.push(json!({
+                    "kind": "tv",
+                    "catalog_item_id": n.catalog_item_id,
+                    "series_title": n.series_title,
+                    "node_id": n.node_id,
+                    "season": n.season,
+                    "episode": n.episode,
+                    "title": n.title,
+                    "air_date": n.air_or_release_at,
+                    "current_quality": n.current_quality,
+                    "current_score": n.current_score,
+                    "quality_profile": n.quality_profile,
+                }));
             }
         }
         if kind.is_none() || kind == Some(MediaKind::Movie) {
