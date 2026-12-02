@@ -17,11 +17,19 @@ use monarr_mcp::McpServer;
 use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const UI_INDEX_HTML: &str = include_str!("ui/index.html");
+const UI_APP_CSS: &str = include_str!("ui/app.css");
+const UI_APP_JS: &str = include_str!("ui/app.js");
+
+static RENDERED_DASHBOARD_HTML: LazyLock<String> = LazyLock::new(|| {
+    UI_INDEX_HTML
+        .replace("/*__MONARR_CSS__*/", UI_APP_CSS)
+        .replace("/*__MONARR_JS__*/", UI_APP_JS)
+});
 
 #[derive(Clone)]
 pub struct WebAppState {
@@ -67,6 +75,14 @@ struct CalendarParams {
 #[derive(Debug, Deserialize)]
 struct KindQueryParams {
     kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WantedParams {
+    kind: Option<String>,
+    q: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,7 +333,11 @@ async fn index_html(State(st): State<WebAppState>) -> impl IntoResponse {
     if !st.cfg.enable_ui {
         return (StatusCode::NOT_FOUND, Html("UI disabled".to_string())).into_response();
     }
-    Html(DASHBOARD_HTML).into_response()
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Html(RENDERED_DASHBOARD_HTML.as_str()),
+    )
+        .into_response()
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -890,10 +910,62 @@ async fn api_library_interactive_search(
     json_control_result(st.control.interactive_search(&id, req).await)
 }
 
+fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response {
+    let val = match res {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let q_str = params
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let has_paging = params.offset.is_some() || params.limit.is_some() || q_str.is_some();
+    if !has_paging {
+        return Json(val).into_response();
+    }
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Json(val).into_response();
+    };
+    let filtered: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            let Some(ref q) = q_str else {
+                return true;
+            };
+            ["title", "series_title", "episode_title", "quality_profile"]
+                .iter()
+                .any(|field| {
+                    item.get(*field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+                })
+        })
+        .collect();
+    let total = filtered.len();
+    let offset = params.offset.unwrap_or(0).min(total);
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let page: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect();
+    Json(json!({
+        "total": total,
+        "count": page.len(),
+        "offset": offset,
+        "limit": limit,
+        "items": page,
+    }))
+    .into_response()
+}
+
 async fn api_wanted_missing(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Query(q): Query<KindQueryParams>,
+    Query(q): Query<WantedParams>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -902,13 +974,13 @@ async fn api_wanted_missing(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.wanted_missing(kind).await)
+    paginate_wanted_result(st.control.wanted_missing(kind).await, &q)
 }
 
 async fn api_wanted_cutoff(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Query(q): Query<KindQueryParams>,
+    Query(q): Query<WantedParams>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -917,7 +989,7 @@ async fn api_wanted_cutoff(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.wanted_cutoff(kind).await)
+    paginate_wanted_result(st.control.wanted_cutoff(kind).await, &q)
 }
 
 async fn api_activity_queue(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -2942,7 +3014,14 @@ mod tests {
                 )
             }
             async fn wanted_missing(&self, kind: Option<MediaKind>) -> Result<Value> {
-                Ok(json!({ "kind": kind, "count": 1, "items": [] }))
+                Ok(json!({
+                    "kind": kind,
+                    "count": 2,
+                    "items": [
+                        { "kind": "tv", "series_title": "Andor", "episode_title": "Kassa", "quality_profile": "WEB-2160p" },
+                        { "kind": "tv", "series_title": "Severance", "episode_title": "Half Loop", "quality_profile": "WEB-2160p" },
+                    ]
+                }))
             }
             async fn wanted_cutoff(&self, kind: Option<MediaKind>) -> Result<Value> {
                 Ok(json!({ "kind": kind, "count": 2, "items": [] }))
@@ -3029,13 +3108,19 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Dashboard HTML contains the new Sonarr/Radarr tabs and interactive search modal.
+        // Dashboard HTML contains the new modular Sonarr/Radarr shell, auth gate, palette, and drawer.
         let ui = app
             .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(ui.status(), StatusCode::OK);
+        assert_eq!(
+            ui.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
         let html = String::from_utf8(
             axum::body::to_bytes(ui.into_body(), 262_144)
                 .await
@@ -3044,6 +3129,10 @@ mod tests {
         )
         .unwrap();
         for needle in [
+            r#"id="auth-gate""#,
+            r#"id="cmd-palette""#,
+            r#"id="detail-drawer""#,
+            r#"data-tab="overview""#,
             r#"data-tab="tv""#,
             r#"data-tab="movies""#,
             r#"data-tab="wanted""#,
@@ -3053,6 +3142,31 @@ mod tests {
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
+        assert!(!html.contains("/*__MONARR_CSS__*/"));
+        assert!(!html.contains("/*__MONARR_JS__*/"));
+
+        // Paginated & filtered Wanted endpoint works cleanly.
+        let r_wanted_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/wanted/missing?kind=tv&q=andor&offset=0&limit=1")
+                    .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wanted_page.status(), StatusCode::OK);
+        let wp: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_wanted_page.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wp["total"], 1);
+        assert_eq!(wp["count"], 1);
+        assert_eq!(wp["items"][0]["series_title"], "Andor");
 
         // Scoring explain includes sonarr_parse & radarr_parse.
         let explain = app

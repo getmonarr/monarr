@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Monarr — Unified Modular Media &amp; Tracker Stack</title>
+  <style>/*__MONARR_CSS__*/</style>
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate">
+    <div class="auth-card">
+      <div class="auth-head">
+        <span class="brand-mark">M</span>
+        <div>
+          <h1>MONARR</h1>
+          <div class="small muted">Unified Media, Acquisition &amp; HnR Control Plane</div>
+        </div>
+      </div>
+      <p class="auth-sub">Enter your Bearer token to unlock the dashboard. Unauthenticated reads stay fail-closed.</p>
+      <div class="field-row" style="margin-bottom:10px;">
+        <input id="gate-token-input" type="password" placeholder="Bearer token..." style="flex:1;" autocomplete="current-password" />
+        <button id="gate-reveal-btn" class="btn" type="button">Show</button>
+        <button id="gate-unlock-btn" class="btn primary" type="button">Unlock</button>
+      </div>
+      <label class="check-label">
+        <input id="gate-remember" type="checkbox" checked /> Keep unlocked in this browser
+      </label>
+      <div id="gate-error" class="alert-err hidden"></div>
+      <div class="hint-box">
+        Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">auth_token</span>). MCP endpoint: <span class="mono">/mcp</span>.
+      </div>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="drawer-backdrop hidden" style="z-index:35;" onclick="toggleMobileSidebar(false)"></div>
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sb-brand">
+        <span class="brand-mark" style="width:28px;height:28px;font-size:12px;">M</span>
+        <div style="min-width:0;">
+          <span class="sb-title">MONARR</span>
+          <span class="sb-sub" id="sb-instance">control plane</span>
+        </div>
+      </div>
+
+      <nav class="sb-nav">
+        <div>
+          <div class="nav-group-title">Command</div>
+          <button class="nav-item active" data-tab="overview" onclick="showTab('overview', this)"><span>Overview</span></button>
+          <button class="nav-item" data-tab="calendar" onclick="showTab('calendar', this)"><span>Calendar</span><span class="nav-badge hidden" id="nav-badge-calendar">0</span></button>
+        </div>
+        <div>
+          <div class="nav-group-title">Media</div>
+          <button class="nav-item" data-tab="tv" title="TV (Sonarr)" onclick="showTab('tv', this)"><span>TV Shows</span><span class="nav-badge hidden" id="nav-badge-tv">0</span></button>
+          <button class="nav-item" data-tab="movies" title="Movies (Radarr)" onclick="showTab('movies', this)"><span>Movies</span><span class="nav-badge hidden" id="nav-badge-movies">0</span></button>
+        </div>
+        <div>
+          <div class="nav-group-title">Acquisition</div>
+          <button class="nav-item" data-tab="wanted" onclick="showTab('wanted', this)"><span>Wanted &amp; Activity</span><span class="nav-badge hidden" id="nav-badge-wanted">0</span></button>
+          <button class="nav-item" data-tab="transfers" onclick="showTab('transfers', this)"><span>Transfers</span><span class="nav-badge hidden" id="nav-badge-transfers">0</span></button>
+          <button class="nav-item" data-tab="indexers" onclick="showTab('indexers', this)"><span>Indexers &amp; Scorer</span></button>
+        </div>
+        <div>
+          <div class="nav-group-title">Protection &amp; Ops</div>
+          <button class="nav-item" data-tab="guardian" onclick="showTab('guardian', this)"><span>HnR Guardian</span><span class="nav-badge hidden" id="nav-badge-guardian">0</span></button>
+          <button class="nav-item" data-tab="automation" onclick="showTab('automation', this)"><span>Automation &amp; Ops</span></button>
+          <button class="nav-item" data-tab="rules" onclick="showTab('rules', this)"><span>Rules &amp; Naming</span></button>
+        </div>
+        <div>
+          <div class="nav-group-title">System</div>
+          <button class="nav-item" data-tab="modules" onclick="showTab('modules', this)"><span>Modules &amp; Port</span></button>
+          <button class="nav-item" data-tab="config" onclick="showTab('config', this)"><span>Config &amp; MCP</span></button>
+        </div>
+      </nav>
+
+      <div class="sb-footer">
+        <div class="ws-ind"><span id="ws-dot" class="dot"></span><span id="ws-label">WS idle</span></div>
+        <button id="lock-btn" class="btn sm" type="button" onclick="lockSession()">Lock</button>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn sm mobile-only" type="button" onclick="toggleMobileSidebar(true)">Menu</button>
+          <h1 id="topbar-title" class="topbar-title">Overview</h1>
+          <button class="cmd-trigger" type="button" onclick="openCmdPalette()">
+            <span>Jump to show, movie, transfer or view...</span>
+            <kbd>⌘K</kbd>
+          </button>
+        </div>
+        <div class="topbar-right">
+          <div id="client-badges" class="flex"></div>
+          <span id="shadow-pill" class="pill warn hidden" title="Runtime mutations, grabs, renames, and prunes fail closed on server">Shadow Read-Only</span>
+          <span id="status-pill" class="pill info">checking...</span>
+          <button id="refresh-btn" class="btn sm" type="button" onclick="refreshActiveTab()">Refresh</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- OVERVIEW -->
+        <section id="tab-overview" class="view-stack">
+          <div id="overview-kpis" class="kpi-grid"></div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>Upcoming Airs &amp; Releases</h2>
+                <button class="btn sm" type="button" onclick="showTab('calendar')">Open Calendar</button>
+              </div>
+              <div id="overview-upcoming" class="view-stack" style="gap:8px;"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>Quick Release Scorer &amp; Parser</h2>
+                <button class="btn sm" type="button" onclick="showTab('indexers')">Scorer Lab</button>
+              </div>
+              <div class="flex" style="margin-bottom:10px;">
+                <input id="ov-scorer-input" type="text" style="flex:1;min-width:200px;" placeholder="e.g. Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV-NTb" onkeydown="if(event.key==='Enter')runOverviewScorer()" />
+                <button class="btn primary" type="button" onclick="runOverviewScorer()">Explain</button>
+              </div>
+              <div id="ov-scorer-result"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Active Stack &amp; Live Events</h2>
+              <span class="small muted" id="overview-runtime-meta"></span>
+            </div>
+            <div id="overview-events" class="view-stack" style="gap:6px;"></div>
+          </div>
+        </section>
+
+        <!-- TV SHOWS -->
+        <section id="tab-tv" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>TV Series — Sonarr v4 Model</h2>
+                <span class="small muted" id="tv-summary">TV (Sonarr) catalog</span>
+              </div>
+              <div class="flex">
+                <input id="tv-search" type="text" placeholder="Search TV series..." oninput="onTvFilterChange()" style="width:210px;" />
+                <select id="tv-monitored-filter" onchange="onTvFilterChange()">
+                  <option value="">All Monitoring</option>
+                  <option value="true">Monitored Only</option>
+                  <option value="false">Unmonitored Only</option>
+                </select>
+                <div class="segmented">
+                  <button class="seg-btn active" id="tv-view-grid" type="button" onclick="setMediaView('tv','grid')">Grid</button>
+                  <button class="seg-btn" id="tv-view-table" type="button" onclick="setMediaView('tv','table')">Table</button>
+                </div>
+                <button class="btn sm" type="button" onclick="openAddLibraryModal('tv')">+ Add Series</button>
+                <button class="btn sm" type="button" onclick="discoverLibraryFromUi()">Discover FS</button>
+              </div>
+            </div>
+            <div id="tv-container"></div>
+            <div id="tv-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- MOVIES -->
+        <section id="tab-movies" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Movies — Radarr v5 Model</h2>
+                <span class="small muted" id="movies-summary">Movies (Radarr) catalog</span>
+              </div>
+              <div class="flex">
+                <div class="segmented">
+                  <button class="seg-btn active" id="mv-sub-movies" type="button" onclick="setMoviesSub('movies')">Movies</button>
+                  <button class="seg-btn" id="mv-sub-collections" type="button" onclick="setMoviesSub('collections')">Collections</button>
+                </div>
+                <input id="movies-search" type="text" placeholder="Search movies or collections..." oninput="onMoviesFilterChange()" style="width:220px;" />
+                <select id="movies-status-filter" onchange="onMoviesFilterChange()">
+                  <option value="">All Statuses</option>
+                  <option value="available">On Disk</option>
+                  <option value="wanted">Missing</option>
+                </select>
+                <div class="segmented" id="mv-view-switch">
+                  <button class="seg-btn active" id="mv-view-grid" type="button" onclick="setMediaView('movies','grid')">Grid</button>
+                  <button class="seg-btn" id="mv-view-table" type="button" onclick="setMediaView('movies','table')">Table</button>
+                </div>
+                <button class="btn sm" type="button" onclick="openAddLibraryModal('movie')">+ Add Movie</button>
+              </div>
+            </div>
+            <div id="movies-container"></div>
+            <div id="movies-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- CALENDAR -->
+        <section id="tab-calendar" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Release Calendar</h2>
+                <span class="small muted" id="cal-summary">Chronological episode air dates and movie cinema / digital / physical windows</span>
+              </div>
+              <div class="flex">
+                <label class="check-label">
+                  <input type="checkbox" id="cal-include-unmonitored" onchange="loadCalendar()" /> Include unmonitored
+                </label>
+                <button class="btn sm" type="button" onclick="loadCalendar()">Refresh</button>
+              </div>
+            </div>
+            <div id="calendar-timeline" class="view-stack" style="gap:12px;"></div>
+          </div>
+        </section>
+
+        <!-- WANTED & ACTIVITY -->
+        <section id="tab-wanted" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Wanted &amp; Activity</h2>
+                <span class="small muted" id="wanted-summary">Paginated backlog, upgrade cutoffs, active queue, grab history &amp; blocklist</span>
+              </div>
+              <div class="segmented" id="wanted-subtabs">
+                <button class="seg-btn active" data-wsub="missing" type="button" onclick="setWantedSub('missing')">Missing</button>
+                <button class="seg-btn" data-wsub="cutoff" type="button" onclick="setWantedSub('cutoff')">Cutoff Unmet</button>
+                <button class="seg-btn" data-wsub="queue" type="button" onclick="setWantedSub('queue')">Queue</button>
+                <button class="seg-btn" data-wsub="history" type="button" onclick="setWantedSub('history')">History</button>
+                <button class="seg-btn" data-wsub="blocklist" type="button" onclick="setWantedSub('blocklist')">Blocklist</button>
+              </div>
+            </div>
+            <div class="flex" style="margin-bottom:12px;" id="wanted-filter-bar">
+              <input id="wanted-search" type="text" placeholder="Filter by series, title, or profile..." oninput="onWantedFilterChange()" style="flex:1;min-width:210px;max-width:360px;" />
+              <select id="wanted-kind" onchange="onWantedFilterChange()">
+                <option value="">All Kinds</option>
+                <option value="tv">TV Episodes</option>
+                <option value="movie">Movies</option>
+              </select>
+            </div>
+            <div id="wanted-container"></div>
+            <div id="wanted-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- TRANSFERS -->
+        <section id="tab-transfers" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Transfers</h2>
+                <span class="small muted" id="transfers-summary">Unified qBittorrent / Transmission / Native BT torrent &amp; usenet queue</span>
+              </div>
+              <div class="flex">
+                <input id="transfer-search" type="text" placeholder="Filter name, hash, category, tracker..." oninput="onTransferFilterChange()" style="width:240px;" />
+                <select id="transfer-state-filter" onchange="onTransferFilterChange()">
+                  <option value="">All States</option>
+                  <option value="downloading">Downloading</option>
+                  <option value="seeding">Seeding</option>
+                  <option value="paused">Paused</option>
+                  <option value="error">Error</option>
+                </select>
+                <button class="btn primary sm" type="button" onclick="openAddMagnetModal()">+ Add Magnet</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Name &amp; Tracker</th><th>State</th><th>Progress</th><th>Size</th><th>Ratio / Seed</th><th>Category / Tags</th></tr></thead>
+                <tbody id="transfers-body"></tbody>
+              </table>
+            </div>
+            <div id="transfers-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- INDEXERS & SCORER LAB -->
+        <section id="tab-indexers" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Indexer Hub (Torznab / Newznab / Tracker APIs)</h2>
+                <span class="small muted" id="idx-summary">Unified Prowlarr + Sonarr + Radarr indexers with central rate budgets</span>
+              </div>
+              <div class="flex">
+                <button class="btn sm" type="button" onclick="syncIndexers()">Sync From *arr</button>
+                <button class="btn sm" type="button" onclick="loadIndexers()">Refresh</button>
+              </div>
+            </div>
+            <div id="indexers-cards" class="cards-grid"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Release Scorer &amp; Parser Lab</h2>
+                <span class="small muted">Inspect exact Sonarr v4 &amp; Radarr v5 token parsing, quality rank, revision, and release group matching</span>
+              </div>
+            </div>
+            <div class="flex" style="margin-bottom:12px;">
+              <input id="lab-title" type="text" style="flex:1;min-width:260px;" placeholder="Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR" onkeydown="if(event.key==='Enter')runScorerLab()" />
+              <select id="lab-profile">
+                <option value="default">default</option>
+                <option value="uhd-remux">uhd-remux</option>
+                <option value="hd-web">hd-web</option>
+                <option value="lossless-flac">lossless-flac</option>
+              </select>
+              <button class="btn primary" type="button" onclick="runScorerLab()">Evaluate Release</button>
+            </div>
+            <div id="lab-output"></div>
+          </div>
+        </section>
+
+        <!-- HNR GUARDIAN -->
+        <section id="tab-guardian" class="view-stack hidden">
+          <div id="guardian-kpis" class="kpi-grid"></div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>HnR Guardian &amp; Inode Safety Ledger</h2>
+                <span class="small muted">Never unlinks shared hardlinks (<span class="mono">nlink &gt; 1</span>), active HnR obligations, or protected tags</span>
+              </div>
+              <div class="flex">
+                <input id="guard-search" type="text" placeholder="Filter torrent or tracker..." oninput="renderGuardianTable()" style="width:200px;" />
+                <button class="btn sm" type="button" onclick="runGuardianDryPrune()">Dry-Run Prune</button>
+                <button class="btn sm" type="button" onclick="loadGuardian()">Re-Audit</button>
+              </div>
+            </div>
+            <div id="guardian-chips" class="chip-bar" style="margin-bottom:10px;"></div>
+            <div id="guardian-prune-box" class="subbox hidden" style="margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Release</th><th>Tracker</th><th>Classification</th><th>Seed / Ratio</th><th>Links</th><th>Action &amp; Reason</th></tr></thead>
+                <tbody id="guardian-body"></tbody>
+              </table>
+            </div>
+            <div id="guardian-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- AUTOMATION & OPS -->
+        <section id="tab-automation" class="view-stack hidden">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>Post-Ops &amp; Maintenance Engines</h2>
+                <span class="small muted">Huntarr · Cleanuperr · Bazarr · Tdarr · Checkrr · Recyclarr</span>
+              </div>
+              <div class="flex" style="margin-bottom:10px;">
+                <button class="btn sm" type="button" onclick="runAutoAction('/api/v1/hunt/run', {dry_run:true}, 'Backlog Hunt (Dry-Run)')">Backlog Hunt</button>
+                <button class="btn sm" type="button" onclick="runAutoAction('/api/v1/hygiene/evaluate', {dry_run:true}, 'Queue Hygiene')">Queue Hygiene</button>
+                <button class="btn sm" type="button" onclick="runAutoAction('/api/v1/subtitles/scan', {dry_run:true}, 'Subtitle Scan')">Subtitle Scan</button>
+                <button class="btn sm" type="button" onclick="runAutoAction('/api/v1/transcode/plan', {dry_run:true}, 'Transcode Plan')">Transcode Plan</button>
+                <button class="btn sm" type="button" onclick="runAutoAction('/api/v1/integrity/scan', {}, 'Integrity Scan')">Integrity Scan</button>
+              </div>
+              <div id="auto-out"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>Policy Bundles (Recyclarr / TRaSH)</h2>
+                <button class="btn sm" type="button" onclick="loadPolicyBundles()">Reload</button>
+              </div>
+              <div id="policy-bundles-list" class="view-stack" style="gap:8px;"></div>
+            </div>
+          </div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>User Requests (Seerr)</h2>
+                <button class="btn sm" type="button" onclick="loadOpsTab()">Refresh</button>
+              </div>
+              <div class="flex" style="margin-bottom:10px;">
+                <select id="req-kind"><option value="movie">Movie</option><option value="tv">TV</option></select>
+                <input id="req-title" type="text" placeholder="Title..." style="flex:1;min-width:140px;" />
+                <input id="req-user" type="text" placeholder="User" value="admin" style="width:100px;" />
+                <button class="btn primary sm" type="button" onclick="submitMediaRequest()">Submit</button>
+              </div>
+              <div id="requests-list" class="view-stack" style="gap:6px;"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>Retention, Telemetry &amp; Live TV</h2>
+                <button class="btn sm" type="button" onclick="runRetentionDry()">Evaluate Retention</button>
+              </div>
+              <div id="ops-summary-box" class="view-stack" style="gap:8px;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RULES & NAMING -->
+        <section id="tab-rules" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Profiles, Custom Formats &amp; Organizer Naming</h2>
+                <span class="small muted">Imported from Sonarr v3 / Radarr v3 and editable natively in Monarr SQLite</span>
+              </div>
+              <div class="flex">
+                <div class="segmented">
+                  <button class="seg-btn active" id="rules-kind-tv" type="button" onclick="setRulesKind('tv')">TV (Sonarr)</button>
+                  <button class="seg-btn" id="rules-kind-movie" type="button" onclick="setRulesKind('movie')">Movies (Radarr)</button>
+                </div>
+                <button class="btn sm" type="button" onclick="loadRulesTab()">Refresh</button>
+              </div>
+            </div>
+            <div id="rules-summary" class="chip-bar" style="margin-bottom:14px;"></div>
+            <div class="two-col" style="margin-bottom:14px;">
+              <div class="subbox">
+                <div class="row" style="margin-bottom:8px;"><strong>Quality Profiles</strong><span id="qp-count" class="small muted"></span></div>
+                <div id="rules-qp-cards" class="view-stack" style="gap:8px;"></div>
+              </div>
+              <div class="subbox">
+                <div class="row" style="margin-bottom:8px;">
+                  <strong>Custom Formats</strong>
+                  <input id="cf-filter" type="text" placeholder="Filter CF..." oninput="renderRulesCfList()" style="width:150px;padding:4px 8px;" />
+                </div>
+                <div id="rules-cf-cards" class="view-stack" style="gap:6px;max-height:360px;overflow-y:auto;"></div>
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="subbox">
+                <div style="font-weight:600;margin-bottom:8px;">Delay &amp; Release Profiles</div>
+                <div id="rules-dr-cards" class="view-stack" style="gap:8px;"></div>
+              </div>
+              <div class="subbox">
+                <div class="row" style="margin-bottom:8px;">
+                  <strong>Organizer Naming Configuration</strong>
+                  <button class="btn primary sm" type="button" onclick="saveNamingConfig()">Save Naming</button>
+                </div>
+                <textarea id="naming-editor" rows="10" class="mono" style="width:100%;font-size:12px;"></textarea>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULES & ARR PORT -->
+        <section id="tab-modules" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Local *arr Discovery &amp; Shadow Port</h2>
+                <span class="small muted">Probe local services and run read-only shadow ingestion of catalogs, profiles, CFs &amp; indexers</span>
+              </div>
+              <div class="flex">
+                <button class="btn sm" id="arr-discover-btn" type="button" onclick="discoverLocalArr()">Scan Stack</button>
+                <button class="btn primary sm" id="arr-port-btn" type="button" onclick="portLocalArr()">Port Everything (Read-Only)</button>
+              </div>
+            </div>
+            <div id="arr-apps-grid" class="cards-grid"></div>
+            <div id="arr-port-summary" class="subbox hidden" style="margin-top:12px;"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Modular Capabilities (Compile-Time &amp; Runtime Toggleable)</h2>
+                <span class="small muted" id="ecosystem-summary">Loading modules...</span>
+              </div>
+              <input id="mod-search" type="text" placeholder="Filter module or *arr..." oninput="renderModulesGrid()" style="width:220px;" />
+            </div>
+            <div id="mod-archetypes" class="chip-bar" style="margin-bottom:12px;"></div>
+            <div id="modules-grid" class="view-stack" style="gap:14px;"></div>
+          </div>
+        </section>
+
+        <!-- CONFIG & MCP -->
+        <section id="tab-config" class="view-stack hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Active Configuration (Secrets Redacted)</h2>
+                <span class="small muted">Streamable HTTP MCP endpoint: <span class="mono" id="mcp-url-label">/mcp</span></span>
+              </div>
+              <div class="flex">
+                <button class="btn sm" type="button" onclick="copyMcpEndpoint()">Copy MCP URL</button>
+                <button class="btn sm" type="button" onclick="loadConfig()">Refresh</button>
+              </div>
+            </div>
+            <pre id="config-out" class="code-out"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- SLIDE-OVER DETAIL DRAWER -->
+  <div id="detail-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this)closeDrawer()">
+    <aside class="drawer-panel" role="dialog" aria-modal="true">
+      <div class="drawer-head">
+        <div style="min-width:0;">
+          <h2 id="drawer-title" style="margin:0;font-size:17px;">Detail</h2>
+          <div id="drawer-subtitle" class="small muted" style="margin-top:3px;"></div>
+        </div>
+        <div class="flex">
+          <div id="drawer-actions" class="flex"></div>
+          <button class="btn sm" type="button" onclick="closeDrawer()">Close</button>
+        </div>
+      </div>
+      <div style="padding:10px 20px 0;border-bottom:1px solid var(--border);background:var(--panel);">
+        <div id="drawer-tabs" class="chip-bar" style="padding-bottom:10px;"></div>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- INTERACTIVE SEARCH MODAL -->
+  <div id="interactive-search-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeInteractiveSearch()">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <div style="min-width:0;">
+          <h2 id="isearch-title" style="margin:0;font-size:16px;">Interactive Search</h2>
+          <div id="isearch-subtitle" class="small muted" style="margin-top:2px;"></div>
+        </div>
+        <button class="btn sm" type="button" onclick="closeInteractiveSearch()">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="row" style="flex-wrap:wrap;">
+          <div id="isearch-filters" class="chip-bar"></div>
+          <div id="isearch-summary" class="chip-bar"></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Decision</th><th>Release</th><th>Quality</th><th>CF Score</th><th>Indexer &amp; Stats</th><th>Rejections</th><th>Action</th></tr></thead>
+            <tbody id="isearch-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GLOBAL COMMAND PALETTE (Cmd/Ctrl+K) -->
+  <div id="cmd-palette" class="modal-backdrop hidden" onclick="if(event.target===this)closeCmdPalette()">
+    <div class="modal-card narrow" style="width:min(640px,100%);" role="dialog" aria-modal="true">
+      <div style="padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;background:var(--panel);">
+        <input id="cmd-input" type="text" placeholder="Search TV shows, movies, transfers, or jump to view..." style="flex:1;border:none;background:transparent;padding:4px 2px;font-size:14px;" />
+        <kbd>ESC</kbd>
+      </div>
+      <div id="cmd-results" class="modal-body" style="max-height:420px;gap:4px;"></div>
+    </div>
+  </div>
+
+  <!-- GENERIC ADD MODAL (MAGNET / CATALOG ITEM) -->
+  <div id="add-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeAddModal()">
+    <div class="modal-card narrow" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="add-modal-title" style="margin:0;font-size:15px;">Add</h3>
+        <button class="btn sm" type="button" onclick="closeAddModal()">Close</button>
+      </div>
+      <div id="add-modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script>/*__MONARR_JS__*/</script>
+</body>
+</html>
