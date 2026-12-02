@@ -222,7 +222,9 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA journal_size_limit = 8388608;",
         )
         .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
 

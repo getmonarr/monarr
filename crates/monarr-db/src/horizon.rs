@@ -1869,12 +1869,32 @@ impl Database {
             title: String,
             year: Option<i64>,
             external_id: Option<String>,
-            metadata_json: String,
+            imdb_id: Option<String>,
+            tmdb_id: Option<u64>,
+            tvdb_id: Option<u64>,
+            tvmaze_id: Option<u64>,
+        }
+
+        fn json_opt_u64(v: rusqlite::types::Value) -> Option<u64> {
+            match v {
+                rusqlite::types::Value::Integer(i) if i > 0 => Some(i as u64),
+                rusqlite::types::Value::Real(f) if f > 0.0 => Some(f as u64),
+                rusqlite::types::Value::Text(s) => s.trim().parse::<u64>().ok().filter(|&n| n > 0),
+                _ => None,
+            }
         }
 
         self.with_conn(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT id, kind, title, year, external_id, metadata_json FROM catalog_items WHERE kind IN ('tv', 'movie')")
+                .prepare(
+                    "SELECT id, kind, title, year, external_id,
+                            json_extract(metadata_json, '$.imdb_id'),
+                            json_extract(metadata_json, '$.tmdb_id'),
+                            json_extract(metadata_json, '$.tvdb_id'),
+                            json_extract(metadata_json, '$.tvmaze_id')
+                     FROM catalog_items
+                     WHERE kind IN ('tv', 'movie')",
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let cat_rows: Vec<CatalogLinkRow> = stmt
                 .query_map([], |r| {
@@ -1884,7 +1904,10 @@ impl Database {
                         title: r.get(2)?,
                         year: r.get(3)?,
                         external_id: r.get(4)?,
-                        metadata_json: r.get(5)?,
+                        imdb_id: r.get::<_, Option<String>>(5)?,
+                        tmdb_id: json_opt_u64(r.get(6)?),
+                        tvdb_id: json_opt_u64(r.get(7)?),
+                        tvmaze_id: json_opt_u64(r.get(8)?),
                     })
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?
@@ -1899,19 +1922,29 @@ impl Database {
                     title,
                     year,
                     external_id: ext_id,
-                    metadata_json: meta_str,
+                    imdb_id: meta_imdb,
+                    tmdb_id: meta_tmdb,
+                    tvdb_id: meta_tvdb,
+                    tvmaze_id: meta_tvmaze,
                 } = cat;
-                let meta: Value = serde_json::from_str(&meta_str).unwrap_or(Value::Null);
-                let imdb = meta.get("imdb_id").and_then(Value::as_str).map(str::to_string).or_else(|| {
-                    ext_id.as_deref().and_then(|s| s.strip_prefix("imdb:").map(str::to_string))
+                let imdb = meta_imdb.filter(|s| !s.is_empty()).or_else(|| {
+                    ext_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("imdb:").map(str::to_string))
                 });
-                let tmdb = meta.get("tmdb_id").and_then(Value::as_u64).or_else(|| {
-                    ext_id.as_deref().and_then(|s| s.strip_prefix("tmdb:")).and_then(|v| v.parse().ok())
+                let tmdb = meta_tmdb.or_else(|| {
+                    ext_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("tmdb:"))
+                        .and_then(|v| v.parse().ok())
                 });
-                let tvdb = meta.get("tvdb_id").and_then(Value::as_u64).or_else(|| {
-                    ext_id.as_deref().and_then(|s| s.strip_prefix("tvdb:")).and_then(|v| v.parse().ok())
+                let tvdb = meta_tvdb.or_else(|| {
+                    ext_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("tvdb:"))
+                        .and_then(|v| v.parse().ok())
                 });
-                let tvmaze = meta.get("tvmaze_id").and_then(Value::as_u64);
+                let tvmaze = meta_tvmaze;
                 let norm = normalize_title_key(&title);
 
                 let matched_title_id: Option<String> = if let Some(ref im) = imdb {
@@ -2003,6 +2036,15 @@ impl Database {
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
                         if !milestones.is_empty() {
+                            let existing_meta: String = conn
+                                .query_row(
+                                    "SELECT metadata_json FROM catalog_items WHERE id = ?1",
+                                    params![cat_id],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or_else(|_| "{}".to_string());
+                            let meta: Value =
+                                serde_json::from_str(&existing_meta).unwrap_or(Value::Null);
                             let mut meta_obj = meta.as_object().cloned().unwrap_or_default();
                             meta_obj.insert(
                                 "horizon".to_string(),

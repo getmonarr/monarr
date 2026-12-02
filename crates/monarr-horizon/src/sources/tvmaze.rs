@@ -3,7 +3,74 @@ use crate::sources::{RawSighting, SourceBatchResult};
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use monarr_core::Result;
 use monarr_db::Database;
-use serde_json::Value;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct TvMazeEntry {
+    name: Option<String>,
+    season: Option<i64>,
+    number: Option<i64>,
+    airstamp: Option<String>,
+    airdate: Option<String>,
+    summary: Option<String>,
+    url: Option<String>,
+    show: Option<TvMazeShow>,
+    #[serde(rename = "_embedded")]
+    embedded: Option<TvMazeEmbedded>,
+}
+
+#[derive(Deserialize)]
+struct TvMazeEmbedded {
+    show: Option<TvMazeShow>,
+}
+
+#[derive(Deserialize)]
+struct TvMazeShow {
+    id: Option<u64>,
+    name: Option<String>,
+    #[serde(rename = "type")]
+    show_type: Option<String>,
+    premiered: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    weight: Option<u64>,
+    summary: Option<String>,
+    url: Option<String>,
+    externals: Option<TvMazeExternals>,
+    network: Option<TvMazeChannel>,
+    #[serde(rename = "webChannel")]
+    web_channel: Option<TvMazeChannel>,
+    image: Option<TvMazeImage>,
+}
+
+#[derive(Deserialize)]
+struct TvMazeExternals {
+    imdb: Option<String>,
+    thetvdb: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TvMazeChannel {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TvMazeImage {
+    medium: Option<String>,
+    original: Option<String>,
+}
+
+fn truncate_excerpt(s: String, max_chars: usize) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        return Some(trimmed.to_string());
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    Some(truncated)
+}
 
 pub async fn collect(
     http: &PoliteHttpClient,
@@ -48,126 +115,115 @@ pub async fn collect(
 }
 
 pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSighting>> {
-    let arr: Vec<Value> = serde_json::from_str(json_str)
+    let arr: Vec<TvMazeEntry> = serde_json::from_str(json_str)
         .map_err(|e| monarr_core::MonarrError::Parse(format!("tvmaze JSON parse error: {e}")))?;
     let mut out = Vec::with_capacity(arr.len());
 
     for item in arr {
-        let show = item
-            .get("show")
-            .or_else(|| item.get("_embedded").and_then(|e| e.get("show")));
+        let show = item.show.or_else(|| item.embedded.and_then(|e| e.show));
         let Some(show) = show else {
             continue;
         };
 
-        let Some(title) = show.get("name").and_then(Value::as_str).map(str::trim) else {
+        let Some(title) = show
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        if title.is_empty() {
-            continue;
-        }
 
-        let show_type = show.get("type").and_then(Value::as_str).unwrap_or("");
+        let show_type = show.show_type.as_deref().unwrap_or("");
         if matches!(show_type, "News" | "Sports" | "Talk Show") && is_web {
             continue;
         }
 
-        let season = item.get("season").and_then(Value::as_i64).map(|v| v as i32);
-        let episode = item.get("number").and_then(Value::as_i64).map(|v| v as i32);
+        let season = item.season.map(|v| v as i32);
+        let episode = item.number.map(|v| v as i32);
         if season.is_none() || episode.is_none() {
             continue;
         }
 
-        let (observed_time_utc, has_exact_time) =
-            if let Some(airstamp) = item.get("airstamp").and_then(Value::as_str) {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(airstamp) {
-                    (dt.with_timezone(&Utc), true)
-                } else {
-                    continue;
-                }
-            } else if let Some(airdate) = item.get("airdate").and_then(Value::as_str) {
-                if let Ok(nd) = NaiveDate::parse_from_str(airdate, "%Y-%m-%d") {
-                    (
-                        Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid time")),
-                        false,
-                    )
-                } else {
-                    continue;
-                }
+        let (observed_time_utc, has_exact_time) = if let Some(airstamp) = item.airstamp.as_deref() {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(airstamp) {
+                (dt.with_timezone(&Utc), true)
             } else {
                 continue;
-            };
+            }
+        } else if let Some(airdate) = item.airdate.as_deref() {
+            if let Ok(nd) = NaiveDate::parse_from_str(airdate, "%Y-%m-%d") {
+                (
+                    Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid time")),
+                    false,
+                )
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
 
-        let tvmaze_id = show.get("id").and_then(Value::as_u64);
-        let externals = show.get("externals");
-        let imdb_id = externals
-            .and_then(|e| e.get("imdb"))
-            .and_then(Value::as_str)
+        let tvmaze_id = show.id;
+        let imdb_id = show
+            .externals
+            .as_ref()
+            .and_then(|e| e.imdb.as_deref())
             .filter(|s| s.starts_with("tt"))
             .map(str::to_string);
-        let tvdb_id = externals
-            .and_then(|e| e.get("thetvdb"))
-            .and_then(Value::as_u64);
+        let tvdb_id = show.externals.as_ref().and_then(|e| e.thetvdb);
 
         let year = show
-            .get("premiered")
-            .and_then(Value::as_str)
+            .premiered
+            .as_deref()
             .and_then(|p| p.get(0..4))
             .and_then(|y| y.parse::<u16>().ok());
 
         let network = show
-            .get("network")
-            .and_then(|n| n.get("name"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                show.get("webChannel")
-                    .and_then(|n| n.get("name"))
-                    .and_then(Value::as_str)
-            })
+            .network
+            .as_ref()
+            .and_then(|n| n.name.as_deref())
+            .or_else(|| show.web_channel.as_ref().and_then(|n| n.name.as_deref()))
             .map(str::to_string);
 
-        let genre = show
-            .get("genres")
-            .and_then(Value::as_array)
-            .map(|gs| {
-                gs.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty());
+        let genre = if show.genres.is_empty() {
+            None
+        } else {
+            Some(show.genres.join(", "))
+        };
 
         let poster_url = show
-            .get("image")
-            .and_then(|i| i.get("medium").or_else(|| i.get("original")))
-            .and_then(Value::as_str)
+            .image
+            .as_ref()
+            .and_then(|i| i.medium.as_deref().or(i.original.as_deref()))
             .map(str::to_string);
 
         let backdrop_url = show
-            .get("image")
-            .and_then(|i| i.get("original"))
-            .and_then(Value::as_str)
+            .image
+            .as_ref()
+            .and_then(|i| i.original.as_deref())
             .map(str::to_string);
 
-        let popularity_users = show.get("weight").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let popularity_users = show.weight.unwrap_or(0) as u32;
 
         let episode_title = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let excerpt = item
-            .get("summary")
-            .and_then(Value::as_str)
-            .or_else(|| show.get("summary").and_then(Value::as_str))
+            .summary
+            .as_deref()
+            .or(show.summary.as_deref())
             .map(strip_html_tags)
-            .filter(|s| !s.is_empty());
+            .and_then(|s| truncate_excerpt(s, 400));
 
         let source_url = item
-            .get("url")
-            .and_then(Value::as_str)
-            .or_else(|| show.get("url").and_then(Value::as_str))
+            .url
+            .as_deref()
+            .or(show.url.as_deref())
             .unwrap_or("https://www.tvmaze.com")
             .to_string();
 

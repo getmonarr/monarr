@@ -17,10 +17,14 @@ use monarr_db::horizon::{
     HorizonSourceStateRow, HorizonTitleRow,
 };
 use monarr_db::Database;
-use reconcile::{reconcile_sightings, record_parser_drift_if_needed, ReconcileSummary};
+#[cfg(test)]
+use reconcile::reconcile_sightings;
+use reconcile::{reconcile_sightings_batch, record_parser_drift_if_needed, ReconcileSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sources::{EpguidesEntry, RawSighting, SourceBatchResult};
+#[cfg(test)]
+use sources::RawSighting;
+use sources::{EpguidesEntry, SourceBatchResult};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -238,20 +242,24 @@ impl HorizonEngine {
         };
 
         let mut source_reports = Vec::new();
-        let mut all_sightings: Vec<RawSighting> = Vec::new();
         let mut epguides_entries: Vec<EpguidesEntry> = Vec::new();
         let mut drift_conflicts = 0usize;
+        let mut summary = ReconcileSummary::default();
+        let write_catalog_meta = dcfg.enrich_library && !lock_mutations;
+        let threshold_hours = dcfg.conflict_threshold_hours;
 
-        // Collect enabled sources sequentially/politely (respecting 256 MB memory cap & per-host buckets)
+        // Collect & reconcile enabled sources one at a time so peak heap stays well under 256 MB.
         if wants("epguides", dcfg.sources.epguides) {
             let res = sources::epguides::collect(&self.http, &self.db).await;
             self.handle_source_outcome(
                 "epguides",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -267,9 +275,11 @@ impl HorizonEngine {
                 "tvmaze",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -279,21 +289,30 @@ impl HorizonEngine {
                 "pogdesign",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
+
+        // Release epguides lookup table before fetching movie/Wikipedia sources.
+        epguides_entries.clear();
+        epguides_entries.shrink_to_fit();
+
         if wants("dvdsreleasedates", dcfg.sources.dvdsreleasedates) {
             let res = sources::dvdsreleasedates::collect(&self.http, &self.db).await;
             self.handle_source_outcome(
                 "dvdsreleasedates",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -303,9 +322,11 @@ impl HorizonEngine {
                 "bluray_rss",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -315,9 +336,11 @@ impl HorizonEngine {
                 "the_numbers",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -327,9 +350,11 @@ impl HorizonEngine {
                 "wikipedia",
                 res,
                 &mut source_reports,
-                &mut all_sightings,
                 &mut epguides_entries,
                 &mut drift_conflicts,
+                &mut summary,
+                threshold_hours,
+                write_catalog_meta,
             )
             .await;
         }
@@ -340,9 +365,11 @@ impl HorizonEngine {
                     "tmdb",
                     res,
                     &mut source_reports,
-                    &mut all_sightings,
                     &mut epguides_entries,
                     &mut drift_conflicts,
+                    &mut summary,
+                    threshold_hours,
+                    write_catalog_meta,
                 )
                 .await;
             } else {
@@ -361,9 +388,11 @@ impl HorizonEngine {
                     "tvdb",
                     res,
                     &mut source_reports,
-                    &mut all_sightings,
                     &mut epguides_entries,
                     &mut drift_conflicts,
+                    &mut summary,
+                    threshold_hours,
+                    write_catalog_meta,
                 )
                 .await;
             } else {
@@ -376,15 +405,10 @@ impl HorizonEngine {
             }
         }
 
-        let summary: ReconcileSummary = reconcile_sightings(
-            &self.db,
-            all_sightings,
-            &epguides_entries,
-            dcfg.conflict_threshold_hours,
-            dcfg.enrich_library,
-            lock_mutations,
-        )
-        .await?;
+        summary.library_linked = self
+            .db
+            .horizon_link_catalog_items(write_catalog_meta)
+            .await?;
 
         let writeback_skipped = if lock_mutations && dcfg.enrich_library {
             Some("runtime mutations locked; skipped catalog_items.metadata_json writeback".into())
@@ -404,14 +428,17 @@ impl HorizonEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_source_outcome(
         &self,
         source: &str,
         res: Result<SourceBatchResult>,
         reports: &mut Vec<SourceSyncReport>,
-        all_sightings: &mut Vec<RawSighting>,
         epguides_entries: &mut Vec<EpguidesEntry>,
         drift_conflicts: &mut usize,
+        summary: &mut ReconcileSummary,
+        conflict_threshold_hours: i64,
+        write_catalog_metadata: bool,
     ) {
         let prev_count = self
             .db
@@ -454,8 +481,39 @@ impl HorizonEngine {
                         *drift_conflicts += 1;
                     }
                 }
-                all_sightings.extend(batch.sightings);
-                epguides_entries.extend(batch.epguides_entries);
+                if !batch.epguides_entries.is_empty() {
+                    epguides_entries.extend(batch.epguides_entries);
+                }
+                if !batch.sightings.is_empty() {
+                    match reconcile_sightings_batch(
+                        &self.db,
+                        batch.sightings,
+                        epguides_entries,
+                        conflict_threshold_hours,
+                        write_catalog_metadata,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(batch_sum) => {
+                            summary.observations_upserted += batch_sum.observations_upserted;
+                            summary.titles_touched += batch_sum.titles_touched;
+                            summary.events_upserted += batch_sum.events_upserted;
+                            summary.conflicts_opened += batch_sum.conflicts_opened;
+                        }
+                        Err(e) => {
+                            let msg = format!("reconcile error: {e}");
+                            warn!(source, error = %msg, "horizon batch reconcile failed");
+                            reports.push(SourceSyncReport {
+                                source: source.to_string(),
+                                status: "error".to_string(),
+                                items: count,
+                                error: Some(msg),
+                            });
+                            return;
+                        }
+                    }
+                }
                 reports.push(SourceSyncReport {
                     source: source.to_string(),
                     status: "ok".to_string(),

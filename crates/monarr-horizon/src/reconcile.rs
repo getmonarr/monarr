@@ -9,6 +9,7 @@ use monarr_db::Database;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ReconcileSummary {
@@ -18,6 +19,8 @@ pub struct ReconcileSummary {
     pub conflicts_opened: usize,
     pub library_linked: usize,
 }
+
+static TRAILING_YEAR_RE: OnceLock<Regex> = OnceLock::new();
 
 pub fn source_authority_weight(source: &str, kind: &str, milestone: &str) -> f64 {
     match (kind, milestone, source) {
@@ -54,7 +57,8 @@ pub fn clean_title_and_year(
     raw: &str,
     existing_year: Option<u16>,
 ) -> (String, String, Option<u16>) {
-    let yr_re = Regex::new(r"\s*\((\d{4})\)\s*$").expect("valid trailing year regex");
+    let yr_re = TRAILING_YEAR_RE
+        .get_or_init(|| Regex::new(r"\s*\((\d{4})\)\s*$").expect("valid trailing year regex"));
     let extracted_year = yr_re
         .captures(raw.trim())
         .and_then(|c| c[1].parse::<u16>().ok());
@@ -93,6 +97,25 @@ pub async fn reconcile_sightings(
     conflict_threshold_hours: i64,
     enrich_library: bool,
     lock_runtime_mutations: bool,
+) -> Result<ReconcileSummary> {
+    reconcile_sightings_batch(
+        db,
+        sightings,
+        epguides_entries,
+        conflict_threshold_hours,
+        enrich_library && !lock_runtime_mutations,
+        true,
+    )
+    .await
+}
+
+pub async fn reconcile_sightings_batch(
+    db: &Database,
+    sightings: Vec<RawSighting>,
+    epguides_entries: &[EpguidesEntry],
+    conflict_threshold_hours: i64,
+    write_catalog_metadata: bool,
+    link_catalog: bool,
 ) -> Result<ReconcileSummary> {
     let epguides_map: HashMap<&str, &EpguidesEntry> = epguides_entries
         .iter()
@@ -448,9 +471,11 @@ pub async fn reconcile_sightings(
     }
 
     summary.titles_touched = touched_titles.len();
-    summary.library_linked = db
-        .horizon_link_catalog_items(enrich_library && !lock_runtime_mutations)
-        .await?;
+    if link_catalog {
+        summary.library_linked = db
+            .horizon_link_catalog_items(write_catalog_metadata)
+            .await?;
+    }
 
     Ok(summary)
 }
