@@ -893,6 +893,9 @@ impl MediaManager {
                 if !m.monitored || m.status == "available" {
                     continue;
                 }
+                if m.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem") {
+                    continue;
+                }
                 let meta = RadarrMovieMeta::from_catalog_item(&m);
                 if RadarrDomain::is_movie_available(&meta, 0, now) {
                     continue;

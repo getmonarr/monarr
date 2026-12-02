@@ -1416,6 +1416,26 @@ async fn wanted_unreleased_separates_in_cinemas_upcoming_and_tba_sorted_soonest_
     });
     db.upsert_catalog_item(&mv_ann).await.unwrap();
 
+    // Legacy empty filesystem folder (must NOT be misclassified as TBA unreleased!).
+    let mut fs_dir = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Kung Fu Panda".into(),
+            year: Some(2008),
+            external_id: None,
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    fs_dir.metadata_json = json!({
+        "source_app": "filesystem",
+        "file_count": 0,
+        "size_bytes": 0,
+    });
+    db.upsert_catalog_item(&fs_dir).await.unwrap();
+
     // 4. TV series with 1 aired missing, 2 upcoming future episodes, and 1 TBA episode.
     let series = mgr
         .add_item(AddCatalogRequest {

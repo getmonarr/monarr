@@ -724,6 +724,9 @@ fn classify_movie_availability(
     if item.kind != MediaKind::Movie {
         return ("missing_released", None);
     }
+    if item.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem") {
+        return ("unmonitored", None);
+    }
 
     let meta = &item.metadata_json;
     let in_cinemas = parse_meta_date(meta.get("in_cinemas"));
@@ -3829,6 +3832,13 @@ mod tests {
                 }),
             ),
             make_movie("m5", "Unmonitored Movie", "wanted", false, json!({})),
+            make_movie(
+                "fs:movie:kungfu",
+                "Kung Fu Panda",
+                "wanted",
+                true,
+                json!({ "source_app": "filesystem", "file_count": 0 }),
+            ),
         ];
 
         let app = build_router(
@@ -3882,6 +3892,7 @@ mod tests {
         for (filter, expected_total, expected_state) in [
             ("in_cinemas", 1usize, "in_cinemas"),
             ("unreleased", 2usize, "in_cinemas"),
+            ("tba", 0usize, ""),
             ("missing_released", 1usize, "missing_released"),
             ("on_disk", 1usize, "on_disk"),
         ] {
@@ -3906,10 +3917,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(lib_body["total"], expected_total, "filter={filter}");
-            assert_eq!(
-                lib_body["items"][0]["availability_state"], expected_state,
-                "filter={filter}"
-            );
+            if expected_total > 0 {
+                assert_eq!(
+                    lib_body["items"][0]["availability_state"], expected_state,
+                    "filter={filter}"
+                );
+            }
         }
     }
 }
