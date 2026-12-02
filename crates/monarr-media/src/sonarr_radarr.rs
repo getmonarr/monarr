@@ -1,7 +1,7 @@
 use crate::{build_safety_verdict, MediaManager};
 use chrono::{DateTime, Duration, Utc};
 #[cfg(feature = "movies")]
-use monarr_arr::domains::radarr::{RadarrDomain, RadarrMovieMeta};
+use monarr_arr::domains::radarr::{MovieStatusType, RadarrDomain, RadarrMovieMeta};
 #[cfg(feature = "tv")]
 use monarr_arr::domains::sonarr::{RenamePreviewItem, SonarrDomain, SonarrSeriesMeta};
 use monarr_core::config::ArrSourceConfig;
@@ -703,6 +703,49 @@ impl MediaManager {
         });
     }
 
+    fn sort_unreleased_records(records: &mut [Value]) {
+        records.sort_by(|a, b| {
+            let da = a
+                .get("air_date")
+                .or_else(|| a.get("release_date"))
+                .and_then(Value::as_str);
+            let db = b
+                .get("air_date")
+                .or_else(|| b.get("release_date"))
+                .and_then(Value::as_str);
+            // Soonest release date first; undated TBA items go at the end.
+            match (da, db) {
+                (Some(sa), Some(sb)) => sa.cmp(sb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| {
+                let ta = a
+                    .get("series_title")
+                    .or_else(|| a.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let tb = b
+                    .get("series_title")
+                    .or_else(|| b.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                ta.cmp(tb)
+            })
+            .then_with(|| {
+                let sa = a.get("season").and_then(Value::as_i64).unwrap_or(0);
+                let sb = b.get("season").and_then(Value::as_i64).unwrap_or(0);
+                sa.cmp(&sb)
+            })
+            .then_with(|| {
+                let ea = a.get("episode").and_then(Value::as_i64).unwrap_or(0);
+                let eb = b.get("episode").and_then(Value::as_i64).unwrap_or(0);
+                ea.cmp(&eb)
+            })
+        });
+    }
+
     pub async fn list_wanted_missing(&self, kind: Option<MediaKind>) -> Result<Value> {
         let now = Utc::now();
         let mut records = Vec::new();
@@ -738,6 +781,7 @@ impl MediaManager {
                         "episode": n.secondary_index,
                         "title": n.title,
                         "air_date": n.air_or_release_at,
+                        "availability_state": "missing_released",
                         "quality_profile": series.quality_profile,
                     }));
                 }
@@ -766,6 +810,7 @@ impl MediaManager {
                         "title": m.title,
                         "year": m.year,
                         "release_date": release_date,
+                        "availability_state": "missing_released",
                         "quality_profile": m.quality_profile,
                         "status": m.status,
                     }));
@@ -774,6 +819,139 @@ impl MediaManager {
         }
         Self::sort_wanted_records(&mut records);
         Ok(json!({ "count": records.len(), "items": records }))
+    }
+
+    pub async fn list_wanted_unreleased(
+        &self,
+        kind: Option<MediaKind>,
+        stage: Option<&str>,
+    ) -> Result<Value> {
+        let now = Utc::now();
+        let stage_filter = stage
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut records = Vec::new();
+        let mut in_cinemas_count = 0usize;
+        let mut upcoming_count = 0usize;
+        let mut tba_count = 0usize;
+
+        if kind.is_none() || kind == Some(MediaKind::Tv) {
+            let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+            let item_map: HashMap<String, CatalogItem> =
+                items.into_iter().map(|i| (i.id.clone(), i)).collect();
+            let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
+            for n in nodes {
+                if n.node_kind != CatalogNodeKind::Episode
+                    || !n.monitored
+                    || n.status == NodeStatus::Available
+                {
+                    continue;
+                }
+                let Some(series) = item_map.get(&n.catalog_item_id) else {
+                    continue;
+                };
+                if !series.monitored {
+                    continue;
+                }
+                let (avail_state, avail_label) = match n.air_or_release_at {
+                    None => {
+                        tba_count += 1;
+                        ("tba", "TBA · Unscheduled")
+                    }
+                    Some(air_dt) if air_dt > now => {
+                        upcoming_count += 1;
+                        ("upcoming", "Upcoming Episode")
+                    }
+                    Some(_) => continue,
+                };
+                if stage_filter.as_deref().is_some_and(|f| f != avail_state) {
+                    continue;
+                }
+                records.push(json!({
+                    "kind": "tv",
+                    "catalog_item_id": series.id,
+                    "series_title": series.title,
+                    "node_id": n.id,
+                    "season": n.index_number,
+                    "episode": n.secondary_index,
+                    "title": n.title,
+                    "air_date": n.air_or_release_at,
+                    "availability_state": avail_state,
+                    "availability_label": avail_label,
+                    "quality_profile": series.quality_profile,
+                }));
+            }
+        }
+
+        if kind.is_none() || kind == Some(MediaKind::Movie) {
+            let movies = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
+            #[cfg(not(feature = "movies"))]
+            let _ = (&movies, &mut in_cinemas_count);
+            #[cfg(feature = "movies")]
+            for m in movies {
+                if !m.monitored || m.status == "available" {
+                    continue;
+                }
+                let meta = RadarrMovieMeta::from_catalog_item(&m);
+                if RadarrDomain::is_movie_available(&meta, 0, now) {
+                    continue;
+                }
+                let eff_release = RadarrDomain::effective_release_date(&meta);
+                let has_digital_or_physical =
+                    meta.digital_release.is_some() || meta.physical_release.is_some();
+                let is_in_cinemas = meta.status == MovieStatusType::InCinemas
+                    || meta.in_cinemas.is_some_and(|ic| ic <= now);
+                let (avail_state, avail_label) = if is_in_cinemas {
+                    in_cinemas_count += 1;
+                    (
+                        "in_cinemas",
+                        if has_digital_or_physical {
+                            "In Cinemas · Awaiting Digital"
+                        } else {
+                            "In Cinemas · No Digital Date"
+                        },
+                    )
+                } else if eff_release.is_some() || meta.in_cinemas.is_some() {
+                    upcoming_count += 1;
+                    ("upcoming", "Announced · Unreleased")
+                } else {
+                    tba_count += 1;
+                    ("tba", "TBA · Unscheduled")
+                };
+
+                if stage_filter.as_deref().is_some_and(|f| f != avail_state) {
+                    continue;
+                }
+                let display_date = eff_release.or(meta.in_cinemas);
+                records.push(json!({
+                    "kind": "movie",
+                    "catalog_item_id": m.id,
+                    "title": m.title,
+                    "year": m.year,
+                    "release_date": display_date,
+                    "in_cinemas": meta.in_cinemas,
+                    "digital_release": meta.digital_release,
+                    "physical_release": meta.physical_release,
+                    "minimum_availability": format!("{:?}", meta.minimum_availability).to_lowercase(),
+                    "availability_state": avail_state,
+                    "availability_label": avail_label,
+                    "quality_profile": m.quality_profile,
+                }));
+            }
+        }
+
+        Self::sort_unreleased_records(&mut records);
+        Ok(json!({
+            "count": records.len(),
+            "stage_counts": {
+                "in_cinemas": in_cinemas_count,
+                "upcoming": upcoming_count,
+                "tba": tba_count,
+                "total": in_cinemas_count + upcoming_count + tba_count,
+            },
+            "items": records,
+        }))
     }
 
     pub async fn list_wanted_cutoff(&self, kind: Option<MediaKind>) -> Result<Value> {

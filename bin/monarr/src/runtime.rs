@@ -2150,6 +2150,21 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-books",
         feature = "media-subtitles"
     ))]
+    async fn wanted_unreleased(
+        &self,
+        kind: Option<monarr_core::MediaKind>,
+        stage: Option<&str>,
+    ) -> Result<Value> {
+        self.media.list_wanted_unreleased(kind, stage).await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
     async fn activity_queue(&self) -> Result<Value> {
         self.media.list_activity_queue().await
     }

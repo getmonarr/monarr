@@ -1330,3 +1330,201 @@ async fn sonarr_wanted_missing_excludes_tba_null_air_date_and_sorts_desc() {
     assert_eq!(items[0]["title"], "Newer Aired Episode");
     assert_eq!(items[1]["title"], "Older Aired Episode");
 }
+
+#[tokio::test]
+async fn wanted_unreleased_separates_in_cinemas_upcoming_and_tba_sorted_soonest_first() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let events = EventBus::default();
+    let storage = StorageEngine::new(db.clone());
+    let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+    let router = TransferRouter::new(ExternalClientsConfig::default());
+    let mgr = MediaManager::new(
+        MediaConfig {
+            tv_root: dir.path().join("media/tv"),
+            movie_root: dir.path().join("media/movies"),
+            ..Default::default()
+        },
+        ImportMode::Hardlink,
+        db.clone(),
+        storage,
+        indexers,
+        router,
+        events,
+    );
+
+    let now = Utc::now();
+    // 1. Released & missing movie (digital release in the past -> actionable Missing).
+    let mut mv_rel = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Released Film".into(),
+            year: Some(2025),
+            external_id: Some("tt1000001".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    mv_rel.metadata_json = json!({
+        "status": "released",
+        "minimum_availability": "released",
+        "in_cinemas": (now - Duration::days(120)).to_rfc3339(),
+        "digital_release": (now - Duration::days(30)).to_rfc3339(),
+    });
+    db.upsert_catalog_item(&mv_rel).await.unwrap();
+
+    // 2. In-cinemas movie awaiting digital release.
+    let mut mv_cin = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Theater Waiting Film".into(),
+            year: Some(2026),
+            external_id: Some("tt1000002".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    mv_cin.metadata_json = json!({
+        "status": "inCinemas",
+        "minimum_availability": "released",
+        "in_cinemas": (now - Duration::days(7)).to_rfc3339(),
+        "digital_release": (now + Duration::days(21)).to_rfc3339(),
+    });
+    db.upsert_catalog_item(&mv_cin).await.unwrap();
+
+    // 3. Announced future movie.
+    let mut mv_ann = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Future Blockbuster".into(),
+            year: Some(2027),
+            external_id: Some("tt1000003".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    mv_ann.metadata_json = json!({
+        "status": "announced",
+        "minimum_availability": "released",
+        "in_cinemas": (now + Duration::days(90)).to_rfc3339(),
+    });
+    db.upsert_catalog_item(&mv_ann).await.unwrap();
+
+    // 4. TV series with 1 aired missing, 2 upcoming future episodes, and 1 TBA episode.
+    let series = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Show With Upcoming".into(),
+            year: Some(2025),
+            external_id: Some("555555".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    db.upsert_catalog_nodes_batch(&[
+        CatalogNode {
+            id: format!("{}:s01e01", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Already Aired".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(5)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s01e02", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(2),
+            title: "Soonest Future Ep".into(),
+            monitored: true,
+            air_or_release_at: Some(now + Duration::days(5)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s01e03", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(3),
+            title: "Later Future Ep".into(),
+            monitored: true,
+            air_or_release_at: Some(now + Duration::days(40)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s01e04", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(4),
+            title: "TBA Unscheduled Ep".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let missing = mgr.list_wanted_missing(None).await.unwrap();
+    let miss_items = missing["items"].as_array().unwrap();
+    assert_eq!(miss_items.len(), 2);
+    assert!(miss_items
+        .iter()
+        .all(|x| x["availability_state"] == "missing_released"));
+
+    let unreleased = mgr.list_wanted_unreleased(None, None).await.unwrap();
+    assert_eq!(unreleased["stage_counts"]["in_cinemas"], 1);
+    assert_eq!(unreleased["stage_counts"]["upcoming"], 3);
+    assert_eq!(unreleased["stage_counts"]["tba"], 1);
+    let unrel_items = unreleased["items"].as_array().unwrap();
+    assert_eq!(unrel_items.len(), 5);
+    // Ascending order: Soonest Future Ep (+5d), Theater Waiting (+21d), Later Future (+40d), Future Blockbuster (+180d), TBA (last)
+    assert_eq!(unrel_items[0]["title"], "Soonest Future Ep");
+    assert_eq!(unrel_items[1]["title"], "Theater Waiting Film");
+    assert_eq!(unrel_items[1]["availability_state"], "in_cinemas");
+    assert_eq!(unrel_items[4]["title"], "TBA Unscheduled Ep");
+    assert_eq!(unrel_items[4]["availability_state"], "tba");
+
+    // Stage filter keeps full stage_counts while filtering returned items.
+    let cin_only = mgr
+        .list_wanted_unreleased(None, Some("in_cinemas"))
+        .await
+        .unwrap();
+    assert_eq!(cin_only["count"], 1);
+    assert_eq!(cin_only["stage_counts"]["in_cinemas"], 1);
+    assert_eq!(cin_only["stage_counts"]["upcoming"], 3);
+    assert_eq!(cin_only["items"][0]["title"], "Theater Waiting Film");
+}

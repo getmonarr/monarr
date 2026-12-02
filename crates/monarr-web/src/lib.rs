@@ -10,8 +10,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    AddTransferRequest, DeletePolicy, EventBus, MediaKind, Module, ModuleId, MonarrError, Result,
-    SearchQuery, TransferAction, TransferSource, TransferState,
+    AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module, ModuleId,
+    MonarrError, Result, SearchQuery, TransferAction, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -57,6 +57,8 @@ struct SearchParams {
 struct LibraryParams {
     kind: Option<String>,
     q: Option<String>,
+    availability: Option<String>,
+    status: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
 }
@@ -82,6 +84,7 @@ struct KindQueryParams {
 #[derive(Debug, Deserialize)]
 struct WantedParams {
     kind: Option<String>,
+    stage: Option<String>,
     q: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -336,6 +339,7 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             post(api_library_interactive_search),
         )
         .route("/api/v1/wanted/missing", get(api_wanted_missing))
+        .route("/api/v1/wanted/unreleased", get(api_wanted_unreleased))
         .route("/api/v1/wanted/cutoff", get(api_wanted_cutoff))
         .route("/api/v1/activity/queue", get(api_activity_queue))
         .route("/api/v1/activity/history", get(api_activity_history))
@@ -689,6 +693,111 @@ fn parse_optional_json_body(body: &axum::body::Bytes) -> std::result::Result<Val
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
 }
 
+fn parse_meta_date(v: Option<&Value>) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = v?.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                .map(|ndt| ndt.and_utc())
+        })
+}
+
+/// Canonical 6-state availability classification for UI badges & filtering,
+/// matching Radarr's `IsAvailable(delay=0)` semantics for movies.
+fn classify_movie_availability(
+    item: &CatalogItem,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (&'static str, Option<String>) {
+    if item.status == "available" {
+        return ("on_disk", None);
+    }
+    if !item.monitored {
+        return ("unmonitored", None);
+    }
+    if item.kind != MediaKind::Movie {
+        return ("missing_released", None);
+    }
+
+    let meta = &item.metadata_json;
+    let in_cinemas = parse_meta_date(meta.get("in_cinemas"));
+    let digital_release = parse_meta_date(meta.get("digital_release"));
+    let physical_release = parse_meta_date(meta.get("physical_release"));
+    let min_avail = meta
+        .get("minimum_availability")
+        .and_then(Value::as_str)
+        .unwrap_or("released")
+        .to_ascii_lowercase();
+    let meta_status = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("announced")
+        .to_ascii_lowercase();
+
+    let effective_release = match min_avail.as_str() {
+        "tba" | "announced" => [in_cinemas, digital_release, physical_release]
+            .into_iter()
+            .flatten()
+            .min(),
+        "incinemas" | "in_cinemas" if in_cinemas.is_some() => in_cinemas,
+        _ => match (digital_release, physical_release) {
+            (Some(d), Some(p)) => Some(d.min(p)),
+            (Some(d), None) => Some(d),
+            (None, Some(p)) => Some(p),
+            (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
+        },
+    };
+
+    let is_avail = match min_avail.as_str() {
+        "tba" | "announced" => true,
+        "incinemas" | "in_cinemas" => {
+            let min_date = in_cinemas.or_else(|| match (physical_release, digital_release) {
+                (Some(p), Some(d)) => Some(p.min(d)),
+                (Some(p), None) => Some(p),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            });
+            min_date.is_some_and(|d| now >= d)
+        }
+        _ => {
+            let min_date = match (physical_release, digital_release) {
+                (Some(p), Some(d)) => Some(p.min(d)),
+                (Some(p), None) => Some(p),
+                (None, Some(d)) => Some(d),
+                (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
+            };
+            min_date.is_some_and(|d| now >= d)
+        }
+    };
+
+    if is_avail {
+        return (
+            "missing_released",
+            effective_release.map(|d| d.to_rfc3339()),
+        );
+    }
+
+    let eff_or_cin = effective_release.or(in_cinemas).map(|d| d.to_rfc3339());
+    if meta_status == "incinemas" || in_cinemas.is_some_and(|ic| ic <= now) {
+        let dig_or_phys_or_cin = digital_release
+            .or(physical_release)
+            .or(effective_release)
+            .or(in_cinemas)
+            .map(|d| d.to_rfc3339());
+        ("in_cinemas", dig_or_phys_or_cin)
+    } else if eff_or_cin.is_some() {
+        ("upcoming", eff_or_cin)
+    } else {
+        ("tba", None)
+    }
+}
+
 async fn api_library_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -698,15 +807,28 @@ async fn api_library_list(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind = p.kind.as_deref().and_then(MediaKind::parse);
+    let now = chrono::Utc::now();
     match st.control.list_library(kind).await {
-        Ok(mut items) => {
+        Ok(items) => {
             let q_needle =
                 p.q.as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_ascii_lowercase);
-            if let Some(ref q) = q_needle {
-                items.retain(|item| {
+            let avail_filter = p
+                .availability
+                .as_deref()
+                .or(p.status.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+
+            let enriched: Vec<Value> = items
+                .into_iter()
+                .filter(|item| {
+                    let Some(ref q) = q_needle else {
+                        return true;
+                    };
                     let title_match = item.title.to_ascii_lowercase().contains(q);
                     let ext_match = item
                         .external_id
@@ -718,13 +840,39 @@ async fn api_library_list(
                         .to_ascii_lowercase()
                         .contains(q);
                     title_match || ext_match || path_match
-                });
-            }
+                })
+                .filter_map(|item| {
+                    let (avail_state, eff_date) = classify_movie_availability(&item, now);
+                    if let Some(ref af) = avail_filter {
+                        let matched = match af.as_str() {
+                            "on_disk" | "available" => avail_state == "on_disk",
+                            "missing_released" | "wanted" => avail_state == "missing_released",
+                            "unreleased" => {
+                                matches!(avail_state, "in_cinemas" | "upcoming" | "tba")
+                            }
+                            "in_cinemas" => avail_state == "in_cinemas",
+                            "upcoming" => avail_state == "upcoming",
+                            "tba" => avail_state == "tba",
+                            "unmonitored" => avail_state == "unmonitored",
+                            other => item.status.eq_ignore_ascii_case(other),
+                        };
+                        if !matched {
+                            return None;
+                        }
+                    }
+                    let mut val = serde_json::to_value(&item).unwrap_or(Value::Null);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("availability_state".into(), json!(avail_state));
+                        obj.insert("effective_release_date".into(), json!(eff_date));
+                    }
+                    Some(val)
+                })
+                .collect();
 
-            let total = items.len();
+            let total = enriched.len();
             if p.offset.is_some() || p.limit.is_some() {
                 let offset = p.offset.unwrap_or(0);
-                let iter = items.into_iter().skip(offset);
+                let iter = enriched.into_iter().skip(offset);
                 let paged: Vec<_> = match p.limit {
                     Some(lim) => iter.take(lim).collect(),
                     None => iter.collect(),
@@ -738,7 +886,7 @@ async fn api_library_list(
                 .into_response()
             } else {
                 Json(json!({
-                    "items": items,
+                    "items": enriched,
                     "total": total,
                 }))
                 .into_response()
@@ -1003,6 +1151,8 @@ fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response
                 "episode_title",
                 "quality_profile",
                 "current_quality",
+                "availability_state",
+                "availability_label",
             ]
             .iter()
             .any(|field| {
@@ -1021,14 +1171,19 @@ fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response
         .take(limit)
         .cloned()
         .collect();
-    Json(json!({
+    let mut out = json!({
         "total": total,
         "count": page.len(),
         "offset": offset,
         "limit": limit,
         "items": page,
-    }))
-    .into_response()
+    });
+    if let Some(sc) = val.get("stage_counts") {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("stage_counts".into(), sc.clone());
+        }
+    }
+    Json(out).into_response()
 }
 
 async fn api_wanted_missing(
@@ -1044,6 +1199,24 @@ async fn api_wanted_missing(
         Err(resp) => return resp,
     };
     paginate_wanted_result(st.control.wanted_missing(kind).await, &q)
+}
+
+async fn api_wanted_unreleased(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<WantedParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    paginate_wanted_result(
+        st.control.wanted_unreleased(kind, q.stage.as_deref()).await,
+        &q,
+    )
 }
 
 async fn api_wanted_cutoff(
@@ -3545,5 +3718,198 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scan_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn wanted_unreleased_and_library_availability_filter_work() {
+        struct AvailMockControl {
+            movies: Vec<CatalogItem>,
+        }
+        #[async_trait]
+        impl ControlPlane for AvailMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(self.movies.clone())
+            }
+            async fn wanted_unreleased(
+                &self,
+                _kind: Option<MediaKind>,
+                stage: Option<&str>,
+            ) -> Result<Value> {
+                let items = if stage == Some("in_cinemas") {
+                    vec![
+                        json!({ "kind": "movie", "title": "Theater Film", "availability_state": "in_cinemas" }),
+                    ]
+                } else {
+                    vec![
+                        json!({ "kind": "movie", "title": "Theater Film", "availability_state": "in_cinemas" }),
+                        json!({ "kind": "tv", "series_title": "Future Show", "title": "Ep", "availability_state": "upcoming" }),
+                    ]
+                };
+                Ok(json!({
+                    "count": items.len(),
+                    "stage_counts": { "in_cinemas": 1, "upcoming": 1, "tba": 0, "total": 2 },
+                    "items": items,
+                }))
+            }
+        }
+
+        let now = chrono::Utc::now();
+        let make_movie =
+            |id: &str, title: &str, status: &str, monitored: bool, meta: Value| CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2026),
+                external_id: None,
+                monitored,
+                quality_profile: "default".into(),
+                root_path: std::path::PathBuf::from("/movies"),
+                status: status.into(),
+                metadata_json: meta,
+                created_at: now,
+                updated_at: now,
+            };
+        let movies = vec![
+            make_movie("m1", "On Disk Movie", "available", true, json!({})),
+            make_movie(
+                "m2",
+                "Released Missing",
+                "wanted",
+                true,
+                json!({
+                    "status": "released",
+                    "minimum_availability": "released",
+                    "digital_release": (now - chrono::Duration::days(10)).to_rfc3339(),
+                }),
+            ),
+            make_movie(
+                "m3",
+                "In Cinemas Only",
+                "wanted",
+                true,
+                json!({
+                    "status": "inCinemas",
+                    "minimum_availability": "released",
+                    "in_cinemas": (now - chrono::Duration::days(5)).to_rfc3339(),
+                    "digital_release": (now + chrono::Duration::days(30)).to_rfc3339(),
+                }),
+            ),
+            make_movie(
+                "m4",
+                "Upcoming Movie",
+                "wanted",
+                true,
+                json!({
+                    "status": "announced",
+                    "minimum_availability": "released",
+                    "in_cinemas": (now + chrono::Duration::days(60)).to_rfc3339(),
+                }),
+            ),
+            make_movie("m5", "Unmonitored Movie", "wanted", false, json!({})),
+        ];
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("avail-tok")),
+                    auth_bypass_local_lan: false,
+                    ..Default::default()
+                },
+                control: Arc::new(AvailMockControl { movies }),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/wanted/unreleased")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_unrel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/wanted/unreleased?stage=in_cinemas&limit=10&offset=0")
+                    .header(header::AUTHORIZATION, "Bearer avail-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unrel.status(), StatusCode::OK);
+        let unrel_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_unrel.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unrel_body["total"], 1);
+        assert_eq!(unrel_body["stage_counts"]["total"], 2);
+        assert_eq!(unrel_body["items"][0]["availability_state"], "in_cinemas");
+
+        for (filter, expected_total, expected_state) in [
+            ("in_cinemas", 1usize, "in_cinemas"),
+            ("unreleased", 2usize, "in_cinemas"),
+            ("missing_released", 1usize, "missing_released"),
+            ("on_disk", 1usize, "on_disk"),
+        ] {
+            let r_lib = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/v1/library?kind=movie&availability={filter}&limit=10"
+                        ))
+                        .header(header::AUTHORIZATION, "Bearer avail-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_lib.status(), StatusCode::OK);
+            let lib_body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r_lib.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(lib_body["total"], expected_total, "filter={filter}");
+            assert_eq!(
+                lib_body["items"][0]["availability_state"], expected_state,
+                "filter={filter}"
+            );
+        }
     }
 }

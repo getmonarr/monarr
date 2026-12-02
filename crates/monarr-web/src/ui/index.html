@@ -174,8 +174,12 @@
                 <input id="movies-search" type="text" placeholder="Search movies or collections..." oninput="onMoviesFilterChange()" style="width:220px;" />
                 <select id="movies-status-filter" onchange="onMoviesFilterChange()">
                   <option value="">All Statuses</option>
-                  <option value="available">On Disk</option>
-                  <option value="wanted">Missing</option>
+                  <option value="on_disk">On Disk</option>
+                  <option value="missing_released">Released &amp; Missing</option>
+                  <option value="unreleased">Unreleased (All)</option>
+                  <option value="in_cinemas">In Cinemas (Awaiting Digital)</option>
+                  <option value="upcoming">Upcoming / Announced</option>
+                  <option value="unmonitored">Unmonitored</option>
                 </select>
                 <div class="segmented" id="mv-view-switch">
                   <button class="seg-btn active" id="mv-view-grid" type="button" onclick="setMediaView('movies','grid')">Grid</button>
@@ -217,7 +221,8 @@
                 <span class="small muted" id="wanted-summary">Paginated backlog, upgrade cutoffs, active queue, grab history &amp; blocklist</span>
               </div>
               <div class="segmented" id="wanted-subtabs">
-                <button class="seg-btn active" data-wsub="missing" type="button" onclick="setWantedSub('missing')">Missing</button>
+                <button class="seg-btn active" data-wsub="missing" type="button" onclick="setWantedSub('missing')">Missing (Released)</button>
+                <button class="seg-btn" data-wsub="unreleased" type="button" onclick="setWantedSub('unreleased')">Unreleased</button>
                 <button class="seg-btn" data-wsub="cutoff" type="button" onclick="setWantedSub('cutoff')">Cutoff Unmet</button>
                 <button class="seg-btn" data-wsub="queue" type="button" onclick="setWantedSub('queue')">Queue</button>
                 <button class="seg-btn" data-wsub="history" type="button" onclick="setWantedSub('history')">History</button>
@@ -232,6 +237,7 @@
                 <option value="movie">Movies</option>
               </select>
             </div>
+            <div id="wanted-stage-chips" class="chip-bar hidden" style="margin-bottom:10px;"></div>
             <div id="wanted-container"></div>
             <div id="wanted-pager" class="pager"></div>
           </div>

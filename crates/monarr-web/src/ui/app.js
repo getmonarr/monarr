@@ -27,7 +27,7 @@
     events: [],
     tv: { q: '', monitored: '', offset: 0, limit: 48, total: 0, view: 'grid' },
     movies: { sub: 'movies', q: '', status: '', offset: 0, limit: 48, total: 0, view: 'grid', collections: null },
-    wanted: { sub: 'missing', q: '', kind: '', offset: 0, limit: 50, total: 0 },
+    wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
     transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
     guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
     rules: { kind: 'tv', cfs: [] },
@@ -92,6 +92,42 @@
   function fmtDate(iso) {
     if (!iso) return '-';
     return String(iso).slice(0, 10);
+  }
+
+  function fmtRelative(iso) {
+    if (!iso) return 'TBA';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return 'TBA';
+    const days = Math.round((ms - Date.now()) / 86400000);
+    if (days === 0) return 'Today';
+    if (days > 0) {
+      if (days < 30) return `in ${days}d`;
+      if (days < 365) return `in ${Math.round(days / 30)}mo`;
+      return `in ${(days / 365).toFixed(1).replace(/\.0$/, '')}y`;
+    }
+    const ago = Math.abs(days);
+    if (ago < 30) return `${ago}d ago`;
+    if (ago < 365) return `${Math.round(ago / 30)}mo ago`;
+    return `${(ago / 365).toFixed(1).replace(/\.0$/, '')}y ago`;
+  }
+
+  function availabilityBadge(availState, opts) {
+    switch (availState) {
+      case 'on_disk':
+        return pill('On Disk', 'ok');
+      case 'missing_released':
+        return pill('Released · Missing', 'warn');
+      case 'in_cinemas':
+        return pill('In Cinemas', 'violet');
+      case 'upcoming':
+        return pill(opts?.countdown ? `Upcoming · ${opts.countdown}` : 'Upcoming', 'info');
+      case 'tba':
+        return pill('TBA · Unscheduled', 'muted');
+      case 'unmonitored':
+        return pill('Unmonitored', 'muted');
+      default:
+        return pill(availState || 'Unknown', 'muted');
+    }
   }
 
   function bannerGradient(seedText) {
@@ -318,12 +354,13 @@
     const kpiBox = document.getElementById('overview-kpis');
     const upBox = document.getElementById('overview-upcoming');
     try {
-      const [status, tv, mv, tr, wm, wc, cal, idx] = await Promise.all([
+      const [status, tv, mv, tr, wm, wu, wc, cal, idx] = await Promise.all([
         apiJson('/api/v1/status'),
         apiJson('/api/v1/library?kind=tv&limit=1'),
         apiJson('/api/v1/library?kind=movie&limit=1'),
         apiJson('/api/v1/transfers?limit=1'),
         apiJson('/api/v1/wanted/missing?limit=1&offset=0'),
+        apiJson('/api/v1/wanted/unreleased?limit=1&offset=0').catch(() => null),
         apiJson('/api/v1/wanted/cutoff?limit=1&offset=0'),
         apiJson('/api/v1/calendar'),
         apiJson('/api/v1/indexers'),
@@ -332,6 +369,7 @@
       const idxs = idx.indexers || [];
       const openCircuits = idxs.filter(i => i.circuit_open_until).length;
       const missingCount = wm.total ?? wm.count ?? 0;
+      const unreleasedCount = wu?.stage_counts?.total ?? wu?.total ?? wu?.count ?? 0;
       const cutoffCount = wc.total ?? wc.count ?? 0;
 
       const inodeStats = status.inode_stats || {};
@@ -344,7 +382,7 @@
         { label: 'TV Series (Sonarr)', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
         { label: 'Movies (Radarr)', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
         { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
-        { label: 'Wanted Missing', val: missingCount, sub: `${cutoffCount} cutoff upgrades pending`, tab: 'wanted' },
+        { label: 'Missing (Released)', val: Number(missingCount).toLocaleString(), sub: `${Number(cutoffCount).toLocaleString()} cutoff upgrades · ${Number(unreleasedCount).toLocaleString()} unreleased`, tab: 'wanted' },
         { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
         { label: 'Indexers Healthy', val: `${idxs.length - openCircuits}/${idxs.length}`, sub: openCircuits ? `${openCircuits} circuit open` : 'All rate budgets nominal', tab: 'indexers' },
         { label: 'Release Calendar', val: cal.count ?? 0, sub: 'Windowed episode & movie dates', tab: 'calendar' },
@@ -555,10 +593,10 @@
 
     try {
       const url = `/api/v1/library?kind=movie&offset=${state.movies.offset}&limit=${state.movies.limit}` +
-        (state.movies.q ? '&q=' + encodeURIComponent(state.movies.q) : '');
+        (state.movies.q ? '&q=' + encodeURIComponent(state.movies.q) : '') +
+        (state.movies.status ? '&availability=' + encodeURIComponent(state.movies.status) : '');
       const d = await apiJson(url);
-      let items = d.items || [];
-      if (state.movies.status) items = items.filter(i => i.status === state.movies.status);
+      const items = d.items || [];
       state.movies.total = d.total ?? items.length;
       document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${state.movies.total} tracked films`;
 
@@ -579,17 +617,22 @@
   function renderMovieCard(item) {
     const m = item.metadata_json || {};
     const onDisk = item.status === 'available';
+    const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
+    const countdown = availState === 'upcoming' && item.effective_release_date ? fmtRelative(item.effective_release_date) : null;
+    const subLeft = availState === 'in_cinemas'
+      ? ((m.digital_release || m.physical_release) ? `Digital ${fmtDate(m.digital_release || m.physical_release)}` : `In Cinemas ${fmtDate(m.in_cinemas)}`)
+      : ([item.year, m.studio, availState === 'upcoming' ? fmtDate(item.effective_release_date) : m.minimum_availability].filter(Boolean).join(' · ') || 'Movie');
     return el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
       el('div', { class: 'media-banner', style: `background:${bannerGradient(item.title || item.id)};` },
         el('div', { class: 'row' },
-          pill(onDisk ? 'On Disk' : 'Missing', onDisk ? 'ok' : 'warn'),
+          availabilityBadge(availState, { countdown }),
           pill(item.monitored ? 'Monitored' : 'Unmonitored', item.monitored ? 'info' : 'muted')
         ),
         el('div', { class: 'media-banner-title', text: item.title })
       ),
       el('div', { class: 'media-body' },
         el('div', { class: 'row' },
-          el('span', { class: 'small muted trunc', text: [item.year, m.studio, m.minimum_availability].filter(Boolean).join(' · ') || 'Movie' }),
+          el('span', { class: 'small muted trunc', text: subLeft }),
           el('span', { class: 'mono small soft', text: fmtBytes(m.size_on_disk) })
         ),
         el('div', { class: 'row' },
@@ -610,13 +653,21 @@
         )),
         el('tbody', {}, ...items.map(it => {
           const m = it.metadata_json || {};
-          const prog = kind === 'tv'
-            ? `${m.episode_file_count ?? 0}/${m.episode_count ?? 0}`
-            : (it.status === 'available' ? 'On Disk' : 'Missing');
+          const availState = it.availability_state || (it.status === 'available' ? 'on_disk' : (it.monitored ? 'missing_released' : 'unmonitored'));
+          const statusCell = kind === 'tv'
+            ? el('td', { class: 'mono', text: `${m.episode_file_count ?? 0}/${m.episode_count ?? 0}` })
+            : el('td', {},
+                el('div', { class: 'flex' },
+                  availabilityBadge(availState, { countdown: availState === 'upcoming' && it.effective_release_date ? fmtRelative(it.effective_release_date) : null }),
+                  (availState === 'in_cinemas' || availState === 'upcoming') && it.effective_release_date
+                    ? el('span', { class: 'mono small muted', text: fmtDate(it.effective_release_date) })
+                    : null
+                )
+              );
           return el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
             el('td', {}, el('strong', { text: it.title })),
             el('td', { class: 'mono', text: it.year ?? '-' }),
-            el('td', { class: 'mono', text: prog }),
+            statusCell,
             el('td', { text: it.quality_profile || '-' }),
             el('td', { class: 'mono', text: fmtBytes(m.size_on_disk) }),
             el('td', {}, pill(it.monitored ? 'Monitored' : 'Unmonitored', it.monitored ? 'ok' : 'muted'))
@@ -830,12 +881,33 @@
                   const ep = e.node || {};
                   const det = e.details;
                   const f = e.file;
-                  const qLabel = f ? (det?.quality_json?.quality || f.quality_label || 'file') : (ep.status || 'wanted');
+                  const qLabel = f ? (det?.quality_json?.quality || f.quality_label || 'file') : null;
+                  const airMs = ep.air_or_release_at ? Date.parse(ep.air_or_release_at) : NaN;
+                  const isFuture = Number.isFinite(airMs) && airMs > Date.now();
+                  const isTba = !ep.air_or_release_at;
+                  let epPill;
+                  let searchBtn;
+                  if (f) {
+                    epPill = pill(`${qLabel}${ep.cutoff_met ? ' ✓' : ' (upgrade)'}`, ep.cutoff_met ? 'ok' : 'warn');
+                    searchBtn = el('button', { class: 'btn sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+                  } else if (!ep.monitored) {
+                    epPill = pill('Unmonitored', 'muted');
+                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.65;', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+                  } else if (isTba) {
+                    epPill = pill('TBA', 'muted');
+                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+                  } else if (isFuture) {
+                    epPill = pill(`Airs ${fmtRelative(ep.air_or_release_at)}`, 'info');
+                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+                  } else {
+                    epPill = pill('Released · Missing', 'warn');
+                    searchBtn = el('button', { class: 'btn primary sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+                  }
                   return el('tr', {},
                     el('td', { class: 'mono', text: 'E' + String(ep.secondary_index ?? 0).padStart(2, '0') }),
                     el('td', { text: ep.title || '-' }),
-                    el('td', { class: 'mono small', text: fmtDate(ep.air_or_release_at) }),
-                    el('td', {}, pill(f ? `${qLabel}${ep.cutoff_met ? ' ✓' : ' (upgrade)'}` : qLabel, f ? (ep.cutoff_met ? 'ok' : 'warn') : 'muted')),
+                    el('td', { class: 'mono small', text: ep.air_or_release_at ? `${fmtDate(ep.air_or_release_at)} (${fmtRelative(ep.air_or_release_at)})` : 'TBA' }),
+                    el('td', {}, epPill),
                     el('td', {}, el('button', {
                       class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
                       onclick: async () => {
@@ -847,7 +919,7 @@
                         loadDrawerData();
                       },
                     }, ep.monitored ? 'Yes' : 'No')),
-                    el('td', {}, el('button', { class: 'btn sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search'))
+                    el('td', {}, searchBtn)
                   );
                 }))
               )
@@ -968,9 +1040,12 @@
   // ---- WANTED & ACTIVITY ----
   window.setWantedSub = (sub) => {
     state.wanted.sub = sub;
+    state.wanted.stage = '';
     state.wanted.offset = 0;
     document.querySelectorAll('#wanted-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.wsub === sub));
-    document.getElementById('wanted-filter-bar').classList.toggle('hidden', sub !== 'missing' && sub !== 'cutoff');
+    document.getElementById('wanted-filter-bar').classList.toggle('hidden', sub !== 'missing' && sub !== 'unreleased' && sub !== 'cutoff');
+    const chipsBox = document.getElementById('wanted-stage-chips');
+    if (chipsBox) chipsBox.classList.toggle('hidden', sub !== 'unreleased');
     loadWanted();
   };
 
@@ -984,34 +1059,105 @@
   async function loadWanted() {
     const box = document.getElementById('wanted-container');
     const pager = document.getElementById('wanted-pager');
+    const chipsBox = document.getElementById('wanted-stage-chips');
     const sub = state.wanted.sub;
     pager.replaceChildren();
+    if (chipsBox && sub !== 'unreleased') chipsBox.replaceChildren();
 
     try {
-      if (sub === 'missing' || sub === 'cutoff') {
+      if (sub === 'missing' || sub === 'unreleased' || sub === 'cutoff') {
         const url = `/api/v1/wanted/${sub}?offset=${state.wanted.offset}&limit=${state.wanted.limit}` +
           (state.wanted.kind ? '&kind=' + encodeURIComponent(state.wanted.kind) : '') +
+          (sub === 'unreleased' && state.wanted.stage ? '&stage=' + encodeURIComponent(state.wanted.stage) : '') +
           (state.wanted.q ? '&q=' + encodeURIComponent(state.wanted.q) : '');
         const d = await apiJson(url);
         const items = d.items || [];
         state.wanted.total = d.total ?? d.count ?? items.length;
         const summaryEl = document.getElementById('wanted-summary');
         if (summaryEl) {
-          summaryEl.textContent = `${Number(state.wanted.total).toLocaleString()} ${sub === 'missing' ? 'missing' : 'cutoff-unmet'} items · newest aired/released first`;
+          summaryEl.textContent = sub === 'unreleased'
+            ? `${Number(state.wanted.total).toLocaleString()} unreleased items (not yet downloadable) · soonest release first`
+            : sub === 'missing'
+              ? `${Number(state.wanted.total).toLocaleString()} released & missing items ready to search · newest first`
+              : `${Number(state.wanted.total).toLocaleString()} cutoff-unmet items · newest aired/released first`;
         }
+
+        if (sub === 'unreleased' && chipsBox) {
+          const sc = d.stage_counts || {};
+          const stageDefs = [
+            { id: '', label: `All Unreleased (${Number(sc.total ?? state.wanted.total).toLocaleString()})` },
+            { id: 'in_cinemas', label: `In Cinemas (${Number(sc.in_cinemas ?? 0).toLocaleString()})` },
+            { id: 'upcoming', label: `Upcoming (${Number(sc.upcoming ?? 0).toLocaleString()})` },
+            { id: 'tba', label: `TBA (${Number(sc.tba ?? 0).toLocaleString()})` },
+          ];
+          chipsBox.replaceChildren(...stageDefs.map(sd =>
+            el('button', {
+              class: 'chip' + (state.wanted.stage === sd.id ? ' active' : ''),
+              text: sd.label,
+              onclick: () => { state.wanted.stage = sd.id; state.wanted.offset = 0; loadWanted(); },
+            })
+          ));
+        }
+
         if (items.length === 0) {
           box.replaceChildren(el('div', { class: 'empty-state', text: `No ${sub} items match filter.` }));
-        } else {
+        } else if (sub === 'unreleased') {
           box.replaceChildren(el('div', { class: 'table-wrap' },
             el('table', {},
               el('thead', {}, el('tr', {},
-                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: sub === 'cutoff' ? 'Current / Air Date' : 'Air / Status' }), el('th', { text: 'Actions' })
+                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Stage' }), el('th', { text: 'Expected Release' }), el('th', { text: 'Actions' })
               )),
               el('tbody', {}, ...items.map(it => {
                 const ttl = it.kind === 'tv'
                   ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
                   : `${it.title || '-'} (${it.year || '-'})`;
-                const airVal = fmtDate(it.air_date || it.air_date_utc || it.release_date);
+                const relIso = it.air_date || it.release_date || it.in_cinemas;
+                const relDateStr = fmtDate(relIso);
+                const relCountdown = fmtRelative(relIso);
+                let subDateNote = relDateStr !== '-' ? `${relCountdown} · ${relDateStr}` : 'TBA · No release date';
+                if (it.kind === 'movie' && it.availability_state === 'in_cinemas') {
+                  const cinStr = fmtDate(it.in_cinemas);
+                  const digStr = fmtDate(it.digital_release || it.physical_release);
+                  subDateNote = digStr !== '-'
+                    ? `In Cinemas ${cinStr} · Digital ${digStr} (${fmtRelative(it.digital_release || it.physical_release)})`
+                    : `In Cinemas ${cinStr} · No Digital date yet`;
+                }
+                return el('tr', {},
+                  el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
+                  el('td', {}, el('a', {
+                    href: '#', style: 'color:var(--text);text-decoration:none;font-weight:500;',
+                    onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
+                  }, ttl)),
+                  el('td', {},
+                    el('div', { class: 'flex' },
+                      availabilityBadge(it.availability_state, { countdown: it.availability_state === 'upcoming' ? relCountdown : null }),
+                      it.availability_state === 'in_cinemas' && it.availability_label
+                        ? el('span', { class: 'small muted', text: it.availability_label.replace('In Cinemas · ', '') })
+                        : null
+                    )
+                  ),
+                  el('td', { class: 'mono small soft', text: subDateNote }),
+                  el('td', {}, el('button', {
+                    class: 'btn sm',
+                    onclick: () => openItemDrawer(it.kind, it.catalog_item_id),
+                  }, 'Details'))
+                );
+              }))
+            )
+          ));
+        } else {
+          box.replaceChildren(el('div', { class: 'table-wrap' },
+            el('table', {},
+              el('thead', {}, el('tr', {},
+                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: sub === 'cutoff' ? 'Current / Air Date' : 'Released / Status' }), el('th', { text: 'Actions' })
+              )),
+              el('tbody', {}, ...items.map(it => {
+                const ttl = it.kind === 'tv'
+                  ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
+                  : `${it.title || '-'} (${it.year || '-'})`;
+                const rawIso = it.air_date || it.air_date_utc || it.release_date;
+                const airVal = fmtDate(rawIso);
+                const relAge = airVal !== '-' ? `${fmtRelative(rawIso)} · ${airVal}` : (it.status || '-');
                 const statusCell = (sub === 'cutoff' && it.current_quality)
                   ? el('td', {},
                       el('div', { class: 'flex' },
@@ -1019,7 +1165,7 @@
                         el('span', { class: 'mono small muted', text: airVal !== '-' ? airVal : '' })
                       )
                     )
-                  : el('td', { class: 'mono small muted', text: airVal !== '-' ? airVal : (it.status || '-') });
+                  : el('td', { class: 'mono small muted', text: relAge });
                 return el('tr', {},
                   el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
                   el('td', {}, el('a', {

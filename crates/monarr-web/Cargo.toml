@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
 monarr-core.workspace = true
 monarr-kernel.workspace = true
 monarr-mcp.workspace = true

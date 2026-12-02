@@ -219,6 +219,13 @@ pub trait ControlPlane: Send + Sync {
     async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
+    async fn wanted_unreleased(
+        &self,
+        _kind: Option<MediaKind>,
+        _stage: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
     async fn wanted_cutoff(&self, _kind: Option<MediaKind>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
