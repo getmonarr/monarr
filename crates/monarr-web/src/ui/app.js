@@ -179,6 +179,8 @@
     state.unlocked = true;
     document.getElementById('auth-gate').classList.add('hidden');
     document.getElementById('app-shell').classList.remove('hidden');
+    const lockBtn = document.getElementById('lock-btn');
+    if (lockBtn) lockBtn.classList.toggle('hidden', !getStoredToken());
   }
 
   async function attemptUnlock(token, remember) {

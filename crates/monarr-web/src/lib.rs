@@ -2,8 +2,9 @@ pub mod qbit_compat;
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -17,6 +18,7 @@ use monarr_mcp::McpServer;
 use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -146,11 +148,66 @@ struct TransfersParams {
     limit: Option<usize>,
 }
 
+const INTERNAL_LAN_BYPASS_HEADER: &str = "x-monarr-internal-lan-bypass";
+static LAN_BYPASS_NONCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+pub(crate) fn is_local_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
+
+fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+    const PROXY_HEADERS: [&str; 4] = [
+        "x-forwarded-for",
+        "forwarded",
+        "cf-connecting-ip",
+        "x-real-ip",
+    ];
+    PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+async fn local_lan_auth_middleware(
+    State(st): State<WebAppState>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // Always strip any client-supplied internal header to prevent spoofing.
+    req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
+    if st.cfg.auth_bypass_local_lan && !has_proxy_forwarding_header(req.headers()) {
+        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            if is_local_lan_ip(peer.ip()) {
+                if let Ok(val) = HeaderValue::from_str(&LAN_BYPASS_NONCE) {
+                    req.headers_mut().insert(INTERNAL_LAN_BYPASS_HEADER, val);
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     let Some(ref expected) = cfg.auth_token else {
         return true;
     };
     if expected.is_empty() {
+        return true;
+    }
+    if cfg.auth_bypass_local_lan
+        && headers
+            .get(INTERNAL_LAN_BYPASS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some(LAN_BYPASS_NONCE.as_str())
+    {
         return true;
     }
     let Some(auth) = headers
@@ -314,6 +371,7 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
+    let layer_state = state.clone();
     if state.cfg.enable_qbit_compat {
         app = app.nest("/qbit", qbit_compat::router().with_state(state));
     }
@@ -322,7 +380,10 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         app = app.nest("/media", media_router);
     }
 
-    app
+    app.layer(middleware::from_fn_with_state(
+        layer_state,
+        local_lan_auth_middleware,
+    ))
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -1794,11 +1855,14 @@ impl Module for WebServerModule {
         let app = build_router(self.state.clone(), self.media_router.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
-        if let Err(e) = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                cancel.cancelled().await;
-            })
-            .await
+        if let Err(e) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+        })
+        .await
         {
             warn!(error = %e, "web server exited with error");
         }
@@ -3283,5 +3347,112 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "failed {method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_lan_auth_bypass_allows_direct_lan_and_blocks_external_or_proxied() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("lan-secret")),
+                    auth_bypass_local_lan: true,
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let lan_ip: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+        let lan_mapped: SocketAddr = "[::ffff:192.168.1.50]:55555".parse().unwrap();
+        let ext_ip: SocketAddr = "203.0.113.9:55555".parse().unwrap();
+
+        // Direct RFC1918 LAN peer -> 200 OK without Authorization header.
+        let r_lan = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .extension(ConnectInfo(lan_ip))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lan.status(), StatusCode::OK);
+
+        // IPv4-mapped IPv6 RFC1918 peer -> 200 OK without Authorization header.
+        let r_mapped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .extension(ConnectInfo(lan_mapped))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mapped.status(), StatusCode::OK);
+
+        // LAN peer with X-Forwarded-For proxy header -> 401 Unauthorized.
+        let r_proxied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header("x-forwarded-for", "203.0.113.9")
+                    .extension(ConnectInfo(lan_ip))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_proxied.status(), StatusCode::UNAUTHORIZED);
+
+        // External IP without token -> 401 Unauthorized.
+        let r_ext = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .extension(ConnectInfo(ext_ip))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ext.status(), StatusCode::UNAUTHORIZED);
+
+        // Spoofed internal header from external IP -> 401 Unauthorized.
+        let r_spoof = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE.as_str())
+                    .extension(ConnectInfo(ext_ip))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_spoof.status(), StatusCode::UNAUTHORIZED);
+
+        // External IP with valid Bearer token -> 200 OK.
+        let r_ext_auth = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret")
+                    .extension(ConnectInfo(ext_ip))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ext_auth.status(), StatusCode::OK);
     }
 }

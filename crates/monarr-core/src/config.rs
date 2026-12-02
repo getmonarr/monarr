@@ -360,6 +360,10 @@ impl ModulesConfig {
 pub struct WebConfig {
     pub bind_addr: String,
     pub auth_token: Option<SecretString>,
+    /// Bypass `auth_token` for direct RFC1918/loopback LAN clients (Sonarr/Radarr
+    /// "Disabled for Local Addresses"). Automatically refuses bypass when proxy
+    /// forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`) are present.
+    pub auth_bypass_local_lan: bool,
     pub enable_ui: bool,
     pub enable_mcp_http: bool,
     /// Opt-in qBittorrent WebUI API v2 compatibility shim mounted at `/qbit/api/v2/...`.
@@ -371,6 +375,7 @@ impl Default for WebConfig {
         Self {
             bind_addr: "127.0.0.1:8787".to_string(),
             auth_token: None,
+            auth_bypass_local_lan: false,
             enable_ui: true,
             enable_mcp_http: true,
             enable_qbit_compat: false,
