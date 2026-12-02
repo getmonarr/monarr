@@ -665,6 +665,44 @@ impl MediaManager {
         }))
     }
 
+    fn sort_wanted_records(records: &mut [Value]) {
+        records.sort_by(|a, b| {
+            let da = a
+                .get("air_date")
+                .or_else(|| a.get("release_date"))
+                .and_then(Value::as_str);
+            let db = b
+                .get("air_date")
+                .or_else(|| b.get("release_date"))
+                .and_then(Value::as_str);
+            // Reverse chronological: dated entries (newest first) before undated.
+            db.cmp(&da)
+                .then_with(|| {
+                    let ta = a
+                        .get("series_title")
+                        .or_else(|| a.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let tb = b
+                        .get("series_title")
+                        .or_else(|| b.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    ta.cmp(tb)
+                })
+                .then_with(|| {
+                    let sa = a.get("season").and_then(Value::as_i64).unwrap_or(0);
+                    let sb = b.get("season").and_then(Value::as_i64).unwrap_or(0);
+                    sb.cmp(&sa)
+                })
+                .then_with(|| {
+                    let ea = a.get("episode").and_then(Value::as_i64).unwrap_or(0);
+                    let eb = b.get("episode").and_then(Value::as_i64).unwrap_or(0);
+                    eb.cmp(&ea)
+                })
+        });
+    }
+
     pub async fn list_wanted_missing(&self, kind: Option<MediaKind>) -> Result<Value> {
         let now = Utc::now();
         let mut records = Vec::new();
@@ -680,7 +718,11 @@ impl MediaManager {
                 {
                     continue;
                 }
-                if n.air_or_release_at.is_some_and(|dt| dt > now) {
+                // Match upstream Sonarr Wanted -> Missing: exclude unscheduled TBA episodes.
+                let Some(air_dt) = n.air_or_release_at else {
+                    continue;
+                };
+                if air_dt > now {
                     continue;
                 }
                 if let Some(series) = item_map.get(&n.catalog_item_id) {
@@ -708,25 +750,29 @@ impl MediaManager {
                     continue;
                 }
                 #[cfg(feature = "movies")]
-                let gate_ok = RadarrDomain::is_movie_available(
-                    &RadarrMovieMeta::from_catalog_item(&m),
-                    0,
-                    now,
-                );
+                let (gate_ok, release_date) = {
+                    let meta = RadarrMovieMeta::from_catalog_item(&m);
+                    (
+                        RadarrDomain::is_movie_available(&meta, 0, now),
+                        RadarrDomain::effective_release_date(&meta),
+                    )
+                };
                 #[cfg(not(feature = "movies"))]
-                let gate_ok = true;
+                let (gate_ok, release_date): (bool, Option<DateTime<Utc>>) = (true, None);
                 if gate_ok {
                     records.push(json!({
                         "kind": "movie",
                         "catalog_item_id": m.id,
                         "title": m.title,
                         "year": m.year,
+                        "release_date": release_date,
                         "quality_profile": m.quality_profile,
                         "status": m.status,
                     }));
                 }
             }
         }
+        Self::sort_wanted_records(&mut records);
         Ok(json!({ "count": records.len(), "items": records }))
     }
 
@@ -736,6 +782,11 @@ impl MediaManager {
             let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
             let item_map: HashMap<String, CatalogItem> =
                 items.into_iter().map(|i| (i.id.clone(), i)).collect();
+            let all_files = self.db.list_media_files(None).await.unwrap_or_default();
+            let file_info_map: HashMap<String, (String, i32)> = all_files
+                .into_iter()
+                .map(|f| (f.id, (f.quality_label, f.score)))
+                .collect();
             let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
             for n in nodes {
                 if n.node_kind != CatalogNodeKind::Episode
@@ -749,6 +800,8 @@ impl MediaManager {
                     if !series.monitored {
                         continue;
                     }
+                    let ef_id = n.domain_meta.get("episode_file_id").and_then(Value::as_str);
+                    let file_info = ef_id.and_then(|id| file_info_map.get(id));
                     records.push(json!({
                         "kind": "tv",
                         "catalog_item_id": series.id,
@@ -757,6 +810,9 @@ impl MediaManager {
                         "season": n.index_number,
                         "episode": n.secondary_index,
                         "title": n.title,
+                        "air_date": n.air_or_release_at,
+                        "current_quality": file_info.map(|(q, _)| q.as_str()),
+                        "current_score": file_info.map(|(_, s)| *s),
                         "quality_profile": series.quality_profile,
                     }));
                 }
@@ -789,12 +845,19 @@ impl MediaManager {
                             serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok()
                         })
                         .unwrap_or(parsed.quality);
-                    if UpgradableSpecification::cutoff_not_met(&profile, &qm, f.score, None) {
+                    if UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None) {
+                        #[cfg(feature = "movies")]
+                        let release_date = RadarrDomain::effective_release_date(
+                            &RadarrMovieMeta::from_catalog_item(&m),
+                        );
+                        #[cfg(not(feature = "movies"))]
+                        let release_date: Option<DateTime<Utc>> = None;
                         records.push(json!({
                             "kind": "movie",
                             "catalog_item_id": m.id,
                             "title": m.title,
                             "year": m.year,
+                            "release_date": release_date,
                             "current_quality": f.quality_label,
                             "current_score": f.score,
                             "quality_profile": m.quality_profile,
@@ -803,6 +866,7 @@ impl MediaManager {
                 }
             }
         }
+        Self::sort_wanted_records(&mut records);
         Ok(json!({ "count": records.len(), "items": records }))
     }
 
@@ -1560,13 +1624,8 @@ impl MediaManager {
                     let cutoff_met = mf_id_opt
                         .as_ref()
                         .and_then(|id| file_quality_map.get(id))
-                        .map(|(qm, cf_score)| {
-                            !UpgradableSpecification::cutoff_not_met(
-                                &arr_profile,
-                                qm,
-                                *cf_score,
-                                None,
-                            )
+                        .map(|(qm, _cf_score)| {
+                            !UpgradableSpecification::quality_cutoff_not_met(&arr_profile, qm, None)
                         })
                         .unwrap_or(false);
                     node_batch.push(CatalogNode {
@@ -2010,10 +2069,9 @@ impl MediaManager {
             })
             .await?;
 
-        // Update linked episode nodes status + accurate cutoff_met!
+        // Update linked episode nodes status + accurate quality cutoff_met!
         if !resolved_nodes.is_empty() {
-            let cutoff_met =
-                !UpgradableSpecification::cutoff_not_met(&profile, &qm, cf_score, None);
+            let cutoff_met = !UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None);
             for mut n in nodes {
                 if resolved_nodes.contains(&n.id) {
                     n.status = NodeStatus::Available;

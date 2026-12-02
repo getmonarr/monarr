@@ -31,15 +31,6 @@ use monarr_core::{
 };
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, ModuleRegistry};
-#[cfg(any(
-    feature = "bt-native",
-    feature = "media-tv",
-    feature = "media-movies",
-    feature = "media-music",
-    feature = "media-books",
-    feature = "media-subtitles",
-    feature = "crossseed"
-))]
 use monarr_storage::StorageEngine;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -129,6 +120,7 @@ use monarr_core::TransferBackend;
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
+    pub storage: StorageEngine,
     pub registry: ModuleRegistry,
 
     #[cfg(feature = "indexers")]
@@ -184,15 +176,6 @@ pub struct MonarrRuntime {
 impl MonarrRuntime {
     pub async fn build(cfg: MonarrConfig) -> Result<Arc<Self>> {
         let db = Database::open(&cfg.resolved_db_path())?;
-        #[cfg(any(
-            feature = "bt-native",
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles",
-            feature = "crossseed"
-        ))]
         let storage = StorageEngine::new(db.clone());
         let events = EventBus::default();
         let cancel = CancellationToken::new();
@@ -550,6 +533,7 @@ impl MonarrRuntime {
         let runtime = Arc::new(Self {
             config: Arc::new(RwLock::new(cfg.clone())),
             db,
+            storage,
             registry: registry.clone(),
             #[cfg(feature = "indexers")]
             indexers,
@@ -646,6 +630,23 @@ impl MonarrRuntime {
         }
 
         Ok(runtime)
+    }
+
+    pub async fn configured_scan_roots(&self) -> Vec<std::path::PathBuf> {
+        let cfg = self.config.read().await;
+        let mut roots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let media_roots = if cfg.storage.media_roots.is_empty() {
+            &cfg.media.discovery_roots
+        } else {
+            &cfg.storage.media_roots
+        };
+        for p in media_roots.iter().chain(cfg.storage.download_roots.iter()) {
+            if seen.insert(p.clone()) {
+                roots.push(p.clone());
+            }
+        }
+        roots
     }
 
     async fn ensure_mutations_allowed(&self, action: &str) -> Result<()> {
@@ -897,7 +898,7 @@ impl ControlPlane for MonarrRuntime {
             .iter()
             .filter(|m| m.state == ModuleState::Running)
             .count();
-        let inodes = self.db.count_inodes().await.unwrap_or(0);
+        let inode_stats = self.db.inode_stats().await.unwrap_or_default();
         let journal = self
             .db
             .journal_mode()
@@ -911,7 +912,8 @@ impl ControlPlane for MonarrRuntime {
             "compiled_modules": compiled_count,
             "running_modules": running_count,
             "db_journal_mode": journal,
-            "indexed_inodes": inodes,
+            "indexed_inodes": inode_stats.total_files,
+            "inode_stats": inode_stats,
             "runtime_mutations_locked": lock_runtime_mutations,
         });
 
@@ -1057,6 +1059,52 @@ impl ControlPlane for MonarrRuntime {
                 .map_err(|e| MonarrError::Parse(format!("invalid library discover payload: {e}")))?
         };
         let rep = self.media.discover_and_catalog(parsed).await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn storage_stats(&self) -> Result<Value> {
+        let (media_roots, download_roots) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.storage.media_roots.clone(),
+                cfg.storage.download_roots.clone(),
+            )
+        };
+        let effective_roots = self.configured_scan_roots().await;
+        let stats = self.db.inode_stats().await?;
+        Ok(json!({
+            "stats": stats,
+            "media_roots": media_roots,
+            "download_roots": download_roots,
+            "effective_roots": effective_roots,
+        }))
+    }
+
+    async fn storage_scan(&self, req: Value) -> Result<Value> {
+        let compute_fingerprints = req
+            .get("compute_fingerprints")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requested_roots: Vec<std::path::PathBuf> = req
+            .get("roots")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let roots = if requested_roots.is_empty() {
+            self.configured_scan_roots().await
+        } else {
+            requested_roots
+        };
+        let rep = self
+            .storage
+            .scan_roots(&roots, compute_fingerprints)
+            .await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 

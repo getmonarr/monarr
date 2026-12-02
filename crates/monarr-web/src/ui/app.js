@@ -334,11 +334,18 @@
       const missingCount = wm.total ?? wm.count ?? 0;
       const cutoffCount = wc.total ?? wc.count ?? 0;
 
+      const inodeStats = status.inode_stats || {};
+      const totalInodes = inodeStats.total_files ?? status.indexed_inodes ?? 0;
+      const diskSub = totalInodes > 0
+        ? `${fmtBytes(inodeStats.unique_bytes)} unique · ${Number(inodeStats.shared_hardlink_files || 0).toLocaleString()} hardlinked (${fmtBytes(inodeStats.saved_bytes)} saved)`
+        : 'No disk roots scanned yet';
+
       const kpis = [
         { label: 'TV Series (Sonarr)', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
         { label: 'Movies (Radarr)', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
         { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
         { label: 'Wanted Missing', val: missingCount, sub: `${cutoffCount} cutoff upgrades pending`, tab: 'wanted' },
+        { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
         { label: 'Indexers Healthy', val: `${idxs.length - openCircuits}/${idxs.length}`, sub: openCircuits ? `${openCircuits} circuit open` : 'All rate budgets nominal', tab: 'indexers' },
         { label: 'Release Calendar', val: cal.count ?? 0, sub: 'Windowed episode & movie dates', tab: 'calendar' },
       ];
@@ -988,18 +995,31 @@
         const d = await apiJson(url);
         const items = d.items || [];
         state.wanted.total = d.total ?? d.count ?? items.length;
+        const summaryEl = document.getElementById('wanted-summary');
+        if (summaryEl) {
+          summaryEl.textContent = `${Number(state.wanted.total).toLocaleString()} ${sub === 'missing' ? 'missing' : 'cutoff-unmet'} items · newest aired/released first`;
+        }
         if (items.length === 0) {
           box.replaceChildren(el('div', { class: 'empty-state', text: `No ${sub} items match filter.` }));
         } else {
           box.replaceChildren(el('div', { class: 'table-wrap' },
             el('table', {},
               el('thead', {}, el('tr', {},
-                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: 'Air / Status' }), el('th', { text: 'Actions' })
+                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: sub === 'cutoff' ? 'Current / Air Date' : 'Air / Status' }), el('th', { text: 'Actions' })
               )),
               el('tbody', {}, ...items.map(it => {
                 const ttl = it.kind === 'tv'
                   ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
                   : `${it.title || '-'} (${it.year || '-'})`;
+                const airVal = fmtDate(it.air_date || it.air_date_utc || it.release_date);
+                const statusCell = (sub === 'cutoff' && it.current_quality)
+                  ? el('td', {},
+                      el('div', { class: 'flex' },
+                        pill(it.current_quality, 'warn'),
+                        el('span', { class: 'mono small muted', text: airVal !== '-' ? airVal : '' })
+                      )
+                    )
+                  : el('td', { class: 'mono small muted', text: airVal !== '-' ? airVal : (it.status || '-') });
                 return el('tr', {},
                   el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
                   el('td', {}, el('a', {
@@ -1007,7 +1027,7 @@
                     onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
                   }, ttl)),
                   el('td', { class: 'small soft', text: it.quality_profile || '-' }),
-                  el('td', { class: 'mono small muted', text: fmtDate(it.air_date_utc) !== '-' ? fmtDate(it.air_date_utc) : (it.status || '-') }),
+                  statusCell,
                   el('td', {}, el('button', {
                     class: 'btn primary sm',
                     onclick: () => window.openInteractiveSearch(it.catalog_item_id, it.node_id ? { node_id: it.node_id } : {}),
@@ -1195,7 +1215,10 @@
   // ---- HNR GUARDIAN ----
   async function loadGuardian() {
     try {
-      const d = await apiJson('/api/v1/guardian/audit');
+      const [d, stRep] = await Promise.all([
+        apiJson('/api/v1/guardian/audit'),
+        apiJson('/api/v1/storage/stats').catch(() => null),
+      ]);
       state.guardian.summary = d;
       state.guardian.entries = d.entries || [];
       state.guardian.offset = 0;
@@ -1207,12 +1230,25 @@
       document.getElementById('nav-badge-guardian').textContent = String(d.eligible_prune_count ?? 0);
       document.getElementById('nav-badge-guardian').classList.remove('hidden');
 
+      const st = stRep?.stats || {};
+      const hardlinkSub = st.total_files > 0
+        ? `${Number(st.total_files).toLocaleString()} files indexed · ${Number(st.shared_hardlink_files || 0).toLocaleString()} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
+        : 'Shared library inodes';
+
       const kpis = [
         { label: 'Total Audited', val: state.guardian.entries.length, sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
         { label: 'Eligible Prune', val: d.eligible_prune_count ?? 0, sub: 'Dry-run safety default active', cls: 'eligible_prune' },
         { label: 'Tag Protected', val: byCls.protected_tag || 0, sub: 'keep / cross-seed rules', cls: 'protected_tag' },
-        { label: 'Hardlink Protected', val: byCls.hardlink_protected || 0, sub: 'Shared library inodes', cls: 'hardlink_protected' },
+        { label: 'Hardlink Protected', val: byCls.hardlink_protected || 0, sub: hardlinkSub, cls: 'hardlink_protected' },
       ];
+      if (st.total_files !== undefined) {
+        kpis.push({
+          label: 'Disk Inodes Indexed',
+          val: Number(st.total_files).toLocaleString(),
+          sub: `${Number(st.unique_inodes || 0).toLocaleString()} unique · ${fmtBytes(st.unique_bytes)} on disk`,
+          cls: 'all',
+        });
+      }
       document.getElementById('guardian-kpis').replaceChildren(...kpis.map(k =>
         el('div', { class: 'kpi-card', onclick: () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); } },
           el('div', { class: 'kpi-label', text: k.label }),
@@ -1257,6 +1293,19 @@
       state.guardian.offset = off;
       renderGuardianTable();
     });
+  };
+
+  window.scanDiskInodes = async () => {
+    try {
+      toast('Scanning mounted storage roots...', 'info');
+      const rep = await apiJson('/api/v1/storage/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      toast(`Indexed ${Number(rep.files_indexed || 0).toLocaleString()} files in ${rep.duration_ms ?? 0}ms`, 'ok');
+      await Promise.all([loadGuardian(), loadOverview()]);
+    } catch (_) {}
   };
 
   window.runGuardianDryPrune = async () => {

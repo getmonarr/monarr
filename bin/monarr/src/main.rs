@@ -347,6 +347,27 @@ async fn main() -> Result<()> {
 
             let rt = MonarrRuntime::build(cfg).await?;
             rt.registry.start_enabled().await;
+            {
+                let scan_rt = std::sync::Arc::clone(&rt);
+                tokio::spawn(async move {
+                    let roots = scan_rt.configured_scan_roots().await;
+                    if !roots.is_empty() {
+                        match scan_rt.storage.scan_roots(&roots, false).await {
+                            Ok(rep) => tracing::info!(
+                                files_indexed = rep.files_indexed,
+                                unique_inodes = rep.stats.unique_inodes,
+                                shared_hardlink_files = rep.stats.shared_hardlink_files,
+                                skipped_entries = rep.skipped_entries,
+                                duration_ms = rep.duration_ms,
+                                "boot filesystem inode inventory complete"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "boot filesystem inode scan failed")
+                            }
+                        }
+                    }
+                });
+            }
             info!(
                 version = env!("CARGO_PKG_VERSION"),
                 "monarr daemon started; press Ctrl-C to stop gracefully"

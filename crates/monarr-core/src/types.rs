@@ -483,6 +483,17 @@ pub struct InodeRecord {
     pub source_transfer_hash: Option<String>,
 }
 
+/// Aggregate disk-usage and hardlink statistics across `inode_index`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InodeStats {
+    pub total_files: u64,
+    pub unique_inodes: u64,
+    pub shared_hardlink_files: u64,
+    pub total_bytes: u64,
+    pub unique_bytes: u64,
+    pub saved_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientVersionInfo {
     pub backend: TransferBackendKind,

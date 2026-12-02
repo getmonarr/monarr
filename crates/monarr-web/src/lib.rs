@@ -276,6 +276,8 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
         .route("/api/v1/library/discover", post(api_library_discover))
+        .route("/api/v1/storage/stats", get(api_storage_stats))
+        .route("/api/v1/storage/scan", post(api_storage_scan))
         .route(
             "/api/v1/library/{id}/provenance",
             get(api_library_provenance),
@@ -995,13 +997,19 @@ fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response
             let Some(ref q) = q_str else {
                 return true;
             };
-            ["title", "series_title", "episode_title", "quality_profile"]
-                .iter()
-                .any(|field| {
-                    item.get(*field)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-                })
+            [
+                "title",
+                "series_title",
+                "episode_title",
+                "quality_profile",
+                "current_quality",
+            ]
+            .iter()
+            .any(|field| {
+                item.get(*field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+            })
         })
         .collect();
     let total = filtered.len();
@@ -1738,6 +1746,34 @@ async fn api_livetv_channel_upsert(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.upsert_live_channel(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_storage_stats(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.storage_stats().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_storage_scan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.storage_scan(payload).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -3454,5 +3490,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_ext_auth.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn storage_stats_and_scan_routes_honor_auth() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("store-tok")),
+                    auth_bypass_local_lan: false,
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/storage/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let stats_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/storage/stats")
+                    .header(header::AUTHORIZATION, "Bearer store-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let scan_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/storage/scan")
+                    .header(header::AUTHORIZATION, "Bearer store-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

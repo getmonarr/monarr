@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use monarr_core::{DeletePolicy, ImportMode, InodeRecord, MonarrError, Result};
+use monarr_core::{DeletePolicy, ImportMode, InodeRecord, InodeStats, MonarrError, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use walkdir::{DirEntry, WalkDir};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -38,6 +41,38 @@ pub struct DeleteOutcome {
     pub policy_applied: DeletePolicy,
     pub reason: String,
     pub nlink_before: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InodeScanReport {
+    pub roots_scanned: Vec<PathBuf>,
+    pub files_indexed: usize,
+    pub skipped_entries: usize,
+    pub duration_ms: u64,
+    pub stats: InodeStats,
+}
+
+fn should_skip_entry(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".recyclebin"
+            | "@recycle"
+            | ".@upload_cache"
+            | ".streams"
+            | ".trash"
+            | ".trashes"
+            | "#recycle"
+            | "tdarr_library"
+            | ".appledouble"
+            | ".ds_store"
+            | "@eadir"
+    )
 }
 
 #[derive(Clone)]
@@ -305,26 +340,70 @@ impl StorageEngine {
         }
     }
 
-    /// Recursively scan a directory tree and upsert every regular file into the shared `inode_index`.
-    pub async fn scan_root(&self, root: &Path, compute_fingerprints: bool) -> Result<usize> {
-        if !root.exists() {
-            return Ok(0);
+    /// Recursively scan multiple directory roots in bounded 1,000-file SQLite WAL batches,
+    /// skipping NAS trash directories and transient `ENOENT` entries.
+    pub async fn scan_roots(
+        &self,
+        roots: &[PathBuf],
+        compute_fingerprints: bool,
+    ) -> Result<InodeScanReport> {
+        const BATCH_SIZE: usize = 1000;
+        let started = Instant::now();
+
+        let mut seen = HashSet::new();
+        let existing_roots: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| r.exists() && seen.insert((*r).clone()))
+            .cloned()
+            .collect();
+
+        if existing_roots.is_empty() {
+            let stats = self.db.inode_stats().await.unwrap_or_default();
+            return Ok(InodeScanReport {
+                roots_scanned: Vec::new(),
+                files_indexed: 0,
+                skipped_entries: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                stats,
+            });
         }
-        let root_owned = root.to_path_buf();
-        let records: Vec<InodeRecord> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            for entry in WalkDir::new(&root_owned).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let p = entry.path();
-                if let Ok(id) = Self::inspect_file(p) {
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InodeRecord>>(4);
+        let skipped_entries = Arc::new(AtomicUsize::new(0));
+        let skipped_clone = Arc::clone(&skipped_entries);
+        let walk_roots = existing_roots.clone();
+
+        let walk_handle = tokio::task::spawn_blocking(move || {
+            let mut batch = Vec::with_capacity(BATCH_SIZE);
+            'roots: for root in walk_roots {
+                for entry_res in WalkDir::new(&root)
+                    .into_iter()
+                    .filter_entry(|e| !should_skip_entry(e))
+                {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => {
+                            skipped_clone.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    let id = match Self::inspect_file(p) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            skipped_clone.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
                     let partial_hash = if compute_fingerprints {
                         Self::partial_fingerprint(p).ok()
                     } else {
                         None
                     };
-                    out.push(InodeRecord {
+                    batch.push(InodeRecord {
                         path: p.to_path_buf(),
                         dev: id.dev,
                         ino: id.ino,
@@ -334,18 +413,43 @@ impl StorageEngine {
                         modified_at: id.modified_at,
                         source_transfer_hash: None,
                     });
+                    if batch.len() >= BATCH_SIZE
+                        && tx.blocking_send(std::mem::take(&mut batch)).is_err()
+                    {
+                        break 'roots;
+                    }
                 }
             }
-            out
-        })
-        .await
-        .map_err(|e| MonarrError::Storage(format!("scan task failed: {e}")))?;
+            if !batch.is_empty() {
+                let _ = tx.blocking_send(batch);
+            }
+        });
 
-        let count = records.len();
-        for rec in &records {
-            self.db.upsert_inode(rec).await?;
+        let mut files_indexed = 0usize;
+        while let Some(batch) = rx.recv().await {
+            files_indexed += self.db.upsert_inodes_batch(&batch).await?;
         }
-        Ok(count)
+
+        walk_handle
+            .await
+            .map_err(|e| MonarrError::Storage(format!("scan task failed: {e}")))?;
+
+        let stats = self.db.inode_stats().await?;
+        Ok(InodeScanReport {
+            roots_scanned: existing_roots,
+            files_indexed,
+            skipped_entries: skipped_entries.load(Ordering::Relaxed),
+            duration_ms: started.elapsed().as_millis() as u64,
+            stats,
+        })
+    }
+
+    /// Recursively scan a directory tree and upsert every regular file into the shared `inode_index`.
+    pub async fn scan_root(&self, root: &Path, compute_fingerprints: bool) -> Result<usize> {
+        let rep = self
+            .scan_roots(&[root.to_path_buf()], compute_fingerprints)
+            .await?;
+        Ok(rep.files_indexed)
     }
 
     /// Count how many hardlinks (`nlink > 1`) exist across a set of file paths.
@@ -486,5 +590,47 @@ mod tests {
             StorageEngine::collect_active_inodes(&[orig, dir.path().join("ghost_enoent.mkv")]);
         assert!(StorageEngine::is_active_inode(&hardlink, &active));
         assert!(!StorageEngine::is_active_inode(&unrelated, &active));
+    }
+
+    #[tokio::test]
+    async fn scan_roots_batches_skips_trash_and_reports_hardlink_stats() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let dl_dir = dir.path().join("downloads");
+        let lib_dir = dir.path().join("library");
+        let trash_dir = lib_dir.join(".RecycleBin");
+        let hidden_ds = lib_dir.join(".DS_Store");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+
+        let seed = dl_dir.join("Show.S01E01.mkv");
+        let linked = lib_dir.join("Show (2024)/Season 01/Show - S01E01.mkv");
+        let standalone = lib_dir.join("Movie (2024)/Movie (2024).mkv");
+        let trashed = trash_dir.join("deleted.mkv");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+
+        fs::write(&seed, vec![0x42u8; 4096]).unwrap();
+        fs::hard_link(&seed, &linked).unwrap();
+        fs::write(&standalone, vec![0x99u8; 2048]).unwrap();
+        fs::write(&trashed, b"ignored trash").unwrap();
+        fs::write(&hidden_ds, b"ignored ds_store").unwrap();
+
+        let missing_root = dir.path().join("nonexistent_root");
+        let report = storage
+            .scan_roots(&[lib_dir.clone(), dl_dir.clone(), missing_root], false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.roots_scanned.len(), 2);
+        assert_eq!(report.files_indexed, 3);
+        assert_eq!(report.stats.total_files, 3);
+        assert_eq!(report.stats.unique_inodes, 2);
+        assert_eq!(report.stats.shared_hardlink_files, 2);
+        assert_eq!(report.stats.total_bytes, 4096 * 2 + 2048);
+        assert_eq!(report.stats.unique_bytes, 4096 + 2048);
+        assert_eq!(report.stats.saved_bytes, 4096);
     }
 }

@@ -1055,3 +1055,278 @@ async fn interactive_search_ranks_candidates_and_explains_rejections() {
     assert!(!report.results[2].approved);
     assert!(!report.results[2].rejections.is_empty());
 }
+
+#[tokio::test]
+async fn sonarr_wanted_cutoff_matches_quality_cutoff_not_cf_cutoff() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let events = EventBus::default();
+    let storage = StorageEngine::new(db.clone());
+    let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+    let router = TransferRouter::new(ExternalClientsConfig::default());
+
+    // Serve mock Sonarr v3 API with 720p-first profile (cutoff 1001 = WEB 720p ranked above
+    // WEB 1080p, upgradeAllowed: true, cutoffFormatScore: 5000) and 2 episodes:
+    // - S01E01: WEBDL-720p (at quality cutoff!) with CF score = 0
+    // - S01E02: WEBDL-1080p (below quality cutoff!) with CF score = 6775 > 5000
+    let app = Router::new()
+        .route("/api/v3/tag", get(|| async { Json(json!([])) }))
+        .route("/api/v3/customformat", get(|| async { Json(json!([])) }))
+        .route("/api/v3/delayprofile", get(|| async { Json(json!([])) }))
+        .route("/api/v3/releaseprofile", get(|| async { Json(json!([])) }))
+        .route("/api/v3/importlist", get(|| async { Json(json!([])) }))
+        .route("/api/v3/exclusions", get(|| async { Json(json!([])) }))
+        .route("/api/v3/rootfolder", get(|| async { Json(json!([])) }))
+        .route("/api/v3/downloadclient", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/v3/blocklist",
+            get(|| async { Json(json!({ "records": [] })) }),
+        )
+        .route("/api/v3/config/naming", get(|| async { Json(json!({})) }))
+        .route(
+            "/api/v3/qualityprofile",
+            get(|| async {
+                Json(json!([{
+                    "id": 7,
+                    "name": "HD-720p First TV",
+                    "upgradeAllowed": true,
+                    "cutoff": 1001,
+                    "minFormatScore": 0,
+                    "cutoffFormatScore": 5000,
+                    "minUpgradeFormatScore": 2000,
+                    "items": [
+                        { "id": 1002, "name": "WEB 1080p", "allowed": true, "items": [
+                            { "quality": { "id": 3, "name": "WEBDL-1080p" }, "allowed": true }
+                        ]},
+                        { "id": 1001, "name": "WEB 720p", "allowed": true, "items": [
+                            { "quality": { "id": 5, "name": "WEBDL-720p" }, "allowed": true }
+                        ]}
+                    ],
+                    "formatItems": []
+                }]))
+            }),
+        )
+        .route(
+            "/api/v3/series",
+            get(|| async {
+                Json(json!([{
+                    "id": 10,
+                    "title": "720p First Test",
+                    "year": 2024,
+                    "tvdbId": 999001,
+                    "monitored": true,
+                    "qualityProfileId": 7,
+                    "path": "/tmp/720p-first",
+                    "seasons": [{ "seasonNumber": 1, "monitored": true }]
+                }]))
+            }),
+        )
+        .route(
+            "/api/v3/episode",
+            get(|| async {
+                Json(json!([
+                    {
+                        "id": 101,
+                        "seriesId": 10,
+                        "seasonNumber": 1,
+                        "episodeNumber": 1,
+                        "title": "At Quality Cutoff With Low CF",
+                        "monitored": true,
+                        "hasFile": true,
+                        "episodeFileId": 501,
+                        "airDateUtc": "2024-02-01T00:00:00Z"
+                    },
+                    {
+                        "id": 102,
+                        "seriesId": 10,
+                        "seasonNumber": 1,
+                        "episodeNumber": 2,
+                        "title": "Below Quality Cutoff With High CF",
+                        "monitored": true,
+                        "hasFile": true,
+                        "episodeFileId": 502,
+                        "airDateUtc": "2024-02-08T00:00:00Z"
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/api/v3/episodefile",
+            get(|| async {
+                Json(json!([
+                    {
+                        "id": 501,
+                        "path": "/tmp/720p-first/S01E01.720p.WEB-DL.mkv",
+                        "size": 500000,
+                        "customFormatScore": 0,
+                        "quality": { "quality": { "id": 5, "name": "WEBDL-720p" }, "revision": { "version": 1, "real": 0, "isRepack": false } }
+                    },
+                    {
+                        "id": 502,
+                        "path": "/tmp/720p-first/S01E02.1080p.WEB-DL.mkv",
+                        "size": 900000,
+                        "customFormatScore": 6775,
+                        "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" }, "revision": { "version": 1, "real": 0, "isRepack": false } }
+                    }
+                ]))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let src = ArrSourceConfig {
+        id: "sonarr".into(),
+        name: "Sonarr".into(),
+        kind: ArrAppKind::Sonarr,
+        url: format!("http://{addr}"),
+        api_key: SecretString::new("test-key"),
+        enabled: true,
+        sync_indexers: false,
+        sync_library: true,
+    };
+    let mgr = MediaManager::with_discovery(
+        MediaConfig {
+            tv_root: dir.path().join("media/tv"),
+            movie_root: dir.path().join("media/movies"),
+            ..Default::default()
+        },
+        ImportMode::Hardlink,
+        vec![],
+        vec![src],
+        db,
+        storage,
+        indexers,
+        router,
+        events,
+    );
+
+    mgr.discover_and_catalog(DiscoverLibraryRequest {
+        roots: None,
+        sync_arr: Some(true),
+        dry_run: Some(false),
+    })
+    .await
+    .unwrap();
+
+    let cutoff = mgr.list_wanted_cutoff(Some(MediaKind::Tv)).await.unwrap();
+    let items = cutoff["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "Below Quality Cutoff With High CF");
+    assert_eq!(items[0]["current_quality"], "WEBDL-1080p");
+    assert_eq!(items[0]["current_score"], 6775);
+    assert!(items[0]["air_date"].is_string());
+}
+
+#[tokio::test]
+async fn sonarr_wanted_missing_excludes_tba_null_air_date_and_sorts_desc() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let events = EventBus::default();
+    let storage = StorageEngine::new(db.clone());
+    let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+    let router = TransferRouter::new(ExternalClientsConfig::default());
+    let mgr = MediaManager::new(
+        MediaConfig {
+            tv_root: dir.path().join("media/tv"),
+            movie_root: dir.path().join("media/movies"),
+            ..Default::default()
+        },
+        ImportMode::Hardlink,
+        db.clone(),
+        storage,
+        indexers,
+        router,
+        events,
+    );
+
+    let series = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Test Show".into(),
+            year: Some(2020),
+            external_id: Some("123456".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let eps = vec![
+        CatalogNode {
+            id: format!("{}:s08e01", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(8),
+            secondary_index: Some(1),
+            title: "Unscheduled TBA Episode".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s01e01", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Older Aired Episode".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(30)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s02e01", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(2),
+            secondary_index: Some(1),
+            title: "Newer Aired Episode".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(2)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: format!("{}:s09e01", series.id),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(9),
+            secondary_index: Some(1),
+            title: "Future Unaired Episode".into(),
+            monitored: true,
+            air_or_release_at: Some(now + Duration::days(14)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+    ];
+    db.upsert_catalog_nodes_batch(&eps).await.unwrap();
+
+    let missing = mgr.list_wanted_missing(Some(MediaKind::Tv)).await.unwrap();
+    let items = missing["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["title"], "Newer Aired Episode");
+    assert_eq!(items[1]["title"], "Older Aired Episode");
+}

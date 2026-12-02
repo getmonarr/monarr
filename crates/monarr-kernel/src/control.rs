@@ -53,6 +53,12 @@ pub trait ControlPlane: Send + Sync {
     async fn discover_library(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
+    async fn storage_stats(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("storage".into()))
+    }
+    async fn storage_scan(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("storage".into()))
+    }
 
     async fn discover_local_arr(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("arr_discover".into()))

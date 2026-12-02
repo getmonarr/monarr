@@ -1,9 +1,9 @@
 use chrono::{DateTime, Utc};
 use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, GrabHistoryRecord,
-    IndexerCapabilities, InodeRecord, MediaKind, MediaRequestRecord, MonarrError, NodeStatus,
-    PolicyBundleSpec, Result, TransferBackendKind, TransferBinding, TransferBindingState,
-    TransferInfo, TransferState, WatchTelemetryEvent,
+    IndexerCapabilities, InodeRecord, InodeStats, MediaKind, MediaRequestRecord, MonarrError,
+    NodeStatus, PolicyBundleSpec, Result, TransferBackendKind, TransferBinding,
+    TransferBindingState, TransferInfo, TransferState, WatchTelemetryEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -646,6 +646,54 @@ impl Database {
         .await
     }
 
+    /// Upsert a batch of `InodeRecord` entries in a single SQLite WAL transaction.
+    pub async fn upsert_inodes_batch(&self, records: &[InodeRecord]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let batch = records.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(path) DO UPDATE SET
+                           dev = excluded.dev,
+                           ino = excluded.ino,
+                           nlink = excluded.nlink,
+                           size_bytes = excluded.size_bytes,
+                           partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
+                           source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
+                           modified_at = excluded.modified_at",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for rec in &batch {
+                    stmt.execute(params![
+                        rec.path.to_string_lossy().as_ref(),
+                        rec.dev as i64,
+                        rec.ino as i64,
+                        rec.nlink as i64,
+                        rec.size_bytes as i64,
+                        rec.partial_hash,
+                        rec.source_transfer_hash,
+                        rec.modified_at.to_rfc3339(),
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    count += 1;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(count)
+        })
+        .await
+    }
+
     pub async fn find_inodes_by_size(&self, size_bytes: u64) -> Result<Vec<InodeRecord>> {
         self.with_conn(move |conn| {
             let mut stmt = conn
@@ -730,6 +778,46 @@ impl Database {
                 .query_row("SELECT COUNT(*) FROM inode_index", [], |r| r.get(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(cnt.max(0) as u64)
+        })
+        .await
+    }
+
+    /// Aggregate file count, unique `(dev, ino)` count, shared hardlink paths, and byte savings.
+    pub async fn inode_stats(&self) -> Result<InodeStats> {
+        self.with_conn(|conn| {
+            let (total_files, shared_hardlink_files, total_bytes): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN nlink > 1 THEN 1 ELSE 0 END), 0), COALESCE(SUM(size_bytes), 0)
+                     FROM inode_index",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let (unique_inodes, unique_bytes): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(max_sz), 0)
+                     FROM (SELECT dev, ino, MAX(size_bytes) AS max_sz FROM inode_index GROUP BY dev, ino)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let total_files_u = total_files.max(0) as u64;
+            let unique_inodes_u = unique_inodes.max(0) as u64;
+            let shared_u = shared_hardlink_files.max(0) as u64;
+            let total_bytes_u = total_bytes.max(0) as u64;
+            let unique_bytes_u = unique_bytes.max(0) as u64;
+            let saved_bytes = total_bytes_u.saturating_sub(unique_bytes_u);
+
+            Ok(InodeStats {
+                total_files: total_files_u,
+                unique_inodes: unique_inodes_u,
+                shared_hardlink_files: shared_u,
+                total_bytes: total_bytes_u,
+                unique_bytes: unique_bytes_u,
+                saved_bytes,
+            })
         })
         .await
     }
