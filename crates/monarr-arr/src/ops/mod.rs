@@ -1,0 +1,12 @@
+#[cfg(feature = "dispatcharr")]
+pub mod dispatcharr;
+#[cfg(feature = "maintainerr")]
+pub mod maintainerr;
+#[cfg(feature = "notifiarr")]
+pub mod notifiarr;
+#[cfg(feature = "seerr")]
+pub mod seerr;
+#[cfg(feature = "tautulli")]
+pub mod tautulli;
+#[cfg(feature = "wizarr")]
+pub mod wizarr;

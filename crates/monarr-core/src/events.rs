@@ -63,6 +63,67 @@ pub enum MonarrEvent {
         reason: Option<String>,
         at: DateTime<Utc>,
     },
+    TransferBound {
+        info_hash: String,
+        catalog_item_id: String,
+        indexer_id: Option<String>,
+        state: String,
+        at: DateTime<Utc>,
+    },
+    ReleaseBlocklisted {
+        info_hash: String,
+        catalog_item_id: Option<String>,
+        release_title: String,
+        reason: String,
+        at: DateTime<Utc>,
+    },
+    HuntTriggered {
+        module: ModuleId,
+        catalog_item_id: String,
+        indexer_count: usize,
+        at: DateTime<Utc>,
+    },
+    PostProcessCompleted {
+        module: ModuleId,
+        catalog_item_id: String,
+        media_file_id: String,
+        dry_run: bool,
+        summary: String,
+        at: DateTime<Utc>,
+    },
+    MediaRequested {
+        request_id: String,
+        kind: MediaKind,
+        title: String,
+        requested_by: String,
+        at: DateTime<Utc>,
+    },
+    RetentionEvaluated {
+        catalog_item_id: String,
+        dry_run: bool,
+        blocked_by_safety: bool,
+        reason: String,
+        at: DateTime<Utc>,
+    },
+    WatchEventRecorded {
+        catalog_item_id: String,
+        media_file_id: String,
+        profile_name: String,
+        completed: bool,
+        at: DateTime<Utc>,
+    },
+    PolicyBundleSynced {
+        bundle_id: String,
+        dry_run: bool,
+        changes: usize,
+        at: DateTime<Utc>,
+    },
+    NotificationDispatched {
+        channel: String,
+        event_kind: String,
+        dry_run: bool,
+        at: DateTime<Utc>,
+    },
 }
 
 #[derive(Clone)]

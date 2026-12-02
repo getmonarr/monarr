@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 monarr-core.workspace = true
 regex.workspace = true
 serde.workspace = true

@@ -1,9 +1,14 @@
+use crate::arr::{
+    ArrModuleMeta, CatalogNode, DomainScoreResult, ExternalIdRef, PolicyBundleSpec,
+    ReleaseGateStatus, SafetyVerdict,
+};
 use crate::error::Result;
 use crate::types::{
-    AddTransferRequest, ClientVersionInfo, DeletePolicy, ModuleId, ReleaseCandidate, SearchQuery,
-    TransferAction, TransferBackendKind, TransferInfo,
+    AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, ModuleId, ReleaseCandidate,
+    SearchQuery, TransferAction, TransferBackendKind, TransferInfo,
 };
 use async_trait::async_trait;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 /// Core lifecycle contract implemented by every modular capability in Monarr.
@@ -66,4 +71,67 @@ pub trait IndexerClient: Send + Sync {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>>;
     async fn test_connection(&self) -> Result<String>;
+}
+
+/// First-principles contract capturing how each catalog `*arr` domain differs on top of the
+/// shared Monarr catalog/indexer/transfer/hardlink spine.
+pub trait ArrCatalogDomain: Send + Sync {
+    fn meta(&self) -> ArrModuleMeta;
+
+    fn build_search_queries(
+        &self,
+        item: &CatalogItem,
+        node: Option<&CatalogNode>,
+        ids: &[ExternalIdRef],
+    ) -> Vec<SearchQuery>;
+
+    fn evaluate_candidate(
+        &self,
+        release_title: &str,
+        profile: &str,
+        item: &CatalogItem,
+    ) -> DomainScoreResult;
+
+    fn plan_import_path(
+        &self,
+        item: &CatalogItem,
+        node: Option<&CatalogNode>,
+        source_path: &Path,
+        quality_label: &str,
+    ) -> PathBuf;
+
+    fn release_gate(&self, item: &CatalogItem, node: Option<&CatalogNode>) -> ReleaseGateStatus;
+
+    fn should_upgrade(&self, current_score: i32, candidate_score: i32, cutoff: i32) -> bool {
+        current_score < cutoff && candidate_score > current_score
+    }
+}
+
+/// Contract for post-import processors (Bazarr, Tdarr/Unmanic/FileFlows, Checkrr, Kometa)
+/// enforcing POSIX inode & Guardian HnR safety before mutating imported files.
+#[async_trait]
+pub trait PostImportProcessor: Send + Sync {
+    fn meta(&self) -> ArrModuleMeta;
+    fn check_inode_safety(&self, safety: &SafetyVerdict) -> Result<()>;
+    async fn plan_action(
+        &self,
+        item: &CatalogItem,
+        file_path: &Path,
+        safety: &SafetyVerdict,
+        dry_run: bool,
+    ) -> Result<serde_json::Value>;
+}
+
+/// Contract for policy-as-code sync providers (Recyclarr, Profilarr, Configarr).
+#[async_trait]
+pub trait PolicySyncProvider: Send + Sync {
+    fn meta(&self) -> ArrModuleMeta;
+    async fn diff_bundle(&self, bundle: &PolicyBundleSpec) -> Result<serde_json::Value>;
+}
+
+/// Contract for lifecycle & operations coordinators (Seerr, Maintainerr, Tautulli, Notifiarr, Wizarr, Dispatcharr).
+#[async_trait]
+pub trait LifecycleCoordinator: Send + Sync {
+    fn meta(&self) -> ArrModuleMeta;
+    async fn evaluate_dry_run(&self) -> Result<serde_json::Value>;
 }

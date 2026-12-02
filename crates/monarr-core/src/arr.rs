@@ -1,0 +1,610 @@
+use crate::types::{CatalogItem, MediaKind, ModuleId, TransferInfo};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Structural archetype grouping every `*arr` project by its core engineering invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrArchetype {
+    CatalogAcquisition,
+    DiscoveryAndSignal,
+    TransportAndLifecycle,
+    PostImportOps,
+    PolicyAndScoring,
+    RequestsAndOps,
+}
+
+impl ArrArchetype {
+    pub const ALL: &'static [ArrArchetype] = &[
+        Self::CatalogAcquisition,
+        Self::DiscoveryAndSignal,
+        Self::TransportAndLifecycle,
+        Self::PostImportOps,
+        Self::PolicyAndScoring,
+        Self::RequestsAndOps,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CatalogAcquisition => "catalog_acquisition",
+            Self::DiscoveryAndSignal => "discovery_and_signal",
+            Self::TransportAndLifecycle => "transport_and_lifecycle",
+            Self::PostImportOps => "post_import_ops",
+            Self::PolicyAndScoring => "policy_and_scoring",
+            Self::RequestsAndOps => "requests_and_ops",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::CatalogAcquisition => "Catalog Acquisition",
+            Self::DiscoveryAndSignal => "Discovery & Signal",
+            Self::TransportAndLifecycle => "Transport & Seed Lifecycle",
+            Self::PostImportOps => "Post-Import Ops",
+            Self::PolicyAndScoring => "Policy & Scoring-as-Code",
+            Self::RequestsAndOps => "Requests, Retention & Ops",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::CatalogAcquisition => {
+                "ID federation, wanted hierarchies, quality scoring, transfer dispatch, and atomic hardlink import"
+            }
+            Self::DiscoveryAndSignal => {
+                "Unified indexer hub, quota-aware hunting, and sub-second IRC/RSS release racing"
+            }
+            Self::TransportAndLifecycle => {
+                "BitTorrent/Usenet transport, cross-seeding, HnR/hardlink guardianship, unpacking, and torrent creation"
+            }
+            Self::PostImportOps => {
+                "Inode-safe enrichment on imported files: subtitles, transcoding, integrity checks, and collections"
+            }
+            Self::PolicyAndScoring => {
+                "Versioned custom-format, quality-profile, and drift-detection bundles across domains"
+            }
+            Self::RequestsAndOps => {
+                "Multi-user requests, watch-informed HnR-safe retention, telemetry, notifications, and streaming"
+            }
+        }
+    }
+}
+
+/// UI metadata describing how a module surfaces inside Monarr's zero-Node.js Web UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSurfaceSpec {
+    pub primary_tab: &'static str,
+    pub supports_provenance: bool,
+    pub supports_dry_run: bool,
+    pub safety_badges: Vec<&'static str>,
+}
+
+/// Canonical metadata descriptor for each integrated `*arr` capability module.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrModuleMeta {
+    pub id: ModuleId,
+    pub archetype: ArrArchetype,
+    pub upstream_projects: Vec<&'static str>,
+    pub display_name: &'static str,
+    pub shared_foundation: &'static str,
+    pub dissimilar_axes: Vec<&'static str>,
+    pub supported_kinds: Vec<MediaKind>,
+    pub default_categories: Vec<u32>,
+    pub ui_surface: UiSurfaceSpec,
+}
+
+/// Federated external metadata identifier schemes across the entire `*arr` ecosystem.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalIdScheme {
+    Imdb,
+    Tmdb,
+    Tvdb,
+    TvMaze,
+    AniList,
+    Mal,
+    AniDb,
+    MusicBrainzArtist,
+    MusicBrainzReleaseGroup,
+    MusicBrainzRelease,
+    Isbn13,
+    Asin,
+    Goodreads,
+    Hardcover,
+    ComicVine,
+    MangaDex,
+    StashDb,
+    Tpdb,
+    YouTubeChannel,
+    RssFeed,
+    Custom(String),
+}
+
+impl ExternalIdScheme {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Imdb => "imdb",
+            Self::Tmdb => "tmdb",
+            Self::Tvdb => "tvdb",
+            Self::TvMaze => "tvmaze",
+            Self::AniList => "anilist",
+            Self::Mal => "mal",
+            Self::AniDb => "anidb",
+            Self::MusicBrainzArtist => "musicbrainz_artist",
+            Self::MusicBrainzReleaseGroup => "musicbrainz_release_group",
+            Self::MusicBrainzRelease => "musicbrainz_release",
+            Self::Isbn13 => "isbn13",
+            Self::Asin => "asin",
+            Self::Goodreads => "goodreads",
+            Self::Hardcover => "hardcover",
+            Self::ComicVine => "comicvine",
+            Self::MangaDex => "mangadex",
+            Self::StashDb => "stashdb",
+            Self::Tpdb => "tpdb",
+            Self::YouTubeChannel => "youtube_channel",
+            Self::RssFeed => "rss_feed",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "imdb" => Self::Imdb,
+            "tmdb" => Self::Tmdb,
+            "tvdb" => Self::Tvdb,
+            "tvmaze" => Self::TvMaze,
+            "anilist" => Self::AniList,
+            "mal" => Self::Mal,
+            "anidb" => Self::AniDb,
+            "musicbrainz_artist" => Self::MusicBrainzArtist,
+            "musicbrainz_release_group" => Self::MusicBrainzReleaseGroup,
+            "musicbrainz_release" => Self::MusicBrainzRelease,
+            "isbn13" | "isbn" => Self::Isbn13,
+            "asin" => Self::Asin,
+            "goodreads" => Self::Goodreads,
+            "hardcover" => Self::Hardcover,
+            "comicvine" => Self::ComicVine,
+            "mangadex" => Self::MangaDex,
+            "stashdb" => Self::StashDb,
+            "tpdb" => Self::Tpdb,
+            "youtube_channel" => Self::YouTubeChannel,
+            "rss_feed" => Self::RssFeed,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+}
+
+/// Link between a `CatalogItem` and an external metadata provider ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalIdRef {
+    pub catalog_item_id: String,
+    pub scheme: ExternalIdScheme,
+    pub value: String,
+}
+
+/// Polymorphic child node type for hierarchical catalogs (TV seasons/episodes, Music albums/tracks, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogNodeKind {
+    Root,
+    Collection,
+    Season,
+    Episode,
+    Special,
+    Edition,
+    Album,
+    Track,
+    Work,
+    Chapter,
+    Issue,
+    Scene,
+    FeedEntry,
+}
+
+impl CatalogNodeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Collection => "collection",
+            Self::Season => "season",
+            Self::Episode => "episode",
+            Self::Special => "special",
+            Self::Edition => "edition",
+            Self::Album => "album",
+            Self::Track => "track",
+            Self::Work => "work",
+            Self::Chapter => "chapter",
+            Self::Issue => "issue",
+            Self::Scene => "scene",
+            Self::FeedEntry => "feed_entry",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "root" => Self::Root,
+            "collection" => Self::Collection,
+            "season" => Self::Season,
+            "episode" => Self::Episode,
+            "special" => Self::Special,
+            "edition" => Self::Edition,
+            "album" => Self::Album,
+            "track" => Self::Track,
+            "work" => Self::Work,
+            "chapter" => Self::Chapter,
+            "issue" => Self::Issue,
+            "scene" => Self::Scene,
+            "feed_entry" => Self::FeedEntry,
+            _ => Self::Episode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatus {
+    Wanted,
+    Snatched,
+    Downloading,
+    Importing,
+    Available,
+    Upgradeable,
+    Missing,
+    Unmonitored,
+    Corrupt,
+}
+
+impl NodeStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Wanted => "wanted",
+            Self::Snatched => "snatched",
+            Self::Downloading => "downloading",
+            Self::Importing => "importing",
+            Self::Available => "available",
+            Self::Upgradeable => "upgradeable",
+            Self::Missing => "missing",
+            Self::Unmonitored => "unmonitored",
+            Self::Corrupt => "corrupt",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wanted" => Self::Wanted,
+            "snatched" => Self::Snatched,
+            "downloading" => Self::Downloading,
+            "importing" => Self::Importing,
+            "available" => Self::Available,
+            "upgradeable" => Self::Upgradeable,
+            "missing" => Self::Missing,
+            "unmonitored" => Self::Unmonitored,
+            "corrupt" => Self::Corrupt,
+            _ => Self::Wanted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogNode {
+    pub id: String,
+    pub catalog_item_id: String,
+    pub parent_node_id: Option<String>,
+    pub node_kind: CatalogNodeKind,
+    pub index_number: Option<i32>,
+    pub secondary_index: Option<i32>,
+    pub title: String,
+    pub monitored: bool,
+    pub air_or_release_at: Option<DateTime<Utc>>,
+    pub status: NodeStatus,
+    pub cutoff_met: bool,
+    pub domain_meta: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Lifecycle state connecting a BitTorrent/Usenet transfer directly to a catalog item/node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferBindingState {
+    Snatched,
+    Downloading,
+    PendingUnpack,
+    ReadyToImport,
+    Imported,
+    Seeding,
+    Stalled,
+    Blocklisted,
+    Failed,
+}
+
+impl TransferBindingState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Snatched => "snatched",
+            Self::Downloading => "downloading",
+            Self::PendingUnpack => "pending_unpack",
+            Self::ReadyToImport => "ready_to_import",
+            Self::Imported => "imported",
+            Self::Seeding => "seeding",
+            Self::Stalled => "stalled",
+            Self::Blocklisted => "blocklisted",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "snatched" => Self::Snatched,
+            "downloading" => Self::Downloading,
+            "pending_unpack" => Self::PendingUnpack,
+            "ready_to_import" => Self::ReadyToImport,
+            "imported" => Self::Imported,
+            "seeding" => Self::Seeding,
+            "stalled" => Self::Stalled,
+            "blocklisted" => Self::Blocklisted,
+            "failed" => Self::Failed,
+            _ => Self::Snatched,
+        }
+    }
+}
+
+/// First-class shared join between `transfers`, `catalog_items`/`catalog_nodes`, and `indexers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferBinding {
+    pub id: String,
+    pub info_hash: String,
+    pub catalog_item_id: String,
+    pub node_ids: Vec<String>,
+    pub indexer_id: Option<String>,
+    pub release_title: String,
+    pub grab_score: Option<i32>,
+    pub grab_explanation: serde_json::Value,
+    pub state: TransferBindingState,
+    pub hnr_protected: bool,
+    pub blocklisted: bool,
+    pub blocklist_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Priority-ordered indexer query intent so background hunting never starves interactive grabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexerSearchIntent {
+    Interactive,
+    RacerAnnounce,
+    RssSync,
+    BacklogHunt,
+}
+
+impl IndexerSearchIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::RacerAnnounce => "racer_announce",
+            Self::RssSync => "rss_sync",
+            Self::BacklogHunt => "backlog_hunt",
+        }
+    }
+}
+
+/// Per-indexer capability matrix + hourly quota reservation (e.g., BTN 150 req/hr).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexerCapabilities {
+    pub indexer_id: String,
+    pub supported_kinds: Vec<MediaKind>,
+    pub categories: Vec<u32>,
+    pub supported_id_schemes: Vec<ExternalIdScheme>,
+    pub supports_freeleech: bool,
+    pub max_queries_per_hour: u32,
+    pub interactive_reserve: u32,
+    pub rss_enabled: bool,
+    pub interactive_enabled: bool,
+    pub hunt_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrabHistoryRecord {
+    pub id: String,
+    pub indexer_id: String,
+    pub catalog_item_id: String,
+    pub node_id: Option<String>,
+    pub info_hash: Option<String>,
+    pub release_title: String,
+    pub score: i32,
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Inode + Guardian HnR safety verdict enforced across Guardian, Maintainerr, and Transcoder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyVerdict {
+    pub safe_to_delete_file: bool,
+    pub safe_to_transcode_in_place: bool,
+    pub hardlink_count: u64,
+    pub hnr_locked: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceTransferSummary {
+    pub binding: TransferBinding,
+    pub live_transfer: Option<TransferInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceFileSummary {
+    pub media_file_id: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub quality_label: String,
+    pub score: i32,
+    pub source_info_hash: Option<String>,
+    pub safety: SafetyVerdict,
+}
+
+/// Unified Catalog <-> Indexer <-> Transfer <-> Guardian provenance view for UI/MCP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceView {
+    pub item: CatalogItem,
+    pub external_ids: Vec<ExternalIdRef>,
+    pub nodes: Vec<CatalogNode>,
+    pub transfers: Vec<ProvenanceTransferSummary>,
+    pub files: Vec<ProvenanceFileSummary>,
+    pub grab_history: Vec<GrabHistoryRecord>,
+    pub overall_safety: SafetyVerdict,
+    pub explain_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseGateStatus {
+    Available,
+    Unreleased {
+        release_date: Option<DateTime<Utc>>,
+        reason: String,
+    },
+    Blocked {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainScoreResult {
+    pub accepted: bool,
+    pub total_score: i32,
+    pub cutoff_met: bool,
+    pub quality_label: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleTrackState {
+    pub media_file_id: String,
+    pub language: String,
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub synced: bool,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscodeJob {
+    pub id: String,
+    pub media_file_id: String,
+    pub source_path: PathBuf,
+    pub target_codec: String,
+    pub copy_on_write_required: bool,
+    pub dry_run: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrityCheckResult {
+    pub media_file_id: String,
+    pub path: PathBuf,
+    pub healthy: bool,
+    pub detail: String,
+    pub reacquire_recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionRule {
+    pub id: String,
+    pub name: String,
+    pub media_kind: MediaKind,
+    pub query_filter: String,
+    pub overlay_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyBundleSpec {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub target_kind: MediaKind,
+    pub profile_name: String,
+    pub custom_format_count: usize,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaRequestRecord {
+    pub id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub external_id: Option<String>,
+    pub requested_by: String,
+    pub status: String,
+    pub catalog_item_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionRuleSpec {
+    pub id: String,
+    pub name: String,
+    pub media_kind: MediaKind,
+    pub min_unwatched_days: u32,
+    pub respect_hnr_lock: bool,
+    pub respect_hardlinks: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionCandidate {
+    pub catalog_item_id: String,
+    pub title: String,
+    pub unwatched_days: u32,
+    pub safety: SafetyVerdict,
+    pub eligible: bool,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchTelemetryEvent {
+    pub id: String,
+    pub catalog_item_id: String,
+    pub media_file_id: String,
+    pub profile_name: String,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub completed: bool,
+    pub watched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationPayload {
+    pub channel: String,
+    pub event_kind: String,
+    pub title: String,
+    pub message: String,
+    pub dry_run: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub id: String,
+    pub code: String,
+    pub created_by: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub max_uses: u32,
+    pub uses: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveChannelSpec {
+    pub id: String,
+    pub number: u32,
+    pub name: String,
+    pub source_url: String,
+    pub epg_id: Option<String>,
+}

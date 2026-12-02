@@ -1,0 +1,249 @@
+use crate::ArrEcosystemRegistry;
+use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, Utc};
+use monarr_core::config::RequestsModuleConfig;
+use monarr_core::{
+    ArrModuleMeta, CatalogItem, EventBus, LifecycleCoordinator, MediaKind, MediaRequestRecord,
+    Module, ModuleId, MonarrError, MonarrEvent, Result,
+};
+use monarr_db::Database;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubmitRequestInput {
+    pub kind: MediaKind,
+    pub title: String,
+    pub external_id: Option<String>,
+    pub requested_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestSummary {
+    pub requests: Vec<MediaRequestRecord>,
+    pub pending_count: usize,
+    pub approved_count: usize,
+    pub available_count: usize,
+}
+
+/// Multi-user media request portal (Seerr / Overseerr / Jellyseerr).
+/// Enforces weekly per-user quotas, links approved requests directly into `catalog_items`,
+/// and automatically marks fulfilled requests `"available"` on `MonarrEvent::FileImported`.
+#[derive(Clone)]
+pub struct RequestsEngine {
+    cfg: RequestsModuleConfig,
+    db: Database,
+    events: EventBus,
+}
+
+impl RequestsEngine {
+    pub fn new(cfg: RequestsModuleConfig, db: Database, events: EventBus) -> Self {
+        Self { cfg, db, events }
+    }
+
+    pub async fn list_requests(&self) -> Result<Vec<MediaRequestRecord>> {
+        self.db.list_media_requests().await
+    }
+
+    pub async fn submit_request(&self, input: SubmitRequestInput) -> Result<MediaRequestRecord> {
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(MonarrError::Parse("request title cannot be empty".into()));
+        }
+        let user = if input.requested_by.trim().is_empty() {
+            "anonymous".to_string()
+        } else {
+            input.requested_by.trim().to_string()
+        };
+
+        let existing = self.db.list_media_requests().await?;
+        let week_ago = Utc::now() - ChronoDuration::days(7);
+        let user_recent = existing
+            .iter()
+            .filter(|r| {
+                r.requested_by == user && r.created_at >= week_ago && r.status != "declined"
+            })
+            .count();
+        if user_recent >= usize::try_from(self.cfg.default_weekly_quota).unwrap_or(10) {
+            return Err(MonarrError::Policy(format!(
+                "user '{user}' reached weekly request quota ({})",
+                self.cfg.default_weekly_quota
+            )));
+        }
+
+        // Check if already in catalog.
+        let catalog = self.db.list_catalog_items(Some(input.kind)).await?;
+        let existing_item = catalog
+            .iter()
+            .find(|c| c.title.eq_ignore_ascii_case(title))
+            .cloned();
+
+        let now = Utc::now();
+        let initial_status = if existing_item
+            .as_ref()
+            .is_some_and(|c| c.status == "available")
+        {
+            "available".to_string()
+        } else if self.cfg.auto_approve_default {
+            "approved".to_string()
+        } else {
+            "pending".to_string()
+        };
+
+        let mut rec = MediaRequestRecord {
+            id: Uuid::new_v4().to_string(),
+            kind: input.kind,
+            title: title.to_string(),
+            external_id: input.external_id,
+            requested_by: user.clone(),
+            status: initial_status,
+            catalog_item_id: existing_item.map(|c| c.id),
+            created_at: now,
+            updated_at: now,
+        };
+
+        if rec.status == "approved" && rec.catalog_item_id.is_none() {
+            rec.catalog_item_id = Some(self.ensure_catalog_item(&rec).await?);
+        }
+
+        self.db.upsert_media_request(&rec).await?;
+        self.events.publish(MonarrEvent::MediaRequested {
+            request_id: rec.id.clone(),
+            kind: rec.kind,
+            title: rec.title.clone(),
+            requested_by: user,
+            at: now,
+        });
+        Ok(rec)
+    }
+
+    pub async fn approve_request(&self, request_id: &str) -> Result<MediaRequestRecord> {
+        let mut req = self
+            .db
+            .list_media_requests()
+            .await?
+            .into_iter()
+            .find(|r| r.id == request_id)
+            .ok_or_else(|| MonarrError::NotFound(format!("request '{request_id}' not found")))?;
+        if req.catalog_item_id.is_none() {
+            req.catalog_item_id = Some(self.ensure_catalog_item(&req).await?);
+        }
+        req.status = "approved".to_string();
+        req.updated_at = Utc::now();
+        self.db.upsert_media_request(&req).await?;
+        Ok(req)
+    }
+
+    pub async fn decline_request(&self, request_id: &str) -> Result<MediaRequestRecord> {
+        let mut req = self
+            .db
+            .list_media_requests()
+            .await?
+            .into_iter()
+            .find(|r| r.id == request_id)
+            .ok_or_else(|| MonarrError::NotFound(format!("request '{request_id}' not found")))?;
+        req.status = "declined".to_string();
+        req.updated_at = Utc::now();
+        self.db.upsert_media_request(&req).await?;
+        Ok(req)
+    }
+
+    pub async fn mark_fulfilled_for_item(&self, catalog_item_id: &str) -> Result<usize> {
+        let requests = self.db.list_media_requests().await?;
+        let mut updated = 0usize;
+        for mut req in requests {
+            if req.catalog_item_id.as_deref() == Some(catalog_item_id) && req.status != "available"
+            {
+                req.status = "available".to_string();
+                req.updated_at = Utc::now();
+                self.db.upsert_media_request(&req).await?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn ensure_catalog_item(&self, req: &MediaRequestRecord) -> Result<String> {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: format!("req:{}", req.id),
+            kind: req.kind,
+            title: req.title.clone(),
+            year: None,
+            external_id: req.external_id.clone(),
+            monitored: true,
+            quality_profile: if req.kind == MediaKind::Music {
+                "lossless-flac".to_string()
+            } else {
+                "default".to_string()
+            },
+            root_path: PathBuf::from(format!("./monarr-data/media/{}", req.kind.as_str())),
+            status: "wanted".to_string(),
+            metadata_json: json!({ "requested_by": req.requested_by, "request_id": req.id }),
+            created_at: now,
+            updated_at: now,
+        };
+        self.db.upsert_catalog_item(&item).await?;
+        Ok(item.id)
+    }
+}
+
+#[async_trait]
+impl LifecycleCoordinator for RequestsEngine {
+    fn meta(&self) -> ArrModuleMeta {
+        ArrEcosystemRegistry::all_metadata()
+            .into_iter()
+            .find(|m| m.id == ModuleId::Requests)
+            .expect("seerr metadata registered")
+    }
+
+    async fn evaluate_dry_run(&self) -> Result<Value> {
+        let list = self.list_requests().await?;
+        Ok(json!({
+            "total": list.len(),
+            "pending": list.iter().filter(|r| r.status == "pending").count(),
+            "approved": list.iter().filter(|r| r.status == "approved").count(),
+            "available": list.iter().filter(|r| r.status == "available").count(),
+        }))
+    }
+}
+
+#[async_trait]
+impl Module for RequestsEngine {
+    fn id(&self) -> ModuleId {
+        ModuleId::Requests
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Media Requests Portal (Seerr)"
+    }
+
+    fn description(&self) -> &'static str {
+        "Multi-user media request portal with weekly quotas and automatic fulfillment on import"
+    }
+
+    async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let mut rx = self.events.subscribe();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(MonarrEvent::FileImported { catalog_item_id, .. }) => {
+                            let _ = self.mark_fulfilled_for_item(&catalog_item_id).await;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        debug!("seerr requests module stopped");
+        Ok(())
+    }
+}

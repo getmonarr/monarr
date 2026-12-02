@@ -10,8 +10,8 @@ workspace = true
 
 [features]
 default = ["tv", "movies", "music", "books", "subtitles"]
-tv = []
-movies = []
+tv = ["dep:monarr-arr", "monarr-arr/sonarr"]
+movies = ["dep:monarr-arr", "monarr-arr/radarr"]
 music = []
 books = []
 subtitles = []
@@ -19,6 +19,7 @@ subtitles = []
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+monarr-arr = { workspace = true, default-features = false, optional = true }
 monarr-clients.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true

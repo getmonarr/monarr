@@ -1,3 +1,38 @@
+pub mod custom_formats;
+pub mod decision;
+pub mod organizer;
+pub mod parser;
+pub mod profiles;
+pub mod quality;
+
+pub use custom_formats::{
+    calculate_matching_custom_formats, CustomFormat, CustomFormatInput, CustomFormatSpecKind,
+    CustomFormatSpecification,
+};
+pub use decision::{
+    compare_decisions_descending, evaluate_download_decision, ComparableDecision,
+    DecisionEvaluationInput, DomainDecisionContext, DownloadDecision, DownloadRejection,
+    DownloadRejectionReason, ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
+};
+pub use organizer::{
+    build_radarr_movie_path, build_sonarr_episode_path, clean_filename_segment,
+    ColonReplacementFormat, MultiEpisodeStyle, RadarrNamingConfig, RadarrRenameContext,
+    SonarrNamingConfig, SonarrRenameContext,
+};
+pub use parser::{
+    has_token, is_hashed_or_obfuscated_title, is_sample_filename, normalize_search_title,
+    parse_episode_title, parse_languages, parse_movie_edition, parse_movie_title, parse_quality,
+    parse_release_group, ParsedEpisodeInfo, ParsedMovieInfo, ReleaseType,
+};
+pub use profiles::{
+    compare_quality_and_revision, ArrQualityProfile, DelayProfile, MediaKindDefaultWrapper,
+    QualityIndex, QualityProfileItem, ReleaseProfile,
+};
+pub use quality::{
+    ArrQuality, IndexerFlags, Language, ProperDownloadTypes, QualityDefinition, QualityModel,
+    QualityModifier, QualitySource, Revision,
+};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -83,6 +118,28 @@ pub struct ParsedRelease {
     pub is_repack: bool,
     pub is_lossless_audio: bool,
     pub quality_label: String,
+    #[serde(default)]
+    pub edition: Option<String>,
+    #[serde(default)]
+    pub format_tag: Option<String>,
+    #[serde(default)]
+    pub episodes: Vec<u32>,
+    #[serde(default)]
+    pub absolute_episodes: Vec<u32>,
+    #[serde(default)]
+    pub air_date: Option<String>,
+    #[serde(default)]
+    pub quality: Option<QualityModel>,
+    #[serde(default)]
+    pub languages: Vec<Language>,
+    #[serde(default)]
+    pub hardcoded_subs: Option<String>,
+    #[serde(default)]
+    pub release_type: ReleaseType,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +230,184 @@ impl QualityProfile {
                     },
                 ],
             },
+            "hd-bluray-web" | "hd-1080p" => Self {
+                name: "hd-bluray-web".into(),
+                min_score: 200,
+                cutoff_score: 1600,
+                allowed_resolutions: vec![Resolution::R1080p, Resolution::R720p],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "BluRay".into(),
+                        pattern: r"(?i)\bblu-?ray\b".into(),
+                        score: 400,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "WEB-DL".into(),
+                        pattern: r"(?i)\bweb-?dl\b".into(),
+                        score: 250,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "CAM/TS Ban".into(),
+                        pattern: r"(?i)\b(cam|hdcam|telesync|hdts|ts)\b".into(),
+                        score: -10000,
+                        required: false,
+                        banned: true,
+                    },
+                ],
+            },
+            "anime-dual-audio" | "anime" => Self {
+                name: "anime-dual-audio".into(),
+                min_score: 200,
+                cutoff_score: 1700,
+                allowed_resolutions: vec![
+                    Resolution::R1080p,
+                    Resolution::R720p,
+                    Resolution::R2160p,
+                ],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "Dual Audio".into(),
+                        pattern: r"(?i)\b(dual[\s\.-]?audio|multi[\s\.-]?audio)\b".into(),
+                        score: 500,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "10-bit HEVC".into(),
+                        pattern: r"(?i)\b(10-?bit|hi10p)\b".into(),
+                        score: 250,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "ebook-epub" | "books" => Self {
+                name: "ebook-epub".into(),
+                min_score: 100,
+                cutoff_score: 600,
+                allowed_resolutions: vec![Resolution::Unknown],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "EPUB".into(),
+                        pattern: r"(?i)\bepub\b".into(),
+                        score: 450,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "AZW3/MOBI".into(),
+                        pattern: r"(?i)\b(azw3|mobi)\b".into(),
+                        score: 250,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "audiobook-m4b" | "audiobooks" => Self {
+                name: "audiobook-m4b".into(),
+                min_score: 100,
+                cutoff_score: 700,
+                allowed_resolutions: vec![Resolution::Unknown],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "M4B Chaptered".into(),
+                        pattern: r"(?i)\bm4b\b".into(),
+                        score: 500,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "Unabridged".into(),
+                        pattern: r"(?i)\bunabridged\b".into(),
+                        score: 200,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "comics-cbz" | "comics" => Self {
+                name: "comics-cbz".into(),
+                min_score: 100,
+                cutoff_score: 600,
+                allowed_resolutions: vec![Resolution::Unknown],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "CBZ".into(),
+                        pattern: r"(?i)\bcbz\b".into(),
+                        score: 450,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "Digital-HD".into(),
+                        pattern: r"(?i)\b(digital|webrip)\b".into(),
+                        score: 150,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "manga-cbz" | "manga" => Self {
+                name: "manga-cbz".into(),
+                min_score: 100,
+                cutoff_score: 650,
+                allowed_resolutions: vec![Resolution::Unknown],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "CBZ".into(),
+                        pattern: r"(?i)\bcbz\b".into(),
+                        score: 450,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "Official/Digital".into(),
+                        pattern: r"(?i)\b(official|digital|v\d{2})\b".into(),
+                        score: 200,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "adult-hd" | "whisparr" => Self {
+                name: "adult-hd".into(),
+                min_score: 200,
+                cutoff_score: 1300,
+                allowed_resolutions: vec![
+                    Resolution::R2160p,
+                    Resolution::R1080p,
+                    Resolution::R720p,
+                ],
+                custom_formats: vec![CustomFormatRule {
+                    name: "HEVC/MP4".into(),
+                    pattern: r"(?i)\b(x265|hevc|mp4)\b".into(),
+                    score: 200,
+                    required: false,
+                    banned: false,
+                }],
+            },
+            "feeds-video" | "feeds" => Self {
+                name: "feeds-video".into(),
+                min_score: 50,
+                cutoff_score: 900,
+                allowed_resolutions: vec![
+                    Resolution::R2160p,
+                    Resolution::R1080p,
+                    Resolution::R720p,
+                    Resolution::Unknown,
+                ],
+                custom_formats: vec![CustomFormatRule {
+                    name: "SponsorBlock/Chapters".into(),
+                    pattern: r"(?i)\b(chapters|sponsorblock|opus)\b".into(),
+                    score: 150,
+                    required: false,
+                    banned: false,
+                }],
+            },
             _ => Self {
                 name: "default".into(),
                 min_score: 100,
@@ -216,11 +451,12 @@ impl QualityProfile {
         }
     }
 
+    /// Deserialize a `QualityProfile` previously persisted in SQLite `kv_settings`.
+    pub fn from_custom_json(val: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value::<QualityProfile>(val.clone()).ok()
+    }
+
     /// Import TRaSH Guides custom format JSON into a `QualityProfile`.
-    /// Accepts:
-    /// - A single TRaSH custom format object (`{"name": ..., "specifications": [...]}`)
-    /// - A JSON array of TRaSH custom format objects
-    /// - A profile wrapper (`{"name": ..., "min_score": ..., "cutoff_score": ..., "custom_formats": [...]}`)
     pub fn from_trash_json(profile_name: &str, json_str: &str) -> monarr_core::Result<Self> {
         let root: serde_json::Value = serde_json::from_str(json_str)
             .map_err(|e| monarr_core::MonarrError::Parse(format!("invalid TRaSH JSON: {e}")))?;
@@ -383,139 +619,148 @@ fn re_se() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bS(\d{1,2})(?:E(\d{1,3}))?\b").unwrap())
 }
 
-fn re_year() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap())
-}
-
-fn re_group() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"-([A-Za-z0-9]{2,20})(?:\.[a-z0-9]{2,4})?$").unwrap())
-}
-
 pub fn parse_release(raw_title: &str) -> ParsedRelease {
+    let ep_info = parse_episode_title(raw_title);
+    let mv_info = parse_movie_title(raw_title);
+    let q_model = ep_info.quality.clone();
+
+    let season = ep_info
+        .season_numbers
+        .first()
+        .copied()
+        .map(|s| s.max(0) as u32)
+        .or_else(|| (!ep_info.absolute_episode_numbers.is_empty()).then_some(1));
+    let episode = ep_info
+        .episode_numbers
+        .first()
+        .copied()
+        .map(|e| e.max(0) as u32)
+        .or_else(|| {
+            ep_info
+                .absolute_episode_numbers
+                .first()
+                .copied()
+                .map(|e| e.max(0) as u32)
+        });
+    let is_season_pack = ep_info.full_season;
+    let episodes: Vec<u32> = ep_info
+        .episode_numbers
+        .iter()
+        .filter_map(|&n| u32::try_from(n).ok())
+        .collect();
+    let absolute_episodes: Vec<u32> = ep_info
+        .absolute_episode_numbers
+        .iter()
+        .filter_map(|&n| u32::try_from(n).ok())
+        .collect();
+
+    let resolution = match q_model.quality.resolution_px() {
+        2160 => Resolution::R2160p,
+        1080 => Resolution::R1080p,
+        720 => Resolution::R720p,
+        576 => Resolution::R576p,
+        480 => Resolution::R480p,
+        _ => Resolution::Unknown,
+    };
+
     let lower = raw_title.to_ascii_lowercase();
-
-    let (season, episode, is_season_pack) = if let Some(cap) = re_se().captures(raw_title) {
-        let s = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-        let e = cap.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-        (s, e, s.is_some() && e.is_none())
-    } else {
-        (None, None, false)
+    let source = match q_model.quality.source() {
+        QualitySource::BlurayRaw => MediaSource::Remux,
+        QualitySource::Bluray => MediaSource::BluRay,
+        QualitySource::Web => MediaSource::WebDl,
+        QualitySource::WebRip => MediaSource::WebRip,
+        QualitySource::Television | QualitySource::TelevisionRaw => MediaSource::Hdtv,
+        QualitySource::Dvd => MediaSource::Dvd,
+        QualitySource::Cam
+        | QualitySource::Telesync
+        | QualitySource::Telecine
+        | QualitySource::Workprint => MediaSource::Cam,
+        QualitySource::Unknown => {
+            if has_token(raw_title, "vinyl") {
+                MediaSource::Vinyl
+            } else if has_token(raw_title, "cd") {
+                MediaSource::Cd
+            } else if has_token(raw_title, "flac") && has_token(raw_title, "web") {
+                MediaSource::WebAudio
+            } else {
+                MediaSource::Unknown
+            }
+        }
     };
 
-    let year = re_year()
-        .captures(raw_title)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<u16>().ok());
-
-    let resolution = if lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") {
-        Resolution::R2160p
-    } else if lower.contains("1080p") || lower.contains("1080i") {
-        Resolution::R1080p
-    } else if lower.contains("720p") {
-        Resolution::R720p
-    } else if lower.contains("576p") {
-        Resolution::R576p
-    } else if lower.contains("480p") {
-        Resolution::R480p
-    } else {
-        Resolution::Unknown
-    };
-
-    let source = if lower.contains("remux") {
-        MediaSource::Remux
-    } else if lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("bdrip") {
-        MediaSource::BluRay
-    } else if lower.contains("web-dl") || lower.contains("webdl") || lower.contains("web.dl") {
-        MediaSource::WebDl
-    } else if lower.contains("webrip") || lower.contains("web-rip") {
-        MediaSource::WebRip
-    } else if lower.contains("hdtv") {
-        MediaSource::Hdtv
-    } else if lower.contains("dvdrip") || lower.contains("dvd") {
-        MediaSource::Dvd
-    } else if lower.contains("cam") || lower.contains("telesync") || lower.contains("hdts") {
-        MediaSource::Cam
-    } else if lower.contains("vinyl") {
-        MediaSource::Vinyl
-    } else if lower.contains("[cd") || lower.contains(" cd ") {
-        MediaSource::Cd
-    } else if lower.contains("flac") && lower.contains("web") {
-        MediaSource::WebAudio
-    } else {
-        MediaSource::Unknown
-    };
-
-    let video_codec = if lower.contains("av1") {
+    let video_codec = if has_token(raw_title, "av1") {
         VideoCodec::Av1
-    } else if lower.contains("x265")
-        || lower.contains("h265")
-        || lower.contains("h.265")
-        || lower.contains("hevc")
+    } else if has_token(raw_title, "x265")
+        || has_token(raw_title, "h265")
+        || has_token(raw_title, "h.265")
+        || has_token(raw_title, "hevc")
     {
         VideoCodec::Hevc
-    } else if lower.contains("x264")
-        || lower.contains("h264")
-        || lower.contains("h.264")
-        || lower.contains("avc")
+    } else if has_token(raw_title, "x264")
+        || has_token(raw_title, "h264")
+        || has_token(raw_title, "h.264")
+        || has_token(raw_title, "avc")
     {
         VideoCodec::H264
-    } else if lower.contains("xvid") {
+    } else if has_token(raw_title, "xvid") {
         VideoCodec::Xvid
     } else {
         VideoCodec::Unknown
     };
 
-    let hdr = if lower.contains("dv")
-        || lower.contains("dovi")
+    // Strict token checks: prevents "DVD" from triggering Dolby Vision!
+    let hdr = if has_token(raw_title, "dv")
+        || has_token(raw_title, "dovi")
         || lower.contains("dolby.vision")
         || lower.contains("dolby vision")
     {
         HdrFormat::DolbyVision
-    } else if lower.contains("hdr10+") || lower.contains("hdr10plus") {
+    } else if lower.contains("hdr10+") || has_token(raw_title, "hdr10plus") {
         HdrFormat::Hdr10Plus
-    } else if lower.contains("hdr10") || lower.contains("hdr") {
+    } else if has_token(raw_title, "hdr10") || has_token(raw_title, "hdr") {
         HdrFormat::Hdr10
     } else {
         HdrFormat::Sdr
     };
 
-    let audio = if lower.contains("truehd") && lower.contains("atmos") {
+    let has_atmos = has_token(raw_title, "atmos");
+    let audio = if has_token(raw_title, "truehd") && has_atmos {
         AudioFormat::TrueHdAtmos
-    } else if lower.contains("truehd") {
+    } else if has_token(raw_title, "truehd") {
         AudioFormat::TrueHd
-    } else if lower.contains("dts-hd") || lower.contains("dtshd") || lower.contains("dts.hd") {
+    } else if has_token(raw_title, "dts-hd")
+        || has_token(raw_title, "dtshd")
+        || lower.contains("dts.hd")
+    {
         AudioFormat::DtsHdMa
-    } else if (lower.contains("ddp") || lower.contains("dd+") || lower.contains("eac3"))
-        && lower.contains("atmos")
+    } else if (has_token(raw_title, "ddp") || has_token(raw_title, "eac3") || lower.contains("dd+"))
+        && has_atmos
     {
         AudioFormat::DdpAtmos
-    } else if lower.contains("ddp") || lower.contains("dd+") || lower.contains("eac3") {
+    } else if has_token(raw_title, "ddp") || has_token(raw_title, "eac3") || lower.contains("dd+") {
         AudioFormat::Ddp
-    } else if lower.contains("flac") && lower.contains("24") {
+    } else if has_token(raw_title, "flac") && has_token(raw_title, "24") {
         AudioFormat::Flac24
-    } else if lower.contains("flac") {
+    } else if has_token(raw_title, "flac") {
         AudioFormat::Flac
-    } else if lower.contains("dts") {
+    } else if has_token(raw_title, "dts") {
         AudioFormat::Dts
-    } else if lower.contains("ac3") || lower.contains("dd5.1") {
+    } else if has_token(raw_title, "ac3") || lower.contains("dd5.1") {
         AudioFormat::Ac3
-    } else if lower.contains("320") && lower.contains("mp3") {
+    } else if has_token(raw_title, "mp3") && has_token(raw_title, "320") {
         AudioFormat::Mp3320
-    } else if lower.contains("aac") {
+    } else if has_token(raw_title, "aac") {
         AudioFormat::Aac
     } else {
         AudioFormat::Unknown
     };
 
-    let release_group = re_group()
-        .captures(raw_title.trim())
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string());
-
-    let is_proper = lower.contains("proper");
-    let is_repack = lower.contains("repack");
+    let release_group = mv_info
+        .release_group
+        .clone()
+        .or_else(|| ep_info.release_group.clone());
+    let is_proper = has_token(raw_title, "proper") || q_model.revision.version > 1;
+    let is_repack = q_model.revision.is_repack;
     let is_lossless_audio = matches!(
         audio,
         AudioFormat::Flac
@@ -525,7 +770,6 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
             | AudioFormat::DtsHdMa
     );
 
-    // Build clean title by trimming at year or SxxExx or resolution token.
     let mut clean = raw_title.replace(['.', '_'], " ");
     for marker in [
         "2160p", "1080p", "720p", "480p", "REMUX", "BluRay", "WEB-DL", "FLAC",
@@ -542,12 +786,36 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
     }
     let clean_title = clean.trim().trim_end_matches(['-', '(']).trim().to_string();
 
-    let quality_label = format!("{resolution:?}-{source:?}");
+    let format_tag = if has_token(raw_title, "m4b") {
+        Some("m4b".to_string())
+    } else if has_token(raw_title, "epub") {
+        Some("epub".to_string())
+    } else if has_token(raw_title, "azw3") {
+        Some("azw3".to_string())
+    } else if has_token(raw_title, "cbz") {
+        Some("cbz".to_string())
+    } else if has_token(raw_title, "cbr") {
+        Some("cbr".to_string())
+    } else if has_token(raw_title, "tpb") || has_token(raw_title, "omnibus") {
+        Some("tpb".to_string())
+    } else if has_token(raw_title, "pdf") {
+        Some("pdf".to_string())
+    } else {
+        None
+    };
+
+    let quality_label = match format_tag.as_deref() {
+        Some(tag) if resolution == Resolution::Unknown && source == MediaSource::Unknown => {
+            tag.to_ascii_uppercase()
+        }
+        _ if q_model.quality != ArrQuality::Unknown => q_model.quality.title().to_string(),
+        _ => format!("{resolution:?}-{source:?}"),
+    };
 
     ParsedRelease {
         raw_title: raw_title.to_string(),
         clean_title,
-        year,
+        year: mv_info.year,
         season,
         episode,
         is_season_pack,
@@ -561,6 +829,17 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
         is_repack,
         is_lossless_audio,
         quality_label,
+        edition: mv_info.edition,
+        format_tag,
+        episodes,
+        absolute_episodes,
+        air_date: ep_info.air_date,
+        quality: Some(q_model),
+        languages: mv_info.languages,
+        hardcoded_subs: mv_info.hardcoded_subs,
+        release_type: ep_info.release_type,
+        imdb_id: mv_info.imdb_id,
+        tmdb_id: mv_info.tmdb_id,
     }
 }
 
@@ -577,26 +856,34 @@ pub fn evaluate_release(raw_title: &str, profile: &QualityProfile) -> ScoreExpla
         ));
     }
 
-    let res_score = match parsed.resolution {
-        Resolution::R2160p => 1000,
-        Resolution::R1080p => 750,
-        Resolution::R720p => 450,
-        Resolution::R576p => 250,
-        Resolution::R480p => 150,
-        Resolution::Unknown => 50,
+    let base_quality_score = if let Some(ref qm) = parsed.quality {
+        if qm.quality != ArrQuality::Unknown {
+            qm.quality.legacy_weight_score()
+        } else {
+            let res_score = match parsed.resolution {
+                Resolution::R2160p => 1000,
+                Resolution::R1080p => 750,
+                Resolution::R720p => 450,
+                Resolution::R576p => 250,
+                Resolution::R480p => 150,
+                Resolution::Unknown => 50,
+            };
+            let src_score = match parsed.source {
+                MediaSource::Remux => 600,
+                MediaSource::BluRay => 450,
+                MediaSource::WebDl => 350,
+                MediaSource::WebRip => 250,
+                MediaSource::Hdtv => 150,
+                MediaSource::Dvd => 100,
+                MediaSource::Cd | MediaSource::Vinyl | MediaSource::WebAudio => 300,
+                MediaSource::Cam => -5000,
+                MediaSource::Unknown => 0,
+            };
+            res_score + src_score
+        }
+    } else {
+        50
     };
-    let src_score = match parsed.source {
-        MediaSource::Remux => 600,
-        MediaSource::BluRay => 450,
-        MediaSource::WebDl => 350,
-        MediaSource::WebRip => 250,
-        MediaSource::Hdtv => 150,
-        MediaSource::Dvd => 100,
-        MediaSource::Cd | MediaSource::Vinyl | MediaSource::WebAudio => 300,
-        MediaSource::Cam => -5000,
-        MediaSource::Unknown => 0,
-    };
-    let base_quality_score = res_score + src_score;
 
     let mut custom_format_score = 0i32;
     let mut hits = Vec::new();
@@ -604,8 +891,7 @@ pub fn evaluate_release(raw_title: &str, profile: &QualityProfile) -> ScoreExpla
         let Ok(re) = Regex::new(&rule.pattern) else {
             continue;
         };
-        let matched = re.is_match(raw_title);
-        if matched {
+        if re.is_match(raw_title) {
             custom_format_score += rule.score;
             hits.push(CustomFormatHit {
                 name: rule.name.clone(),
@@ -668,6 +954,13 @@ mod tests {
     }
 
     #[test]
+    fn dvd_does_not_false_positive_dolby_vision() {
+        let dvd = parse_release("Finding.Nemo.2003.DVDRip-GRP");
+        assert_eq!(dvd.source, MediaSource::Dvd);
+        assert_eq!(dvd.hdr, HdrFormat::Sdr);
+    }
+
+    #[test]
     fn parses_tv_episode_and_season_pack() {
         let ep = parse_release("Severance.S02E04.1080p.WEB-DL.DDP5.1.Atmos.H.264-NTb");
         assert_eq!(ep.season, Some(2));
@@ -727,5 +1020,28 @@ mod tests {
         let bad = evaluate_release("Dune.Part.Two.2024.1080p.HDCAM-GRP", &profile);
         assert!(!bad.accepted);
         assert!(bad.reject_reasons.iter().any(|r| r.contains("banned")));
+    }
+
+    #[test]
+    fn parses_editions_anime_and_non_video_domain_presets() {
+        let ed = parse_release("Aliens.1986.Directors.Cut.2160p.UHD.BluRay.REMUX-GRP");
+        assert_eq!(ed.edition.as_deref(), Some("Director's Cut"));
+
+        let anime = parse_release("[SubsPlease] Frieren - 028 (1080p) [Dual-Audio].mkv");
+        assert_eq!(anime.episode, Some(28));
+
+        let book = evaluate_release(
+            "Brandon.Sanderson.The.Way.of.Kings.EPUB-GRP",
+            &QualityProfile::preset("ebook-epub"),
+        );
+        assert!(book.accepted);
+        assert_eq!(book.parsed.format_tag.as_deref(), Some("epub"));
+
+        let comic = evaluate_release(
+            "Saga.001.2012.Digital.CBZ-EMPIRE",
+            &QualityProfile::preset("comics-cbz"),
+        );
+        assert!(comic.accepted);
+        assert_eq!(comic.parsed.format_tag.as_deref(), Some("cbz"));
     }
 }

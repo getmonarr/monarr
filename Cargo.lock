@@ -1117,7 +1117,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "clap",
+ "monarr-arr",
  "monarr-bt",
  "monarr-clients",
  "monarr-core",
@@ -1141,6 +1143,30 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "monarr-arr"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "monarr-core",
+ "monarr-db",
+ "monarr-kernel",
+ "monarr-scoring",
+ "monarr-storage",
+ "quick-xml",
+ "rand 0.8.8",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1341,6 +1367,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "monarr-arr",
  "monarr-clients",
  "monarr-core",
  "monarr-db",
@@ -1399,6 +1426,7 @@ dependencies = [
 name = "monarr-scoring"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "monarr-core",
  "regex",
  "serde",

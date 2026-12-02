@@ -5,7 +5,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
@@ -14,7 +14,7 @@ use monarr_core::{
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
-use monarr_scoring::{evaluate_release, QualityProfile};
+use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -55,6 +55,44 @@ struct LibraryParams {
 struct ExplainParams {
     title: String,
     profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CalendarParams {
+    start: Option<String>,
+    end: Option<String>,
+    include_unmonitored: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KindQueryParams {
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryParams {
+    item_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BlocklistParams {
+    item_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMonitorBody {
+    monitor_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeMonitorBody {
+    monitored: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameApplyBody {
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,10 +203,94 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
         .route("/api/v1/library/discover", post(api_library_discover))
+        .route(
+            "/api/v1/library/{id}/provenance",
+            get(api_library_provenance),
+        )
+        .route("/api/v1/library/{id}/search", post(api_library_search))
+        .route("/api/v1/library/{id}/grab", post(api_library_grab))
+        .route("/api/v1/library/{id}/nodes", get(api_library_nodes))
+        .route("/api/v1/library/{id}/nodes", post(api_library_node_add))
+        .route(
+            "/api/v1/library/{id}/external-ids",
+            post(api_library_external_id_add),
+        )
+        .route(
+            "/api/v1/transfers/{hash}/blocklist",
+            post(api_transfer_blocklist),
+        )
+        .route("/api/v1/ecosystem", get(api_ecosystem))
+        .route("/api/v1/hunt/run", post(api_hunt_run))
+        .route("/api/v1/hygiene/evaluate", post(api_hygiene_evaluate))
+        .route("/api/v1/subtitles/scan", post(api_subtitles_scan))
+        .route("/api/v1/transcode/plan", post(api_transcode_plan))
+        .route("/api/v1/integrity/scan", post(api_integrity_scan))
+        .route("/api/v1/collections", get(api_collections))
+        .route("/api/v1/policy/bundles", get(api_policy_bundles))
+        .route("/api/v1/policy/sync", post(api_policy_sync))
+        .route("/api/v1/requests", get(api_requests_list))
+        .route("/api/v1/requests", post(api_requests_submit))
+        .route("/api/v1/requests/{id}/approve", post(api_request_approve))
+        .route("/api/v1/requests/{id}/decline", post(api_request_decline))
+        .route("/api/v1/retention/evaluate", post(api_retention_evaluate))
+        .route("/api/v1/telemetry", get(api_telemetry_summary))
+        .route("/api/v1/telemetry/events", post(api_telemetry_record))
+        .route("/api/v1/notifications", get(api_notifications_list))
+        .route("/api/v1/notifications/test", post(api_notifications_test))
+        .route("/api/v1/invites", get(api_invites_list))
+        .route("/api/v1/invites", post(api_invites_create))
+        .route("/api/v1/invites/redeem", post(api_invites_redeem))
+        .route("/api/v1/livetv/channels", get(api_livetv_channels))
+        .route("/api/v1/livetv/channels", post(api_livetv_channel_upsert))
+        .route("/api/v1/livetv/playlist.m3u", get(api_livetv_m3u))
+        .route("/api/v1/livetv/epg.xml", get(api_livetv_xmltv))
         .route("/api/v1/arr/discover", get(api_arr_discover))
         .route("/api/v1/arr/port", post(api_arr_port))
         .route("/api/v1/calendar", get(api_calendar))
         .route("/api/v1/scoring/explain", get(api_scoring_explain))
+        .route("/api/v1/tv/{id}", get(api_tv_detail))
+        .route("/api/v1/tv/{id}/monitor", post(api_tv_monitor))
+        .route(
+            "/api/v1/library/{id}/nodes/{node_id}",
+            patch(api_library_node_monitor),
+        )
+        .route("/api/v1/movies/collections", get(api_movies_collections))
+        .route("/api/v1/movies/{id}", get(api_movie_detail))
+        .route(
+            "/api/v1/library/{id}/interactive-search",
+            post(api_library_interactive_search),
+        )
+        .route("/api/v1/wanted/missing", get(api_wanted_missing))
+        .route("/api/v1/wanted/cutoff", get(api_wanted_cutoff))
+        .route("/api/v1/activity/queue", get(api_activity_queue))
+        .route("/api/v1/activity/history", get(api_activity_history))
+        .route("/api/v1/activity/blocklist", get(api_activity_blocklist))
+        .route(
+            "/api/v1/activity/blocklist/{id}",
+            delete(api_activity_blocklist_delete),
+        )
+        .route(
+            "/api/v1/library/{id}/rename-preview",
+            get(api_library_rename_preview),
+        )
+        .route(
+            "/api/v1/library/{id}/rename-apply",
+            post(api_library_rename_apply),
+        )
+        .route(
+            "/api/v1/profiles/quality",
+            get(api_profiles_quality_list).post(api_profiles_quality_upsert),
+        )
+        .route(
+            "/api/v1/profiles/custom-formats",
+            get(api_profiles_cf_list).post(api_profiles_cf_upsert),
+        )
+        .route("/api/v1/profiles/delay", get(api_profiles_delay_list))
+        .route("/api/v1/profiles/release", get(api_profiles_release_list))
+        .route(
+            "/api/v1/naming/{kind}",
+            get(api_naming_get).put(api_naming_set),
+        )
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
@@ -603,10 +725,46 @@ async fn api_arr_port(
     }
 }
 
-async fn api_calendar(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+fn json_control_result(res: Result<Value>) -> Response {
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+fn parse_optional_media_kind(
+    kind: Option<&str>,
+) -> std::result::Result<Option<MediaKind>, Response> {
+    match kind.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => MediaKind::parse(s)
+            .map(Some)
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, format!("unknown media kind '{s}'"))),
+        None => Ok(None),
+    }
+}
+
+async fn api_calendar(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<CalendarParams>,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    match st
+        .control
+        .calendar_events(
+            q.start.as_deref(),
+            q.end.as_deref(),
+            q.include_unmonitored.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(val) => return Json(val).into_response(),
+        Err(MonarrError::ModuleUnavailable(_)) => {}
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    }
+
     let items = match st.control.list_library(None).await {
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -641,7 +799,317 @@ async fn api_calendar(State(st): State<WebAppState>, headers: HeaderMap) -> Resp
 
 async fn api_scoring_explain(Query(p): Query<ExplainParams>) -> impl IntoResponse {
     let profile = QualityProfile::preset(p.profile.as_deref().unwrap_or("default"));
-    Json(evaluate_release(&p.title, &profile))
+    let mut base = serde_json::to_value(evaluate_release(&p.title, &profile)).unwrap_or_default();
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert(
+            "sonarr_parse".into(),
+            serde_json::to_value(parse_episode_title(&p.title)).unwrap_or_default(),
+        );
+        obj.insert(
+            "radarr_parse".into(),
+            serde_json::to_value(parse_movie_title(&p.title)).unwrap_or_default(),
+        );
+    }
+    Json(base)
+}
+
+async fn api_tv_detail(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.tv_series_detail(&id).await)
+}
+
+async fn api_tv_monitor(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<TvMonitorBody>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .tv_apply_monitoring(&id, &body.monitor_type)
+            .await,
+    )
+}
+
+async fn api_library_node_monitor(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath((id, node_id)): AxumPath<(String, String)>,
+    Json(body): Json<NodeMonitorBody>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .library_node_monitor(&id, &node_id, body.monitored)
+            .await,
+    )
+}
+
+async fn api_movie_detail(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_detail(&id).await)
+}
+
+async fn api_movies_collections(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_collections_list().await)
+}
+
+async fn api_library_interactive_search(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let req = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.interactive_search(&id, req).await)
+}
+
+async fn api_wanted_missing(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.wanted_missing(kind).await)
+}
+
+async fn api_wanted_cutoff(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.wanted_cutoff(kind).await)
+}
+
+async fn api_activity_queue(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.activity_queue().await)
+}
+
+async fn api_activity_history(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .activity_history(q.item_id.as_deref(), q.limit.unwrap_or(50))
+            .await,
+    )
+}
+
+async fn api_activity_blocklist(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<BlocklistParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.blocklist_list(q.item_id.as_deref()).await)
+}
+
+async fn api_activity_blocklist_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.blocklist_remove(&id).await)
+}
+
+async fn api_library_rename_preview(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.rename_preview(&id).await)
+}
+
+async fn api_library_rename_apply(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let dry_run = if body.is_empty() {
+        true
+    } else {
+        match serde_json::from_slice::<RenameApplyBody>(&body) {
+            Ok(b) => b.dry_run.unwrap_or(true),
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        }
+    };
+    json_control_result(st.control.rename_apply(&id, dry_run).await)
+}
+
+async fn api_profiles_quality_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.quality_profiles_list(kind).await)
+}
+
+async fn api_profiles_quality_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.quality_profile_upsert(body).await)
+}
+
+async fn api_profiles_cf_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.custom_formats_list(kind).await)
+}
+
+async fn api_profiles_cf_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.custom_format_upsert(body).await)
+}
+
+async fn api_profiles_delay_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.delay_profiles_list(kind).await)
+}
+
+async fn api_profiles_release_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.release_profiles_list(kind).await)
+}
+
+async fn api_naming_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(kind_str): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(kind) = MediaKind::parse(&kind_str) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown media kind '{kind_str}'"),
+        );
+    };
+    json_control_result(st.control.naming_config_get(kind).await)
+}
+
+async fn api_naming_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(kind_str): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(kind) = MediaKind::parse(&kind_str) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown media kind '{kind_str}'"),
+        );
+    };
+    json_control_result(st.control.naming_config_set(kind, body).await)
 }
 
 async fn api_guardian_audit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -684,6 +1152,491 @@ async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMa
     match st.control.mediaserver_status().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    }
+}
+
+async fn api_ecosystem(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.ecosystem_overview().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_provenance(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.library_item_provenance(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_search(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let profile = payload.get("profile").and_then(|v| v.as_str());
+    match st.control.library_item_search(&id, profile).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_grab(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.library_item_grab(&id, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_nodes(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.library_item_nodes(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_node_add(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.add_library_node(&id, body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_external_id_add(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.add_external_id(&id, body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_blocklist(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("operator blocklisted");
+    match st.control.blocklist_transfer(&hash, reason).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_hunt_run(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let exec = payload
+        .get("execute_searches")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match st.control.run_hunt_cycle(exec).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_hygiene_evaluate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match st.control.evaluate_queue_hygiene(dry_run).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_subtitles_scan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match st.control.scan_subtitles(dry_run).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transcode_plan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload.get("dry_run").and_then(|v| v.as_bool());
+    match st.control.plan_transcode(dry_run).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_integrity_scan(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.run_integrity_check().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_collections(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.evaluate_collections().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_policy_bundles(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.list_policy_bundles().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_policy_sync(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(bundle_id) = body.get("bundle_id").and_then(|v| v.as_str()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing 'bundle_id'");
+    };
+    let dry_run = body.get("dry_run").and_then(|v| v.as_bool());
+    match st.control.sync_policy_bundle(bundle_id, dry_run).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_requests_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.list_requests().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_requests_submit(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.submit_request(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_request_approve(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.approve_request(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_request_decline(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.decline_request(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_retention_evaluate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let min_days = payload
+        .get("min_unwatched_days")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let dry_run = payload.get("dry_run").and_then(|v| v.as_bool());
+    match st.control.evaluate_retention(min_days, dry_run).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_telemetry_summary(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.telemetry_summary().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_telemetry_record(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.record_watch_event(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_notifications_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.notification_history().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_notifications_test(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.send_test_notification(payload).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_invites_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.list_invites().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_invites_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.create_invite(payload).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_invites_redeem(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(code) = body.get("code").and_then(|v| v.as_str()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
+    };
+    match st.control.redeem_invite(code).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_channels(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.list_live_channels().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_channel_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.upsert_live_channel(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_m3u(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.livetv_m3u().await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_xmltv(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.livetv_xmltv().await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -1831,5 +2784,390 @@ mod tests {
         assert_eq!(v_lib_page["limit"], 1);
         assert_eq!(v_lib_page["items"].as_array().unwrap().len(), 1);
         assert_eq!(v_lib_page["items"][0]["title"], "Dune: Part Two");
+    }
+
+    #[tokio::test]
+    async fn ecosystem_provenance_and_ops_endpoints_enforce_auth_and_respond() {
+        struct EcoControl;
+        #[async_trait]
+        impl ControlPlane for EcoControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn ecosystem_overview(&self) -> Result<Value> {
+                Ok(json!({ "total_modules": 32, "archetypes": [] }))
+            }
+            async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+                Ok(
+                    json!({ "item": { "id": item_id }, "overall_safety": { "safe_to_delete_file": false } }),
+                )
+            }
+            async fn list_policy_bundles(&self) -> Result<Value> {
+                Ok(json!([{ "spec": { "id": "trash-uhd-remux" } }]))
+            }
+            async fn list_requests(&self) -> Result<Value> {
+                Ok(json!([]))
+            }
+            async fn livetv_m3u(&self) -> Result<String> {
+                Ok("#EXTM3U\n".into())
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(monarr_core::SecretString::new("eco-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(EcoControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Unauthorized rejected.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ecosystem")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized succeeds across ecosystem, provenance, policy, requests, and m3u.
+        for (uri, expected_status) in [
+            ("/api/v1/ecosystem", StatusCode::OK),
+            ("/api/v1/library/mov-1/provenance", StatusCode::OK),
+            ("/api/v1/policy/bundles", StatusCode::OK),
+            ("/api/v1/requests", StatusCode::OK),
+            ("/api/v1/livetv/playlist.m3u", StatusCode::OK),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer eco-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), expected_status, "failed on {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sonarr_radarr_fidelity_endpoints_and_ui_smoke() {
+        struct ArrFidelityControl;
+        #[async_trait]
+        impl ControlPlane for ArrFidelityControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn tv_series_detail(&self, item_id: &str) -> Result<Value> {
+                Ok(json!({ "item": { "id": item_id, "kind": "tv" }, "seasons": [] }))
+            }
+            async fn tv_apply_monitoring(
+                &self,
+                item_id: &str,
+                monitor_type: &str,
+            ) -> Result<Value> {
+                Ok(
+                    json!({ "item_id": item_id, "monitor_type": monitor_type, "updated_episodes": 3 }),
+                )
+            }
+            async fn library_node_monitor(
+                &self,
+                item_id: &str,
+                node_id: &str,
+                monitored: bool,
+            ) -> Result<Value> {
+                Ok(json!({ "id": node_id, "catalog_item_id": item_id, "monitored": monitored }))
+            }
+            async fn movie_detail(&self, item_id: &str) -> Result<Value> {
+                Ok(json!({ "item": { "id": item_id, "kind": "movie" }, "available_now": true }))
+            }
+            async fn movie_collections_list(&self) -> Result<Value> {
+                Ok(json!([{ "id": "col-1", "title": "Dune Collection", "tmdb_id": 726871 }]))
+            }
+            async fn interactive_search(&self, item_id: &str, req: Value) -> Result<Value> {
+                Ok(
+                    json!({ "item": { "id": item_id }, "req": req, "results": [], "total_results": 0, "approved_count": 0 }),
+                )
+            }
+            async fn wanted_missing(&self, kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!({ "kind": kind, "count": 1, "items": [] }))
+            }
+            async fn wanted_cutoff(&self, kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!({ "kind": kind, "count": 2, "items": [] }))
+            }
+            async fn activity_queue(&self) -> Result<Value> {
+                Ok(json!({ "count": 1, "items": [] }))
+            }
+            async fn activity_history(&self, item_id: Option<&str>, limit: usize) -> Result<Value> {
+                Ok(json!([{ "item_id": item_id, "limit": limit }]))
+            }
+            async fn blocklist_list(&self, item_id: Option<&str>) -> Result<Value> {
+                Ok(json!([{ "id": "bl-1", "catalog_item_id": item_id }]))
+            }
+            async fn blocklist_remove(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "deleted": 1, "id": id }))
+            }
+            async fn calendar_events(
+                &self,
+                _start: Option<&str>,
+                _end: Option<&str>,
+                include_unmonitored: bool,
+            ) -> Result<Value> {
+                Ok(
+                    json!({ "include_unmonitored": include_unmonitored, "count": 1, "items": [{ "event_type": "episode_air" }] }),
+                )
+            }
+            async fn rename_preview(&self, item_id: &str) -> Result<Value> {
+                Ok(json!({ "catalog_item_id": item_id, "count": 0, "items": [] }))
+            }
+            async fn rename_apply(&self, item_id: &str, dry_run: bool) -> Result<Value> {
+                Ok(
+                    json!({ "catalog_item_id": item_id, "dry_run": dry_run, "renamed": [], "skipped": [] }),
+                )
+            }
+            async fn quality_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!([{ "name": "WEB-2160p" }]))
+            }
+            async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
+                Ok(req)
+            }
+            async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!([{ "name": "DV" }]))
+            }
+            async fn custom_format_upsert(&self, req: Value) -> Result<Value> {
+                Ok(req)
+            }
+            async fn delay_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!([]))
+            }
+            async fn release_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!([]))
+            }
+            async fn naming_config_get(&self, kind: MediaKind) -> Result<Value> {
+                Ok(json!({ "kind": kind.as_str(), "renameEpisodes": true }))
+            }
+            async fn naming_config_set(&self, _kind: MediaKind, req: Value) -> Result<Value> {
+                Ok(req)
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("arr-fid-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ArrFidelityControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Unauthorized rejected on new Sonarr/Radarr routes.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tv/tv-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Dashboard HTML contains the new Sonarr/Radarr tabs and interactive search modal.
+        let ui = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ui.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(ui.into_body(), 262_144)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            r#"data-tab="tv""#,
+            r#"data-tab="movies""#,
+            r#"data-tab="wanted""#,
+            "TV (Sonarr)",
+            "Movies (Radarr)",
+            "interactive-search-modal",
+        ] {
+            assert!(html.contains(needle), "dashboard missing {needle}");
+        }
+
+        // Scoring explain includes sonarr_parse & radarr_parse.
+        let explain = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/scoring/explain?title=Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-NTb")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explain.status(), StatusCode::OK);
+        let exp_v: Value = serde_json::from_slice(
+            &axum::body::to_bytes(explain.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(exp_v["sonarr_parse"].is_object());
+        assert!(exp_v["radarr_parse"].is_object());
+
+        // All new GET routes return 200 OK.
+        for uri in [
+            "/api/v1/tv/tv-1",
+            "/api/v1/movies/mv-1",
+            "/api/v1/movies/collections",
+            "/api/v1/wanted/missing?kind=tv",
+            "/api/v1/wanted/cutoff?kind=movie",
+            "/api/v1/activity/queue",
+            "/api/v1/activity/history?limit=10",
+            "/api/v1/activity/blocklist",
+            "/api/v1/library/tv-1/rename-preview",
+            "/api/v1/profiles/quality?kind=tv",
+            "/api/v1/profiles/custom-formats?kind=tv",
+            "/api/v1/profiles/delay?kind=tv",
+            "/api/v1/profiles/release?kind=tv",
+            "/api/v1/naming/tv",
+            "/api/v1/calendar?include_unmonitored=true",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "failed GET {uri}");
+        }
+
+        // POST /api/v1/library/{id}/rename-apply defaults dry_run = true with empty body.
+        let r_rename = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/tv-1/rename-apply")
+                    .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rename.status(), StatusCode::OK);
+        let v_rename: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_rename.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_rename["dry_run"], true);
+
+        // Mutations: POST /monitor, PATCH /nodes/{node_id}, POST /interactive-search, PUT /naming/tv, DELETE /blocklist/{id}.
+        for (method, uri, body_json) in [
+            (
+                "POST",
+                "/api/v1/tv/tv-1/monitor",
+                r#"{"monitor_type":"pilot"}"#,
+            ),
+            (
+                "PATCH",
+                "/api/v1/library/tv-1/nodes/ep-1",
+                r#"{"monitored":false}"#,
+            ),
+            (
+                "POST",
+                "/api/v1/library/tv-1/interactive-search",
+                r#"{"season":1}"#,
+            ),
+            ("PUT", "/api/v1/naming/tv", r#"{"renameEpisodes":true}"#),
+            ("DELETE", "/api/v1/activity/blocklist/bl-1", ""),
+        ] {
+            let req_b = if body_json.is_empty() {
+                Body::empty()
+            } else {
+                Body::from(body_json)
+            };
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(req_b)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "failed {method} {uri}");
+        }
     }
 }

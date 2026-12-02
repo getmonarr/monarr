@@ -63,7 +63,7 @@ impl McpServer {
     }
 
     pub fn tool_definitions() -> Value {
-        json!([
+        let mut base = match json!([
             {
                 "name": "monarr_status",
                 "description": "Get overall Monarr health, version, active modules, and runtime summary.",
@@ -165,22 +165,22 @@ impl McpServer {
             },
             {
                 "name": "monarr_library_list",
-                "description": "List tracked media items across TV, Movies, Music, Books, and Subtitles.",
+                "description": "List tracked media items across all 11 *arr media kinds.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "subtitle"] }
+                        "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] }
                     }
                 }
             },
             {
                 "name": "monarr_library_add",
-                "description": "Add a new TV series, movie, music album, or book to the unified catalog.",
+                "description": "Add a new TV series, movie, music album, book, audiobook, comic, manga, adult scene, or feed to the unified catalog.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["kind", "title"],
                     "properties": {
-                        "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "subtitle"] },
+                        "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
                         "title": { "type": "string" },
                         "year": { "type": "integer" },
                         "external_id": { "type": "string" },
@@ -267,7 +267,261 @@ impl McpServer {
                     }
                 }
             }
-        ])
+        ]) {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        };
+        if let Value::Array(eco) = json!([
+            {
+                "name": "monarr_ecosystem_overview",
+                "description": "Inspect all 32 *arr ecosystem modules grouped by the 6 structural archetypes, showing shared foundations, dissimilar axes, and live compiled/running state.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_item_provenance",
+                "description": "Inspect unified Catalog <-> ExternalIds <-> Nodes <-> Transfers <-> Files/Hardlink nlink <-> Guardian HnR safety provenance for a catalog item.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": { "item_id": { "type": "string" } }
+                }
+            },
+            {
+                "name": "monarr_queue_hygiene",
+                "description": "Evaluate download queue hygiene (Cleanuperr/Decluttarr/Swaparr) for malware payloads, unregistered trackers, and stalled transfers while respecting HnR locks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "dry_run": { "type": "boolean", "default": true } }
+                }
+            },
+            {
+                "name": "monarr_hunt_run",
+                "description": "Plan or execute a quota-safe Huntarr backlog hunt cycle respecting per-indexer interactive reserves.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "execute_searches": { "type": "boolean", "default": false } }
+                }
+            },
+            {
+                "name": "monarr_subtitles_scan",
+                "description": "Scan imported video files for sidecar subtitles and missing language tracks (Bazarr).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "dry_run": { "type": "boolean", "default": true } }
+                }
+            },
+            {
+                "name": "monarr_transcode_plan",
+                "description": "Plan inode-safe transcode jobs (Tdarr) enforcing copy-on-write whenever nlink > 1 or HnR locked.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "dry_run": { "type": "boolean", "default": true } }
+                }
+            },
+            {
+                "name": "monarr_integrity_scan",
+                "description": "Verify container magic headers and file sizes across imported media files (Checkrr).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_collections_list",
+                "description": "Evaluate declarative smart collections and overlay rules (Kometa).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_policy_bundles",
+                "description": "List TRaSH-Guides and Dictionarry policy bundles with drift detection status (Recyclarr/Profilarr).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_policy_sync",
+                "description": "Diff or apply a TRaSH/Dictionarry policy bundle (defaults to dry_run=true).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["bundle_id"],
+                    "properties": {
+                        "bundle_id": { "type": "string" },
+                        "dry_run": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            {
+                "name": "monarr_requests_list",
+                "description": "List user media requests and fulfillment status (Seerr).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_request_submit",
+                "description": "Submit a media request with per-user weekly quota checking (Seerr).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["kind", "title"],
+                    "properties": {
+                        "kind": { "type": "string" },
+                        "title": { "type": "string" },
+                        "requested_by": { "type": "string" },
+                        "external_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_request_approve",
+                "description": "Approve a pending media request and add it to the catalog (Seerr).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["request_id"],
+                    "properties": { "request_id": { "type": "string" } }
+                }
+            },
+            {
+                "name": "monarr_retention_evaluate",
+                "description": "Evaluate unwatched media retention rules while failing closed on HnR & hardlink locks (Maintainerr).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "min_unwatched_days": { "type": "integer" },
+                        "dry_run": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            {
+                "name": "monarr_telemetry_summary",
+                "description": "Inspect playback watch telemetry summary (Tautulli).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_invites_list",
+                "description": "List user onboarding invites (Wizarr).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_invite_create",
+                "description": "Create an expiring user onboarding invite token (Wizarr).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "created_by": { "type": "string" },
+                        "max_uses": { "type": "integer" },
+                        "expiry_hours": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_livetv_channels",
+                "description": "List configured IPTV / virtual linear TV channels (Dispatcharr/Tunarr).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_transfer_blocklist",
+                "description": "Blocklist a transfer by info_hash so it is never re-grabbed.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["info_hash"],
+                    "properties": {
+                        "info_hash": { "type": "string" },
+                        "reason": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_tv_series_detail",
+                "description": "Inspect Sonarr series details, season tree, episode status, quality profile, custom formats, and file details.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": {
+                        "item_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_tv_monitor",
+                "description": "Apply a Sonarr monitoring preset (all, future, missing, existing, firstSeason, latestSeason, pilot, recent, monitorSpecials, unmonitorSpecials, none) to a series.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id", "monitor_type"],
+                    "properties": {
+                        "item_id": { "type": "string" },
+                        "monitor_type": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_movie_detail",
+                "description": "Inspect Radarr movie details, availability window, cinema/digital/physical dates, collection, and file details.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": {
+                        "item_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_interactive_search",
+                "description": "Run an interactive indexer search for a TV series/episode or Movie, scoring & ranking candidates with the Sonarr/Radarr 13-spec Decision Engine.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": {
+                        "item_id": { "type": "string" },
+                        "node_id": { "type": "string" },
+                        "season": { "type": "integer" },
+                        "profile": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_wanted_list",
+                "description": "List wanted missing or cutoff-unmet TV episodes and Movies.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["missing", "cutoff"], "default": "missing" },
+                        "kind": { "type": "string", "enum": ["tv", "movie"] }
+                    }
+                }
+            },
+            {
+                "name": "monarr_queue_list",
+                "description": "Inspect the live download activity queue correlated with tracked media items and HnR protection.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_blocklist_list",
+                "description": "List blocklisted releases (optionally filtered by catalog item_id).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_rename_preview",
+                "description": "Preview Sonarr/Radarr Organizer renames for an item with Tier-0B inode/hardlink and HnR safety checks.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": {
+                        "item_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_profiles_list",
+                "description": "List quality profiles, custom formats, delay profiles, release profiles, and naming configuration.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["tv", "movie"] }
+                    }
+                }
+            }
+        ]) {
+            base.extend(eco);
+        }
+        Value::Array(base)
     }
 
     /// Handle a single JSON-RPC 2.0 MCP message (used by both stdio and HTTP `/mcp`).
@@ -903,6 +1157,254 @@ impl McpServer {
                 let res = self.control.discover_library(args).await?;
                 Ok(self.fence_payload(res))
             }
+            "monarr_ecosystem_overview" => self.control.ecosystem_overview().await,
+            "monarr_item_provenance" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let res = self.control.library_item_provenance(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_queue_hygiene" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let res = self.control.evaluate_queue_hygiene(dry).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_hunt_run" => {
+                let exec = args
+                    .get("execute_searches")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if exec {
+                    self.check_read_only(name, "hunt_execute").await?;
+                }
+                let res = self.control.run_hunt_cycle(exec).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_subtitles_scan" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let res = self.control.scan_subtitles(dry).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transcode_plan" => {
+                let dry = args.get("dry_run").and_then(|v| v.as_bool());
+                let res = self.control.plan_transcode(dry).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_integrity_scan" => {
+                let res = self.control.run_integrity_check().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_collections_list" => {
+                let res = self.control.evaluate_collections().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_policy_bundles" => self.control.list_policy_bundles().await,
+            "monarr_policy_sync" => {
+                let bundle_id = args
+                    .get("bundle_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'bundle_id'".into()))?;
+                let dry = args.get("dry_run").and_then(|v| v.as_bool());
+                if dry == Some(false) {
+                    self.check_read_only(name, "policy_sync_apply").await?;
+                }
+                self.control.sync_policy_bundle(bundle_id, dry).await
+            }
+            "monarr_requests_list" => {
+                let res = self.control.list_requests().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_request_submit" => {
+                self.check_read_only(name, "request_submit").await?;
+                let res = self.control.submit_request(args).await?;
+                self.audit(name, "request_submit", false, true, "ok", "request created")
+                    .await;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_request_approve" => {
+                self.check_read_only(name, "request_approve").await?;
+                let req_id = args
+                    .get("request_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'request_id'".into()))?;
+                let res = self.control.approve_request(req_id).await?;
+                self.audit(name, "request_approve", false, true, "ok", req_id)
+                    .await;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_retention_evaluate" => {
+                let min_days = args
+                    .get("min_unwatched_days")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let dry = args.get("dry_run").and_then(|v| v.as_bool());
+                let res = self.control.evaluate_retention(min_days, dry).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_telemetry_summary" => {
+                let res = self.control.telemetry_summary().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_invites_list" => self.control.list_invites().await,
+            "monarr_invite_create" => {
+                self.check_read_only(name, "invite_create").await?;
+                let res = self.control.create_invite(args).await?;
+                self.audit(name, "invite_create", false, true, "ok", "invite created")
+                    .await;
+                Ok(res)
+            }
+            "monarr_livetv_channels" => self.control.list_live_channels().await,
+            "monarr_transfer_blocklist" => {
+                self.check_read_only(name, "transfer_blocklist").await?;
+                let hash = args
+                    .get("info_hash")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mcp blocklisted");
+                let res = self.control.blocklist_transfer(hash, reason).await?;
+                self.audit(name, "transfer_blocklist", false, true, "ok", hash)
+                    .await;
+                Ok(res)
+            }
+            "monarr_tv_series_detail" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let res = self.control.tv_series_detail(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_tv_monitor" => {
+                self.check_read_only(name, "tv_monitor").await?;
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let monitor_type = args
+                    .get("monitor_type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'monitor_type'".into()))?;
+                let res = self
+                    .control
+                    .tv_apply_monitoring(item_id, monitor_type)
+                    .await?;
+                self.audit(
+                    name,
+                    "tv_monitor",
+                    false,
+                    true,
+                    "ok",
+                    &format!("{item_id}:{monitor_type}"),
+                )
+                .await;
+                Ok(res)
+            }
+            "monarr_movie_detail" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let res = self.control.movie_detail(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_interactive_search" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let mut req = json!({ "user_invoked": true });
+                if let Some(obj) = req.as_object_mut() {
+                    if let Some(v) = args.get("node_id") {
+                        obj.insert("node_id".into(), v.clone());
+                    }
+                    if let Some(v) = args.get("season") {
+                        obj.insert("season".into(), v.clone());
+                    }
+                    if let Some(v) = args.get("profile") {
+                        obj.insert("profile".into(), v.clone());
+                    }
+                }
+                let res = self.control.interactive_search(item_id, req).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_wanted_list" => {
+                let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                    Some(k) if !k.trim().is_empty() => Some(
+                        monarr_core::MediaKind::parse(k)
+                            .ok_or_else(|| MonarrError::Parse(format!("invalid kind '{k}'")))?,
+                    ),
+                    _ => None,
+                };
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("missing");
+                let res = if mode.eq_ignore_ascii_case("cutoff") {
+                    self.control.wanted_cutoff(kind).await?
+                } else {
+                    self.control.wanted_missing(kind).await?
+                };
+                Ok(self.fence_payload(res))
+            }
+            "monarr_queue_list" => {
+                let res = self.control.activity_queue().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_blocklist_list" => {
+                let item_id = args.get("item_id").and_then(|v| v.as_str());
+                let res = self.control.blocklist_list(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_rename_preview" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let res = self.control.rename_preview(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_profiles_list" => {
+                let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                    Some(k) if !k.trim().is_empty() => Some(
+                        monarr_core::MediaKind::parse(k)
+                            .ok_or_else(|| MonarrError::Parse(format!("invalid kind '{k}'")))?,
+                    ),
+                    _ => None,
+                };
+                let quality_profiles = self.control.quality_profiles_list(kind).await?;
+                let custom_formats = self.control.custom_formats_list(kind).await?;
+                let delay_profiles = self.control.delay_profiles_list(kind).await?;
+                let release_profiles = self.control.release_profiles_list(kind).await?;
+                let naming = match kind {
+                    Some(k) => self
+                        .control
+                        .naming_config_get(k)
+                        .await
+                        .unwrap_or(Value::Null),
+                    None => json!({
+                        "tv": self.control.naming_config_get(monarr_core::MediaKind::Tv).await.unwrap_or(Value::Null),
+                        "movie": self.control.naming_config_get(monarr_core::MediaKind::Movie).await.unwrap_or(Value::Null),
+                    }),
+                };
+                Ok(self.fence_payload(json!({
+                    "quality_profiles": quality_profiles,
+                    "custom_formats": custom_formats,
+                    "delay_profiles": delay_profiles,
+                    "release_profiles": release_profiles,
+                    "naming": naming,
+                })))
+            }
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -1475,5 +1977,72 @@ mod tests {
             lib_disc["result"]["structuredContent"]["untrusted_external_data"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn lists_all_ecosystem_mcp_tools_and_enforces_readonly_on_mutations() {
+        let defs = McpServer::tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for expected in [
+            "monarr_ecosystem_overview",
+            "monarr_item_provenance",
+            "monarr_queue_hygiene",
+            "monarr_policy_bundles",
+            "monarr_retention_evaluate",
+            "monarr_transfer_blocklist",
+            "monarr_tv_series_detail",
+            "monarr_tv_monitor",
+            "monarr_movie_detail",
+            "monarr_interactive_search",
+            "monarr_wanted_list",
+            "monarr_queue_list",
+            "monarr_blocklist_list",
+            "monarr_rename_preview",
+            "monarr_profiles_list",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let mcp = McpServer::with_config_and_db(
+            Arc::new(DummyControl::new(MonarrConfig::default())),
+            McpConfig {
+                read_only: true,
+                ..Default::default()
+            },
+            db,
+        );
+        let denied = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_request_submit",
+                    "arguments": { "kind": "movie", "title": "Arrival" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+
+        let denied_tv_mon = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_tv_monitor",
+                    "arguments": { "item_id": "tv-1", "monitor_type": "all" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_tv_mon["result"]["isError"], true);
     }
 }

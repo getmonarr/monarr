@@ -3,8 +3,9 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use monarr_core::config::{ArrAppKind, ArrSourceConfig, IndexerConfig, IndexerKind};
 use monarr_core::{
-    redact_url_secrets, EventBus, IndexerClient, Module, ModuleId, MonarrError, MonarrEvent,
-    ReleaseCandidate, Result, SearchQuery,
+    redact_url_secrets, EventBus, GrabHistoryRecord, IndexerCapabilities, IndexerClient,
+    IndexerSearchIntent, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, ReleaseCandidate,
+    Result, SearchQuery,
 };
 use monarr_db::Database;
 use monarr_kernel::{CircuitBreaker, TokenBucket};
@@ -12,9 +13,9 @@ use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -38,10 +39,17 @@ impl TorznabAdapter {
             message: format!("invalid indexer url: {e}"),
         })?;
 
-        let t_param = if query.imdb_id.is_some() || query.tmdb_id.is_some() {
-            "movie"
-        } else if query.tvdb_id.is_some() || query.season.is_some() {
+        let t_param = if query.kind == Some(MediaKind::Tv)
+            || query.tvdb_id.is_some()
+            || query.season.is_some()
+            || query.episode.is_some()
+        {
             "tvsearch"
+        } else if query.kind == Some(MediaKind::Movie)
+            || query.tmdb_id.is_some()
+            || query.imdb_id.is_some()
+        {
+            "movie"
         } else {
             "search"
         };
@@ -384,6 +392,16 @@ impl TorznabAdapter {
                     }
                 }
                 "" => {}
+                "tag" => {
+                    if let Some(existing) = cur_extra.get_mut("tag") {
+                        if !k_val.is_empty() {
+                            existing.push(',');
+                            existing.push_str(&k_val);
+                        }
+                    } else if !k_val.is_empty() {
+                        cur_extra.insert("tag".into(), k_val);
+                    }
+                }
                 other => {
                     cur_extra.insert(other.to_string(), k_val);
                 }
@@ -812,11 +830,78 @@ impl IndexerClient for GazelleAdapter {
 
 // ---- Indexer Hub (Per-Indexer Budget + Circuit Breaker + Fault-Isolated Fan-Out) ----
 
+/// Sliding 1-hour query budget per indexer with an interactive reserve so background
+/// BacklogHunt (Huntarr) yields before exhausting tracker hourly limits (e.g. BTN 150/hr).
+#[derive(Clone)]
+struct HourlyQuotaBudget {
+    max_per_hour: u32,
+    interactive_reserve: u32,
+    timestamps: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl HourlyQuotaBudget {
+    fn new(max_per_hour: u32, interactive_reserve: u32) -> Self {
+        let cap = max_per_hour.max(1);
+        let reserve = interactive_reserve.min(cap.saturating_sub(1));
+        Self {
+            max_per_hour: cap,
+            interactive_reserve: reserve,
+            timestamps: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn try_acquire(&self, intent: IndexerSearchIntent) -> std::result::Result<u32, String> {
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        let mut guard = self.timestamps.lock().expect("hourly quota lock");
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= window {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
+        let remaining = self.max_per_hour.saturating_sub(used);
+        if remaining == 0 {
+            return Err(format!(
+                "hourly quota exhausted ({used}/{})",
+                self.max_per_hour
+            ));
+        }
+        if intent == IndexerSearchIntent::BacklogHunt && remaining <= self.interactive_reserve {
+            return Err(format!(
+                "backlog_hunt yielded: remaining hourly quota ({remaining}/{}) <= interactive_reserve ({})",
+                self.max_per_hour, self.interactive_reserve
+            ));
+        }
+        guard.push_back(now);
+        Ok(remaining.saturating_sub(1))
+    }
+
+    fn remaining(&self) -> u32 {
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        let mut guard = self.timestamps.lock().expect("hourly quota lock");
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= window {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
+        self.max_per_hour.saturating_sub(used)
+    }
+}
+
 struct ManagedIndexer {
     cfg: IndexerConfig,
     client: Arc<dyn IndexerClient>,
     bucket: TokenBucket,
     breaker: CircuitBreaker,
+    quota: HourlyQuotaBudget,
+    capabilities: IndexerCapabilities,
     source_app: String,
     protocol: String,
     privacy: Option<String>,
@@ -938,9 +1023,35 @@ impl IndexerHub {
             IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), http.clone())),
             IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), http.clone())),
         };
+        let is_btn = cfg.name.to_ascii_lowercase().contains("broadcasthenet")
+            || cfg.name.to_ascii_lowercase().contains("btn")
+            || meta
+                .implementation
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|s| s.contains("broadcasthenet") || s.contains("btn"));
+        let max_qph = cfg
+            .max_queries_per_hour
+            .unwrap_or(if is_btn { 150 } else { 300 });
+        let reserve = cfg.interactive_reserve.unwrap_or(30);
+        let supported_kinds = infer_supported_kinds(&cfg.categories);
+        let capabilities = IndexerCapabilities {
+            indexer_id: cfg.id.clone(),
+            supported_kinds,
+            categories: cfg.categories.clone(),
+            supported_id_schemes: Vec::new(),
+            supports_freeleech: meta.protocol == "torrent",
+            max_queries_per_hour: max_qph,
+            interactive_reserve: reserve,
+            rss_enabled: cfg.enabled,
+            interactive_enabled: cfg.enabled,
+            hunt_enabled: cfg.enabled && cfg.hunt_enabled,
+        };
         ManagedIndexer {
             bucket: TokenBucket::new(cfg.requests_per_minute, cfg.burst),
             breaker: CircuitBreaker::new(3, 30, 3600),
+            quota: HourlyQuotaBudget::new(max_qph, reserve),
+            capabilities,
             cfg,
             client,
             source_app: meta.source_app,
@@ -998,6 +1109,14 @@ impl IndexerHub {
             ArrAppKind::Lidarr => "lidarr",
             ArrAppKind::Readarr => "readarr",
             ArrAppKind::Bazarr => "bazarr",
+            ArrAppKind::Chaptarr => "chaptarr",
+            ArrAppKind::Kapowarr => "kapowarr",
+            ArrAppKind::Whisparr => "whisparr",
+            ArrAppKind::Seerr => "seerr",
+            ArrAppKind::Maintainerr => "maintainerr",
+            ArrAppKind::Tautulli => "tautulli",
+            ArrAppKind::Tdarr => "tdarr",
+            ArrAppKind::Recyclarr => "recyclarr",
         }
     }
 
@@ -1211,6 +1330,9 @@ impl IndexerHub {
                 priority,
                 categories,
                 rss_interval_secs: None,
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: true,
             };
 
             out.push(Self::build_managed_indexer(
@@ -1333,6 +1455,9 @@ impl IndexerHub {
                 priority,
                 categories,
                 rss_interval_secs: None,
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: true,
             };
 
             out.push(Self::build_managed_indexer(
@@ -1368,8 +1493,16 @@ impl IndexerHub {
                 ArrAppKind::Sonarr
                 | ArrAppKind::Radarr
                 | ArrAppKind::Lidarr
-                | ArrAppKind::Readarr => Self::fetch_arr_app_indexers(&self.http, src).await,
-                ArrAppKind::Bazarr => Ok(Vec::new()),
+                | ArrAppKind::Readarr
+                | ArrAppKind::Chaptarr
+                | ArrAppKind::Whisparr => Self::fetch_arr_app_indexers(&self.http, src).await,
+                ArrAppKind::Bazarr
+                | ArrAppKind::Kapowarr
+                | ArrAppKind::Seerr
+                | ArrAppKind::Maintainerr
+                | ArrAppKind::Tautulli
+                | ArrAppKind::Tdarr
+                | ArrAppKind::Recyclarr => Ok(Vec::new()),
             };
 
             match fetched {
@@ -1402,12 +1535,23 @@ impl IndexerHub {
         }
 
         Self::sort_managed(&mut new_list);
+        let caps_to_persist: Vec<IndexerCapabilities> = new_list
+            .iter()
+            .filter(|m| m.searchable)
+            .map(|m| m.capabilities.clone())
+            .collect();
         let total_indexers = new_list.len();
         let synced_at = Utc::now();
 
         *self.indexers.write().await = new_list;
         *self.last_synced_at.write().await = Some(synced_at);
         *self.last_sync_sources.write().await = sources.clone();
+
+        for cap in &caps_to_persist {
+            if let Err(e) = self.db.upsert_indexer_capabilities(cap).await {
+                warn!(indexer = %cap.indexer_id, error = %e, "failed to persist indexer capabilities");
+            }
+        }
 
         let summary = self.status_report().await;
         if let Err(e) = self.db.set_kv("synced_indexers_summary", &summary).await {
@@ -1500,31 +1644,73 @@ impl IndexerHub {
     }
 
     /// Fault-isolated concurrent fan-out search across enabled indexers.
-    /// Respects per-indexer token buckets and circuit breakers; one failing or
-    /// timing-out tracker never blocks healthy trackers from returning results.
+    /// Delegates to `search_with_intent` using `IndexerSearchIntent::Interactive`.
     pub async fn search(&self, query: &SearchQuery) -> FanoutSearchReport {
-        let candidates: Vec<(String, Arc<dyn IndexerClient>, TokenBucket, CircuitBreaker)> = {
+        self.search_with_intent(query, IndexerSearchIntent::Interactive)
+            .await
+    }
+
+    /// Deep Prowlarr-style intent-aware fan-out search.
+    /// Enforces per-indexer `TokenBucket`, `CircuitBreaker`, capability kind/category matching,
+    /// and `HourlyQuotaBudget` interactive reserve so `BacklogHunt` yields before starving interactive searches.
+    pub async fn search_with_intent(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+    ) -> FanoutSearchReport {
+        struct SearchTarget {
+            id: String,
+            client: Arc<dyn IndexerClient>,
+            bucket: TokenBucket,
+            breaker: CircuitBreaker,
+            quota: HourlyQuotaBudget,
+        }
+
+        let mut skipped_errors = BTreeMap::new();
+        let candidates: Vec<SearchTarget> = {
             let guard = self.indexers.read().await;
-            guard
-                .iter()
-                .filter(|m| m.cfg.enabled && m.searchable)
-                .filter(|m| {
-                    query.indexer_ids.is_empty()
-                        || query.indexer_ids.iter().any(|id| id == &m.cfg.id)
-                })
-                .map(|m| {
-                    (
+            let mut out = Vec::new();
+            for m in guard.iter() {
+                if !m.cfg.enabled || !m.searchable {
+                    continue;
+                }
+                if !query.indexer_ids.is_empty()
+                    && !query.indexer_ids.iter().any(|id| id == &m.cfg.id)
+                {
+                    continue;
+                }
+                if intent == IndexerSearchIntent::BacklogHunt && !m.capabilities.hunt_enabled {
+                    skipped_errors.insert(
                         m.cfg.id.clone(),
-                        Arc::clone(&m.client),
-                        m.bucket.clone(),
-                        m.breaker.clone(),
-                    )
-                })
-                .collect()
+                        "skipped: backlog_hunt disabled for this indexer".to_string(),
+                    );
+                    continue;
+                }
+                if let Some(kind) = query.kind {
+                    if !m.capabilities.supported_kinds.is_empty()
+                        && !m.capabilities.supported_kinds.contains(&kind)
+                    {
+                        continue;
+                    }
+                }
+                out.push(SearchTarget {
+                    id: m.cfg.id.clone(),
+                    client: Arc::clone(&m.client),
+                    bucket: m.bucket.clone(),
+                    breaker: m.breaker.clone(),
+                    quota: m.quota.clone(),
+                });
+            }
+            out
         };
 
         let mut tasks = Vec::with_capacity(candidates.len());
-        for (id, client, bucket, breaker) in candidates {
+        for target in candidates {
+            let id = target.id;
+            let client = target.client;
+            let bucket = target.bucket;
+            let breaker = target.breaker;
+            let quota = target.quota;
             let db = self.db.clone();
             let events = self.events.clone();
             let q = query.clone();
@@ -1538,6 +1724,9 @@ impl IndexerHub {
                             until.format("%H:%M:%S UTC")
                         )),
                     );
+                }
+                if let Err(msg) = quota.try_acquire(intent) {
+                    return (id, Err(msg));
                 }
                 if let Err(wait) = bucket.try_acquire() {
                     return (
@@ -1583,7 +1772,7 @@ impl IndexerHub {
         let outcomes = join_all(tasks).await;
         let mut results = Vec::new();
         let mut queried = Vec::new();
-        let mut errors = BTreeMap::new();
+        let mut errors = skipped_errors;
         let mut seen_hashes = HashSet::new();
 
         for (id, outcome) in outcomes {
@@ -1614,6 +1803,41 @@ impl IndexerHub {
             errors,
         }
     }
+
+    /// Record grab/snatch/blocklist outcome into the shared SQLite `grab_history` graph.
+    pub async fn record_grab_outcome(&self, record: &GrabHistoryRecord) -> Result<()> {
+        self.db.insert_grab_history(record).await
+    }
+
+    pub async fn remaining_hourly_quota(&self, indexer_id: &str) -> Option<u32> {
+        let guard = self.indexers.read().await;
+        guard
+            .iter()
+            .find(|m| m.cfg.id == indexer_id)
+            .map(|m| m.quota.remaining())
+    }
+}
+
+fn infer_supported_kinds(categories: &[u32]) -> Vec<MediaKind> {
+    let mut kinds = Vec::new();
+    let mut push = |k: MediaKind| {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    };
+    for &cat in categories {
+        match cat {
+            2000..=2999 => push(MediaKind::Movie),
+            3030 => push(MediaKind::Audiobook),
+            3000..=3999 => push(MediaKind::Music),
+            5000..=5999 => push(MediaKind::Tv),
+            6000..=6999 => push(MediaKind::Adult),
+            7030 => push(MediaKind::Comic),
+            7000..=7999 => push(MediaKind::Book),
+            _ => {}
+        }
+    }
+    kinds
 }
 
 #[async_trait]
@@ -1747,6 +1971,9 @@ mod tests {
                 priority: 1,
                 categories: vec![],
                 rss_interval_secs: None,
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: true,
             },
             IndexerConfig {
                 id: "good-tracker".into(),
@@ -1761,6 +1988,9 @@ mod tests {
                 priority: 2,
                 categories: vec![],
                 rss_interval_secs: None,
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: true,
             },
         ];
 
@@ -2116,5 +2346,126 @@ mod tests {
         assert!(!persisted_str.contains("prowlarr-secret-xyz"));
         assert!(!persisted_str.contains("sonarr-secret-abc"));
         assert!(!persisted_str.contains("radarr-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn backlog_hunt_yields_to_interactive_reserve_while_interactive_succeeds() {
+        let app = Router::new().route(
+            "/btn",
+            get(|| async {
+                r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                  <channel><item>
+                    <title>Severance.S01E01.1080p.WEB-DL-GRP</title>
+                    <link>https://btn.test/dl/1</link>
+                    <torznab:attr name="seeders" value="25" />
+                  </item></channel></rss>"#
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfgs = vec![IndexerConfig {
+            id: "btn".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/btn"),
+            api_key: None,
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 1,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(3),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+        }];
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&cfgs, db, EventBus::default()).unwrap();
+        let q = SearchQuery {
+            text: Some("Severance".into()),
+            kind: Some(MediaKind::Tv),
+            ..Default::default()
+        };
+
+        // First BacklogHunt uses 1/3 (remaining becomes 2 <= interactive_reserve=2).
+        let first_hunt = hub
+            .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
+            .await;
+        assert_eq!(first_hunt.results.len(), 1);
+
+        // Second BacklogHunt yields to protect the interactive reserve!
+        let second_hunt = hub
+            .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
+            .await;
+        assert!(second_hunt.results.is_empty());
+        assert!(second_hunt
+            .errors
+            .get("btn")
+            .is_some_and(|e| e.contains("backlog_hunt yielded")));
+
+        // Interactive search still succeeds using the reserved quota!
+        let interactive = hub
+            .search_with_intent(&q, IndexerSearchIntent::Interactive)
+            .await;
+        assert_eq!(interactive.results.len(), 1);
+        assert!(interactive.errors.is_empty());
+    }
+
+    #[test]
+    fn torznab_tvsearch_takes_precedence_over_imdb_and_preserves_multi_tags() {
+        let adapter = TorznabAdapter::new(
+            IndexerConfig {
+                id: "btn".into(),
+                name: "BTN".into(),
+                kind: IndexerKind::Torznab,
+                url: "https://tracker.test/api".into(),
+                api_key: None,
+                cookie: None,
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 5,
+                priority: 1,
+                categories: vec![5000],
+                rss_interval_secs: None,
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: true,
+            },
+            Client::new(),
+        );
+        let url = adapter
+            .build_search_url(&SearchQuery {
+                text: Some("Severance".into()),
+                kind: Some(MediaKind::Tv),
+                imdb_id: Some("tt11280740".into()),
+                tvdb_id: Some(371980),
+                season: Some(2),
+                episode: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(url.contains("t=tvsearch"));
+        assert!(!url.contains("t=movie"));
+        assert!(url.contains("tvdbid=371980"));
+        assert!(url.contains("imdbid=11280740"));
+
+        let xml = r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel><item>
+            <title>Severance.S02E04.1080p.WEB-DL-NTb</title>
+            <link>https://tracker.test/dl/1</link>
+            <torznab:attr name="tag" value="freeleech" />
+            <torznab:attr name="tag" value="internal" />
+            <torznab:attr name="seeders" value="42" />
+          </item></channel></rss>"#;
+        let parsed = TorznabAdapter::parse_torznab_xml("btn", "BTN", "torrent", xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let tag_val = parsed[0].extra.get("tag").map(String::as_str).unwrap_or("");
+        assert!(tag_val.contains("freeleech"));
+        assert!(tag_val.contains("internal"));
     }
 }

@@ -1,3 +1,4 @@
+use crate::arr::ArrArchetype;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,11 +18,26 @@ pub enum ModuleId {
     MediaMusic,
     MediaBooks,
     MediaSubtitles,
+    MediaComics,
+    MediaManga,
+    MediaAdult,
+    MediaFeeds,
+    Hunter,
     CrossSeed,
     Guardian,
     Racer,
     Unpack,
     Maker,
+    Transcode,
+    Integrity,
+    Collections,
+    PolicySync,
+    Requests,
+    Retention,
+    Telemetry,
+    Notifications,
+    Invites,
+    LiveTv,
     MediaServer,
     Web,
     Mcp,
@@ -38,11 +54,26 @@ impl ModuleId {
         ModuleId::MediaMusic,
         ModuleId::MediaBooks,
         ModuleId::MediaSubtitles,
+        ModuleId::MediaComics,
+        ModuleId::MediaManga,
+        ModuleId::MediaAdult,
+        ModuleId::MediaFeeds,
+        ModuleId::Hunter,
         ModuleId::CrossSeed,
         ModuleId::Guardian,
         ModuleId::Racer,
         ModuleId::Unpack,
         ModuleId::Maker,
+        ModuleId::Transcode,
+        ModuleId::Integrity,
+        ModuleId::Collections,
+        ModuleId::PolicySync,
+        ModuleId::Requests,
+        ModuleId::Retention,
+        ModuleId::Telemetry,
+        ModuleId::Notifications,
+        ModuleId::Invites,
+        ModuleId::LiveTv,
         ModuleId::MediaServer,
         ModuleId::Web,
         ModuleId::Mcp,
@@ -59,11 +90,26 @@ impl ModuleId {
             Self::MediaMusic => "media-music",
             Self::MediaBooks => "media-books",
             Self::MediaSubtitles => "media-subtitles",
+            Self::MediaComics => "media-comics",
+            Self::MediaManga => "media-manga",
+            Self::MediaAdult => "media-adult",
+            Self::MediaFeeds => "media-feeds",
+            Self::Hunter => "hunter",
             Self::CrossSeed => "crossseed",
             Self::Guardian => "guardian",
             Self::Racer => "racer",
             Self::Unpack => "unpack",
             Self::Maker => "maker",
+            Self::Transcode => "transcode",
+            Self::Integrity => "integrity",
+            Self::Collections => "collections",
+            Self::PolicySync => "policy-sync",
+            Self::Requests => "requests",
+            Self::Retention => "retention",
+            Self::Telemetry => "telemetry",
+            Self::Notifications => "notifications",
+            Self::Invites => "invites",
+            Self::LiveTv => "live-tv",
             Self::MediaServer => "mediaserver",
             Self::Web => "web",
             Self::Mcp => "mcp",
@@ -79,19 +125,80 @@ impl ModuleId {
             "media-tv" | "media_tv" | "tv" | "sonarr" => Some(Self::MediaTv),
             "media-movies" | "media_movies" | "movies" | "radarr" => Some(Self::MediaMovies),
             "media-music" | "media_music" | "music" | "lidarr" => Some(Self::MediaMusic),
-            "media-books" | "media_books" | "books" | "readarr" => Some(Self::MediaBooks),
+            "media-books" | "media_books" | "books" | "readarr" | "chaptarr" => {
+                Some(Self::MediaBooks)
+            }
             "media-subtitles" | "media_subtitles" | "subtitles" | "bazarr" => {
                 Some(Self::MediaSubtitles)
             }
+            "media-comics" | "media_comics" | "comics" | "kapowarr" | "mylar3" => {
+                Some(Self::MediaComics)
+            }
+            "media-manga" | "media_manga" | "manga" | "kaizoku" | "suwayomi" => {
+                Some(Self::MediaManga)
+            }
+            "media-adult" | "media_adult" | "adult" | "whisparr" => Some(Self::MediaAdult),
+            "media-feeds" | "media_feeds" | "feeds" | "pinchflat" | "podgrab" => {
+                Some(Self::MediaFeeds)
+            }
+            "hunter" | "huntarr" => Some(Self::Hunter),
             "crossseed" | "cross-seed" | "cross_seed" => Some(Self::CrossSeed),
-            "guardian" | "hnr" | "qbit_manage" => Some(Self::Guardian),
+            "guardian" | "hnr" | "qbit_manage" | "cleanuperr" | "decluttarr" | "swaparr" => {
+                Some(Self::Guardian)
+            }
             "racer" | "autobrr" => Some(Self::Racer),
             "unpack" | "unpackerr" => Some(Self::Unpack),
             "maker" | "mkbrr" => Some(Self::Maker),
+            "transcode" | "tdarr" | "unmanic" | "fileflows" => Some(Self::Transcode),
+            "integrity" | "checkrr" => Some(Self::Integrity),
+            "collections" | "kometa" | "pmm" => Some(Self::Collections),
+            "policy-sync" | "policy_sync" | "recyclarr" | "profilarr" | "configarr" => {
+                Some(Self::PolicySync)
+            }
+            "requests" | "seerr" | "overseerr" | "jellyseerr" => Some(Self::Requests),
+            "retention" | "maintainerr" | "janitorr" => Some(Self::Retention),
+            "telemetry" | "tautulli" | "tracearr" => Some(Self::Telemetry),
+            "notifications" | "notifiarr" => Some(Self::Notifications),
+            "invites" | "wizarr" => Some(Self::Invites),
+            "live-tv" | "live_tv" | "dispatcharr" | "tunarr" => Some(Self::LiveTv),
             "mediaserver" | "media-server" | "stream" => Some(Self::MediaServer),
             "web" | "ui" => Some(Self::Web),
             "mcp" => Some(Self::Mcp),
             _ => None,
+        }
+    }
+
+    pub fn archetype(&self) -> ArrArchetype {
+        match self {
+            Self::MediaTv
+            | Self::MediaMovies
+            | Self::MediaMusic
+            | Self::MediaBooks
+            | Self::MediaComics
+            | Self::MediaManga
+            | Self::MediaAdult
+            | Self::MediaFeeds => ArrArchetype::CatalogAcquisition,
+            Self::Indexers | Self::Racer | Self::Hunter => ArrArchetype::DiscoveryAndSignal,
+            Self::BtNative
+            | Self::BtExternal
+            | Self::Usenet
+            | Self::CrossSeed
+            | Self::Guardian
+            | Self::Unpack
+            | Self::Maker => ArrArchetype::TransportAndLifecycle,
+            Self::MediaSubtitles | Self::Transcode | Self::Integrity | Self::Collections => {
+                ArrArchetype::PostImportOps
+            }
+            Self::PolicySync => ArrArchetype::PolicyAndScoring,
+            Self::Requests
+            | Self::Retention
+            | Self::Telemetry
+            | Self::Notifications
+            | Self::Invites
+            | Self::LiveTv
+            | Self::MediaServer
+            | Self::Web
+            | Self::Mcp => ArrArchetype::RequestsAndOps,
         }
     }
 }
@@ -133,6 +240,12 @@ pub enum MediaKind {
     Music,
     Book,
     Subtitle,
+    Audiobook,
+    Comic,
+    Manga,
+    Adult,
+    ChannelFeed,
+    LiveChannel,
 }
 
 impl MediaKind {
@@ -143,16 +256,32 @@ impl MediaKind {
             Self::Music => "music",
             Self::Book => "book",
             Self::Subtitle => "subtitle",
+            Self::Audiobook => "audiobook",
+            Self::Comic => "comic",
+            Self::Manga => "manga",
+            Self::Adult => "adult",
+            Self::ChannelFeed => "channel_feed",
+            Self::LiveChannel => "live_channel",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "tv" | "series" | "show" => Some(Self::Tv),
-            "movie" | "movies" | "film" => Some(Self::Movie),
-            "music" | "album" | "artist" => Some(Self::Music),
-            "book" | "books" | "audiobook" => Some(Self::Book),
+            "tv" | "series" | "show" | "shows" => Some(Self::Tv),
+            "movie" | "movies" | "film" | "films" => Some(Self::Movie),
+            "music" | "album" | "artist" | "audio" => Some(Self::Music),
+            "book" | "books" | "ebook" | "ebooks" => Some(Self::Book),
             "subtitle" | "subtitles" | "sub" => Some(Self::Subtitle),
+            "audiobook" | "audiobooks" => Some(Self::Audiobook),
+            "comic" | "comics" => Some(Self::Comic),
+            "manga" => Some(Self::Manga),
+            "adult" | "xxx" => Some(Self::Adult),
+            "channel_feed" | "channel-feed" | "feed" | "feeds" | "podcast" | "youtube" => {
+                Some(Self::ChannelFeed)
+            }
+            "live_channel" | "live-channel" | "live_tv" | "live-tv" | "iptv" => {
+                Some(Self::LiveChannel)
+            }
             _ => None,
         }
     }

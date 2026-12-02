@@ -179,10 +179,18 @@ async fn jellyfin_list_items(
                     f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
                 }),
                 "Type": match parent.map(|p| p.kind) {
-                    Some(monarr_core::MediaKind::Movie) => "Movie",
-                    Some(monarr_core::MediaKind::Tv) => "Episode",
+                    Some(monarr_core::MediaKind::Movie) | Some(monarr_core::MediaKind::Adult) => {
+                        "Movie"
+                    }
+                    Some(monarr_core::MediaKind::Tv)
+                    | Some(monarr_core::MediaKind::ChannelFeed) => "Episode",
                     Some(monarr_core::MediaKind::Music) => "Audio",
-                    Some(monarr_core::MediaKind::Book) => "Book",
+                    Some(monarr_core::MediaKind::Book)
+                    | Some(monarr_core::MediaKind::Audiobook) => "Book",
+                    Some(monarr_core::MediaKind::Comic) | Some(monarr_core::MediaKind::Manga) => {
+                        "Book"
+                    }
+                    Some(monarr_core::MediaKind::LiveChannel) => "TvChannel",
                     _ => "Video",
                 },
                 "ProductionYear": parent.and_then(|p| p.year),

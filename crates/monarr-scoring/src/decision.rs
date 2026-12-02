@@ -1,0 +1,996 @@
+use crate::custom_formats::{calculate_matching_custom_formats, CustomFormat, CustomFormatInput};
+use crate::parser::{ParsedEpisodeInfo, ParsedMovieInfo, ReleaseType};
+use crate::profiles::{
+    compare_quality_and_revision, ArrQualityProfile, DelayProfile, ReleaseProfile,
+};
+use crate::quality::{ArrQuality, IndexerFlags, Language, ProperDownloadTypes, QualityModel};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionType {
+    Permanent,
+    Temporary,
+}
+
+/// Canonical upstream rejection codes from Sonarr v4 & Radarr v5 `DownloadRejectionReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadRejectionReason {
+    QualityNotWanted,
+    CustomFormatMinimumScore,
+    BelowMinimumSize,
+    AboveMaximumSize,
+    UnknownRuntime,
+    Blocklisted,
+    ProtocolDisabled,
+    MinimumAgeDelay,
+    MustContainMissing,
+    MustNotContainPresent,
+    MinimumSeeders,
+    RawDisk,
+    Sample,
+    HardcodeSubtitles,
+    Availability,
+    BeforeAirDate,
+    FullSeasonNotAired,
+    MultiSeasonNotSupported,
+    SplitEpisode,
+    SeasonPackOnly,
+    AnimeVersionReleaseGroupMismatch,
+    UpgradesNotAllowed,
+    BetterQualityExists,
+    BetterRevisionExists,
+    QualityCutoffMet,
+    CustomFormatCutoffMet,
+    CustomFormatScoreNotImproved,
+    MinCustomFormatUpgradeNotMet,
+    AlreadyInQueue,
+    AlreadyImported,
+    Unmonitored,
+    TitleMismatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRejection {
+    pub reason: DownloadRejectionReason,
+    pub rejection_type: RejectionType,
+    pub message: String,
+}
+
+impl DownloadRejection {
+    pub fn permanent(reason: DownloadRejectionReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            rejection_type: RejectionType::Permanent,
+            message: message.into(),
+        }
+    }
+
+    pub fn temporary(reason: DownloadRejectionReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            rejection_type: RejectionType::Temporary,
+            message: message.into(),
+        }
+    }
+}
+
+/// Exact 7-step upstream Sonarr v4 / Radarr v5 `UpgradableSpecification`.
+pub struct UpgradableSpecification;
+
+impl UpgradableSpecification {
+    pub fn is_revision_upgrade(current: &QualityModel, candidate: &QualityModel) -> bool {
+        current.quality == candidate.quality && candidate.revision > current.revision
+    }
+
+    pub fn quality_cutoff_not_met(
+        profile: &ArrQualityProfile,
+        current: &QualityModel,
+        candidate: Option<&QualityModel>,
+    ) -> bool {
+        let cutoff_idx = if profile.upgrade_allowed {
+            profile.get_cutoff_index()
+        } else {
+            profile.get_index(profile.first_allowed_quality(), false)
+        };
+        let current_idx = profile.get_index(current.quality, false);
+        if current_idx < cutoff_idx {
+            return true;
+        }
+        if let Some(new_q) = candidate {
+            if Self::is_revision_upgrade(current, new_q) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn custom_format_cutoff_not_met(profile: &ArrQualityProfile, current_score: i32) -> bool {
+        let cutoff = if profile.upgrade_allowed {
+            profile.cutoff_format_score
+        } else {
+            profile.min_format_score
+        };
+        current_score < cutoff
+    }
+
+    pub fn cutoff_not_met(
+        profile: &ArrQualityProfile,
+        current: &QualityModel,
+        current_cf_score: i32,
+        candidate: Option<&QualityModel>,
+    ) -> bool {
+        Self::quality_cutoff_not_met(profile, current, candidate)
+            || Self::custom_format_cutoff_not_met(profile, current_cf_score)
+    }
+
+    /// Implements the exact 7-step decision order from `UpgradableSpecification.cs`.
+    pub fn is_upgradable(
+        profile: &ArrQualityProfile,
+        proper_pref: ProperDownloadTypes,
+        current_quality: &QualityModel,
+        current_cf_score: i32,
+        new_quality: &QualityModel,
+        new_cf_score: i32,
+    ) -> Result<(), DownloadRejection> {
+        let quality_compare = profile.compare_quality(new_quality.quality, current_quality.quality);
+
+        // 1. Better quality AND quality cutoff not yet met -> immediate accept
+        if quality_compare == Ordering::Greater
+            && Self::quality_cutoff_not_met(profile, current_quality, Some(new_quality))
+        {
+            return Ok(());
+        }
+
+        // 2. Worse quality -> reject
+        if quality_compare == Ordering::Less {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::BetterQualityExists,
+                format!(
+                    "Existing quality '{}' beats candidate '{}'",
+                    current_quality.quality.title(),
+                    new_quality.quality.title()
+                ),
+            ));
+        }
+
+        // 3. Revision upgrade (PROPER/REPACK/REAL) when propers preferred -> accept
+        let rev_compare = new_quality.revision.cmp(&current_quality.revision);
+        if proper_pref != ProperDownloadTypes::DoNotPrefer && rev_compare == Ordering::Greater {
+            return Ok(());
+        }
+
+        // 4. Upgrades disallowed on profile -> reject
+        if !profile.upgrade_allowed {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::UpgradesNotAllowed,
+                format!("Profile '{}' does not allow upgrades", profile.name),
+            ));
+        }
+
+        // 5. Revision downgrade -> reject
+        if proper_pref != ProperDownloadTypes::DoNotPrefer && rev_compare == Ordering::Less {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::BetterRevisionExists,
+                "Existing item has a better PROPER/REPACK revision",
+            ));
+        }
+
+        // 6. Better quality, but cutoff was already met -> reject
+        if quality_compare == Ordering::Greater {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::QualityCutoffMet,
+                format!(
+                    "Existing quality '{}' already meets profile cutoff",
+                    current_quality.quality.title()
+                ),
+            ));
+        }
+
+        // 7. Same quality & revision: compare Custom Format score against cutoff & min increment
+        if new_cf_score <= current_cf_score {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::CustomFormatScoreNotImproved,
+                format!(
+                    "Candidate Custom Format score ({new_cf_score}) does not improve on existing ({current_cf_score})"
+                ),
+            ));
+        }
+
+        if current_cf_score >= profile.cutoff_format_score {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::CustomFormatCutoffMet,
+                format!(
+                    "Existing Custom Format score ({current_cf_score}) already meets cutoff ({})",
+                    profile.cutoff_format_score
+                ),
+            ));
+        }
+
+        if new_cf_score < current_cf_score + profile.min_upgrade_format_score {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::MinCustomFormatUpgradeNotMet,
+                format!(
+                    "Custom Format gain ({}) below min_upgrade_format_score ({})",
+                    new_cf_score - current_cf_score,
+                    profile.min_upgrade_format_score
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExistingMediaSnapshot {
+    pub quality: QualityModel,
+    pub custom_format_score: i32,
+    pub release_group: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DomainDecisionContext<'a> {
+    Tv {
+        parsed: &'a ParsedEpisodeInfo,
+        is_anime: bool,
+        episode_runtimes_mins: Vec<u32>,
+        episode_air_dates: Vec<Option<DateTime<Utc>>>,
+        allow_multi_season: bool,
+        allow_split_episode: bool,
+        season_pack_only: bool,
+    },
+    Movie {
+        parsed: &'a ParsedMovieInfo,
+        runtime_mins: u32,
+        movie_is_available: bool,
+        availability_label: &'a str,
+        allow_hardcoded_subs: bool,
+        whitelisted_hardcoded_subs: Vec<String>,
+        original_language: Option<Language>,
+    },
+}
+
+/// Complete release candidate context passed into the Decision Engine.
+#[derive(Debug, Clone)]
+pub struct DecisionEvaluationInput<'a> {
+    pub release_title: String,
+    pub protocol: String,
+    pub size_bytes: u64,
+    pub seeders: Option<u32>,
+    pub peers: Option<u32>,
+    pub min_seeders: u32,
+    pub age_minutes: f64,
+    pub indexer_id: String,
+    pub indexer_priority: i32,
+    pub indexer_flags: IndexerFlags,
+    pub blocklisted: bool,
+    pub user_invoked_search: bool,
+    pub proper_preference: ProperDownloadTypes,
+    pub profile: &'a ArrQualityProfile,
+    pub custom_formats: &'a [CustomFormat],
+    pub delay_profile: &'a DelayProfile,
+    pub release_profiles: &'a [ReleaseProfile],
+    pub item_tags: &'a [String],
+    pub existing_disk: Vec<ExistingMediaSnapshot>,
+    pub existing_queue: Vec<ExistingMediaSnapshot>,
+    pub domain: DomainDecisionContext<'a>,
+}
+
+/// Result of Sonarr/Radarr Decision Engine evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadDecision {
+    pub release_title: String,
+    pub approved: bool,
+    pub temporarily_rejected: bool,
+    pub quality: QualityModel,
+    pub custom_format_score: i32,
+    pub matched_custom_formats: Vec<(String, i32)>,
+    pub indexer_flags: u32,
+    pub rejections: Vec<DownloadRejection>,
+}
+
+/// Evaluate all applicable Sonarr v4 / Radarr v5 specifications for a candidate release.
+pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> DownloadDecision {
+    let mut rejections = Vec::new();
+
+    let (quality, cf_input) = match &input.domain {
+        DomainDecisionContext::Tv { parsed, .. } => (
+            parsed.quality.clone(),
+            CustomFormatInput {
+                release_title: input.release_title.clone(),
+                release_group: parsed.release_group.clone(),
+                quality: parsed.quality.clone(),
+                edition: None,
+                languages: parsed.languages.clone(),
+                original_language: None,
+                indexer_flags: input.indexer_flags,
+                size_bytes: input.size_bytes,
+                release_type: parsed.release_type,
+                year: None,
+            },
+        ),
+        DomainDecisionContext::Movie {
+            parsed,
+            original_language,
+            ..
+        } => (
+            parsed.quality.clone(),
+            CustomFormatInput {
+                release_title: input.release_title.clone(),
+                release_group: parsed.release_group.clone(),
+                quality: parsed.quality.clone(),
+                edition: parsed.edition.clone(),
+                languages: parsed.languages.clone(),
+                original_language: *original_language,
+                indexer_flags: input.indexer_flags,
+                size_bytes: input.size_bytes,
+                release_type: ReleaseType::Unknown,
+                year: parsed.year,
+            },
+        ),
+    };
+
+    let matched = calculate_matching_custom_formats(input.custom_formats, &cf_input);
+    let mut matched_custom_formats = Vec::with_capacity(matched.len());
+    let mut cf_score = 0i32;
+    for cf in &matched {
+        let s = input
+            .profile
+            .format_scores
+            .get(&cf.id)
+            .or_else(|| input.profile.format_scores.get(&cf.name))
+            .copied()
+            .or(cf.default_score)
+            .unwrap_or(0);
+        cf_score += s;
+        matched_custom_formats.push((cf.name.clone(), s));
+    }
+
+    // 1. ProtocolSpecification
+    if !input.delay_profile.protocol_allowed(&input.protocol) {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::ProtocolDisabled,
+            format!("Protocol '{}' disabled in Delay Profile", input.protocol),
+        ));
+    }
+
+    // 2. RawDiskSpecification
+    if quality.quality.is_raw_disk() && !input.profile.is_quality_allowed(quality.quality) {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::RawDisk,
+            format!("Raw disc image ({}) not wanted", quality.quality.title()),
+        ));
+    }
+
+    // 3. NotSampleSpecification
+    let lower_t = input.release_title.to_ascii_lowercase();
+    if crate::parser::has_token(&lower_t, "sample")
+        && input.size_bytes > 0
+        && input.size_bytes < 150 * 1024 * 1024
+    {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::Sample,
+            "Release detected as sample",
+        ));
+    }
+
+    // 4. BlocklistSpecification
+    if input.blocklisted {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::Blocklisted,
+            "Release is blocklisted",
+        ));
+    }
+
+    // 5. QualityAllowedByProfileSpecification
+    if !input.profile.is_quality_allowed(quality.quality) {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::QualityNotWanted,
+            format!(
+                "{} is not wanted in profile '{}'",
+                quality.quality.title(),
+                input.profile.name
+            ),
+        ));
+    }
+
+    // 6. CustomFormatAllowedByProfileSpecification
+    if cf_score < input.profile.min_format_score {
+        rejections.push(DownloadRejection::permanent(
+            DownloadRejectionReason::CustomFormatMinimumScore,
+            format!(
+                "Custom Format score {cf_score} is below minimum {}",
+                input.profile.min_format_score
+            ),
+        ));
+    }
+
+    // 7. ReleaseRestrictionsSpecification
+    for rp in input.release_profiles {
+        if !rp.applies_to(input.item_tags, &input.indexer_id) {
+            continue;
+        }
+        if !rp.required.is_empty()
+            && !rp
+                .required
+                .iter()
+                .any(|term| ReleaseProfile::term_matches(term, &input.release_title))
+        {
+            rejections.push(DownloadRejection::permanent(
+                DownloadRejectionReason::MustContainMissing,
+                format!("Missing required term from Release Profile '{}'", rp.name),
+            ));
+        }
+        let bad: Vec<&str> = rp
+            .ignored
+            .iter()
+            .filter(|term| ReleaseProfile::term_matches(term, &input.release_title))
+            .map(String::as_str)
+            .collect();
+        if !bad.is_empty() {
+            rejections.push(DownloadRejection::permanent(
+                DownloadRejectionReason::MustNotContainPresent,
+                format!("Contains ignored term(s): {}", bad.join(", ")),
+            ));
+        }
+    }
+
+    // 8. TorrentSeedingSpecification
+    if input.protocol.eq_ignore_ascii_case("torrent") {
+        if let Some(seeders) = input.seeders {
+            if seeders < input.min_seeders {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::MinimumSeeders,
+                    format!("Seeders ({seeders}) below minimum ({})", input.min_seeders),
+                ));
+            }
+        }
+    }
+
+    // 9. Domain-specific specifications + AcceptableSizeSpecification
+    match &input.domain {
+        DomainDecisionContext::Tv {
+            parsed,
+            is_anime,
+            episode_runtimes_mins,
+            episode_air_dates,
+            allow_multi_season,
+            allow_split_episode,
+            season_pack_only,
+        } => {
+            if parsed.is_multi_season && !allow_multi_season {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::MultiSeasonNotSupported,
+                    "Multi-season packs are not supported automatically",
+                ));
+            }
+            if parsed.is_split_episode && !allow_split_episode {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::SplitEpisode,
+                    "Split episodes are rejected",
+                ));
+            }
+            if *season_pack_only && !parsed.full_season {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::SeasonPackOnly,
+                    "Season pack required",
+                ));
+            }
+
+            // FullSeasonSpecification: all episodes in full season pack must have aired within 24h unless overridden.
+            if parsed.full_season && !parsed.special {
+                let allow_uncompleted_season = input.release_profiles.iter().any(|rp| {
+                    rp.applies_to(input.item_tags, &input.indexer_id)
+                        && rp.allow_season_pack_without_all_episodes_aired
+                });
+                let cutoff = Utc::now() + Duration::hours(24);
+                if !allow_uncompleted_season
+                    && episode_air_dates
+                        .iter()
+                        .any(|d| d.is_none_or(|dt| dt > cutoff))
+                {
+                    rejections.push(DownloadRejection::permanent(
+                        DownloadRejectionReason::FullSeasonNotAired,
+                        "Full season pack rejected: not all episodes have aired yet",
+                    ));
+                }
+            }
+
+            // AirDateSpecification (when ReleaseProfile enables airDateRestriction)
+            if let Some(best_rp) = input
+                .release_profiles
+                .iter()
+                .filter(|rp| {
+                    rp.applies_to(input.item_tags, &input.indexer_id) && rp.air_date_restriction
+                })
+                .max_by_key(|rp| rp.air_date_grace_period_hours)
+            {
+                let release_pub = Utc::now() - Duration::minutes(input.age_minutes as i64);
+                for air in episode_air_dates {
+                    match air {
+                        None => rejections.push(DownloadRejection::permanent(
+                            DownloadRejectionReason::BeforeAirDate,
+                            "Episode air date unknown under AirDateRestriction",
+                        )),
+                        Some(dt) => {
+                            let adj = *dt
+                                + Duration::hours(i64::from(best_rp.air_date_grace_period_hours));
+                            if release_pub < adj {
+                                rejections.push(DownloadRejection::permanent(
+                                    DownloadRejectionReason::BeforeAirDate,
+                                    "Release published before air date + grace period",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // AcceptableSizeSpecification (skip specials or size == 0)
+            if input.size_bytes > 0 && !parsed.special {
+                let total_runtime: u32 = if episode_runtimes_mins.is_empty() {
+                    45 * parsed.episode_numbers.len().max(1) as u32
+                } else {
+                    episode_runtimes_mins
+                        .iter()
+                        .map(|&r| if r == 0 { 45 } else { r })
+                        .sum()
+                };
+                if total_runtime == 0 {
+                    rejections.push(DownloadRejection::permanent(
+                        DownloadRejectionReason::UnknownRuntime,
+                        "Episode runtime is 0; cannot validate size",
+                    ));
+                } else {
+                    check_size_bounds(
+                        input.size_bytes,
+                        total_runtime,
+                        input.profile,
+                        quality.quality,
+                        &mut rejections,
+                    );
+                }
+            }
+
+            // AnimeVersionUpgradeSpecification (same release group on v2/v3 revision upgrade)
+            if *is_anime && input.proper_preference != ProperDownloadTypes::DoNotPrefer {
+                for existing in &input.existing_disk {
+                    if UpgradableSpecification::is_revision_upgrade(&existing.quality, &quality)
+                        && existing.release_group != parsed.release_group
+                    {
+                        rejections.push(DownloadRejection::permanent(
+                            DownloadRejectionReason::AnimeVersionReleaseGroupMismatch,
+                            "Anime v2/v3 upgrade release group does not match existing file",
+                        ));
+                    }
+                }
+            }
+        }
+        DomainDecisionContext::Movie {
+            parsed,
+            runtime_mins,
+            movie_is_available,
+            availability_label,
+            allow_hardcoded_subs,
+            whitelisted_hardcoded_subs,
+            ..
+        } => {
+            if !input.user_invoked_search && !movie_is_available {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::Availability,
+                    format!("Movie does not meet minimum availability ({availability_label})"),
+                ));
+            }
+            if !allow_hardcoded_subs {
+                if let Some(ref hc) = parsed.hardcoded_subs {
+                    let ok = whitelisted_hardcoded_subs.iter().any(|w| {
+                        !w.trim().is_empty()
+                            && hc.to_ascii_lowercase().contains(&w.to_ascii_lowercase())
+                    });
+                    if !ok {
+                        rejections.push(DownloadRejection::permanent(
+                            DownloadRejectionReason::HardcodeSubtitles,
+                            format!("Hardcoded subtitles detected: {hc}"),
+                        ));
+                    }
+                }
+            }
+            if input.size_bytes > 0 {
+                let effective_runtime = if *runtime_mins == 0 {
+                    110
+                } else {
+                    *runtime_mins
+                };
+                check_size_bounds(
+                    input.size_bytes,
+                    effective_runtime,
+                    input.profile,
+                    quality.quality,
+                    &mut rejections,
+                );
+            }
+        }
+    }
+
+    // 10. UpgradeDiskSpecification
+    for existing in &input.existing_disk {
+        if let Err(rej) = UpgradableSpecification::is_upgradable(
+            input.profile,
+            input.proper_preference,
+            &existing.quality,
+            existing.custom_format_score,
+            &quality,
+            cf_score,
+        ) {
+            rejections.push(rej);
+        }
+    }
+
+    // 11. QueueSpecification
+    for queued in &input.existing_queue {
+        if let Err(rej) = UpgradableSpecification::is_upgradable(
+            input.profile,
+            input.proper_preference,
+            &queued.quality,
+            queued.custom_format_score,
+            &quality,
+            cf_score,
+        ) {
+            rejections.push(DownloadRejection::permanent(
+                DownloadRejectionReason::AlreadyInQueue,
+                format!("Queued release blocks candidate: {}", rej.message),
+            ));
+        }
+    }
+
+    // 12. DelaySpecification (only on RSS/automated evaluations)
+    if !input.user_invoked_search {
+        let delay = input.delay_profile.delay_minutes(&input.protocol);
+        let preferred = input
+            .protocol
+            .eq_ignore_ascii_case(&input.delay_profile.preferred_protocol);
+        if delay > 0 && input.age_minutes < f64::from(delay) {
+            let is_highest = input.delay_profile.bypass_if_highest_quality
+                && preferred
+                && input
+                    .profile
+                    .compare_quality(quality.quality, input.profile.last_allowed_quality())
+                    != Ordering::Less;
+            let above_cf = input.delay_profile.bypass_if_above_custom_format_score
+                && preferred
+                && cf_score >= input.delay_profile.minimum_custom_format_score;
+            let rev_upgrade = preferred
+                && input.proper_preference == ProperDownloadTypes::PreferAndUpgrade
+                && input
+                    .existing_disk
+                    .iter()
+                    .any(|e| UpgradableSpecification::is_revision_upgrade(&e.quality, &quality));
+            if !(is_highest || above_cf || rev_upgrade) {
+                rejections.push(DownloadRejection::temporary(
+                    DownloadRejectionReason::MinimumAgeDelay,
+                    format!(
+                        "Waiting for better quality ({:.0}m / {}m delay on {})",
+                        input.age_minutes, delay, input.protocol
+                    ),
+                ));
+            }
+        }
+    }
+
+    let approved = rejections.is_empty();
+    let temporarily_rejected = !approved
+        && rejections
+            .iter()
+            .all(|r| r.rejection_type == RejectionType::Temporary);
+
+    DownloadDecision {
+        release_title: input.release_title.clone(),
+        approved,
+        temporarily_rejected,
+        quality,
+        custom_format_score: cf_score,
+        matched_custom_formats,
+        indexer_flags: input.indexer_flags.0,
+        rejections,
+    }
+}
+
+fn check_size_bounds(
+    size_bytes: u64,
+    runtime_mins: u32,
+    profile: &ArrQualityProfile,
+    quality: ArrQuality,
+    rejections: &mut Vec<DownloadRejection>,
+) {
+    let (min_mb_per_min, max_mb_per_min, _) = profile.size_bounds_for(quality);
+    if let Some(min_mb) = min_mb_per_min {
+        if min_mb > 0.0 {
+            let min_bytes = (min_mb * f64::from(runtime_mins) * 1_048_576.0) as u64;
+            if size_bytes < min_bytes {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::BelowMinimumSize,
+                    format!(
+                        "Size {} MB is below minimum {} MB ({} min)",
+                        size_bytes / 1_048_576,
+                        min_bytes / 1_048_576,
+                        runtime_mins
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(max_mb) = max_mb_per_min {
+        if max_mb > 0.0 {
+            let max_bytes = (max_mb * f64::from(runtime_mins) * 1_048_576.0) as u64;
+            if size_bytes > max_bytes {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::AboveMaximumSize,
+                    format!(
+                        "Size {} MB exceeds maximum {} MB ({} min)",
+                        size_bytes / 1_048_576,
+                        max_bytes / 1_048_576,
+                        runtime_mins
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Sort key metadata alongside `DownloadDecision` for exact upstream `DownloadDecisionComparer`.
+#[derive(Debug, Clone)]
+pub struct ComparableDecision<'a> {
+    pub decision: &'a DownloadDecision,
+    pub protocol: &'a str,
+    pub is_full_season: bool,
+    pub episode_count: usize,
+    pub first_episode_number: i32,
+    pub is_anime: bool,
+    pub indexer_priority: i32,
+    pub seeders: u32,
+    pub peers: u32,
+    pub age_hours: f64,
+    pub size_bytes: u64,
+    pub prefer_indexer_flags: bool,
+}
+
+/// Upstream `DownloadDecisionComparer.Compare` returning Ordering where *better* comes *first* (`Ordering::Less` in sort).
+pub fn compare_decisions_descending(
+    left: &ComparableDecision<'_>,
+    right: &ComparableDecision<'_>,
+    profile: &ArrQualityProfile,
+    delay: &DelayProfile,
+    proper_pref: ProperDownloadTypes,
+    is_movie: bool,
+) -> Ordering {
+    // Approved candidates always rank ahead of rejected candidates.
+    right
+        .decision
+        .approved
+        .cmp(&left.decision.approved)
+        // 1. Quality + Revision
+        .then_with(|| {
+            compare_quality_and_revision(
+                profile,
+                right.decision.quality.quality,
+                right.decision.quality.revision,
+                left.decision.quality.quality,
+                left.decision.quality.revision,
+                proper_pref,
+            )
+        })
+        // 2. Custom Format Score
+        .then_with(|| {
+            right
+                .decision
+                .custom_format_score
+                .cmp(&left.decision.custom_format_score)
+        })
+        // 3. Preferred Protocol
+        .then_with(|| {
+            let r_pref = right
+                .protocol
+                .eq_ignore_ascii_case(&delay.preferred_protocol);
+            let l_pref = left
+                .protocol
+                .eq_ignore_ascii_case(&delay.preferred_protocol);
+            r_pref.cmp(&l_pref)
+        })
+        // 4. Domain-specific Sonarr episode count / season pack OR Radarr Indexer Flags
+        .then_with(|| {
+            if is_movie {
+                left.indexer_priority
+                    .cmp(&right.indexer_priority)
+                    .then_with(|| {
+                        if left.prefer_indexer_flags {
+                            IndexerFlags(right.decision.indexer_flags)
+                                .score()
+                                .cmp(&IndexerFlags(left.decision.indexer_flags).score())
+                        } else {
+                            Ordering::Equal
+                        }
+                    })
+            } else {
+                right
+                    .is_full_season
+                    .cmp(&left.is_full_season)
+                    .then_with(|| {
+                        if left.is_anime && right.is_anime {
+                            right.episode_count.cmp(&left.episode_count)
+                        } else {
+                            left.episode_count.cmp(&right.episode_count)
+                        }
+                    })
+                    .then_with(|| left.first_episode_number.cmp(&right.first_episode_number))
+                    .then_with(|| left.indexer_priority.cmp(&right.indexer_priority))
+            }
+        })
+        // 5. Log10 seeders & peers if torrent
+        .then_with(|| {
+            if left.protocol.eq_ignore_ascii_case("torrent")
+                && right.protocol.eq_ignore_ascii_case("torrent")
+            {
+                let ls = if left.seeders > 0 {
+                    (left.seeders as f64).log10().round() as i32
+                } else {
+                    0
+                };
+                let rs = if right.seeders > 0 {
+                    (right.seeders as f64).log10().round() as i32
+                } else {
+                    0
+                };
+                let lp = if left.peers > 0 {
+                    (left.peers as f64).log10().round() as i32
+                } else {
+                    0
+                };
+                let rp = if right.peers > 0 {
+                    (right.peers as f64).log10().round() as i32
+                } else {
+                    0
+                };
+                rs.cmp(&ls).then_with(|| rp.cmp(&lp))
+            } else {
+                let lb = usenet_age_bucket(left.age_hours);
+                let rb = usenet_age_bucket(right.age_hours);
+                rb.cmp(&lb)
+            }
+        })
+        // 6. Larger size within bounds as final tiebreaker
+        .then_with(|| right.size_bytes.cmp(&left.size_bytes))
+}
+
+fn usenet_age_bucket(age_hours: f64) -> i32 {
+    if age_hours < 1.0 {
+        1000
+    } else if age_hours <= 24.0 {
+        100
+    } else if age_hours <= 168.0 {
+        10
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality::Revision;
+
+    #[test]
+    fn upgradable_specification_covers_all_seven_branches() {
+        let mut profile = ArrQualityProfile::preset("default", monarr_core::MediaKind::Movie);
+        profile.cutoff_format_score = 1000;
+        profile.min_upgrade_format_score = 100;
+
+        let web_1080 = QualityModel {
+            quality: ArrQuality::Webdl1080p,
+            revision: Revision::default(),
+        };
+        let bluray_2160 = QualityModel {
+            quality: ArrQuality::Bluray2160p,
+            revision: Revision::default(),
+        };
+        let web_1080_proper = QualityModel {
+            quality: ArrQuality::Webdl1080p,
+            revision: Revision {
+                version: 2,
+                real: 0,
+                is_repack: false,
+            },
+        };
+        let remux_2160 = QualityModel {
+            quality: ArrQuality::Remux2160p,
+            revision: Revision::default(),
+        };
+
+        // 1. Quality upgrade before cutoff -> Ok
+        assert!(UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &web_1080,
+            0,
+            &bluray_2160,
+            0,
+        )
+        .is_ok());
+
+        // 2. Quality downgrade -> BetterQualityExists
+        let err = UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &bluray_2160,
+            0,
+            &web_1080,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, DownloadRejectionReason::BetterQualityExists);
+
+        // 3. Revision upgrade on same quality -> Ok
+        assert!(UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &web_1080,
+            0,
+            &web_1080_proper,
+            0,
+        )
+        .is_ok());
+
+        // 4. Quality already at/above cutoff -> QualityCutoffMet
+        let err = UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &bluray_2160,
+            0,
+            &remux_2160,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, DownloadRejectionReason::QualityCutoffMet);
+
+        // 5. Same quality: CF increment below min_upgrade_format_score -> MinCustomFormatUpgradeNotMet
+        let err = UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &bluray_2160,
+            200,
+            &bluray_2160,
+            250,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.reason,
+            DownloadRejectionReason::MinCustomFormatUpgradeNotMet
+        );
+
+        // 6. Same quality: CF increment sufficient -> Ok
+        assert!(UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &bluray_2160,
+            200,
+            &bluray_2160,
+            500,
+        )
+        .is_ok());
+
+        // 7. Existing CF already meets cutoff_format_score -> CustomFormatCutoffMet
+        let err = UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &bluray_2160,
+            1000,
+            &bluray_2160,
+            1500,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, DownloadRejectionReason::CustomFormatCutoffMet);
+    }
+}

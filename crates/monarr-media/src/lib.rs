@@ -1,13 +1,16 @@
 pub mod import_arr;
+pub mod sonarr_radarr;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_clients::TransferRouter;
 use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig};
 use monarr_core::{
-    AddTransferRequest, CatalogItem, EventBus, ImportMode, MediaKind, Module, ModuleId,
-    MonarrError, MonarrEvent, ReleaseCandidate, Result, SearchQuery, TransferBackend,
-    TransferSource,
+    AddTransferRequest, CatalogItem, CatalogNode, EventBus, ExternalIdRef, GrabHistoryRecord,
+    ImportMode, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, NodeStatus,
+    ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate, Result,
+    SafetyVerdict, SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
+    TransferInfo, TransferSource,
 };
 use monarr_db::{Database, MediaFileEntry};
 use monarr_indexers::IndexerHub;
@@ -105,6 +108,7 @@ pub struct MediaManager {
     discovery_roots: Vec<PathBuf>,
     arr_sources: Vec<ArrSourceConfig>,
     boot_discovered: Arc<AtomicBool>,
+    event_loop_started: Arc<AtomicBool>,
     db: Database,
     storage: StorageEngine,
     indexers: IndexerHub,
@@ -158,6 +162,7 @@ impl MediaManager {
             discovery_roots,
             arr_sources,
             boot_discovered: Arc::new(AtomicBool::new(false)),
+            event_loop_started: Arc::new(AtomicBool::new(false)),
             db,
             storage,
             indexers,
@@ -172,8 +177,12 @@ impl MediaManager {
             MediaKind::Tv => self.cfg.tv_root.clone(),
             MediaKind::Movie => self.cfg.movie_root.clone(),
             MediaKind::Music => self.cfg.music_root.clone(),
-            MediaKind::Book => self.cfg.book_root.clone(),
-            MediaKind::Subtitle => self.cfg.tv_root.clone(),
+            MediaKind::Book | MediaKind::Audiobook => self.cfg.book_root.clone(),
+            MediaKind::Subtitle | MediaKind::LiveChannel => self.cfg.tv_root.clone(),
+            MediaKind::Comic => self.cfg.book_root.join("comics"),
+            MediaKind::Manga => self.cfg.book_root.join("manga"),
+            MediaKind::Adult => self.cfg.movie_root.join("adult"),
+            MediaKind::ChannelFeed => self.cfg.tv_root.join("feeds"),
         }
     }
 
@@ -217,7 +226,28 @@ impl MediaManager {
             .collect())
     }
 
+    pub async fn resolve_profile(&self, profile_name: &str) -> QualityProfile {
+        if let Ok(Some(val)) = self
+            .db
+            .get_kv(&format!("policy_profile:{profile_name}"))
+            .await
+        {
+            if let Some(custom) = QualityProfile::from_custom_json(&val) {
+                return custom;
+            }
+        }
+        QualityProfile::preset(profile_name)
+    }
+
     pub async fn search_and_rank(&self, item_id: &str) -> Result<Vec<RankedCandidate>> {
+        self.search_and_rank_with_profile(item_id, None).await
+    }
+
+    pub async fn search_and_rank_with_profile(
+        &self,
+        item_id: &str,
+        profile_override: Option<&str>,
+    ) -> Result<Vec<RankedCandidate>> {
         let items = self.db.list_catalog_items(None).await?;
         let item = items
             .into_iter()
@@ -239,7 +269,8 @@ impl MediaManager {
         };
 
         let report = self.indexers.search(&query).await;
-        let profile = QualityProfile::preset(&item.quality_profile);
+        let profile_name = profile_override.unwrap_or(&item.quality_profile);
+        let profile = self.resolve_profile(profile_name).await;
         let mut ranked: Vec<RankedCandidate> = report
             .results
             .into_iter()
@@ -259,6 +290,23 @@ impl MediaManager {
                 .then_with(|| b.candidate.seeders.cmp(&a.candidate.seeders))
         });
         Ok(ranked)
+    }
+
+    pub async fn add_node(&self, node: CatalogNode) -> Result<CatalogNode> {
+        self.db.upsert_catalog_node(&node).await?;
+        Ok(node)
+    }
+
+    pub async fn list_nodes(&self, item_id: &str) -> Result<Vec<CatalogNode>> {
+        self.db.list_catalog_nodes(item_id).await
+    }
+
+    pub async fn add_external_id(&self, ext: ExternalIdRef) -> Result<()> {
+        self.db.upsert_external_id(&ext).await
+    }
+
+    pub async fn list_external_ids(&self, item_id: &str) -> Result<Vec<ExternalIdRef>> {
+        self.db.list_external_ids(item_id).await
     }
 
     pub async fn grab_candidate(
@@ -319,7 +367,7 @@ impl MediaManager {
             .find(|i| i.id == item_id)
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
 
-        let profile = QualityProfile::preset(&item.quality_profile);
+        let profile = self.resolve_profile(&item.quality_profile).await;
         let eval = evaluate_release(release_title, &profile);
         let ext = source_path
             .extension()
@@ -328,6 +376,18 @@ impl MediaManager {
 
         let safe_title = sanitize_filename(&item.title);
         let dest_path = match item.kind {
+            #[cfg(feature = "movies")]
+            MediaKind::Movie => {
+                let naming = self.load_radarr_naming().await;
+                monarr_arr::domains::radarr::RadarrDomain::plan_radarr_import_path(
+                    &item,
+                    source_path,
+                    &naming,
+                    release_title,
+                    &[],
+                )
+            }
+            #[cfg(not(feature = "movies"))]
             MediaKind::Movie => {
                 let folder = match item.year {
                     Some(y) => format!("{safe_title} ({y})"),
@@ -337,6 +397,35 @@ impl MediaManager {
                     .join(&folder)
                     .join(format!("{folder} [{}].{ext}", eval.parsed.quality_label))
             }
+            #[cfg(feature = "tv")]
+            MediaKind::Tv => {
+                let naming = self.load_sonarr_naming().await;
+                let nodes = self
+                    .db
+                    .list_catalog_nodes(&item.id)
+                    .await
+                    .unwrap_or_default();
+                let parsed = monarr_scoring::parse_episode_title(release_title);
+                let ep_ids = monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
+                    &parsed,
+                    &nodes,
+                    &[],
+                    false,
+                );
+                let target_eps: Vec<CatalogNode> = nodes
+                    .into_iter()
+                    .filter(|n| ep_ids.contains(&n.id))
+                    .collect();
+                monarr_arr::domains::sonarr::SonarrDomain::plan_sonarr_import_path(
+                    &item,
+                    &target_eps,
+                    source_path,
+                    &naming,
+                    release_title,
+                    &[],
+                )
+            }
+            #[cfg(not(feature = "tv"))]
             MediaKind::Tv => {
                 let season = eval.parsed.season.unwrap_or(1);
                 let ep = eval.parsed.episode.unwrap_or(1);
@@ -359,7 +448,14 @@ impl MediaManager {
                     .unwrap_or_else(|| format!("{safe_title}.{ext}"));
                 item.root_path.join(folder).join(fname)
             }
-            MediaKind::Book | MediaKind::Subtitle => {
+            MediaKind::Book
+            | MediaKind::Audiobook
+            | MediaKind::Comic
+            | MediaKind::Manga
+            | MediaKind::Subtitle
+            | MediaKind::Adult
+            | MediaKind::ChannelFeed
+            | MediaKind::LiveChannel => {
                 let fname = source_path
                     .file_name()
                     .map(|f| f.to_string_lossy().to_string())
@@ -422,6 +518,315 @@ impl MediaManager {
             quality_label: eval.parsed.quality_label,
             score: eval.total_score,
         })
+    }
+
+    /// Deep Torrent <-> Catalog grab: refuses blocklisted releases, dispatches transfer,
+    /// records `TransferBinding` + `GrabHistoryRecord` in the shared SQLite graph, and emits `TransferBound`.
+    pub async fn grab_candidate_for_item(
+        &self,
+        item_id: &str,
+        node_ids: Vec<String>,
+        candidate: &ReleaseCandidate,
+        eval: &ScoreExplanation,
+        category: Option<String>,
+    ) -> Result<TransferBinding> {
+        let items = self.db.list_catalog_items(None).await?;
+        if !items.iter().any(|i| i.id == item_id) {
+            return Err(MonarrError::NotFound(format!(
+                "catalog item '{item_id}' not found"
+            )));
+        }
+
+        if self
+            .db
+            .is_release_blocklisted(candidate.info_hash.as_deref(), &candidate.title)
+            .await?
+        {
+            return Err(MonarrError::Policy(format!(
+                "release '{}' is blocklisted and cannot be re-grabbed",
+                candidate.title
+            )));
+        }
+
+        let transfer = self.grab_candidate(candidate, category).await?;
+        let now = Utc::now();
+        let binding = TransferBinding {
+            id: Uuid::new_v4().to_string(),
+            info_hash: transfer.info_hash.to_ascii_lowercase(),
+            catalog_item_id: item_id.to_string(),
+            node_ids: node_ids.clone(),
+            indexer_id: Some(candidate.indexer_id.clone()),
+            release_title: candidate.title.clone(),
+            grab_score: Some(eval.total_score),
+            grab_explanation: serde_json::to_value(eval).unwrap_or_default(),
+            state: TransferBindingState::Snatched,
+            hnr_protected: transfer.is_private,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.db.upsert_transfer_binding(&binding).await?;
+        self.db
+            .insert_grab_history(&GrabHistoryRecord {
+                id: Uuid::new_v4().to_string(),
+                indexer_id: candidate.indexer_id.clone(),
+                catalog_item_id: item_id.to_string(),
+                node_id: node_ids.first().cloned(),
+                info_hash: Some(binding.info_hash.clone()),
+                release_title: candidate.title.clone(),
+                score: eval.total_score,
+                outcome: "snatched".to_string(),
+                reason: None,
+                created_at: now,
+            })
+            .await?;
+
+        self.events.publish(MonarrEvent::TransferBound {
+            info_hash: binding.info_hash.clone(),
+            catalog_item_id: item_id.to_string(),
+            indexer_id: binding.indexer_id.clone(),
+            state: binding.state.as_str().to_string(),
+            at: now,
+        });
+        Ok(binding)
+    }
+
+    /// Blocklist a transfer across `transfer_bindings` and `grab_history` so it is never re-grabbed.
+    pub async fn blocklist_transfer(&self, info_hash: &str, reason: &str) -> Result<usize> {
+        let ih = info_hash.trim().to_ascii_lowercase();
+        let existing = self.db.find_transfer_bindings_by_hash(&ih).await?;
+        let updated = self
+            .db
+            .mark_transfer_binding_blocklisted(&ih, reason)
+            .await?;
+        let now = Utc::now();
+        if let Some(first) = existing.first() {
+            self.db
+                .insert_grab_history(&GrabHistoryRecord {
+                    id: Uuid::new_v4().to_string(),
+                    indexer_id: first
+                        .indexer_id
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    catalog_item_id: first.catalog_item_id.clone(),
+                    node_id: first.node_ids.first().cloned(),
+                    info_hash: Some(ih.clone()),
+                    release_title: first.release_title.clone(),
+                    score: first.grab_score.unwrap_or(0),
+                    outcome: "blocklisted".to_string(),
+                    reason: Some(reason.to_string()),
+                    created_at: now,
+                })
+                .await?;
+            self.events.publish(MonarrEvent::ReleaseBlocklisted {
+                info_hash: ih,
+                catalog_item_id: Some(first.catalog_item_id.clone()),
+                release_title: first.release_title.clone(),
+                reason: reason.to_string(),
+                at: now,
+            });
+        } else {
+            self.events.publish(MonarrEvent::ReleaseBlocklisted {
+                info_hash: ih,
+                catalog_item_id: None,
+                release_title: String::new(),
+                reason: reason.to_string(),
+                at: now,
+            });
+        }
+        Ok(updated)
+    }
+
+    /// Unified Catalog <-> Indexer <-> Transfer <-> Guardian provenance inspector for a library item.
+    pub async fn provenance_for_item(&self, item_id: &str) -> Result<ProvenanceView> {
+        let items = self.db.list_catalog_items(None).await?;
+        let item = items
+            .into_iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+
+        let external_ids = self.db.list_external_ids(item_id).await?;
+        let nodes = self.db.list_catalog_nodes(item_id).await?;
+        let bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
+        let files_raw = self.db.list_media_files(Some(item_id.to_string())).await?;
+        let grab_history = self.db.list_grab_history_for_item(item_id).await?;
+
+        let live_transfers: HashMap<String, TransferInfo> = self
+            .transfers
+            .list_transfers()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.info_hash.to_ascii_lowercase(), t))
+            .collect();
+
+        let transfers: Vec<ProvenanceTransferSummary> = bindings
+            .iter()
+            .map(|b| ProvenanceTransferSummary {
+                binding: b.clone(),
+                live_transfer: live_transfers
+                    .get(&b.info_hash.to_ascii_lowercase())
+                    .cloned(),
+            })
+            .collect();
+
+        let mut max_nlink: u64 = 1;
+        let mut any_hnr_locked = bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
+        let mut files = Vec::with_capacity(files_raw.len());
+        for f in files_raw {
+            let nlink = StorageEngine::inspect_file(&f.path)
+                .map(|id| id.nlink)
+                .unwrap_or(1);
+            max_nlink = max_nlink.max(nlink);
+            let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
+                let hl = h.to_ascii_lowercase();
+                bindings
+                    .iter()
+                    .any(|b| b.info_hash.eq_ignore_ascii_case(&hl) && b.hnr_protected)
+                    || live_transfers.get(&hl).is_some_and(|t| t.is_private)
+            });
+            if hnr_locked {
+                any_hnr_locked = true;
+            }
+            let safety = build_safety_verdict(nlink, hnr_locked);
+            files.push(ProvenanceFileSummary {
+                media_file_id: f.id,
+                path: f.path,
+                size_bytes: f.size_bytes,
+                dev: f.dev,
+                ino: f.ino,
+                nlink,
+                quality_label: f.quality_label,
+                score: f.score,
+                source_info_hash: f.source_info_hash,
+                safety,
+            });
+        }
+
+        let overall_safety = build_safety_verdict(max_nlink, any_hnr_locked);
+        let explain_summary = format!(
+            "{} ({}) — {} external IDs, {} nodes, {} bound transfers, {} imported files; {}",
+            item.title,
+            item.kind.as_str(),
+            external_ids.len(),
+            nodes.len(),
+            transfers.len(),
+            files.len(),
+            if overall_safety.reasons.is_empty() {
+                "no active hardlink or HnR locks".to_string()
+            } else {
+                overall_safety.reasons.join("; ")
+            }
+        );
+
+        Ok(ProvenanceView {
+            item,
+            external_ids,
+            nodes,
+            transfers,
+            files,
+            grab_history,
+            overall_safety,
+            explain_summary,
+        })
+    }
+
+    /// Event-driven post-download auto-import: resolves `TransferBinding`s for `info_hash`,
+    /// discovers non-sample media files under `save_path`, hardlinks them into the catalog,
+    /// transitions `TransferBinding` to `Seeding`, and marks linked `CatalogNode`s `Available`.
+    pub async fn process_completed_transfer(
+        &self,
+        info_hash: &str,
+        save_path: &Path,
+    ) -> Result<Vec<MediaImportResult>> {
+        let bindings = self.db.find_transfer_bindings_by_hash(info_hash).await?;
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let candidates = collect_importable_media_files(save_path);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::new();
+        for mut binding in bindings {
+            if binding.blocklisted {
+                continue;
+            }
+            for file_path in &candidates {
+                let release_hint = file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.len() > 8)
+                    .unwrap_or(&binding.release_title);
+                match self
+                    .import_file_with_nodes_and_safety(
+                        &binding.catalog_item_id,
+                        file_path,
+                        release_hint,
+                        Some(binding.info_hash.clone()),
+                        &binding.node_ids,
+                    )
+                    .await
+                {
+                    Ok(res) => results.push(res),
+                    Err(e) => {
+                        warn!(
+                            info_hash = %binding.info_hash,
+                            path = %file_path.display(),
+                            error = %e,
+                            "auto-import skipped file"
+                        );
+                    }
+                }
+            }
+
+            binding.state = TransferBindingState::Seeding;
+            binding.updated_at = Utc::now();
+            self.db.upsert_transfer_binding(&binding).await?;
+
+            if !binding.node_ids.is_empty() {
+                let nodes = self.db.list_catalog_nodes(&binding.catalog_item_id).await?;
+                for mut node in nodes {
+                    if binding.node_ids.contains(&node.id) {
+                        node.status = NodeStatus::Available;
+                        node.updated_at = Utc::now();
+                        self.db.upsert_catalog_node(&node).await?;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Background event subscriber linking `TransferCompleted` -> `process_completed_transfer`.
+    pub async fn handle_event_loop(&self, cancel: CancellationToken) {
+        if self.event_loop_started.swap(true, Ordering::SeqCst) {
+            cancel.cancelled().await;
+            return;
+        }
+        let mut rx = self.events.subscribe();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(MonarrEvent::TransferCompleted { info_hash, save_path, .. }) => {
+                            if self.cfg.auto_import_on_complete {
+                                if let Err(e) = self.process_completed_transfer(&info_hash, &save_path).await {
+                                    warn!(info_hash = %info_hash, error = %e, "auto-import on completion failed");
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
     }
 
     /// Lookup TV metadata from TVMaze public API (no API key required).
@@ -520,9 +925,35 @@ impl MediaManager {
         let delay_profiles = self
             .arr_get_optional_array(&format!("{base}/api/v3/delayprofile"), api_key)
             .await;
+        let release_profiles = self
+            .arr_get_optional_array(&format!("{base}/api/v3/releaseprofile"), api_key)
+            .await;
+        let naming_cfg = self
+            .arr_get_json(&format!("{base}/api/v3/config/naming"), api_key)
+            .await
+            .unwrap_or(Value::Null);
+        let tags_val = self
+            .arr_get_optional_array(&format!("{base}/api/v3/tag"), api_key)
+            .await;
+        let blocklist_val = self
+            .arr_get_json(&format!("{base}/api/v3/blocklist?pageSize=250"), api_key)
+            .await
+            .unwrap_or(Value::Null);
         let download_clients = self
             .arr_get_optional_array(&format!("{base}/api/v3/downloadclient"), api_key)
             .await;
+
+        let mut tag_map = HashMap::new();
+        if let Some(arr) = tags_val.as_array() {
+            for t in arr {
+                if let (Some(id), Some(lbl)) = (
+                    t.get("id").and_then(Value::as_u64),
+                    t.get("label").and_then(Value::as_str),
+                ) {
+                    tag_map.insert(id, lbl.to_string());
+                }
+            }
+        }
 
         let mut profile_names = HashMap::new();
         if let Some(arr) = quality_profiles.as_array() {
@@ -538,11 +969,13 @@ impl MediaManager {
 
         let now = Utc::now();
         let mut synced_items = Vec::new();
+        let mut synced_rows = Vec::new();
         if let Some(rows) = primary_val.as_array() {
             for row in rows {
                 if let Some(item) = arr_row_to_catalog_item(src, src.kind, row, &profile_names, now)
                 {
                     synced_items.push(item);
+                    synced_rows.push(row.clone());
                 }
             }
         }
@@ -561,13 +994,56 @@ impl MediaManager {
             "quality_profiles": quality_profiles,
             "custom_formats": custom_formats,
             "delay_profiles": delay_profiles,
+            "release_profiles": release_profiles,
+            "naming_config": naming_cfg,
+            "tags": tags_val,
             "download_clients": download_clients,
         });
         strip_secret_fields(&mut ported);
 
         if !dry_run {
+            let media_kind = match src.kind {
+                ArrAppKind::Sonarr => MediaKind::Tv,
+                _ => MediaKind::Movie,
+            };
+            self.ingest_v3_arr_rules(
+                src,
+                media_kind,
+                &tag_map,
+                &quality_profiles,
+                &custom_formats,
+                &delay_profiles,
+                &release_profiles,
+                &naming_cfg,
+                &blocklist_val,
+            )
+            .await?;
             for item in &synced_items {
                 self.db.upsert_catalog_item(item).await?;
+            }
+            match src.kind {
+                ArrAppKind::Sonarr => {
+                    self.sync_sonarr_series_deep(
+                        base,
+                        api_key,
+                        &tag_map,
+                        &synced_rows,
+                        &synced_items,
+                    )
+                    .await?;
+                }
+                ArrAppKind::Radarr => {
+                    self.sync_radarr_movies_deep(
+                        src,
+                        base,
+                        api_key,
+                        &tag_map,
+                        &synced_rows,
+                        &synced_items,
+                    )
+                    .await?;
+                }
+                _ => {}
             }
             self.db
                 .set_kv(&format!("ported:{}", src.id), &ported)
@@ -692,7 +1168,16 @@ impl MediaManager {
                         ported_profiles += report.profiles_ported;
                         arr_reports.push(report);
                     }
-                    ArrAppKind::Prowlarr | ArrAppKind::Bazarr => {}
+                    ArrAppKind::Prowlarr
+                    | ArrAppKind::Bazarr
+                    | ArrAppKind::Chaptarr
+                    | ArrAppKind::Kapowarr
+                    | ArrAppKind::Whisparr
+                    | ArrAppKind::Seerr
+                    | ArrAppKind::Maintainerr
+                    | ArrAppKind::Tautulli
+                    | ArrAppKind::Tdarr
+                    | ArrAppKind::Recyclarr => {}
                 }
             }
         }
@@ -823,6 +1308,33 @@ fn arr_app_kind_str(kind: ArrAppKind) -> &'static str {
         ArrAppKind::Lidarr => "lidarr",
         ArrAppKind::Readarr => "readarr",
         ArrAppKind::Bazarr => "bazarr",
+        ArrAppKind::Chaptarr => "chaptarr",
+        ArrAppKind::Kapowarr => "kapowarr",
+        ArrAppKind::Whisparr => "whisparr",
+        ArrAppKind::Seerr => "seerr",
+        ArrAppKind::Maintainerr => "maintainerr",
+        ArrAppKind::Tautulli => "tautulli",
+        ArrAppKind::Tdarr => "tdarr",
+        ArrAppKind::Recyclarr => "recyclarr",
+    }
+}
+
+fn build_safety_verdict(nlink: u64, hnr_locked: bool) -> SafetyVerdict {
+    let mut reasons = Vec::new();
+    if nlink > 1 {
+        reasons.push(format!(
+            "inode has nlink={nlink} (>1): hardlinked to active seed/cross-seed"
+        ));
+    }
+    if hnr_locked {
+        reasons.push("private-tracker HnR/seeding lock active".to_string());
+    }
+    SafetyVerdict {
+        safe_to_delete_file: nlink <= 1 && !hnr_locked,
+        safe_to_transcode_in_place: nlink <= 1 && !hnr_locked,
+        hardlink_count: nlink,
+        hnr_locked,
+        reasons,
     }
 }
 
@@ -915,6 +1427,16 @@ fn arr_row_to_catalog_item(
                     "source_app": src.id,
                     "tvdb_id": tvdb_id,
                     "imdb_id": imdb_id,
+                    "tmdb_id": row.get("tmdbId").and_then(Value::as_u64).filter(|&v| v > 0),
+                    "tvmaze_id": row.get("tvMazeId").and_then(Value::as_u64).filter(|&v| v > 0),
+                    "series_type": row.get("seriesType").and_then(Value::as_str).unwrap_or("standard"),
+                    "series_status": row.get("status").and_then(Value::as_str).unwrap_or("continuing"),
+                    "season_folder": row.get("seasonFolder").and_then(Value::as_bool).unwrap_or(true),
+                    "use_scene_numbering": row.get("useSceneNumbering").and_then(Value::as_bool).unwrap_or(false),
+                    "runtime": row.get("runtime").and_then(Value::as_u64).unwrap_or(0),
+                    "network": row.get("network").and_then(Value::as_str),
+                    "certification": row.get("certification").and_then(Value::as_str),
+                    "overview": row.get("overview").and_then(Value::as_str),
                     "season_count": season_count,
                     "episode_file_count": episode_file_count,
                     "episode_count": episode_count,
@@ -953,6 +1475,22 @@ fn arr_row_to_catalog_item(
                     "source_app": src.id,
                     "tmdb_id": tmdb_id,
                     "imdb_id": imdb_id,
+                    "original_title": row.get("originalTitle").and_then(Value::as_str),
+                    "alternative_titles": row.get("alternateTitles")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| x.get("title").and_then(Value::as_str)).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                    "status": row.get("status").and_then(Value::as_str).unwrap_or("released"),
+                    "minimum_availability": row.get("minimumAvailability").and_then(Value::as_str).unwrap_or("released"),
+                    "in_cinemas": row.get("inCinemas").and_then(Value::as_str),
+                    "digital_release": row.get("digitalRelease").and_then(Value::as_str),
+                    "physical_release": row.get("physicalRelease").and_then(Value::as_str),
+                    "runtime": row.get("runtime").and_then(Value::as_u64).unwrap_or(0),
+                    "certification": row.get("certification").and_then(Value::as_str),
+                    "studio": row.get("studio").and_then(Value::as_str),
+                    "overview": row.get("overview").and_then(Value::as_str),
+                    "collection_tmdb_id": row.pointer("/collection/tmdbId").and_then(Value::as_u64),
+                    "collection_title": row.pointer("/collection/title").and_then(Value::as_str),
                     "has_file": has_file,
                     "size_on_disk": size_on_disk,
                     "root_folder_path": root_folder_path,
@@ -1322,6 +1860,36 @@ fn scan_media_shallow(dir: &Path, depth: usize) -> (usize, u64) {
     (count, size_bytes)
 }
 
+fn collect_importable_media_files(save_path: &Path) -> Vec<PathBuf> {
+    if save_path.is_file() {
+        return if is_media_path(save_path) {
+            vec![save_path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut files = Vec::new();
+    let Some(entries) = read_dir_sorted(save_path) else {
+        return files;
+    };
+    for p in entries {
+        let name_l = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name_l.contains("sample") || name_l.starts_with('.') {
+            continue;
+        }
+        if p.is_file() && is_media_path(&p) {
+            files.push(p);
+        } else if p.is_dir() && !should_skip_dir_name(&name_l) {
+            files.extend(collect_importable_media_files(&p));
+        }
+    }
+    files
+}
+
 fn read_dir_sorted(dir: &Path) -> Option<Vec<PathBuf>> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -1430,7 +1998,7 @@ macro_rules! define_media_module {
                         }
                     });
                 }
-                cancel.cancelled().await;
+                self.manager.handle_event_loop(cancel).await;
                 Ok(())
             }
         }
@@ -1928,5 +2496,185 @@ mod tests {
         assert!(!radarr_json_str.contains("radarr-passkey-999"));
         assert!(!radarr_json_str.contains("radarr-session-cookie"));
         assert!(radarr_json_str.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn deep_grab_provenance_auto_import_and_blocklist_work() {
+        use monarr_core::{DeletePolicy, TransferAction, TransferBackendKind, TransferState};
+        use std::sync::Mutex;
+
+        struct MockBackend {
+            transfers: Mutex<Vec<TransferInfo>>,
+            save_root: PathBuf,
+        }
+
+        #[async_trait]
+        impl TransferBackend for MockBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::NativeBt
+            }
+            fn name(&self) -> &str {
+                "mock-bt"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.lock().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+                let info = TransferInfo {
+                    id: "tr-1".into(),
+                    info_hash: "cafe1234deadbeef".into(),
+                    name: "Arrival.2016.2160p.UHD.BluRay.REMUX-GRP".into(),
+                    backend: TransferBackendKind::NativeBt,
+                    state: TransferState::Downloading,
+                    is_private: true,
+                    tracker_domain: req.tracker_hint,
+                    tracker_status: Some("working".into()),
+                    category: req.category,
+                    tags: req.tags,
+                    save_path: self.save_root.clone(),
+                    total_bytes: 1000,
+                    downloaded_bytes: 1000,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 1.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: Vec::new(),
+                };
+                self.transfers.lock().unwrap().push(info.clone());
+                Ok(info)
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads/Arrival");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let media_src = dl_dir.join("Arrival.2016.2160p.UHD.BluRay.REMUX-GRP.mkv");
+        std::fs::write(&media_src, b"arrival-video-payload").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(MockBackend {
+                transfers: Mutex::new(Vec::new()),
+                save_root: dl_dir.clone(),
+            }))
+            .await;
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("media/movies"),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Arrival".into(),
+                year: Some(2016),
+                external_id: Some("tt2543164".into()),
+                quality_profile: Some("uhd-remux".into()),
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+
+        let cand = ReleaseCandidate {
+            id: "cand-1".into(),
+            indexer_id: "ptp".into(),
+            indexer_name: "PTP".into(),
+            title: "Arrival.2016.2160p.UHD.BluRay.REMUX-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:cafe1234deadbeef".into(),
+            info_hash: Some("cafe1234deadbeef".into()),
+            size_bytes: 1000,
+            seeders: Some(20),
+            leechers: Some(1),
+            is_freeleech: true,
+            download_volume_factor: 0.0,
+            upload_volume_factor: 1.0,
+            published_at: None,
+            categories: vec![2045],
+            imdb_id: Some("tt2543164".into()),
+            tmdb_id: None,
+            tvdb_id: None,
+            protocol: "torrent".into(),
+            extra: BTreeMap::new(),
+        };
+        let eval = evaluate_release(&cand.title, &QualityProfile::preset("uhd-remux"));
+
+        let binding = mgr
+            .grab_candidate_for_item(&item.id, vec![], &cand, &eval, Some("movies".into()))
+            .await
+            .unwrap();
+        assert_eq!(binding.info_hash, "cafe1234deadbeef");
+        assert!(binding.hnr_protected);
+
+        // Process completed transfer -> auto-import via hardlink (nlink == 2) & update state to Seeding.
+        let imported = mgr
+            .process_completed_transfer("cafe1234deadbeef", &dl_dir)
+            .await
+            .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].hardlinked);
+
+        let prov = mgr.provenance_for_item(&item.id).await.unwrap();
+        assert_eq!(prov.transfers.len(), 1);
+        assert_eq!(
+            prov.transfers[0].binding.state,
+            TransferBindingState::Seeding
+        );
+        assert_eq!(prov.files.len(), 1);
+        assert!(prov.files[0].nlink >= 2);
+        assert!(!prov.overall_safety.safe_to_delete_file);
+        assert!(!prov.overall_safety.safe_to_transcode_in_place);
+        assert!(prov.overall_safety.hnr_locked);
+        assert_eq!(prov.grab_history.len(), 1);
+
+        // Blocklisting prevents re-grabbing the same candidate.
+        let blocked_count = mgr
+            .blocklist_transfer("cafe1234deadbeef", "corrupt audio track")
+            .await
+            .unwrap();
+        assert_eq!(blocked_count, 1);
+
+        let err = mgr
+            .grab_candidate_for_item(&item.id, vec![], &cand, &eval, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("blocklisted"));
     }
 }

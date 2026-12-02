@@ -25,6 +25,7 @@ pub struct MonarrConfig {
     pub usenet: UsenetConfig,
     pub maker: MakerConfig,
     pub mediaserver: MediaServerConfig,
+    pub arr: ArrEcosystemConfig,
 }
 
 impl MonarrConfig {
@@ -154,6 +155,25 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
             }
         }
     }
+    for ch in &mut updated.arr.notifications.channels {
+        if let Some(old) = prev
+            .arr
+            .notifications
+            .channels
+            .iter()
+            .find(|c| c.name == ch.name)
+        {
+            keep_if_redacted(&mut ch.webhook_secret, &old.webhook_secret);
+        }
+    }
+    keep_if_redacted(
+        &mut updated.arr.comics.comicvine_api_key,
+        &prev.arr.comics.comicvine_api_key,
+    );
+    keep_if_redacted(
+        &mut updated.arr.adult.stashdb_api_key,
+        &prev.arr.adult.stashdb_api_key,
+    );
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,11 +215,26 @@ pub struct ModulesConfig {
     pub media_music: bool,
     pub media_books: bool,
     pub media_subtitles: bool,
+    pub media_comics: bool,
+    pub media_manga: bool,
+    pub media_adult: bool,
+    pub media_feeds: bool,
+    pub hunter: bool,
     pub crossseed: bool,
     pub guardian: bool,
     pub racer: bool,
     pub unpack: bool,
     pub maker: bool,
+    pub transcode: bool,
+    pub integrity: bool,
+    pub collections: bool,
+    pub policy_sync: bool,
+    pub requests: bool,
+    pub retention: bool,
+    pub telemetry: bool,
+    pub notifications: bool,
+    pub invites: bool,
+    pub live_tv: bool,
     pub mediaserver: bool,
     pub web: bool,
     pub mcp: bool,
@@ -217,11 +252,26 @@ impl Default for ModulesConfig {
             media_music: false,
             media_books: false,
             media_subtitles: false,
+            media_comics: false,
+            media_manga: false,
+            media_adult: false,
+            media_feeds: false,
+            hunter: false,
             crossseed: true,
             guardian: true,
             racer: false,
             unpack: false,
             maker: true,
+            transcode: false,
+            integrity: false,
+            collections: false,
+            policy_sync: false,
+            requests: false,
+            retention: false,
+            telemetry: false,
+            notifications: false,
+            invites: false,
+            live_tv: false,
             mediaserver: true,
             web: true,
             mcp: true,
@@ -241,11 +291,26 @@ impl ModulesConfig {
             ModuleId::MediaMusic => self.media_music,
             ModuleId::MediaBooks => self.media_books,
             ModuleId::MediaSubtitles => self.media_subtitles,
+            ModuleId::MediaComics => self.media_comics,
+            ModuleId::MediaManga => self.media_manga,
+            ModuleId::MediaAdult => self.media_adult,
+            ModuleId::MediaFeeds => self.media_feeds,
+            ModuleId::Hunter => self.hunter,
             ModuleId::CrossSeed => self.crossseed,
             ModuleId::Guardian => self.guardian,
             ModuleId::Racer => self.racer,
             ModuleId::Unpack => self.unpack,
             ModuleId::Maker => self.maker,
+            ModuleId::Transcode => self.transcode,
+            ModuleId::Integrity => self.integrity,
+            ModuleId::Collections => self.collections,
+            ModuleId::PolicySync => self.policy_sync,
+            ModuleId::Requests => self.requests,
+            ModuleId::Retention => self.retention,
+            ModuleId::Telemetry => self.telemetry,
+            ModuleId::Notifications => self.notifications,
+            ModuleId::Invites => self.invites,
+            ModuleId::LiveTv => self.live_tv,
             ModuleId::MediaServer => self.mediaserver,
             ModuleId::Web => self.web,
             ModuleId::Mcp => self.mcp,
@@ -263,11 +328,26 @@ impl ModulesConfig {
             ModuleId::MediaMusic => self.media_music = enabled,
             ModuleId::MediaBooks => self.media_books = enabled,
             ModuleId::MediaSubtitles => self.media_subtitles = enabled,
+            ModuleId::MediaComics => self.media_comics = enabled,
+            ModuleId::MediaManga => self.media_manga = enabled,
+            ModuleId::MediaAdult => self.media_adult = enabled,
+            ModuleId::MediaFeeds => self.media_feeds = enabled,
+            ModuleId::Hunter => self.hunter = enabled,
             ModuleId::CrossSeed => self.crossseed = enabled,
             ModuleId::Guardian => self.guardian = enabled,
             ModuleId::Racer => self.racer = enabled,
             ModuleId::Unpack => self.unpack = enabled,
             ModuleId::Maker => self.maker = enabled,
+            ModuleId::Transcode => self.transcode = enabled,
+            ModuleId::Integrity => self.integrity = enabled,
+            ModuleId::Collections => self.collections = enabled,
+            ModuleId::PolicySync => self.policy_sync = enabled,
+            ModuleId::Requests => self.requests = enabled,
+            ModuleId::Retention => self.retention = enabled,
+            ModuleId::Telemetry => self.telemetry = enabled,
+            ModuleId::Notifications => self.notifications = enabled,
+            ModuleId::Invites => self.invites = enabled,
+            ModuleId::LiveTv => self.live_tv = enabled,
             ModuleId::MediaServer => self.mediaserver = enabled,
             ModuleId::Web => self.web = enabled,
             ModuleId::Mcp => self.mcp = enabled,
@@ -491,6 +571,15 @@ pub struct IndexerConfig {
     pub categories: Vec<u32>,
     #[serde(default)]
     pub rss_interval_secs: Option<u64>,
+    /// Optional hard hourly query cap (e.g., 150 for BTN).
+    #[serde(default)]
+    pub max_queries_per_hour: Option<u32>,
+    /// Minimum hourly query tokens reserved for interactive/RSS searches before BacklogHunt yields.
+    #[serde(default)]
+    pub interactive_reserve: Option<u32>,
+    /// Whether background BacklogHunt (Huntarr) may query this indexer.
+    #[serde(default = "default_true")]
+    pub hunt_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -515,6 +604,14 @@ pub enum ArrAppKind {
     Lidarr,
     Readarr,
     Bazarr,
+    Chaptarr,
+    Kapowarr,
+    Whisparr,
+    Seerr,
+    Maintainerr,
+    Tautulli,
+    Tdarr,
+    Recyclarr,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +941,281 @@ impl Default for MediaServerConfig {
             ffmpeg_bin: "ffmpeg".to_string(),
             hw_accel: HwAccelMode::None,
             external_webhooks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArrEcosystemConfig {
+    pub hunter: HunterModuleConfig,
+    pub transcode: TranscodeModuleConfig,
+    pub integrity: IntegrityModuleConfig,
+    pub collections: CollectionsModuleConfig,
+    pub policy_sync: PolicySyncModuleConfig,
+    pub requests: RequestsModuleConfig,
+    pub retention: RetentionModuleConfig,
+    pub telemetry: TelemetryModuleConfig,
+    pub notifications: NotificationsModuleConfig,
+    pub invites: InvitesModuleConfig,
+    pub live_tv: LiveTvModuleConfig,
+    pub adult: AdultDomainConfig,
+    pub comics: ComicsDomainConfig,
+    pub manga: MangaDomainConfig,
+    pub feeds: FeedsDomainConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HunterModuleConfig {
+    pub interval_secs: u64,
+    pub batch_size: usize,
+    pub respect_interactive_reserve: bool,
+}
+
+impl Default for HunterModuleConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 900,
+            batch_size: 5,
+            respect_interactive_reserve: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranscodeModuleConfig {
+    pub dry_run: bool,
+    pub target_codec: String,
+    pub copy_on_write_on_hardlink: bool,
+    pub respect_hnr_lock: bool,
+}
+
+impl Default for TranscodeModuleConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            target_codec: "hevc".to_string(),
+            copy_on_write_on_hardlink: true,
+            respect_hnr_lock: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrityModuleConfig {
+    pub scan_interval_secs: u64,
+    pub trigger_reacquire_on_corrupt: bool,
+}
+
+impl Default for IntegrityModuleConfig {
+    fn default() -> Self {
+        Self {
+            scan_interval_secs: 86400,
+            trigger_reacquire_on_corrupt: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectionsModuleConfig {
+    pub apply_overlays: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicySyncModuleConfig {
+    pub dry_run: bool,
+    pub source_repo: String,
+    pub auto_apply_drift: bool,
+}
+
+impl Default for PolicySyncModuleConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            source_repo: "TRaSH-Guides".to_string(),
+            auto_apply_drift: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestsModuleConfig {
+    pub auto_approve_default: bool,
+    pub default_weekly_quota: u32,
+}
+
+impl Default for RequestsModuleConfig {
+    fn default() -> Self {
+        Self {
+            auto_approve_default: false,
+            default_weekly_quota: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionModuleConfig {
+    pub dry_run: bool,
+    pub default_unwatched_days: u32,
+    pub respect_hnr_lock: bool,
+    pub respect_hardlinks: bool,
+}
+
+impl Default for RetentionModuleConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            default_unwatched_days: 365,
+            respect_hnr_lock: true,
+            respect_hardlinks: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryModuleConfig {
+    pub retain_days: u32,
+}
+
+impl Default for TelemetryModuleConfig {
+    fn default() -> Self {
+        Self { retain_days: 365 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationChannelConfig {
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    pub webhook_secret: Option<SecretString>,
+    pub enabled: bool,
+}
+
+impl Default for NotificationChannelConfig {
+    fn default() -> Self {
+        Self {
+            name: "default".to_string(),
+            kind: "webhook".to_string(),
+            target: String::new(),
+            webhook_secret: None,
+            enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsModuleConfig {
+    pub dry_run: bool,
+    pub dedup_window_secs: u64,
+    pub channels: Vec<NotificationChannelConfig>,
+}
+
+impl Default for NotificationsModuleConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            dedup_window_secs: 60,
+            channels: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InvitesModuleConfig {
+    pub default_expiry_hours: u64,
+}
+
+impl Default for InvitesModuleConfig {
+    fn default() -> Self {
+        Self {
+            default_expiry_hours: 72,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTvModuleConfig {
+    pub epg_refresh_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdultDomainConfig {
+    pub root_path: PathBuf,
+    pub hide_from_global_search: bool,
+    pub stashdb_api_key: Option<SecretString>,
+}
+
+impl Default for AdultDomainConfig {
+    fn default() -> Self {
+        Self {
+            root_path: PathBuf::from("./monarr-data/media/adult"),
+            hide_from_global_search: true,
+            stashdb_api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComicsDomainConfig {
+    pub root_path: PathBuf,
+    pub comicvine_api_key: Option<SecretString>,
+}
+
+impl Default for ComicsDomainConfig {
+    fn default() -> Self {
+        Self {
+            root_path: PathBuf::from("./monarr-data/media/comics"),
+            comicvine_api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MangaDomainConfig {
+    pub root_path: PathBuf,
+    pub prefer_cbz: bool,
+}
+
+impl Default for MangaDomainConfig {
+    fn default() -> Self {
+        Self {
+            root_path: PathBuf::from("./monarr-data/media/manga"),
+            prefer_cbz: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedsDomainConfig {
+    pub root_path: PathBuf,
+    pub poll_interval_secs: u64,
+    pub retention_days: u32,
+}
+
+impl Default for FeedsDomainConfig {
+    fn default() -> Self {
+        Self {
+            root_path: PathBuf::from("./monarr-data/media/feeds"),
+            poll_interval_secs: 3600,
+            retention_days: 90,
         }
     }
 }

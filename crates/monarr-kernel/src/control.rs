@@ -79,4 +79,191 @@ pub trait ControlPlane: Send + Sync {
     async fn mediaserver_status(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("mediaserver".into()))
     }
+
+    // ---- Full *arr Ecosystem Operations ----
+
+    async fn ecosystem_overview(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("ecosystem".into()))
+    }
+    async fn library_item_provenance(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn library_item_search(&self, _item_id: &str, _profile: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn library_item_grab(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn library_item_nodes(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn add_library_node(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn add_external_id(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn blocklist_transfer(&self, _info_hash: &str, _reason: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn run_hunt_cycle(&self, _execute_searches: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("hunter".into()))
+    }
+    async fn evaluate_queue_hygiene(&self, _dry_run: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+    }
+    async fn scan_subtitles(&self, _dry_run: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn plan_transcode(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transcode".into()))
+    }
+    async fn run_integrity_check(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("integrity".into()))
+    }
+    async fn evaluate_collections(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn list_policy_bundles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn sync_policy_bundle(&self, _bundle_id: &str, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn list_requests(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn submit_request(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn approve_request(&self, _request_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn decline_request(&self, _request_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn evaluate_retention(
+        &self,
+        _min_unwatched_days: Option<u32>,
+        _dry_run: Option<bool>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
+    async fn record_watch_event(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("telemetry".into()))
+    }
+    async fn telemetry_summary(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("telemetry".into()))
+    }
+    async fn notification_history(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn send_test_notification(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn list_invites(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("invites".into()))
+    }
+    async fn create_invite(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("invites".into()))
+    }
+    async fn redeem_invite(&self, _code: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("invites".into()))
+    }
+    async fn list_live_channels(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn upsert_live_channel(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_m3u(&self) -> Result<String> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_xmltv(&self) -> Result<String> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Sonarr v4 & Radarr v5 fidelity surface
+    // -------------------------------------------------------------------------
+
+    async fn tv_series_detail(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn tv_apply_monitoring(&self, _item_id: &str, _monitor_type: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn library_node_monitor(
+        &self,
+        _item_id: &str,
+        _node_id: &str,
+        _monitored: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn movie_detail(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_collections_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn interactive_search(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn wanted_cutoff(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn activity_queue(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn activity_history(&self, _item_id: Option<&str>, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn blocklist_list(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn blocklist_remove(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn calendar_events(
+        &self,
+        _start: Option<&str>,
+        _end: Option<&str>,
+        _include_unmonitored: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn rename_preview(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn rename_apply(&self, _item_id: &str, _dry_run: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn quality_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn quality_profile_upsert(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn custom_format_upsert(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delay_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn release_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn naming_config_get(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn naming_config_set(&self, _kind: MediaKind, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
 }
