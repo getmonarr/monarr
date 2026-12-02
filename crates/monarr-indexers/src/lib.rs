@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use monarr_core::config::{IndexerConfig, IndexerKind};
+use monarr_core::config::{ArrAppKind, ArrSourceConfig, IndexerConfig, IndexerKind};
 use monarr_core::{
     redact_url_secrets, EventBus, IndexerClient, Module, ModuleId, MonarrError, MonarrEvent,
     ReleaseCandidate, Result, SearchQuery,
@@ -12,9 +12,10 @@ use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -816,6 +817,23 @@ struct ManagedIndexer {
     client: Arc<dyn IndexerClient>,
     bucket: TokenBucket,
     breaker: CircuitBreaker,
+    source_app: String,
+    protocol: String,
+    privacy: Option<String>,
+    implementation: Option<String>,
+    categories_count: usize,
+    stats: Option<serde_json::Value>,
+    searchable: bool,
+}
+
+struct IndexerMeta {
+    source_app: String,
+    protocol: String,
+    privacy: Option<String>,
+    implementation: Option<String>,
+    categories_count: usize,
+    stats: Option<serde_json::Value>,
+    searchable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -824,11 +842,37 @@ pub struct IndexerStatusView {
     pub name: String,
     pub kind: String,
     pub enabled: bool,
+    pub searchable: bool,
     pub priority: i32,
     pub redacted_url: String,
     pub consecutive_failures: u32,
     pub circuit_open_until: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub source_app: String,
+    pub protocol: String,
+    pub privacy: Option<String>,
+    pub implementation: Option<String>,
+    pub categories_count: usize,
+    pub stats: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArrIndexerSourceSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub reachable: bool,
+    pub indexer_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexerSyncReport {
+    pub synced_at: DateTime<Utc>,
+    pub total_indexers: usize,
+    pub synced_count: usize,
+    pub sources: Vec<ArrIndexerSourceSummary>,
+    pub errors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -840,45 +884,548 @@ pub struct FanoutSearchReport {
 
 #[derive(Clone)]
 pub struct IndexerHub {
-    indexers: Arc<Vec<ManagedIndexer>>,
+    static_configs: Vec<IndexerConfig>,
+    arr_sources: Arc<Vec<ArrSourceConfig>>,
+    http: Client,
+    indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
+    last_synced_at: Arc<RwLock<Option<DateTime<Utc>>>>,
+    last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
     db: Database,
     events: EventBus,
 }
 
 impl IndexerHub {
     pub fn from_configs(configs: &[IndexerConfig], db: Database, events: EventBus) -> Result<Self> {
+        Self::from_configs_and_arr(configs, &[], db, events)
+    }
+
+    pub fn from_configs_and_arr(
+        configs: &[IndexerConfig],
+        arr_sources: &[ArrSourceConfig],
+        db: Database,
+        events: EventBus,
+    ) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent("Monarr/0.1.0")
             .build()
             .map_err(|e| MonarrError::Network(format!("http client build failed: {e}")))?;
 
-        let mut list = Vec::new();
-        for cfg in configs {
-            let client: Arc<dyn IndexerClient> = match cfg.kind {
-                IndexerKind::Torznab | IndexerKind::Newznab => {
-                    Arc::new(TorznabAdapter::new(cfg.clone(), http.clone()))
-                }
-                IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), http.clone())),
-                IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), http.clone())),
-            };
-            list.push(ManagedIndexer {
-                bucket: TokenBucket::new(cfg.requests_per_minute, cfg.burst),
-                breaker: CircuitBreaker::new(3, 30, 3600),
-                cfg: cfg.clone(),
-                client,
-            });
-        }
-        list.sort_by_key(|m| m.cfg.priority);
+        let mut list = Self::build_static_managed(&http, configs);
+        Self::sort_managed(&mut list);
+
         Ok(Self {
-            indexers: Arc::new(list),
+            static_configs: configs.to_vec(),
+            arr_sources: Arc::new(arr_sources.to_vec()),
+            http,
+            indexers: Arc::new(RwLock::new(list)),
+            last_synced_at: Arc::new(RwLock::new(None)),
+            last_sync_sources: Arc::new(RwLock::new(Vec::new())),
             db,
             events,
         })
     }
 
-    pub fn list_status(&self) -> Vec<IndexerStatusView> {
-        self.indexers
+    fn build_managed_indexer(
+        http: &Client,
+        cfg: IndexerConfig,
+        meta: IndexerMeta,
+    ) -> ManagedIndexer {
+        let client: Arc<dyn IndexerClient> = match cfg.kind {
+            IndexerKind::Torznab | IndexerKind::Newznab => {
+                Arc::new(TorznabAdapter::new(cfg.clone(), http.clone()))
+            }
+            IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), http.clone())),
+            IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), http.clone())),
+        };
+        ManagedIndexer {
+            bucket: TokenBucket::new(cfg.requests_per_minute, cfg.burst),
+            breaker: CircuitBreaker::new(3, 30, 3600),
+            cfg,
+            client,
+            source_app: meta.source_app,
+            protocol: meta.protocol,
+            privacy: meta.privacy,
+            implementation: meta.implementation,
+            categories_count: meta.categories_count,
+            stats: meta.stats,
+            searchable: meta.searchable,
+        }
+    }
+
+    fn build_static_managed(http: &Client, configs: &[IndexerConfig]) -> Vec<ManagedIndexer> {
+        configs
+            .iter()
+            .map(|cfg| {
+                let protocol = if cfg.kind == IndexerKind::Newznab {
+                    "usenet".to_string()
+                } else {
+                    "torrent".to_string()
+                };
+                let categories_count = cfg.categories.len();
+                Self::build_managed_indexer(
+                    http,
+                    cfg.clone(),
+                    IndexerMeta {
+                        source_app: "config".to_string(),
+                        protocol,
+                        privacy: None,
+                        implementation: None,
+                        categories_count,
+                        stats: None,
+                        searchable: true,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn sort_managed(list: &mut [ManagedIndexer]) {
+        list.sort_by(|a, b| {
+            a.cfg
+                .priority
+                .cmp(&b.cfg.priority)
+                .then_with(|| a.source_app.cmp(&b.source_app))
+                .then_with(|| a.cfg.name.cmp(&b.cfg.name))
+        });
+    }
+
+    fn arr_kind_label(kind: ArrAppKind) -> &'static str {
+        match kind {
+            ArrAppKind::Prowlarr => "prowlarr",
+            ArrAppKind::Sonarr => "sonarr",
+            ArrAppKind::Radarr => "radarr",
+            ArrAppKind::Lidarr => "lidarr",
+            ArrAppKind::Readarr => "readarr",
+            ArrAppKind::Bazarr => "bazarr",
+        }
+    }
+
+    fn conservative_rate_limit(name: &str, implementation: Option<&str>) -> (u32, u32) {
+        let name_l = name.to_ascii_lowercase();
+        let impl_l = implementation.unwrap_or_default().to_ascii_lowercase();
+        if name_l.contains("broadcasthenet")
+            || name_l.contains("btn")
+            || impl_l.contains("broadcasthenet")
+            || impl_l.contains("btn")
+        {
+            (2, 2)
+        } else {
+            (10, 3)
+        }
+    }
+
+    async fn fetch_arr_json(
+        http: &Client,
+        url: &str,
+        api_key: &str,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let resp = http
+            .get(url)
+            .header("X-Api-Key", api_key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({}): {e}", redact_url_secrets(url)))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "HTTP {} from {}",
+                resp.status(),
+                redact_url_secrets(url)
+            ));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("invalid JSON from {}: {e}", redact_url_secrets(url)))
+    }
+
+    fn extract_prowlarr_categories(item: &serde_json::Value) -> Vec<u32> {
+        let mut cats = Vec::new();
+        let mut seen = HashSet::new();
+        let Some(arr) = item
+            .pointer("/capabilities/categories")
+            .and_then(|v| v.as_array())
+        else {
+            return cats;
+        };
+        for entry in arr {
+            if let Some(id) = entry
+                .as_u64()
+                .or_else(|| entry.get("id").and_then(|v| v.as_u64()))
+            {
+                let id_u32 = id as u32;
+                if seen.insert(id_u32) {
+                    cats.push(id_u32);
+                }
+            }
+            if let Some(subs) = entry.get("subCategories").and_then(|v| v.as_array()) {
+                for sub in subs {
+                    if let Some(id) = sub
+                        .as_u64()
+                        .or_else(|| sub.get("id").and_then(|v| v.as_u64()))
+                    {
+                        let id_u32 = id as u32;
+                        if seen.insert(id_u32) {
+                            cats.push(id_u32);
+                        }
+                    }
+                }
+            }
+        }
+        cats
+    }
+
+    async fn fetch_prowlarr_indexers(
+        http: &Client,
+        src: &ArrSourceConfig,
+    ) -> std::result::Result<Vec<ManagedIndexer>, String> {
+        let base = src.url.trim_end_matches('/');
+        let api_key = src.api_key.expose_secret();
+        let list_url = format!("{base}/api/v1/indexer");
+        let raw = Self::fetch_arr_json(http, &list_url, api_key).await?;
+        let items = raw
+            .as_array()
+            .ok_or_else(|| format!("expected JSON array from {}", redact_url_secrets(&list_url)))?;
+
+        let status_url = format!("{base}/api/v1/indexerstatus");
+        let stats_url = format!("{base}/api/v1/indexerstats");
+        let (status_res, stats_res) = tokio::join!(
+            Self::fetch_arr_json(http, &status_url, api_key),
+            Self::fetch_arr_json(http, &stats_url, api_key),
+        );
+
+        let mut status_map: HashMap<u64, String> = HashMap::new();
+        if let Ok(val) = status_res {
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    if let Some(id) = entry.get("indexerId").and_then(|v| v.as_u64()) {
+                        if let Some(disabled_till) = entry
+                            .get("disabledTill")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            status_map.insert(id, disabled_till.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut stats_map: HashMap<u64, (u64, u64, u64)> = HashMap::new();
+        if let Ok(val) = stats_res {
+            let entries = val
+                .get("indexers")
+                .and_then(|v| v.as_array())
+                .or_else(|| val.as_array());
+            if let Some(arr) = entries {
+                for entry in arr {
+                    if let Some(id) = entry
+                        .get("indexerId")
+                        .or_else(|| entry.get("id"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        let queries = entry
+                            .get("numberOfQueries")
+                            .or_else(|| entry.get("queries"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let grabs = entry
+                            .get("numberOfGrabs")
+                            .or_else(|| entry.get("grabs"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let failed_queries = entry
+                            .get("numberOfFailedQueries")
+                            .or_else(|| entry.get("failedQueries"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        stats_map.insert(id, (queries, grabs, failed_queries));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(idx_id) = item.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string();
+            let protocol = item
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("torrent")
+                .to_ascii_lowercase();
+            let implementation = item
+                .get("implementationName")
+                .or_else(|| item.get("implementation"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let privacy = item
+                .get("privacy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let enabled = item.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
+            let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(25) as i32;
+            let categories = Self::extract_prowlarr_categories(item);
+            let categories_count = categories.len();
+            let (rpm, burst) = Self::conservative_rate_limit(&name, implementation.as_deref());
+
+            let stats = match (stats_map.get(&idx_id), status_map.get(&idx_id)) {
+                (None, None) => None,
+                (stat_opt, disabled_opt) => {
+                    let mut obj = serde_json::Map::new();
+                    if let Some((queries, grabs, failed_queries)) = stat_opt {
+                        obj.insert("queries".to_string(), serde_json::json!(queries));
+                        obj.insert("grabs".to_string(), serde_json::json!(grabs));
+                        obj.insert(
+                            "failedQueries".to_string(),
+                            serde_json::json!(failed_queries),
+                        );
+                    }
+                    if let Some(disabled_till) = disabled_opt {
+                        obj.insert("disabledTill".to_string(), serde_json::json!(disabled_till));
+                    }
+                    Some(serde_json::Value::Object(obj))
+                }
+            };
+
+            let cfg = IndexerConfig {
+                id: format!("{}:{}", src.id, idx_id),
+                name,
+                kind: if protocol == "usenet" {
+                    IndexerKind::Newznab
+                } else {
+                    IndexerKind::Torznab
+                },
+                url: format!("{base}/{idx_id}/api"),
+                api_key: Some(src.api_key.clone()),
+                cookie: None,
+                enabled,
+                requests_per_minute: rpm,
+                burst,
+                priority,
+                categories,
+                rss_interval_secs: None,
+            };
+
+            out.push(Self::build_managed_indexer(
+                http,
+                cfg,
+                IndexerMeta {
+                    source_app: src.id.clone(),
+                    protocol,
+                    privacy,
+                    implementation,
+                    categories_count,
+                    stats,
+                    searchable: true,
+                },
+            ));
+        }
+
+        Ok(out)
+    }
+
+    async fn fetch_arr_app_indexers(
+        http: &Client,
+        src: &ArrSourceConfig,
+    ) -> std::result::Result<Vec<ManagedIndexer>, String> {
+        let base = src.url.trim_end_matches('/');
+        let api_path = match src.kind {
+            ArrAppKind::Sonarr | ArrAppKind::Radarr => "/api/v3/indexer",
+            ArrAppKind::Lidarr | ArrAppKind::Readarr => "/api/v1/indexer",
+            _ => return Ok(Vec::new()),
+        };
+        let list_url = format!("{base}{api_path}");
+        let raw = Self::fetch_arr_json(http, &list_url, src.api_key.expose_secret()).await?;
+        let items = raw
+            .as_array()
+            .ok_or_else(|| format!("expected JSON array from {}", redact_url_secrets(&list_url)))?;
+
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(idx_id) = item.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string();
+            let protocol = item
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("torrent")
+                .to_ascii_lowercase();
+            let implementation = item
+                .get("implementationName")
+                .or_else(|| item.get("implementation"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let privacy = item
+                .get("privacy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(25) as i32;
+
+            let enable_rss = item.get("enableRss").and_then(|v| v.as_bool());
+            let enable_auto = item.get("enableAutomaticSearch").and_then(|v| v.as_bool());
+            let enable_inter = item
+                .get("enableInteractiveSearch")
+                .and_then(|v| v.as_bool());
+            let enabled = if enable_rss.is_some() || enable_auto.is_some() || enable_inter.is_some()
+            {
+                enable_rss.unwrap_or(false)
+                    || enable_auto.unwrap_or(false)
+                    || enable_inter.unwrap_or(false)
+            } else {
+                item.get("enable").and_then(|v| v.as_bool()).unwrap_or(true)
+            };
+
+            let mut base_url: Option<String> = None;
+            let mut categories = Vec::new();
+            if let Some(fields) = item.get("fields").and_then(|v| v.as_array()) {
+                for field in fields {
+                    let fname = field
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if fname == "baseUrl" {
+                        if let Some(val) = field
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            base_url = Some(val.to_string());
+                        }
+                    } else if fname == "categories" {
+                        if let Some(arr) = field.get("value").and_then(|v| v.as_array()) {
+                            for c in arr {
+                                if let Some(id) = c.as_u64() {
+                                    categories.push(id as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let categories_count = categories.len();
+
+            let cfg = IndexerConfig {
+                id: format!("{}:{}", src.id, idx_id),
+                name,
+                kind: if protocol == "usenet" {
+                    IndexerKind::Newznab
+                } else {
+                    IndexerKind::Torznab
+                },
+                url: base_url.unwrap_or_else(|| base.to_string()),
+                api_key: None,
+                cookie: None,
+                enabled,
+                requests_per_minute: 10,
+                burst: 3,
+                priority,
+                categories,
+                rss_interval_secs: None,
+            };
+
+            out.push(Self::build_managed_indexer(
+                http,
+                cfg,
+                IndexerMeta {
+                    source_app: src.id.clone(),
+                    protocol,
+                    privacy,
+                    implementation,
+                    categories_count,
+                    stats: None,
+                    searchable: false,
+                },
+            ));
+        }
+
+        Ok(out)
+    }
+
+    pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
+        let mut new_list = Self::build_static_managed(&self.http, &self.static_configs);
+        let mut sources = Vec::new();
+        let mut errors = BTreeMap::new();
+        let mut synced_count = 0usize;
+
+        for src in self.arr_sources.iter() {
+            if !src.enabled || !src.sync_indexers || src.kind == ArrAppKind::Bazarr {
+                continue;
+            }
+            let fetched = match src.kind {
+                ArrAppKind::Prowlarr => Self::fetch_prowlarr_indexers(&self.http, src).await,
+                ArrAppKind::Sonarr
+                | ArrAppKind::Radarr
+                | ArrAppKind::Lidarr
+                | ArrAppKind::Readarr => Self::fetch_arr_app_indexers(&self.http, src).await,
+                ArrAppKind::Bazarr => Ok(Vec::new()),
+            };
+
+            match fetched {
+                Ok(items) => {
+                    let count = items.len();
+                    synced_count += count;
+                    sources.push(ArrIndexerSourceSummary {
+                        id: src.id.clone(),
+                        name: src.name.clone(),
+                        kind: Self::arr_kind_label(src.kind).to_string(),
+                        reachable: true,
+                        indexer_count: count,
+                        error: None,
+                    });
+                    new_list.extend(items);
+                }
+                Err(err) => {
+                    warn!(source = %src.id, error = %err, "arr indexer sync failed (isolated)");
+                    errors.insert(src.id.clone(), err.clone());
+                    sources.push(ArrIndexerSourceSummary {
+                        id: src.id.clone(),
+                        name: src.name.clone(),
+                        kind: Self::arr_kind_label(src.kind).to_string(),
+                        reachable: false,
+                        indexer_count: 0,
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+
+        Self::sort_managed(&mut new_list);
+        let total_indexers = new_list.len();
+        let synced_at = Utc::now();
+
+        *self.indexers.write().await = new_list;
+        *self.last_synced_at.write().await = Some(synced_at);
+        *self.last_sync_sources.write().await = sources.clone();
+
+        let summary = self.status_report().await;
+        if let Err(e) = self.db.set_kv("synced_indexers_summary", &summary).await {
+            warn!(error = %e, "failed to persist synced_indexers_summary");
+        }
+
+        Ok(IndexerSyncReport {
+            synced_at,
+            total_indexers,
+            synced_count,
+            sources,
+            errors,
+        })
+    }
+
+    pub async fn list_status(&self) -> Vec<IndexerStatusView> {
+        let guard = self.indexers.read().await;
+        guard
             .iter()
             .map(|m| {
                 let (fails, open_until, last_error) = m.breaker.snapshot();
@@ -887,30 +1434,62 @@ impl IndexerHub {
                     name: m.cfg.name.clone(),
                     kind: m.client.kind_label().to_string(),
                     enabled: m.cfg.enabled,
+                    searchable: m.searchable,
                     priority: m.cfg.priority,
                     redacted_url: redact_url_secrets(&m.cfg.url),
                     consecutive_failures: fails,
                     circuit_open_until: open_until,
                     last_error,
+                    source_app: m.source_app.clone(),
+                    protocol: m.protocol.clone(),
+                    privacy: m.privacy.clone(),
+                    implementation: m.implementation.clone(),
+                    categories_count: m.categories_count,
+                    stats: m.stats.clone(),
                 }
             })
             .collect()
     }
 
+    pub async fn status_report(&self) -> serde_json::Value {
+        let indexers = self.list_status().await;
+        let arr_sources = self.last_sync_sources.read().await.clone();
+        let last_synced_at = *self.last_synced_at.read().await;
+        serde_json::json!({
+            "indexers": indexers,
+            "arr_sources": arr_sources,
+            "last_synced_at": last_synced_at,
+        })
+    }
+
     pub async fn test_indexer(&self, id: &str) -> Result<String> {
-        let target = self
-            .indexers
-            .iter()
-            .find(|m| m.cfg.id == id)
-            .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?;
-        let res = target.client.test_connection().await;
+        let (client, breaker, searchable) = {
+            let guard = self.indexers.read().await;
+            let target = guard
+                .iter()
+                .find(|m| m.cfg.id == id)
+                .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?;
+            (
+                Arc::clone(&target.client),
+                target.breaker.clone(),
+                target.searchable,
+            )
+        };
+        if !searchable {
+            return Err(MonarrError::Indexer {
+                indexer: id.to_string(),
+                message: "indexer is metadata-only from an *arr app and not directly searchable"
+                    .to_string(),
+            });
+        }
+        let res = client.test_connection().await;
         match &res {
             Ok(_) => {
-                target.breaker.record_success();
+                breaker.record_success();
                 let _ = self.db.record_indexer_result(id, true, None, None).await;
             }
             Err(e) => {
-                let backoff = target.breaker.record_failure(e.to_string());
+                let backoff = breaker.record_failure(e.to_string());
                 let _ = self
                     .db
                     .record_indexer_result(id, false, Some(e.to_string()), backoff)
@@ -924,19 +1503,28 @@ impl IndexerHub {
     /// Respects per-indexer token buckets and circuit breakers; one failing or
     /// timing-out tracker never blocks healthy trackers from returning results.
     pub async fn search(&self, query: &SearchQuery) -> FanoutSearchReport {
-        let mut tasks = Vec::new();
-        for m in self.indexers.iter() {
-            if !m.cfg.enabled {
-                continue;
-            }
-            if !query.indexer_ids.is_empty() && !query.indexer_ids.iter().any(|id| id == &m.cfg.id)
-            {
-                continue;
-            }
-            let id = m.cfg.id.clone();
-            let client = Arc::clone(&m.client);
-            let bucket = m.bucket.clone();
-            let breaker = m.breaker.clone();
+        let candidates: Vec<(String, Arc<dyn IndexerClient>, TokenBucket, CircuitBreaker)> = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .filter(|m| m.cfg.enabled && m.searchable)
+                .filter(|m| {
+                    query.indexer_ids.is_empty()
+                        || query.indexer_ids.iter().any(|id| id == &m.cfg.id)
+                })
+                .map(|m| {
+                    (
+                        m.cfg.id.clone(),
+                        Arc::clone(&m.client),
+                        m.bucket.clone(),
+                        m.breaker.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let mut tasks = Vec::with_capacity(candidates.len());
+        for (id, client, bucket, breaker) in candidates {
             let db = self.db.clone();
             let events = self.events.clone();
             let q = query.clone();
@@ -1043,8 +1631,41 @@ impl Module for IndexerHub {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!(count = self.indexers.len(), "indexer hub active");
-        cancel.cancelled().await;
+        let count = self.indexers.read().await.len();
+        debug!(
+            count,
+            arr_sources = self.arr_sources.len(),
+            "indexer hub active"
+        );
+
+        if self.arr_sources.is_empty() {
+            cancel.cancelled().await;
+            return Ok(());
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+
+        if let Err(e) = self.sync_from_arr().await {
+            warn!(error = %e, "initial arr indexer sync failed");
+        }
+
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(e) = self.sync_from_arr().await {
+                        warn!(error = %e, "periodic arr indexer sync failed");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1052,8 +1673,13 @@ impl Module for IndexerHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{http::StatusCode, routing::get, Router};
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Json, Router,
+    };
     use monarr_core::SecretString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1152,5 +1778,343 @@ mod tests {
         assert!(report.errors.contains_key("bad-tracker"));
         // Verify API key was redacted in error message.
         assert!(!report.errors["bad-tracker"].contains("secret123"));
+    }
+
+    #[tokio::test]
+    async fn syncs_prowlarr_sonarr_and_radarr_indexers_without_leaking_keys() {
+        let forbidden_search_hits = Arc::new(AtomicUsize::new(0));
+        let hits_sonarr = Arc::clone(&forbidden_search_hits);
+        let hits_radarr = Arc::clone(&forbidden_search_hits);
+
+        let prowlarr_app = Router::new()
+            .route(
+                "/api/v1/indexer",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                        != Some("prowlarr-secret-xyz")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!([
+                            {
+                                "id": 1,
+                                "name": "BroadcastheNet",
+                                "protocol": "torrent",
+                                "implementationName": "Gazelle",
+                                "privacy": "private",
+                                "enable": true,
+                                "priority": 10,
+                                "capabilities": {
+                                    "categories": [
+                                        { "id": 5000, "name": "TV" },
+                                        { "id": 5040, "name": "TV/HD" }
+                                    ]
+                                }
+                            },
+                            {
+                                "id": 2,
+                                "name": "TorrentLeech",
+                                "protocol": "torrent",
+                                "implementationName": "Torznab",
+                                "privacy": "private",
+                                "enable": true,
+                                "priority": 20,
+                                "capabilities": {
+                                    "categories": [
+                                        { "id": 2000, "name": "Movies" }
+                                    ]
+                                }
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/indexerstatus",
+                get(|| async {
+                    Json(serde_json::json!([
+                        { "indexerId": 2, "disabledTill": "2026-12-03T00:00:00Z" }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/indexerstats",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "indexers": [
+                            {
+                                "indexerId": 1,
+                                "numberOfQueries": 15,
+                                "numberOfGrabs": 4,
+                                "numberOfFailedQueries": 1
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/1/api",
+                get(|| async {
+                    r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                      <channel><item>
+                        <title>Test.Show.S01E01.1080p.WEB-DL-BTN</title>
+                        <link>https://btn.test/dl/1</link>
+                        <torznab:attr name="seeders" value="25" />
+                      </item></channel></rss>"#
+                }),
+            )
+            .route(
+                "/2/api",
+                get(|| async {
+                    r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                      <channel><item>
+                        <title>Test.Movie.2024.1080p.BluRay-TL</title>
+                        <link>https://tl.test/dl/2</link>
+                        <torznab:attr name="seeders" value="12" />
+                      </item></channel></rss>"#
+                }),
+            );
+
+        let sonarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sonarr_addr = sonarr_listener.local_addr().unwrap();
+        let sonarr_app = Router::new()
+            .route(
+                "/api/v3/indexer",
+                get(move |headers: HeaderMap| async move {
+                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                        != Some("sonarr-secret-abc")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!([
+                            {
+                                "id": 10,
+                                "name": "BTN (Prowlarr)",
+                                "protocol": "torrent",
+                                "implementationName": "Torznab",
+                                "enableRss": true,
+                                "enableAutomaticSearch": false,
+                                "enableInteractiveSearch": false,
+                                "priority": 25,
+                                "fields": [
+                                    {
+                                        "name": "baseUrl",
+                                        "value": format!("http://{sonarr_addr}/forbidden-sonarr-search")
+                                    }
+                                ]
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/forbidden-sonarr-search",
+                get(move || async move {
+                    hits_sonarr.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            );
+
+        let radarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let radarr_addr = radarr_listener.local_addr().unwrap();
+        let radarr_app = Router::new()
+            .route(
+                "/api/v3/indexer",
+                get(move |headers: HeaderMap| async move {
+                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                        != Some("radarr-secret-123")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!([
+                            {
+                                "id": 20,
+                                "name": "NZBgeek (Prowlarr)",
+                                "protocol": "usenet",
+                                "implementationName": "Newznab",
+                                "enableRss": false,
+                                "enableAutomaticSearch": false,
+                                "enableInteractiveSearch": false,
+                                "priority": 30,
+                                "fields": [
+                                    {
+                                        "name": "baseUrl",
+                                        "value": format!("http://{radarr_addr}/forbidden-radarr-search")
+                                    }
+                                ]
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/forbidden-radarr-search",
+                get(move || async move {
+                    hits_radarr.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            );
+
+        let prowlarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prowlarr_addr = prowlarr_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let _ = axum::serve(prowlarr_listener, prowlarr_app).await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(sonarr_listener, sonarr_app).await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(radarr_listener, radarr_app).await;
+        });
+
+        let arr_sources = vec![
+            ArrSourceConfig {
+                id: "prowlarr".into(),
+                name: "Prowlarr".into(),
+                kind: ArrAppKind::Prowlarr,
+                url: format!("http://{prowlarr_addr}"),
+                api_key: SecretString::new("prowlarr-secret-xyz"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+            ArrSourceConfig {
+                id: "sonarr".into(),
+                name: "Sonarr".into(),
+                kind: ArrAppKind::Sonarr,
+                url: format!("http://{sonarr_addr}"),
+                api_key: SecretString::new("sonarr-secret-abc"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "radarr".into(),
+                name: "Radarr".into(),
+                kind: ArrAppKind::Radarr,
+                url: format!("http://{radarr_addr}"),
+                api_key: SecretString::new("radarr-secret-123"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: true,
+            },
+        ];
+
+        let db = Database::open_in_memory().unwrap();
+        let hub =
+            IndexerHub::from_configs_and_arr(&[], &arr_sources, db.clone(), EventBus::default())
+                .unwrap();
+
+        let sync_report = hub.sync_from_arr().await.unwrap();
+        assert_eq!(sync_report.total_indexers, 4);
+        assert_eq!(sync_report.synced_count, 4);
+        assert!(sync_report.errors.is_empty());
+        assert_eq!(sync_report.sources.len(), 3);
+        assert!(sync_report.sources.iter().all(|s| s.reachable));
+
+        let statuses = hub.list_status().await;
+        assert_eq!(statuses.len(), 4);
+
+        let btn = statuses.iter().find(|s| s.id == "prowlarr:1").unwrap();
+        assert_eq!(btn.source_app, "prowlarr");
+        assert_eq!(btn.protocol, "torrent");
+        assert_eq!(btn.privacy.as_deref(), Some("private"));
+        assert_eq!(btn.implementation.as_deref(), Some("Gazelle"));
+        assert_eq!(btn.categories_count, 2);
+        assert!(btn.searchable);
+        assert_eq!(
+            btn.stats
+                .as_ref()
+                .and_then(|v| v.get("queries"))
+                .and_then(|v| v.as_u64()),
+            Some(15)
+        );
+        assert_eq!(
+            btn.stats
+                .as_ref()
+                .and_then(|v| v.get("grabs"))
+                .and_then(|v| v.as_u64()),
+            Some(4)
+        );
+        assert_eq!(
+            btn.stats
+                .as_ref()
+                .and_then(|v| v.get("failedQueries"))
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+
+        let tl = statuses.iter().find(|s| s.id == "prowlarr:2").unwrap();
+        assert_eq!(
+            tl.stats
+                .as_ref()
+                .and_then(|v| v.get("disabledTill"))
+                .and_then(|v| v.as_str()),
+            Some("2026-12-03T00:00:00Z")
+        );
+
+        let sonarr_idx = statuses.iter().find(|s| s.id == "sonarr:10").unwrap();
+        assert_eq!(sonarr_idx.source_app, "sonarr");
+        assert!(sonarr_idx.enabled);
+        assert!(!sonarr_idx.searchable);
+
+        let radarr_idx = statuses.iter().find(|s| s.id == "radarr:20").unwrap();
+        assert_eq!(radarr_idx.source_app, "radarr");
+        assert_eq!(radarr_idx.protocol, "usenet");
+        assert_eq!(radarr_idx.kind, "newznab");
+        assert!(!radarr_idx.enabled);
+        assert!(!radarr_idx.searchable);
+
+        // Searchable isolation: fan-out queries only Prowlarr indexers, never Sonarr/Radarr.
+        let search_report = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(search_report.results.len(), 2);
+        assert!(!search_report
+            .queried_indexers
+            .iter()
+            .any(|id| id == "sonarr:10" || id == "radarr:20"));
+        assert_eq!(forbidden_search_hits.load(Ordering::SeqCst), 0);
+
+        // Verify conservative BTN rate limit (burst: 2, rpm: 2):
+        // BTN was queried once above; 2nd query succeeds, 3rd is rate-limited.
+        let btn_q = SearchQuery {
+            text: Some("Test".into()),
+            indexer_ids: vec!["prowlarr:1".into()],
+            ..Default::default()
+        };
+        let r2 = hub.search(&btn_q).await;
+        assert_eq!(r2.results.len(), 1);
+        assert!(r2.errors.is_empty());
+
+        let r3 = hub.search(&btn_q).await;
+        assert!(r3.results.is_empty());
+        assert!(r3
+            .errors
+            .get("prowlarr:1")
+            .map(|e| e.contains("rate limited"))
+            .unwrap_or(false));
+
+        // Verify zero API key leaks in status_report() and persisted DB summary.
+        let status_json = serde_json::to_string(&hub.status_report().await).unwrap();
+        assert!(!status_json.contains("prowlarr-secret-xyz"));
+        assert!(!status_json.contains("sonarr-secret-abc"));
+        assert!(!status_json.contains("radarr-secret-123"));
+
+        let persisted = db.get_kv("synced_indexers_summary").await.unwrap().unwrap();
+        let persisted_str = serde_json::to_string(&persisted).unwrap();
+        assert!(!persisted_str.contains("prowlarr-secret-xyz"));
+        assert!(!persisted_str.contains("sonarr-secret-abc"));
+        assert!(!persisted_str.contains("radarr-secret-123"));
     }
 }

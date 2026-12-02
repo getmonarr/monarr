@@ -6,3 +6,4 @@
 monarr.toml
 .DS_Store
 *.log
+.turbocalm_vault/

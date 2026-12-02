@@ -6,6 +6,8 @@ data_dir = "./monarr-data"
 log_level = "info"
 log_json = false
 shutdown_timeout_secs = 15
+# Refuse runtime module toggles, config patches, and transfer/library mutations via REST & MCP.
+lock_runtime_mutations = false
 
 # Runtime feature toggles — turn any compiled module on or off cleanly.
 [modules]
@@ -31,13 +33,19 @@ mcp = true
 bind_addr = "127.0.0.1:8787"
 enable_ui = true
 enable_mcp_http = true
+# Opt-in qBittorrent WebUI API v2 compatibility shim at /qbit/api/v2/...
+enable_qbit_compat = false
 # auth_token = "set-a-long-random-token-if-binding-lan"
 
 [mcp]
 enable_stdio = true
 enable_http = true
 http_path = "/mcp"
+# When true, all mutating MCP tools fail closed with a policy error.
+read_only = false
 require_explicit_confirm_for_destructive = true
+# Fence/sanitize untrusted external strings (torrent names, tracker messages, indexer titles).
+fence_untrusted_data = true
 
 [storage]
 download_roots = ["./monarr-data/downloads"]
@@ -67,6 +75,9 @@ shutdown_announce_timeout_secs = 5
 [clients]
 # native_bt | qbittorrent | transmission
 default_backend = "native_bt"
+# Bounded automatic tracker reannounce for newly added torrents reporting unregistered status:
+auto_reannounce_unregistered = false
+reannounce_grace_secs = 300
 
 # Route strict-whitelist private trackers to an external whitelisted client:
 [clients.tracker_routes]
@@ -74,10 +85,22 @@ default_backend = "native_bt"
 # "broadcasthe.net" = "qbittorrent"
 
 # [clients.qbittorrent]
+# id = "primary-qbit"
 # url = "http://127.0.0.1:8080"
 # username = "admin"
 # password = "change-me"
 # default_category = "monarr"
+# When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed.
+# read_only = false
+# Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
+# audit_concurrency = 4
+
+# Additional qBittorrent instances for multi-seedbox setups:
+# [[clients.qbittorrent_instances]]
+# id = "seedbox-2"
+# url = "http://10.0.0.2:8080"
+# username = "admin"
+# password = "change-me"
 
 # [clients.transmission]
 # url = "http://127.0.0.1:9091/transmission/rpc"
@@ -100,12 +123,47 @@ tv_root = "./monarr-data/media/tv"
 movie_root = "./monarr-data/media/movies"
 music_root = "./monarr-data/media/music"
 book_root = "./monarr-data/media/books"
+# Additional media library root directories scanned during auto-discovery:
+# discovery_roots = ["/data/Library/TV", "/data/Library/Movies"]
 subtitle_languages = ["en"]
 rss_sync_interval_secs = 900
 auto_import_on_complete = true
 
+# Optional read-only shadow ingestion from existing local *arr instances:
+# [[arr_sync]]
+# id = "prowlarr-local"
+# name = "Prowlarr"
+# kind = "prowlarr" # prowlarr | sonarr | radarr | lidarr | readarr | bazarr
+# url = "http://127.0.0.1:9696"
+# api_key = "your-prowlarr-api-key"
+# enabled = true
+# sync_indexers = true
+# sync_library = false
+#
+# [[arr_sync]]
+# id = "sonarr-local"
+# name = "Sonarr"
+# kind = "sonarr"
+# url = "http://127.0.0.1:8989"
+# api_key = "your-sonarr-api-key"
+# enabled = true
+# sync_indexers = false
+# sync_library = true
+#
+# [[arr_sync]]
+# id = "radarr-local"
+# name = "Radarr"
+# kind = "radarr"
+# url = "http://127.0.0.1:7878"
+# api_key = "your-radarr-api-key"
+# enabled = true
+# sync_indexers = false
+# sync_library = true
+
 [crossseed]
 enabled_on_complete = true
+# Automatically fetch & cross-seed matching IRC/RSS ReleaseAnnounced events:
+enabled_on_announce = false
 allow_partial_match = true
 verify_pieces_before_inject = true
 inject_paused = false
@@ -116,12 +174,22 @@ max_size_diff_bytes = 5242880
 
 [guardian]
 dry_run = true
+# When true, refuse dry_run = false overrides via REST or MCP.
+lock_dry_run = false
 enforce_hnr = true
 check_interval_secs = 3600
 default_min_seed_hours = 72.0
 default_min_ratio = 1.0
 default_delete_policy = "safe_hardlink"
 prune_unregistered = true
+# Grace period after added_at before unregistered tracker status is eligible for prune.
+unregistered_grace_secs = 300
+# Tags whose torrents are protected from pruning.
+protected_tags = ["cross-seed", "keep"]
+# Hydrate per-torrent file lists and tracker statuses from external clients during audit.
+exhaustive_client_audit = false
+# Retention window for persisted guardian_audit_log rows.
+audit_retention_days = 14
 
 # [[guardian.tracker_rules]]
 # tracker_domain = "passthepopcorn.me"

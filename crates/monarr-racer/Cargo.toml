@@ -10,10 +10,14 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 monarr-core.workspace = true
 regex.workspace = true
+rustls.workspace = true
 serde.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true

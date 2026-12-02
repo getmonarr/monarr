@@ -16,6 +16,7 @@ pub struct MonarrConfig {
     pub bt_native: BtNativeConfig,
     pub clients: ExternalClientsConfig,
     pub indexers: Vec<IndexerConfig>,
+    pub arr_sync: Vec<ArrSourceConfig>,
     pub media: MediaConfig,
     pub crossseed: CrossSeedConfig,
     pub guardian: GuardianConfig,
@@ -119,6 +120,15 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
             u_qb.password = p_qb.password.clone();
         }
     }
+    for u_qb in &mut updated.clients.qbittorrent_instances {
+        if u_qb.password.expose_secret() == "[REDACTED]" {
+            if let Some(p_qb) = prev.clients.qbittorrent_instances.iter().find(|p| {
+                (u_qb.id.is_some() && p.id == u_qb.id) || (u_qb.id.is_none() && p.url == u_qb.url)
+            }) {
+                u_qb.password = p_qb.password.clone();
+            }
+        }
+    }
     if let (Some(u_tr), Some(p_tr)) = (
         &mut updated.clients.transmission,
         &prev.clients.transmission,
@@ -129,6 +139,19 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         if let Some(old) = prev.indexers.iter().find(|i| i.id == idx.id) {
             keep_if_redacted(&mut idx.api_key, &old.api_key);
             keep_if_redacted(&mut idx.cookie, &old.cookie);
+        }
+    }
+    for net in &mut updated.racer.irc_networks {
+        if let Some(old) = prev.racer.irc_networks.iter().find(|n| n.name == net.name) {
+            keep_if_redacted(&mut net.nickserv_password, &old.nickserv_password);
+            keep_if_redacted(&mut net.sasl_password, &old.sasl_password);
+        }
+    }
+    for src in &mut updated.arr_sync {
+        if src.api_key.expose_secret() == "[REDACTED]" {
+            if let Some(old) = prev.arr_sync.iter().find(|s| s.id == src.id) {
+                src.api_key = old.api_key.clone();
+            }
         }
     }
 }
@@ -142,6 +165,8 @@ pub struct GeneralConfig {
     pub log_level: String,
     pub log_json: bool,
     pub shutdown_timeout_secs: u64,
+    /// When true, ControlPlane refuses runtime module toggles, config patches, and write operations.
+    pub lock_runtime_mutations: bool,
 }
 
 impl Default for GeneralConfig {
@@ -153,6 +178,7 @@ impl Default for GeneralConfig {
             log_level: "info".to_string(),
             log_json: false,
             shutdown_timeout_secs: 15,
+            lock_runtime_mutations: false,
         }
     }
 }
@@ -256,6 +282,8 @@ pub struct WebConfig {
     pub auth_token: Option<SecretString>,
     pub enable_ui: bool,
     pub enable_mcp_http: bool,
+    /// Opt-in qBittorrent WebUI API v2 compatibility shim mounted at `/qbit/api/v2/...`.
+    pub enable_qbit_compat: bool,
 }
 
 impl Default for WebConfig {
@@ -265,6 +293,7 @@ impl Default for WebConfig {
             auth_token: None,
             enable_ui: true,
             enable_mcp_http: true,
+            enable_qbit_compat: false,
         }
     }
 }
@@ -276,8 +305,12 @@ pub struct McpConfig {
     pub enable_http: bool,
     pub http_path: String,
     pub auth_token: Option<SecretString>,
-    /// Safe default: destructive MCP actions default to dry-run unless explicitly passed `dry_run: false`.
+    /// When true, all mutating MCP tools fail closed with a policy error.
+    pub read_only: bool,
+    /// Safe default: destructive MCP actions default to dry-run unless explicitly confirmed.
     pub require_explicit_confirm_for_destructive: bool,
+    /// Fence/sanitize untrusted external strings (torrent names, tracker messages, indexer titles).
+    pub fence_untrusted_data: bool,
 }
 
 impl Default for McpConfig {
@@ -287,7 +320,9 @@ impl Default for McpConfig {
             enable_http: true,
             http_path: "/mcp".to_string(),
             auth_token: None,
+            read_only: false,
             require_explicit_confirm_for_destructive: true,
+            fence_untrusted_data: true,
         }
     }
 }
@@ -362,7 +397,20 @@ pub struct ExternalClientsConfig {
     /// e.g. `"passthepopcorn.me" = "qbittorrent"`, `"local.test" = "native_bt"`.
     pub tracker_routes: BTreeMap<String, TransferBackendKind>,
     pub qbittorrent: Option<QbittorrentConfig>,
+    /// Additional named qBittorrent instances for multi-seedbox / multi-client setups.
+    #[serde(default)]
+    pub qbittorrent_instances: Vec<QbittorrentConfig>,
     pub transmission: Option<TransmissionConfig>,
+    /// Bounded automatic reannounce for recently added torrents reporting unregistered status.
+    #[serde(default)]
+    pub auto_reannounce_unregistered: bool,
+    /// Grace window in seconds for automatic unregistered reannounce retries.
+    #[serde(default = "default_reannounce_grace_secs")]
+    pub reannounce_grace_secs: u64,
+}
+
+fn default_reannounce_grace_secs() -> u64 {
+    300
 }
 
 impl Default for ExternalClientsConfig {
@@ -371,18 +419,33 @@ impl Default for ExternalClientsConfig {
             default_backend: TransferBackendKind::NativeBt,
             tracker_routes: BTreeMap::new(),
             qbittorrent: None,
+            qbittorrent_instances: Vec::new(),
             transmission: None,
+            auto_reannounce_unregistered: false,
+            reannounce_grace_secs: default_reannounce_grace_secs(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QbittorrentConfig {
+    #[serde(default)]
+    pub id: Option<String>,
     pub url: String,
     pub username: String,
     pub password: SecretString,
     #[serde(default)]
     pub default_category: Option<String>,
+    /// When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Bounded concurrency for per-torrent `/torrents/files` and `/torrents/trackers` hydration.
+    #[serde(default = "default_qbit_concurrency")]
+    pub audit_concurrency: usize,
+}
+
+fn default_qbit_concurrency() -> usize {
+    4
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +455,9 @@ pub struct TransmissionConfig {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<SecretString>,
+    /// When true, adapter refuses all transfer mutations fail-closed.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +506,32 @@ fn default_priority() -> i32 {
     25
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrAppKind {
+    Prowlarr,
+    Sonarr,
+    Radarr,
+    Lidarr,
+    Readarr,
+    Bazarr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrSourceConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: ArrAppKind,
+    pub url: String,
+    pub api_key: SecretString,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub sync_indexers: bool,
+    #[serde(default = "default_true")]
+    pub sync_library: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaConfig {
@@ -447,6 +539,7 @@ pub struct MediaConfig {
     pub movie_root: PathBuf,
     pub music_root: PathBuf,
     pub book_root: PathBuf,
+    pub discovery_roots: Vec<PathBuf>,
     pub tmdb_api_key: Option<SecretString>,
     pub tvdb_api_key: Option<SecretString>,
     pub opensubtitles_api_key: Option<SecretString>,
@@ -462,6 +555,7 @@ impl Default for MediaConfig {
             movie_root: PathBuf::from("./monarr-data/media/movies"),
             music_root: PathBuf::from("./monarr-data/media/music"),
             book_root: PathBuf::from("./monarr-data/media/books"),
+            discovery_roots: Vec::new(),
             tmdb_api_key: None,
             tvdb_api_key: None,
             opensubtitles_api_key: None,
@@ -476,6 +570,8 @@ impl Default for MediaConfig {
 #[serde(default)]
 pub struct CrossSeedConfig {
     pub enabled_on_complete: bool,
+    /// Automatically fetch and cross-seed matching `MonarrEvent::ReleaseAnnounced` candidates.
+    pub enabled_on_announce: bool,
     pub allow_partial_match: bool,
     pub verify_pieces_before_inject: bool,
     pub inject_paused: bool,
@@ -489,6 +585,7 @@ impl Default for CrossSeedConfig {
     fn default() -> Self {
         Self {
             enabled_on_complete: true,
+            enabled_on_announce: false,
             allow_partial_match: true,
             verify_pieces_before_inject: true,
             inject_paused: false,
@@ -505,12 +602,24 @@ impl Default for CrossSeedConfig {
 pub struct GuardianConfig {
     /// Safe default: guardian audits without deleting until explicitly enabled or confirmed.
     pub dry_run: bool,
+    /// When true, refuse `dry_run = false` overrides via REST or MCP.
+    pub lock_dry_run: bool,
     pub enforce_hnr: bool,
     pub check_interval_secs: u64,
     pub default_min_seed_hours: f64,
     pub default_min_ratio: f64,
     pub default_delete_policy: DeletePolicy,
     pub prune_unregistered: bool,
+    /// Grace period after `added_at` before unregistered tracker status is eligible for prune.
+    pub unregistered_grace_secs: u64,
+    /// Tags whose torrents are protected from pruning (e.g. `["cross-seed", "keep"]`).
+    pub protected_tags: Vec<String>,
+    /// Categories whose torrents are protected from pruning.
+    pub protected_categories: Vec<String>,
+    /// When true, hydrate per-torrent file lists and tracker statuses from external clients during audit.
+    pub exhaustive_client_audit: bool,
+    /// Retention window for persisted `guardian_audit_log` rows.
+    pub audit_retention_days: u32,
     pub unregistered_patterns: Vec<String>,
     pub tracker_rules: Vec<TrackerGuardianRule>,
 }
@@ -519,12 +628,18 @@ impl Default for GuardianConfig {
     fn default() -> Self {
         Self {
             dry_run: true,
+            lock_dry_run: false,
             enforce_hnr: true,
             check_interval_secs: 3600,
             default_min_seed_hours: 72.0,
             default_min_ratio: 1.0,
             default_delete_policy: DeletePolicy::SafeHardlink,
             prune_unregistered: true,
+            unregistered_grace_secs: 300,
+            protected_tags: vec!["cross-seed".to_string(), "keep".to_string()],
+            protected_categories: Vec::new(),
+            exhaustive_client_audit: false,
+            audit_retention_days: 14,
             unregistered_patterns: vec![
                 "unregistered torrent".to_string(),
                 "torrent not found".to_string(),
@@ -548,6 +663,8 @@ pub struct TrackerGuardianRule {
     pub bonus_point_keep: bool,
     #[serde(default)]
     pub delete_policy: Option<DeletePolicy>,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -568,12 +685,23 @@ pub struct IrcNetworkConfig {
     pub nick: String,
     #[serde(default)]
     pub nickserv_password: Option<SecretString>,
+    #[serde(default)]
+    pub sasl_username: Option<String>,
+    #[serde(default)]
+    pub sasl_password: Option<SecretString>,
     pub channels: Vec<String>,
     pub announce_bot: Option<String>,
+    #[serde(default)]
+    pub announce_regex: Option<String>,
+    #[serde(default = "default_irc_reconnect_secs")]
+    pub reconnect_delay_secs: u64,
 }
 
 fn default_irc_port() -> u16 {
     6697
+}
+fn default_irc_reconnect_secs() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -591,6 +719,8 @@ pub struct RacerFilterConfig {
     #[serde(default)]
     pub delay_secs: u64,
     pub category: Option<String>,
+    #[serde(default)]
+    pub max_grabs_per_hour: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

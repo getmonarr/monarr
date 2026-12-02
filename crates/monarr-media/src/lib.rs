@@ -1,7 +1,9 @@
+pub mod import_arr;
+
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_clients::TransferRouter;
-use monarr_core::config::MediaConfig;
+use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig};
 use monarr_core::{
     AddTransferRequest, CatalogItem, EventBus, ImportMode, MediaKind, Module, ModuleId,
     MonarrError, MonarrEvent, ReleaseCandidate, Result, SearchQuery, TransferBackend,
@@ -12,10 +14,14 @@ use monarr_indexers::IndexerHub;
 use monarr_scoring::{evaluate_release, QualityProfile, ScoreExplanation};
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,12 +51,60 @@ pub struct MediaImportResult {
     pub score: i32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoverLibraryRequest {
+    #[serde(default)]
+    pub roots: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub sync_arr: Option<bool>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredRoot {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrCatalogSyncReport {
+    pub source_id: String,
+    pub kind: String,
+    pub reachable: bool,
+    pub items_synced: usize,
+    pub profiles_ported: usize,
+    pub custom_formats_ported: usize,
+    pub download_clients_ported: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverLibraryReport {
+    pub dry_run: bool,
+    pub discovered_roots: Vec<DiscoveredRoot>,
+    pub fs_added: usize,
+    pub fs_skipped_existing: usize,
+    pub arr_sources: Vec<ArrCatalogSyncReport>,
+    pub ported_profiles: usize,
+    pub ported_custom_formats: usize,
+    pub ported_download_clients: usize,
+    pub total_catalog_items: usize,
+    pub by_kind: BTreeMap<String, usize>,
+    pub errors: BTreeMap<String, String>,
+    pub duration_ms: u64,
+}
+
 /// Polymorphic `*arr` catalog manager unifying TV, Movies, Music, Books, and Subtitles
 /// over one shared DB, release scorer, indexer hub, transfer router, and atomic hardlink importer.
 #[derive(Clone)]
 pub struct MediaManager {
     cfg: MediaConfig,
     import_mode: ImportMode,
+    discovery_roots: Vec<PathBuf>,
+    arr_sources: Vec<ArrSourceConfig>,
+    boot_discovered: Arc<AtomicBool>,
     db: Database,
     storage: StorageEngine,
     indexers: IndexerHub,
@@ -69,6 +123,31 @@ impl MediaManager {
         transfers: TransferRouter,
         events: EventBus,
     ) -> Self {
+        Self::with_discovery(
+            cfg,
+            import_mode,
+            Vec::new(),
+            Vec::new(),
+            db,
+            storage,
+            indexers,
+            transfers,
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_discovery(
+        cfg: MediaConfig,
+        import_mode: ImportMode,
+        discovery_roots: Vec<PathBuf>,
+        arr_sources: Vec<ArrSourceConfig>,
+        db: Database,
+        storage: StorageEngine,
+        indexers: IndexerHub,
+        transfers: TransferRouter,
+        events: EventBus,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("Monarr/0.1.0")
             .build()
@@ -76,6 +155,9 @@ impl MediaManager {
         Self {
             cfg,
             import_mode,
+            discovery_roots,
+            arr_sources,
+            boot_discovered: Arc::new(AtomicBool::new(false)),
             db,
             storage,
             indexers,
@@ -357,6 +439,905 @@ impl MediaManager {
             .await
             .map_err(|e| MonarrError::Parse(e.to_string()))
     }
+
+    async fn arr_get_json(&self, url: &str, api_key: &str) -> Result<Value> {
+        let resp = self
+            .http
+            .get(url)
+            .header("X-Api-Key", api_key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("GET '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "GET '{url}' HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.json::<Value>()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid JSON from '{url}': {e}")))
+    }
+
+    async fn arr_get_optional_array(&self, url: &str, api_key: &str) -> Value {
+        match self.arr_get_json(url, api_key).await {
+            Ok(v) if v.is_array() => v,
+            Ok(v) => Value::Array(vec![v]),
+            Err(err) => {
+                debug!(url = %url, error = %err, "optional *arr endpoint unavailable");
+                Value::Array(Vec::new())
+            }
+        }
+    }
+
+    async fn sync_v3_arr_source(
+        &self,
+        src: &ArrSourceConfig,
+        dry_run: bool,
+    ) -> Result<(ArrCatalogSyncReport, Vec<CatalogItem>)> {
+        let base = src.url.trim_end_matches('/');
+        let api_key = src.api_key.expose_secret();
+        let kind_str = arr_app_kind_str(src.kind).to_string();
+        let primary_path = match src.kind {
+            ArrAppKind::Sonarr => "/api/v3/series",
+            ArrAppKind::Radarr => "/api/v3/movie",
+            _ => unreachable!("sync_v3_arr_source only handles Sonarr and Radarr"),
+        };
+
+        let primary_val = match self
+            .arr_get_json(&format!("{base}{primary_path}"), api_key)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = err.to_string();
+                return Ok((
+                    ArrCatalogSyncReport {
+                        source_id: src.id.clone(),
+                        kind: kind_str,
+                        reachable: false,
+                        items_synced: 0,
+                        profiles_ported: 0,
+                        custom_formats_ported: 0,
+                        download_clients_ported: 0,
+                        error: Some(msg),
+                    },
+                    Vec::new(),
+                ));
+            }
+        };
+
+        let root_folders = self
+            .arr_get_optional_array(&format!("{base}/api/v3/rootfolder"), api_key)
+            .await;
+        let quality_profiles = self
+            .arr_get_optional_array(&format!("{base}/api/v3/qualityprofile"), api_key)
+            .await;
+        let custom_formats = self
+            .arr_get_optional_array(&format!("{base}/api/v3/customformat"), api_key)
+            .await;
+        let delay_profiles = self
+            .arr_get_optional_array(&format!("{base}/api/v3/delayprofile"), api_key)
+            .await;
+        let download_clients = self
+            .arr_get_optional_array(&format!("{base}/api/v3/downloadclient"), api_key)
+            .await;
+
+        let mut profile_names = HashMap::new();
+        if let Some(arr) = quality_profiles.as_array() {
+            for p in arr {
+                if let (Some(id), Some(name)) = (
+                    p.get("id").and_then(Value::as_u64),
+                    p.get("name").and_then(Value::as_str),
+                ) {
+                    profile_names.insert(id, name.to_string());
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let mut synced_items = Vec::new();
+        if let Some(rows) = primary_val.as_array() {
+            for row in rows {
+                if let Some(item) = arr_row_to_catalog_item(src, src.kind, row, &profile_names, now)
+                {
+                    synced_items.push(item);
+                }
+            }
+        }
+
+        let profiles_ported = quality_profiles.as_array().map_or(0, Vec::len);
+        let custom_formats_ported = custom_formats.as_array().map_or(0, Vec::len);
+        let download_clients_ported = download_clients.as_array().map_or(0, Vec::len);
+
+        let mut ported = serde_json::json!({
+            "source_id": src.id,
+            "source_name": src.name,
+            "kind": kind_str,
+            "url": src.url,
+            "ported_at": now.to_rfc3339(),
+            "root_folders": root_folders,
+            "quality_profiles": quality_profiles,
+            "custom_formats": custom_formats,
+            "delay_profiles": delay_profiles,
+            "download_clients": download_clients,
+        });
+        strip_secret_fields(&mut ported);
+
+        if !dry_run {
+            for item in &synced_items {
+                self.db.upsert_catalog_item(item).await?;
+            }
+            self.db
+                .set_kv(&format!("ported:{}", src.id), &ported)
+                .await?;
+        }
+
+        let report = ArrCatalogSyncReport {
+            source_id: src.id.clone(),
+            kind: kind_str,
+            reachable: true,
+            items_synced: synced_items.len(),
+            profiles_ported,
+            custom_formats_ported,
+            download_clients_ported,
+            error: None,
+        };
+        Ok((report, synced_items))
+    }
+
+    async fn sync_v1_arr_settings(
+        &self,
+        src: &ArrSourceConfig,
+        dry_run: bool,
+    ) -> Result<ArrCatalogSyncReport> {
+        let base = src.url.trim_end_matches('/');
+        let api_key = src.api_key.expose_secret();
+        let kind_str = arr_app_kind_str(src.kind).to_string();
+
+        let rf_res = self
+            .arr_get_json(&format!("{base}/api/v1/rootfolder"), api_key)
+            .await;
+        let qp_res = self
+            .arr_get_json(&format!("{base}/api/v1/qualityprofile"), api_key)
+            .await;
+
+        if let (Err(e1), Err(_e2)) = (&rf_res, &qp_res) {
+            return Ok(ArrCatalogSyncReport {
+                source_id: src.id.clone(),
+                kind: kind_str,
+                reachable: false,
+                items_synced: 0,
+                profiles_ported: 0,
+                custom_formats_ported: 0,
+                download_clients_ported: 0,
+                error: Some(e1.to_string()),
+            });
+        }
+
+        let root_folders = rf_res.unwrap_or_else(|_| Value::Array(Vec::new()));
+        let quality_profiles = qp_res.unwrap_or_else(|_| Value::Array(Vec::new()));
+        let profiles_ported = quality_profiles.as_array().map_or(0, Vec::len);
+
+        let mut ported = serde_json::json!({
+            "source_id": src.id,
+            "source_name": src.name,
+            "kind": kind_str,
+            "url": src.url,
+            "ported_at": Utc::now().to_rfc3339(),
+            "root_folders": root_folders,
+            "quality_profiles": quality_profiles,
+        });
+        strip_secret_fields(&mut ported);
+
+        if !dry_run {
+            self.db
+                .set_kv(&format!("ported:{}", src.id), &ported)
+                .await?;
+        }
+
+        Ok(ArrCatalogSyncReport {
+            source_id: src.id.clone(),
+            kind: kind_str,
+            reachable: true,
+            items_synced: 0,
+            profiles_ported,
+            custom_formats_ported: 0,
+            download_clients_ported: 0,
+            error: None,
+        })
+    }
+
+    /// Non-destructively discover and catalog media from configured `*arr` apps (read-only HTTP GET)
+    /// and local filesystem library roots (`std::fs::read_dir` + `std::fs::metadata` only).
+    pub async fn discover_and_catalog(
+        &self,
+        req: DiscoverLibraryRequest,
+    ) -> Result<DiscoverLibraryReport> {
+        let started = Instant::now();
+        let dry_run = req.dry_run.unwrap_or(false);
+        let sync_arr = req.sync_arr.unwrap_or(true);
+
+        let mut arr_reports = Vec::new();
+        let mut simulated_arr_items = Vec::new();
+        let mut ported_profiles = 0usize;
+        let mut ported_custom_formats = 0usize;
+        let mut ported_download_clients = 0usize;
+        let mut errors = BTreeMap::new();
+
+        // Step A — *arr Catalog & Settings Port (strictly read-only HTTP GET).
+        if sync_arr {
+            for src in &self.arr_sources {
+                if !src.enabled || !src.sync_library {
+                    continue;
+                }
+                match src.kind {
+                    ArrAppKind::Sonarr | ArrAppKind::Radarr => {
+                        let (report, items) = self.sync_v3_arr_source(src, dry_run).await?;
+                        if let Some(ref err) = report.error {
+                            errors.insert(src.id.clone(), err.clone());
+                        }
+                        ported_profiles += report.profiles_ported;
+                        ported_custom_formats += report.custom_formats_ported;
+                        ported_download_clients += report.download_clients_ported;
+                        simulated_arr_items.extend(items);
+                        arr_reports.push(report);
+                    }
+                    ArrAppKind::Lidarr | ArrAppKind::Readarr => {
+                        let report = self.sync_v1_arr_settings(src, dry_run).await?;
+                        if let Some(ref err) = report.error {
+                            errors.insert(src.id.clone(), err.clone());
+                        }
+                        ported_profiles += report.profiles_ported;
+                        arr_reports.push(report);
+                    }
+                    ArrAppKind::Prowlarr | ArrAppKind::Bazarr => {}
+                }
+            }
+        }
+
+        // Snapshot catalog items currently in DB (and merge simulated *arr items on dry_run)
+        // so Step B deduplicates against authoritative *arr entries and existing fs:* entries.
+        let db_items_snapshot = self.db.list_catalog_items(None).await?;
+        let mut existing_keys: HashSet<(MediaKind, String)> = HashSet::new();
+        let mut existing_ids: HashSet<String> = HashSet::new();
+        for item in &db_items_snapshot {
+            existing_ids.insert(item.id.clone());
+            existing_keys.insert((item.kind, normalize_path_key(&item.root_path)));
+        }
+        for item in &simulated_arr_items {
+            existing_ids.insert(item.id.clone());
+            existing_keys.insert((item.kind, normalize_path_key(&item.root_path)));
+        }
+
+        // Step B — Filesystem Library Auto-Discovery via spawn_blocking.
+        let search_roots = resolve_search_roots(req.roots, &self.discovery_roots, &self.cfg);
+        let fs_scan = tokio::task::spawn_blocking(move || scan_filesystem_libraries(search_roots))
+            .await
+            .map_err(|e| MonarrError::Storage(format!("filesystem discovery task failed: {e}")))?;
+
+        let now = Utc::now();
+        let mut fs_added = 0usize;
+        let mut fs_skipped_existing = 0usize;
+        let mut new_fs_items = Vec::new();
+
+        for entry in fs_scan.items {
+            let norm_path = normalize_path_key(&entry.child_path);
+            let fs_id = format!(
+                "fs:{}:{:016x}",
+                entry.kind.as_str(),
+                fnv1a64(norm_path.as_bytes())
+            );
+            if existing_keys.contains(&(entry.kind, norm_path.clone()))
+                || existing_ids.contains(&fs_id)
+            {
+                fs_skipped_existing += 1;
+                continue;
+            }
+            existing_keys.insert((entry.kind, norm_path));
+            existing_ids.insert(fs_id.clone());
+            fs_added += 1;
+
+            let quality_profile = if entry.kind == MediaKind::Music {
+                "lossless-flac"
+            } else {
+                "default"
+            };
+            let status = if entry.file_count > 0 {
+                "available"
+            } else {
+                "wanted"
+            };
+
+            new_fs_items.push(CatalogItem {
+                id: fs_id,
+                kind: entry.kind,
+                title: entry.title,
+                year: entry.year,
+                external_id: None,
+                monitored: true,
+                quality_profile: quality_profile.to_string(),
+                root_path: entry.child_path,
+                status: status.to_string(),
+                metadata_json: serde_json::json!({
+                    "source_app": "filesystem",
+                    "discovered_root": entry.root_path.to_string_lossy(),
+                    "file_count": entry.file_count,
+                    "size_bytes": entry.size_bytes,
+                }),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        if !dry_run {
+            for item in &new_fs_items {
+                self.db.upsert_catalog_item(item).await?;
+            }
+        }
+
+        let final_items = if dry_run {
+            let mut merged: BTreeMap<String, CatalogItem> = db_items_snapshot
+                .into_iter()
+                .map(|item| (item.id.clone(), item))
+                .collect();
+            for item in simulated_arr_items {
+                merged.insert(item.id.clone(), item);
+            }
+            for item in new_fs_items {
+                merged.insert(item.id.clone(), item);
+            }
+            merged.into_values().collect()
+        } else {
+            self.db.list_catalog_items(None).await?
+        };
+
+        let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &final_items {
+            *by_kind.entry(item.kind.as_str().to_string()).or_insert(0) += 1;
+        }
+
+        Ok(DiscoverLibraryReport {
+            dry_run,
+            discovered_roots: fs_scan.discovered_roots,
+            fs_added,
+            fs_skipped_existing,
+            arr_sources: arr_reports,
+            ported_profiles,
+            ported_custom_formats,
+            ported_download_clients,
+            total_catalog_items: final_items.len(),
+            by_kind,
+            errors,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn arr_app_kind_str(kind: ArrAppKind) -> &'static str {
+    match kind {
+        ArrAppKind::Prowlarr => "prowlarr",
+        ArrAppKind::Sonarr => "sonarr",
+        ArrAppKind::Radarr => "radarr",
+        ArrAppKind::Lidarr => "lidarr",
+        ArrAppKind::Readarr => "readarr",
+        ArrAppKind::Bazarr => "bazarr",
+    }
+}
+
+fn arr_row_to_catalog_item(
+    src: &ArrSourceConfig,
+    kind: ArrAppKind,
+    row: &Value,
+    profile_names: &HashMap<u64, String>,
+    now: chrono::DateTime<Utc>,
+) -> Option<CatalogItem> {
+    let title = row.get("title").and_then(Value::as_str)?.trim();
+    if title.is_empty() {
+        return None;
+    }
+
+    let arr_id = row.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let year = row
+        .get("year")
+        .and_then(Value::as_u64)
+        .and_then(|y| u16::try_from(y).ok());
+    let imdb_id = row
+        .get("imdbId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let monitored = row
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let quality_profile = row
+        .get("qualityProfileId")
+        .and_then(Value::as_u64)
+        .and_then(|pid| profile_names.get(&pid).cloned())
+        .unwrap_or_else(|| "default".to_string());
+    let root_path = PathBuf::from(row.get("path").and_then(Value::as_str).unwrap_or(""));
+    let root_folder_path = row
+        .get("rootFolderPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        ArrAppKind::Sonarr => {
+            let tvdb_id = row.get("tvdbId").and_then(Value::as_u64);
+            let tvdb_id_or_id = tvdb_id.unwrap_or(arr_id);
+            let external_id = imdb_id
+                .clone()
+                .or_else(|| tvdb_id.map(|id| format!("tvdb:{id}")));
+            let episode_file_count = row
+                .pointer("/statistics/episodeFileCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let episode_count = row
+                .pointer("/statistics/episodeCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let season_count = row
+                .pointer("/statistics/seasonCount")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    row.get("seasons")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            let size_on_disk = row
+                .pointer("/statistics/sizeOnDisk")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let percent_of_episodes = row
+                .pointer("/statistics/percentOfEpisodes")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+
+            Some(CatalogItem {
+                id: format!("sonarr:{tvdb_id_or_id}"),
+                kind: MediaKind::Tv,
+                title: title.to_string(),
+                year,
+                external_id,
+                monitored,
+                quality_profile,
+                root_path,
+                status: if episode_file_count > 0 {
+                    "available"
+                } else {
+                    "wanted"
+                }
+                .to_string(),
+                metadata_json: serde_json::json!({
+                    "source_app": src.id,
+                    "tvdb_id": tvdb_id,
+                    "imdb_id": imdb_id,
+                    "season_count": season_count,
+                    "episode_file_count": episode_file_count,
+                    "episode_count": episode_count,
+                    "size_on_disk": size_on_disk,
+                    "percent_of_episodes": percent_of_episodes,
+                    "root_folder_path": root_folder_path,
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+        }
+        ArrAppKind::Radarr => {
+            let tmdb_id = row.get("tmdbId").and_then(Value::as_u64);
+            let tmdb_id_or_id = tmdb_id.unwrap_or(arr_id);
+            let external_id = imdb_id
+                .clone()
+                .or_else(|| tmdb_id.map(|id| format!("tmdb:{id}")));
+            let has_file = row.get("hasFile").and_then(Value::as_bool).unwrap_or(false);
+            let size_on_disk = row
+                .get("sizeOnDisk")
+                .and_then(Value::as_u64)
+                .or_else(|| row.pointer("/movieFile/size").and_then(Value::as_u64))
+                .unwrap_or(0);
+
+            Some(CatalogItem {
+                id: format!("radarr:{tmdb_id_or_id}"),
+                kind: MediaKind::Movie,
+                title: title.to_string(),
+                year,
+                external_id,
+                monitored,
+                quality_profile,
+                root_path,
+                status: if has_file { "available" } else { "wanted" }.to_string(),
+                metadata_json: serde_json::json!({
+                    "source_app": src.id,
+                    "tmdb_id": tmdb_id,
+                    "imdb_id": imdb_id,
+                    "has_file": has_file,
+                    "size_on_disk": size_on_disk,
+                    "root_folder_path": root_folder_path,
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("passkey")
+        || lower.contains("token")
+        || lower.contains("cookie")
+        || lower.contains("secret")
+}
+
+/// Recursively redact secret keys and `{ "name": "<secret>", "value": ... }` pairs to `"[REDACTED]"`.
+pub fn strip_secret_fields(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let name_is_secret = map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_secret_key);
+            if name_is_secret {
+                if let Some(field_val) = map.get_mut("value") {
+                    if !field_val.is_null() {
+                        *field_val = Value::String("[REDACTED]".to_string());
+                    }
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if is_secret_key(k) {
+                    if !v.is_null() {
+                        *v = Value::String("[REDACTED]".to_string());
+                    }
+                } else {
+                    strip_secret_fields(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_secret_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_search_roots(
+    req_roots: Option<Vec<PathBuf>>,
+    discovery_roots: &[PathBuf],
+    cfg: &MediaConfig,
+) -> Vec<PathBuf> {
+    let raw = match req_roots.filter(|r| !r.is_empty()) {
+        Some(r) => r,
+        None if !discovery_roots.is_empty() => discovery_roots.to_vec(),
+        None => vec![
+            cfg.tv_root.clone(),
+            cfg.movie_root.clone(),
+            cfg.music_root.clone(),
+            cfg.book_root.clone(),
+        ],
+    };
+
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for p in raw {
+        let key = normalize_path_key(&p);
+        if !key.is_empty() && seen.insert(key) {
+            deduped.push(p);
+        }
+    }
+    deduped
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out.to_string_lossy().to_string()
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn should_skip_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "@Recycle" | "Downloads" | "cross-seeds" | "tdarr_library"
+        )
+}
+
+fn classify_library_dir(name: &str) -> Option<MediaKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "movies" | "movie" | "films" => Some(MediaKind::Movie),
+        "tv" | "shows" | "series" => Some(MediaKind::Tv),
+        "music" | "audio" => Some(MediaKind::Music),
+        "books" | "audiobooks" => Some(MediaKind::Book),
+        _ => None,
+    }
+}
+
+fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mkv"
+            | "mp4"
+            | "avi"
+            | "m4v"
+            | "mov"
+            | "wmv"
+            | "ts"
+            | "m2ts"
+            | "webm"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "iso"
+            | "flac"
+            | "mp3"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "wav"
+            | "aac"
+            | "wma"
+            | "alac"
+            | "aiff"
+            | "dsf"
+            | "epub"
+            | "pdf"
+            | "mobi"
+            | "azw3"
+            | "m4b"
+            | "cbz"
+            | "cbr"
+            | "djvu"
+            | "fb2"
+    )
+}
+
+fn is_media_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_media_extension)
+}
+
+fn parse_title_and_year(name: &str) -> (String, Option<u16>) {
+    let trimmed = name.trim();
+    if trimmed.len() >= 7 && trimmed.ends_with(')') {
+        let split_idx = trimmed.len() - 6;
+        if trimmed.is_char_boundary(split_idx) {
+            let prefix = &trimmed[..split_idx];
+            let suffix = &trimmed[split_idx..];
+            if suffix.starts_with('(') && suffix.ends_with(')') {
+                let digits = &suffix[1..5];
+                if digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(year) = digits.parse::<u16>() {
+                        let clean_title = prefix.trim();
+                        if !clean_title.is_empty() && (1880..=2100).contains(&year) {
+                            return (clean_title.to_string(), Some(year));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+struct DiscoveredFsItem {
+    root_path: PathBuf,
+    child_path: PathBuf,
+    kind: MediaKind,
+    title: String,
+    year: Option<u16>,
+    file_count: usize,
+    size_bytes: u64,
+}
+
+struct FsScanOutput {
+    discovered_roots: Vec<DiscoveredRoot>,
+    items: Vec<DiscoveredFsItem>,
+}
+
+fn scan_filesystem_libraries(search_roots: Vec<PathBuf>) -> FsScanOutput {
+    let mut classified_roots: Vec<(PathBuf, MediaKind)> = Vec::new();
+    let mut seen_roots: HashSet<String> = HashSet::new();
+
+    for root in search_roots {
+        match std::fs::metadata(&root) {
+            Ok(meta) if meta.is_dir() => {
+                collect_library_roots(&root, 0, &mut classified_roots, &mut seen_roots);
+            }
+            _ => continue,
+        }
+    }
+
+    let mut discovered_roots = Vec::with_capacity(classified_roots.len());
+    let mut items = Vec::new();
+
+    for (root_path, kind) in classified_roots {
+        let mut child_paths = match read_dir_sorted(&root_path) {
+            Some(paths) => paths,
+            None => {
+                discovered_roots.push(DiscoveredRoot {
+                    path: root_path,
+                    kind,
+                    item_count: 0,
+                });
+                continue;
+            }
+        };
+
+        let mut root_item_count = 0usize;
+        for child_path in child_paths.drain(..) {
+            let Some(fname) = child_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if should_skip_dir_name(fname) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&child_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+
+            if meta.is_dir() {
+                let (title, year) = parse_title_and_year(fname);
+                let (file_count, size_bytes) = scan_media_shallow(&child_path, 0);
+                root_item_count += 1;
+                items.push(DiscoveredFsItem {
+                    root_path: root_path.clone(),
+                    child_path,
+                    kind,
+                    title,
+                    year,
+                    file_count,
+                    size_bytes,
+                });
+            } else if meta.is_file() && is_media_path(&child_path) {
+                let stem = child_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(fname);
+                let (title, year) = parse_title_and_year(stem);
+                root_item_count += 1;
+                items.push(DiscoveredFsItem {
+                    root_path: root_path.clone(),
+                    child_path,
+                    kind,
+                    title,
+                    year,
+                    file_count: 1,
+                    size_bytes: meta.len(),
+                });
+            }
+        }
+
+        discovered_roots.push(DiscoveredRoot {
+            path: root_path,
+            kind,
+            item_count: root_item_count,
+        });
+    }
+
+    FsScanOutput {
+        discovered_roots,
+        items,
+    }
+}
+
+fn collect_library_roots(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, MediaKind)>,
+    seen: &mut HashSet<String>,
+) {
+    if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+        if depth > 0 && should_skip_dir_name(name) {
+            return;
+        }
+        if let Some(kind) = classify_library_dir(name) {
+            let key = normalize_path_key(dir);
+            if seen.insert(key) {
+                out.push((dir.to_path_buf(), kind));
+            }
+            return;
+        }
+    }
+
+    if depth >= 3 {
+        return;
+    }
+
+    let Some(children) = read_dir_sorted(dir) else {
+        return;
+    };
+
+    for child in children {
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if should_skip_dir_name(name) {
+            continue;
+        }
+        match std::fs::metadata(&child) {
+            Ok(meta) if meta.is_dir() => {
+                collect_library_roots(&child, depth + 1, out, seen);
+            }
+            _ => continue,
+        }
+    }
+}
+
+fn scan_media_shallow(dir: &Path, depth: usize) -> (usize, u64) {
+    let Some(entries) = read_dir_sorted(dir) else {
+        return (0, 0);
+    };
+
+    let mut count = 0usize;
+    let mut size_bytes = 0u64;
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if should_skip_dir_name(name) {
+            continue;
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        if meta.is_file() {
+            if is_media_path(&path) {
+                count += 1;
+                size_bytes = size_bytes.saturating_add(meta.len());
+            }
+        } else if meta.is_dir() && depth < 1 {
+            let (sub_count, sub_bytes) = scan_media_shallow(&path, depth + 1);
+            count += sub_count;
+            size_bytes = size_bytes.saturating_add(sub_bytes);
+        }
+    }
+    (count, size_bytes)
+}
+
+fn read_dir_sorted(dir: &Path) -> Option<Vec<PathBuf>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    };
+    let mut paths = Vec::new();
+    for entry in rd {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        }
+    }
+    paths.sort();
+    Some(paths)
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -415,6 +1396,40 @@ macro_rules! define_media_module {
                     .map(|v| v.len())
                     .unwrap_or(0);
                 debug!(domain = ?$kind, items = count, "media domain module active");
+                if (!self.manager.discovery_roots.is_empty()
+                    || !self.manager.arr_sources.is_empty())
+                    && !self.manager.boot_discovered.swap(true, Ordering::SeqCst)
+                {
+                    let mgr = Arc::clone(&self.manager);
+                    let cancel_bg = cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel_bg.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
+                        if cancel_bg.is_cancelled() {
+                            return;
+                        }
+                        match mgr
+                            .discover_and_catalog(DiscoverLibraryRequest::default())
+                            .await
+                        {
+                            Ok(report) => {
+                                info!(
+                                    roots = report.discovered_roots.len(),
+                                    fs_added = report.fs_added,
+                                    fs_skipped_existing = report.fs_skipped_existing,
+                                    total = report.total_catalog_items,
+                                    duration_ms = report.duration_ms,
+                                    "boot library discovery completed"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "boot library discovery failed");
+                            }
+                        }
+                    });
+                }
                 cancel.cancelled().await;
                 Ok(())
             }
@@ -531,5 +1546,387 @@ mod tests {
         assert!(imported.score >= 2500);
         let files = db.list_media_files(Some(item.id)).await.unwrap();
         assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discovers_nested_library_roots_and_catalogs_movies_and_tv_idempotently() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("Library");
+
+        let movie_a = lib.join("movies/28 Years Later (2025)/28 Years Later (2025).mkv");
+        let movie_kids = lib.join("kids/movies/Toy Story (1995)/Toy Story (1995).mp4");
+        let tv_kids = lib.join("kids/tv/Bluey (2018)/Season 01/Bluey - S01E01.mkv");
+        // Excluded directories that must be ignored during discovery.
+        let hidden = lib.join(".hidden/movies/Ignored (2020)/ignored.mkv");
+        let recycle = lib.join("@Recycle/movies/Trashed (2020)/trashed.mkv");
+        let downloads = lib.join("Downloads/movies/Downloading (2020)/dl.mkv");
+        let cross_seeds = lib.join("cross-seeds/movies/Cross (2020)/cs.mkv");
+        let tdarr = lib.join("tdarr_library/movies/Tdarr (2020)/td.mkv");
+
+        for p in [
+            &movie_a,
+            &movie_kids,
+            &tv_kids,
+            &hidden,
+            &recycle,
+            &downloads,
+            &cross_seeds,
+            &tdarr,
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"media bytes").unwrap();
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![lib.clone()],
+            Vec::new(),
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        // Dry run previews counts without writing to DB.
+        let dry = mgr
+            .discover_and_catalog(DiscoverLibraryRequest {
+                dry_run: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.discovered_roots.len(), 3);
+        assert_eq!(dry.fs_added, 3);
+        assert_eq!(dry.fs_skipped_existing, 0);
+        assert_eq!(dry.total_catalog_items, 3);
+        assert!(mgr.list_items(None).await.unwrap().is_empty());
+
+        // First real run persists all 3 items.
+        let first = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await
+            .unwrap();
+        assert!(!first.dry_run);
+        assert_eq!(first.discovered_roots.len(), 3);
+        assert_eq!(first.fs_added, 3);
+        assert_eq!(first.fs_skipped_existing, 0);
+        assert_eq!(first.total_catalog_items, 3);
+        assert_eq!(first.by_kind.get("movie").copied(), Some(2));
+        assert_eq!(first.by_kind.get("tv").copied(), Some(1));
+
+        let items = mgr.list_items(None).await.unwrap();
+        let years_later = items
+            .iter()
+            .find(|i| i.title == "28 Years Later")
+            .expect("28 Years Later cataloged");
+        assert_eq!(years_later.year, Some(2025));
+        assert_eq!(years_later.kind, MediaKind::Movie);
+        assert_eq!(years_later.status, "available");
+        assert!(years_later.id.starts_with("fs:movie:"));
+        assert_eq!(years_later.metadata_json["file_count"], 1);
+        assert_eq!(years_later.metadata_json["size_bytes"], 11);
+
+        let bluey = items
+            .iter()
+            .find(|i| i.title == "Bluey")
+            .expect("Bluey cataloged");
+        assert_eq!(bluey.year, Some(2018));
+        assert_eq!(bluey.kind, MediaKind::Tv);
+        assert_eq!(bluey.status, "available");
+        assert_eq!(bluey.metadata_json["file_count"], 1);
+
+        // Second run is idempotent: skips all 3 existing items.
+        let second = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(second.fs_added, 0);
+        assert_eq!(second.fs_skipped_existing, 3);
+        assert_eq!(second.total_catalog_items, 3);
+    }
+
+    #[tokio::test]
+    async fn syncs_sonarr_and_radarr_catalogs_profiles_and_redacts_secrets_without_duplicates() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        use monarr_core::SecretString;
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        let movie_root = dir.path().join("movies");
+        let severance_dir = tv_root.join("Severance");
+        let arrival_dir = movie_root.join("Arrival (2016)");
+        let unmapped_dir = movie_root.join("Unmapped Film (2024)");
+
+        std::fs::create_dir_all(severance_dir.join("Season 01")).unwrap();
+        std::fs::write(
+            severance_dir.join("Season 01/Severance - S01E01.mkv"),
+            b"ep1",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&arrival_dir).unwrap();
+        std::fs::write(arrival_dir.join("Arrival (2016).mkv"), b"mov1").unwrap();
+        std::fs::create_dir_all(&unmapped_dir).unwrap();
+        std::fs::write(unmapped_dir.join("Unmapped Film (2024).mkv"), b"mov2").unwrap();
+
+        let severance_path = severance_dir.to_string_lossy().to_string();
+        let tv_root_str = tv_root.to_string_lossy().to_string();
+        let arrival_path = arrival_dir.to_string_lossy().to_string();
+        let movie_root_str = movie_root.to_string_lossy().to_string();
+
+        let app = Router::new()
+            .route(
+                "/sonarr/api/v3/series",
+                get({
+                    let severance_path = severance_path.clone();
+                    let tv_root_str = tv_root_str.clone();
+                    move |headers: HeaderMap| {
+                        let severance_path = severance_path.clone();
+                        let tv_root_str = tv_root_str.clone();
+                        async move {
+                            assert_eq!(headers.get("X-Api-Key").unwrap(), "sonarr-key");
+                            Json(json!([{
+                                "id": 1,
+                                "title": "Severance",
+                                "year": 2022,
+                                "tvdbId": 371980,
+                                "imdbId": "tt11280740",
+                                "monitored": true,
+                                "qualityProfileId": 4,
+                                "path": severance_path,
+                                "rootFolderPath": tv_root_str,
+                                "statistics": {
+                                    "seasonCount": 2,
+                                    "episodeFileCount": 9,
+                                    "episodeCount": 19,
+                                    "sizeOnDisk": 123456,
+                                    "percentOfEpisodes": 47.4
+                                }
+                            }]))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sonarr/api/v3/rootfolder",
+                get({
+                    let tv_root_str = tv_root_str.clone();
+                    move || {
+                        let tv_root_str = tv_root_str.clone();
+                        async move { Json(json!([{ "id": 1, "path": tv_root_str }])) }
+                    }
+                }),
+            )
+            .route(
+                "/sonarr/api/v3/qualityprofile",
+                get(|| async { Json(json!([{ "id": 4, "name": "HD-1080p" }])) }),
+            )
+            .route(
+                "/sonarr/api/v3/customformat",
+                get(|| async { Json(json!([{ "id": 10, "name": "x265" }])) }),
+            )
+            .route(
+                "/sonarr/api/v3/delayprofile",
+                get(|| async { Json(json!([{ "id": 1, "preferredProtocol": "torrent" }])) }),
+            )
+            .route(
+                "/sonarr/api/v3/downloadclient",
+                get(|| async {
+                    Json(json!([{
+                        "id": 1,
+                        "name": "qBittorrent",
+                        "secret_token": "sonarr-top-secret-token",
+                        "fields": [
+                            { "name": "host", "value": "192.168.1.100" },
+                            { "name": "password", "value": "sonarr-dl-password" },
+                            { "name": "apiKey", "value": "sonarr-dl-apikey" }
+                        ]
+                    }]))
+                }),
+            )
+            .route(
+                "/radarr/api/v3/movie",
+                get({
+                    let arrival_path = arrival_path.clone();
+                    let movie_root_str = movie_root_str.clone();
+                    move |headers: HeaderMap| {
+                        let arrival_path = arrival_path.clone();
+                        let movie_root_str = movie_root_str.clone();
+                        async move {
+                            assert_eq!(headers.get("X-Api-Key").unwrap(), "radarr-key");
+                            Json(json!([{
+                                "id": 2,
+                                "title": "Arrival",
+                                "year": 2016,
+                                "tmdbId": 329865,
+                                "imdbId": "tt2543164",
+                                "monitored": true,
+                                "qualityProfileId": 6,
+                                "path": arrival_path,
+                                "rootFolderPath": movie_root_str,
+                                "hasFile": true,
+                                "sizeOnDisk": 654321
+                            }]))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/radarr/api/v3/rootfolder",
+                get({
+                    let movie_root_str = movie_root_str.clone();
+                    move || {
+                        let movie_root_str = movie_root_str.clone();
+                        async move { Json(json!([{ "id": 1, "path": movie_root_str }])) }
+                    }
+                }),
+            )
+            .route(
+                "/radarr/api/v3/qualityprofile",
+                get(|| async { Json(json!([{ "id": 6, "name": "UHD-Remux" }])) }),
+            )
+            .route(
+                "/radarr/api/v3/customformat",
+                get(|| async { Json(json!([{ "id": 20, "name": "DV HDR10" }])) }),
+            )
+            .route(
+                "/radarr/api/v3/delayprofile",
+                get(|| async { Json(json!([{ "id": 1, "preferredProtocol": "torrent" }])) }),
+            )
+            .route(
+                "/radarr/api/v3/downloadclient",
+                get(|| async {
+                    Json(json!([{
+                        "id": 2,
+                        "name": "SABnzbd",
+                        "fields": [
+                            { "name": "passkey", "value": "radarr-passkey-999" },
+                            { "name": "cookie", "value": "radarr-session-cookie" }
+                        ]
+                    }]))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let arr_sources = vec![
+            ArrSourceConfig {
+                id: "sonarr-main".into(),
+                name: "Sonarr".into(),
+                kind: ArrAppKind::Sonarr,
+                url: format!("{base}/sonarr"),
+                api_key: SecretString::new("sonarr-key"),
+                enabled: true,
+                sync_indexers: false,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "radarr-main".into(),
+                name: "Radarr".into(),
+                kind: ArrAppKind::Radarr,
+                url: format!("{base}/radarr"),
+                api_key: SecretString::new("radarr-key"),
+                enabled: true,
+                sync_indexers: false,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "sonarr-dead".into(),
+                name: "Unreachable Sonarr".into(),
+                kind: ArrAppKind::Sonarr,
+                url: "http://127.0.0.1:1".into(),
+                api_key: SecretString::new("dead-key"),
+                enabled: true,
+                sync_indexers: false,
+                sync_library: true,
+            },
+        ];
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![dir.path().to_path_buf()],
+            arr_sources,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let report = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await
+            .unwrap();
+
+        assert_eq!(report.arr_sources.len(), 3);
+        assert!(report.errors.contains_key("sonarr-dead"));
+        assert_eq!(report.ported_profiles, 2);
+        assert_eq!(report.ported_custom_formats, 2);
+        assert_eq!(report.ported_download_clients, 2);
+        // Severance and Arrival were synced from Sonarr/Radarr; only Unmapped Film is added by FS.
+        assert_eq!(report.fs_skipped_existing, 2);
+        assert_eq!(report.fs_added, 1);
+        assert_eq!(report.total_catalog_items, 3);
+
+        let items = mgr.list_items(None).await.unwrap();
+        let sev = items
+            .iter()
+            .find(|i| i.id == "sonarr:371980")
+            .expect("sonarr item present");
+        assert_eq!(sev.quality_profile, "HD-1080p");
+        assert_eq!(sev.status, "available");
+        assert_eq!(sev.metadata_json["episode_file_count"], 9);
+
+        let arr = items
+            .iter()
+            .find(|i| i.id == "radarr:329865")
+            .expect("radarr item present");
+        assert_eq!(arr.quality_profile, "UHD-Remux");
+        assert_eq!(arr.status, "available");
+        assert_eq!(arr.metadata_json["has_file"], true);
+
+        let ported_sonarr = db
+            .get_kv("ported:sonarr-main")
+            .await
+            .unwrap()
+            .expect("ported:sonarr-main stored");
+        let sonarr_json_str = serde_json::to_string(&ported_sonarr).unwrap();
+        assert!(!sonarr_json_str.contains("sonarr-dl-password"));
+        assert!(!sonarr_json_str.contains("sonarr-dl-apikey"));
+        assert!(!sonarr_json_str.contains("sonarr-top-secret-token"));
+        assert!(sonarr_json_str.contains("192.168.1.100"));
+        assert!(sonarr_json_str.contains("[REDACTED]"));
+
+        let ported_radarr = db
+            .get_kv("ported:radarr-main")
+            .await
+            .unwrap()
+            .expect("ported:radarr-main stored");
+        let radarr_json_str = serde_json::to_string(&ported_radarr).unwrap();
+        assert!(!radarr_json_str.contains("radarr-passkey-999"));
+        assert!(!radarr_json_str.contains("radarr-session-cookie"));
+        assert!(radarr_json_str.contains("[REDACTED]"));
     }
 }

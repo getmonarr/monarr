@@ -215,6 +215,148 @@ impl QualityProfile {
             },
         }
     }
+
+    /// Import TRaSH Guides custom format JSON into a `QualityProfile`.
+    /// Accepts:
+    /// - A single TRaSH custom format object (`{"name": ..., "specifications": [...]}`)
+    /// - A JSON array of TRaSH custom format objects
+    /// - A profile wrapper (`{"name": ..., "min_score": ..., "cutoff_score": ..., "custom_formats": [...]}`)
+    pub fn from_trash_json(profile_name: &str, json_str: &str) -> monarr_core::Result<Self> {
+        let root: serde_json::Value = serde_json::from_str(json_str)
+            .map_err(|e| monarr_core::MonarrError::Parse(format!("invalid TRaSH JSON: {e}")))?;
+
+        let (resolved_name, min_score, cutoff_score, cf_items): (
+            String,
+            i32,
+            i32,
+            Vec<&serde_json::Value>,
+        ) = match &root {
+            serde_json::Value::Array(arr) => {
+                (profile_name.to_string(), 0, 1800, arr.iter().collect())
+            }
+            serde_json::Value::Object(obj) => {
+                if let Some(arr) = obj.get("custom_formats").and_then(|v| v.as_array()) {
+                    let name = obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(profile_name)
+                        .to_string();
+                    let min_s = obj
+                        .get("min_score")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let cutoff_s = obj
+                        .get("cutoff_score")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(1800);
+                    (name, min_s, cutoff_s, arr.iter().collect())
+                } else {
+                    (profile_name.to_string(), 0, 1800, vec![&root])
+                }
+            }
+            _ => {
+                return Err(monarr_core::MonarrError::Parse(
+                    "TRaSH JSON must be an object or array of custom formats".into(),
+                ));
+            }
+        };
+
+        let mut custom_formats = Vec::new();
+        for cf in cf_items {
+            let Some(cf_obj) = cf.as_object() else {
+                continue;
+            };
+            let cf_name = cf_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("TRaSH Format");
+            let base_score = cf_obj
+                .get("score")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    cf_obj
+                        .get("trash_scores")
+                        .and_then(|ts| ts.get("default"))
+                        .and_then(|v| v.as_i64())
+                })
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(100);
+
+            let Some(specs) = cf_obj.get("specifications").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for spec in specs {
+                let Some(raw_pat) = spec
+                    .get("fields")
+                    .and_then(|f| f.get("value"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+
+                let ci_pat = if raw_pat.starts_with("(?") {
+                    raw_pat.to_string()
+                } else {
+                    format!("(?i){raw_pat}")
+                };
+                let valid_pat = if Regex::new(&ci_pat).is_ok() {
+                    ci_pat
+                } else if Regex::new(raw_pat).is_ok() {
+                    raw_pat.to_string()
+                } else {
+                    continue;
+                };
+
+                let spec_name = spec
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let rule_name = match spec_name {
+                    Some(sn) if sn != cf_name => format!("{cf_name}: {sn}"),
+                    _ => cf_name.to_string(),
+                };
+                let negate = spec
+                    .get("negate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let required = spec
+                    .get("required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let score = if negate && base_score > 0 {
+                    -base_score
+                } else {
+                    base_score
+                };
+                let banned = score <= -1000;
+
+                custom_formats.push(CustomFormatRule {
+                    name: rule_name,
+                    pattern: valid_pat,
+                    score,
+                    required: required && !negate && !banned,
+                    banned,
+                });
+            }
+        }
+
+        if custom_formats.is_empty() {
+            return Err(monarr_core::MonarrError::Parse(
+                "no valid regex specifications found in TRaSH JSON".into(),
+            ));
+        }
+
+        Ok(Self {
+            name: resolved_name,
+            min_score,
+            cutoff_score,
+            allowed_resolutions: Vec::new(),
+            custom_formats,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,5 +678,54 @@ mod tests {
         assert_eq!(pack.season, Some(1));
         assert_eq!(pack.episode, None);
         assert!(pack.is_season_pack);
+    }
+
+    #[test]
+    fn imports_trash_guides_custom_format_json_and_scores_releases() {
+        let trash_json = r#"[
+            {
+                "trash_id": "496f355514737f7d83bf7aa4d24f8169",
+                "name": "TrueHD ATMOS",
+                "trash_scores": { "default": 500 },
+                "specifications": [
+                    {
+                        "name": "TrueHD ATMOS",
+                        "implementation": "ReleaseTitleSpecification",
+                        "negate": false,
+                        "required": false,
+                        "fields": { "value": "\\bTrueHD\\b.*\\bAtmos\\b" }
+                    }
+                ]
+            },
+            {
+                "trash_id": "ed38b889b31be83fda192888e2286d83",
+                "name": "BR-DISK / CAM Ban",
+                "score": -10000,
+                "specifications": [
+                    {
+                        "name": "CAM",
+                        "implementation": "ReleaseTitleSpecification",
+                        "negate": false,
+                        "required": false,
+                        "fields": { "value": "\\b(cam|hdcam)\\b" }
+                    }
+                ]
+            }
+        ]"#;
+
+        let profile = QualityProfile::from_trash_json("trash-uhd", trash_json).unwrap();
+        assert_eq!(profile.name, "trash-uhd");
+        assert_eq!(profile.custom_formats.len(), 2);
+
+        let good = evaluate_release(
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.TrueHD.Atmos-FraMeSToR",
+            &profile,
+        );
+        assert!(good.accepted);
+        assert_eq!(good.custom_format_score, 500);
+
+        let bad = evaluate_release("Dune.Part.Two.2024.1080p.HDCAM-GRP", &profile);
+        assert!(!bad.accepted);
+        assert!(bad.reject_reasons.iter().any(|r| r.contains("banned")));
     }
 }

@@ -1,3 +1,5 @@
+pub mod qbit_compat;
+
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -7,8 +9,8 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    AddTransferRequest, DeletePolicy, EventBus, MediaKind, Module, ModuleId, Result, SearchQuery,
-    TransferAction, TransferSource,
+    AddTransferRequest, DeletePolicy, EventBus, MediaKind, Module, ModuleId, MonarrError, Result,
+    SearchQuery, TransferAction, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -44,6 +46,9 @@ struct SearchParams {
 #[derive(Debug, Deserialize)]
 struct LibraryParams {
     kind: Option<String>,
+    q: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +77,22 @@ struct PruneBody {
     delete_policy: Option<String>,
 }
 
-fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
+#[derive(Debug, Deserialize)]
+struct WsAuthParams {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransfersParams {
+    q: Option<String>,
+    category: Option<String>,
+    tag: Option<String>,
+    state: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     let Some(ref expected) = cfg.auth_token else {
         return true;
     };
@@ -90,6 +110,39 @@ fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool {
+    let Some(ref expected) = cfg.auth_token else {
+        return true;
+    };
+    if expected.is_empty() {
+        return true;
+    }
+    token
+        .map(|tok| tok == expected.expose_secret())
+        .unwrap_or(false)
+}
+
+pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
+    match e {
+        MonarrError::Policy(_) => StatusCode::FORBIDDEN,
+        MonarrError::NotFound(_) => StatusCode::NOT_FOUND,
+        MonarrError::ModuleUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn transfer_state_str(s: TransferState) -> &'static str {
+    match s {
+        TransferState::Queued => "queued",
+        TransferState::Checking => "checking",
+        TransferState::Downloading => "downloading",
+        TransferState::Seeding => "seeding",
+        TransferState::Paused => "paused",
+        TransferState::Completed => "completed",
+        TransferState::Error => "error",
+    }
+}
+
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
@@ -100,6 +153,7 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/config", get(api_config_get))
         .route("/api/v1/config", patch(api_config_patch))
         .route("/api/v1/indexers", get(api_indexers_list))
+        .route("/api/v1/indexers/sync", post(api_indexers_sync))
         .route("/api/v1/indexers/{id}/test", post(api_indexer_test))
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
@@ -110,13 +164,21 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         )
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
+        .route("/api/v1/library/discover", post(api_library_discover))
+        .route("/api/v1/arr/discover", get(api_arr_discover))
+        .route("/api/v1/arr/port", post(api_arr_port))
+        .route("/api/v1/calendar", get(api_calendar))
         .route("/api/v1/scoring/explain", get(api_scoring_explain))
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
         .route("/ws/events", get(ws_events))
         .route("/mcp", post(mcp_http_handler))
-        .with_state(state);
+        .with_state(state.clone());
+
+    if state.cfg.enable_qbit_compat {
+        app = app.nest("/qbit", qbit_compat::router().with_state(state));
+    }
 
     if let Some(media_router) = extra_media_router {
         app = app.nest("/media", media_router);
@@ -136,7 +198,7 @@ async fn index_html(State(st): State<WebAppState>) -> impl IntoResponse {
     Html(DASHBOARD_HTML).into_response()
 }
 
-fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
@@ -175,7 +237,7 @@ async fn api_module_toggle(
     };
     match st.control.toggle_module(id, body.enabled).await {
         Ok(desc) => Json(desc).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -199,7 +261,7 @@ async fn api_config_patch(
     }
     match st.control.patch_config(patch).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -210,6 +272,16 @@ async fn api_indexers_list(State(st): State<WebAppState>, headers: HeaderMap) ->
     match st.control.list_indexers().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    }
+}
+
+async fn api_indexers_sync(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.sync_indexers().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -247,12 +319,102 @@ async fn api_search(
     }
 }
 
-async fn api_transfers_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_transfers_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(p): Query<TransfersParams>,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.list_transfers().await {
-        Ok(list) => Json(json!({ "transfers": list })).into_response(),
+        Ok(mut list) => {
+            let q_needle =
+                p.q.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+            let cat_needle = p
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let tag_needle = p
+                .tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let state_needle = p
+                .state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+
+            if q_needle.is_some()
+                || cat_needle.is_some()
+                || tag_needle.is_some()
+                || state_needle.is_some()
+            {
+                list.retain(|t| {
+                    if let Some(ref q) = q_needle {
+                        let name_match = t.name.to_ascii_lowercase().contains(q);
+                        let hash_match = t.info_hash.to_ascii_lowercase().contains(q);
+                        let tracker_match = t
+                            .tracker_domain
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+                        if !(name_match || hash_match || tracker_match) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref cat) = cat_needle {
+                        if t.category
+                            .as_deref()
+                            .is_none_or(|c| c.to_ascii_lowercase() != *cat)
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(ref tag) = tag_needle {
+                        if !t.tags.iter().any(|tg| tg.to_ascii_lowercase() == *tag) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref st_f) = state_needle {
+                        if transfer_state_str(t.state) != st_f {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+
+            let total = list.len();
+            if p.offset.is_some() || p.limit.is_some() {
+                let offset = p.offset.unwrap_or(0);
+                let iter = list.into_iter().skip(offset);
+                let paged: Vec<_> = match p.limit {
+                    Some(lim) => iter.take(lim).collect(),
+                    None => iter.collect(),
+                };
+                Json(json!({
+                    "transfers": paged,
+                    "total": total,
+                    "offset": offset,
+                    "limit": p.limit,
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "transfers": list,
+                    "total": total,
+                }))
+                .into_response()
+            }
+        }
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }
@@ -283,7 +445,7 @@ async fn api_transfer_add(
         .await
     {
         Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -310,8 +472,16 @@ async fn api_transfer_control(
     };
     match st.control.control_transfer(&hash, action, policy).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+fn parse_optional_json_body(body: &axum::body::Bytes) -> std::result::Result<Value, Response> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(body)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
 }
 
 async fn api_library_list(
@@ -324,7 +494,51 @@ async fn api_library_list(
     }
     let kind = p.kind.as_deref().and_then(MediaKind::parse);
     match st.control.list_library(kind).await {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Ok(mut items) => {
+            let q_needle =
+                p.q.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+            if let Some(ref q) = q_needle {
+                items.retain(|item| {
+                    let title_match = item.title.to_ascii_lowercase().contains(q);
+                    let ext_match = item
+                        .external_id
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(q));
+                    let path_match = item
+                        .root_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(q);
+                    title_match || ext_match || path_match
+                });
+            }
+
+            let total = items.len();
+            if p.offset.is_some() || p.limit.is_some() {
+                let offset = p.offset.unwrap_or(0);
+                let iter = items.into_iter().skip(offset);
+                let paged: Vec<_> = match p.limit {
+                    Some(lim) => iter.take(lim).collect(),
+                    None => iter.collect(),
+                };
+                Json(json!({
+                    "items": paged,
+                    "total": total,
+                    "offset": offset,
+                    "limit": p.limit,
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "items": items,
+                    "total": total,
+                }))
+                .into_response()
+            }
+        }
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }
@@ -339,8 +553,90 @@ async fn api_library_add(
     }
     match st.control.add_library_item(body).await {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_library_discover(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.discover_library(payload).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_arr_discover(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.discover_local_arr().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_arr_port(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.port_local_arr(payload).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_calendar(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let items = match st.control.list_library(None).await {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    };
+    let mut entries: Vec<(String, Value)> = items
+        .into_iter()
+        .map(|item| {
+            let release_date = item
+                .metadata_json
+                .get("release_date")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
+                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
+            let row = json!({
+                "id": item.id,
+                "kind": item.kind,
+                "title": item.title,
+                "year": item.year,
+                "monitored": item.monitored,
+                "status": item.status,
+                "release_date": release_date,
+                "quality_profile": item.quality_profile,
+            });
+            (release_date, row)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let out: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
+    Json(json!({ "count": out.len(), "items": out })).into_response()
 }
 
 async fn api_scoring_explain(Query(p): Query<ExplainParams>) -> impl IntoResponse {
@@ -377,7 +673,7 @@ async fn api_guardian_prune(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -411,8 +707,22 @@ async fn mcp_http_handler(
     }
 }
 
-async fn ws_events(ws: WebSocketUpgrade, State(st): State<WebAppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, st.events))
+async fn ws_events(
+    ws: std::result::Result<
+        WebSocketUpgrade,
+        axum::extract::ws::rejection::WebSocketUpgradeRejection,
+    >,
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(params): Query<WsAuthParams>,
+) -> Response {
+    if !(check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref())) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match ws {
+        Ok(ws) => ws.on_upgrade(move |socket| handle_ws(socket, st.events)),
+        Err(rejection) => rejection.into_response(),
+    }
 }
 
 async fn handle_ws(mut socket: WebSocket, events: EventBus) {
@@ -476,12 +786,25 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use monarr_core::{ModuleDescriptor, ModuleState, MonarrConfig, SecretString};
+    use monarr_core::{ModuleDescriptor, ModuleState, MonarrConfig, SecretString, TransferInfo};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::RwLock;
     use tower::ServiceExt;
 
     struct TestControl {
         cfg: RwLock<MonarrConfig>,
+        transfers: RwLock<Vec<TransferInfo>>,
+        library: RwLock<Vec<monarr_core::CatalogItem>>,
+    }
+
+    impl TestControl {
+        fn with_cfg(cfg: MonarrConfig) -> Self {
+            Self {
+                cfg: RwLock::new(cfg),
+                transfers: RwLock::new(Vec::new()),
+                library: RwLock::new(Vec::new()),
+            }
+        }
     }
 
     #[async_trait]
@@ -501,6 +824,9 @@ mod tests {
             }]
         }
         async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
             Ok(ModuleDescriptor {
                 id,
                 display_name: id.as_str().into(),
@@ -519,17 +845,107 @@ mod tests {
             self.cfg.read().await.to_redacted_json()
         }
         async fn patch_config(&self, patch: Value) -> Result<Value> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
             let mut g = self.cfg.write().await;
             g.apply_json_patch(&patch)?;
             g.to_redacted_json()
+        }
+        async fn sync_indexers(&self) -> Result<Value> {
+            Ok(json!({
+                "synced_sources": ["prowlarr-local"],
+                "synced_count": 2,
+                "indexers": []
+            }))
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(self.transfers.read().await.clone())
+        }
+        async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            let info = make_transfer(
+                "added123",
+                "Added.Via.Compat",
+                req.category.as_deref(),
+                &[],
+                "queued",
+                req.tracker_hint.as_deref(),
+            );
+            self.transfers.write().await.push(info.clone());
+            Ok(info)
+        }
+        async fn control_transfer(
+            &self,
+            _info_hash: &str,
+            _action: TransferAction,
+            _delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            Ok(())
+        }
+        async fn list_library(
+            &self,
+            kind: Option<MediaKind>,
+        ) -> Result<Vec<monarr_core::CatalogItem>> {
+            let guard = self.library.read().await;
+            Ok(guard
+                .iter()
+                .filter(|i| kind.map(|k| i.kind == k).unwrap_or(true))
+                .cloned()
+                .collect())
+        }
+        async fn add_library_item(&self, _req: Value) -> Result<monarr_core::CatalogItem> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            Err(MonarrError::NotFound("not implemented".into()))
+        }
+        async fn discover_library(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "discovered": 3,
+                "cataloged": 3,
+                "req": req,
+            }))
+        }
+        async fn discover_local_arr(&self) -> Result<Value> {
+            Ok(json!({
+                "detected_count": 2,
+                "apps": [
+                    { "id": "prowlarr", "name": "Prowlarr", "port": 9696, "reachable": true, "recommended_modules": ["indexers"] },
+                    { "id": "sonarr", "name": "Sonarr", "port": 8989, "reachable": true, "recommended_modules": ["media-tv"] }
+                ]
+            }))
+        }
+        async fn port_local_arr(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+                "req": req,
+                "summary": { "detected_count": 2 }
+            }))
+        }
+        async fn guardian_prune(
+            &self,
+            dry_run: Option<bool>,
+            _policy: Option<DeletePolicy>,
+        ) -> Result<Value> {
+            if self.cfg.read().await.guardian.lock_dry_run && dry_run == Some(false) {
+                return Err(MonarrError::Policy(
+                    "guardian lock_dry_run is enabled".into(),
+                ));
+            }
+            Ok(json!({ "dry_run": dry_run.unwrap_or(true) }))
         }
     }
 
     #[tokio::test]
     async fn enforces_bearer_auth_serves_ui_and_handles_http_mcp() {
-        let control: Arc<dyn ControlPlane> = Arc::new(TestControl {
-            cfg: RwLock::new(MonarrConfig::default()),
-        });
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
         let mcp = McpServer::new(Arc::clone(&control));
         let state = WebAppState {
             cfg: WebConfig {
@@ -596,5 +1012,824 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert!(val["result"]["tools"].as_array().unwrap().len() >= 15);
+    }
+
+    async fn send_ws_upgrade_status(
+        addr: std::net::SocketAddr,
+        path: &str,
+        auth: Option<&str>,
+    ) -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(a) = auth {
+            req.push_str(&format!("Authorization: {a}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = stream.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        head.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ws_events_rejects_unauthenticated_and_accepts_bearer_or_query_token() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-token")),
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Plain GET without auth returns 401 before ws.on_upgrade.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Real TCP listener to exercise full WebSocketUpgrade handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert_eq!(send_ws_upgrade_status(addr, "/ws/events", None).await, 401);
+        assert_eq!(
+            send_ws_upgrade_status(addr, "/ws/events?token=wrong", None).await,
+            401
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, "/ws/events", Some("Bearer secret-token")).await,
+            101
+        );
+        assert_eq!(
+            send_ws_upgrade_status(addr, "/ws/events?token=secret-token", None).await,
+            101
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_error_maps_to_403_forbidden() {
+        let mut cfg = MonarrConfig::default();
+        cfg.general.lock_runtime_mutations = true;
+        cfg.guardian.lock_dry_run = true;
+        let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg));
+        let state = WebAppState {
+            cfg: WebConfig::default(),
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        let r_toggle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/modules/indexers/toggle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_toggle.status(), StatusCode::FORBIDDEN);
+
+        let r_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"modules":{"racer":true}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_patch.status(), StatusCode::FORBIDDEN);
+
+        let r_add_tx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"magnet":"magnet:?xt=urn:btih:0000"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_add_tx.status(), StatusCode::FORBIDDEN);
+
+        let r_ctrl_tx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/abc/control")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"pause"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ctrl_tx.status(), StatusCode::FORBIDDEN);
+
+        let r_add_lib = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"movie","title":"Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_add_lib.status(), StatusCode::FORBIDDEN);
+
+        let r_prune = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"dry_run":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_prune.status(), StatusCode::FORBIDDEN);
+    }
+
+    fn make_transfer(
+        hash: &str,
+        name: &str,
+        category: Option<&str>,
+        tags: &[&str],
+        state: &str,
+        tracker: Option<&str>,
+    ) -> TransferInfo {
+        serde_json::from_value(json!({
+            "id": hash,
+            "info_hash": hash,
+            "name": name,
+            "backend": "qbittorrent",
+            "state": state,
+            "is_private": true,
+            "tracker_domain": tracker,
+            "tracker_status": null,
+            "category": category,
+            "tags": tags,
+            "save_path": "/downloads",
+            "total_bytes": 1000,
+            "downloaded_bytes": 1000,
+            "uploaded_bytes": 2000,
+            "download_rate_bps": 0,
+            "upload_rate_bps": 0,
+            "progress": 1.0,
+            "ratio": 2.0,
+            "seed_time_secs": 3600,
+            "added_at": "2026-01-01T00:00:00Z",
+            "completed_at": "2026-01-01T00:00:00Z",
+            "files": []
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transfers_endpoint_supports_filtering_and_pagination() {
+        let tc = TestControl::with_cfg(MonarrConfig::default());
+        *tc.transfers.write().await = vec![
+            make_transfer(
+                "hash1",
+                "Dune.2024.2160p",
+                Some("movies"),
+                &["4k", "ptp"],
+                "seeding",
+                Some("passthepopcorn.me"),
+            ),
+            make_transfer(
+                "hash2",
+                "Dune.Part.Two.1080p",
+                Some("movies"),
+                &["hd", "cross-seed"],
+                "seeding",
+                Some("hdbits.org"),
+            ),
+            make_transfer(
+                "hash3",
+                "Severance.S02E01",
+                Some("tv"),
+                &["hd"],
+                "downloading",
+                Some("broadcasthe.net"),
+            ),
+            make_transfer(
+                "hash4",
+                "Arrival.2016.1080p",
+                Some("movies"),
+                &["hd"],
+                "seeding",
+                Some("passthepopcorn.me"),
+            ),
+            make_transfer(
+                "hash5",
+                "Andor.S01",
+                Some("tv"),
+                &["4k"],
+                "paused",
+                Some("broadcasthe.net"),
+            ),
+        ];
+
+        let state = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::new(tc),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Unfiltered, unpaginated returns all 5 + total, no offset/limit keys.
+        let r_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_all.status(), StatusCode::OK);
+        let v_all: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_all.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_all["total"], 5);
+        assert_eq!(v_all["transfers"].as_array().unwrap().len(), 5);
+        assert!(v_all.get("offset").is_none());
+
+        // Case-insensitive q, category, tag, state filters.
+        let r_filt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers?q=DUNE&category=MOVIES&tag=CROSS-SEED&state=SEEDING")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_filt.status(), StatusCode::OK);
+        let v_filt: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_filt.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_filt["total"], 1);
+        assert_eq!(v_filt["transfers"][0]["info_hash"], "hash2");
+
+        // Pagination with offset and limit.
+        let r_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers?offset=1&limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_page.status(), StatusCode::OK);
+        let v_page: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_page.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_page["total"], 5);
+        assert_eq!(v_page["offset"], 1);
+        assert_eq!(v_page["limit"], 2);
+        let arr = v_page["transfers"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["info_hash"], "hash2");
+        assert_eq!(arr[1]["info_hash"], "hash3");
+
+        // Combined filter + pagination.
+        let r_comb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers?state=seeding&offset=1&limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_comb.status(), StatusCode::OK);
+        let v_comb: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_comb.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_comb["total"], 3);
+        assert_eq!(v_comb["offset"], 1);
+        assert_eq!(v_comb["limit"], 1);
+        assert_eq!(v_comb["transfers"].as_array().unwrap().len(), 1);
+        assert_eq!(v_comb["transfers"][0]["info_hash"], "hash2");
+    }
+
+    #[tokio::test]
+    async fn qbit_compat_is_404_when_disabled_and_works_when_enabled() {
+        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        *tc.transfers.write().await = vec![make_transfer(
+            "abc123",
+            "Compat.Film.2024",
+            Some("radarr"),
+            &["4k"],
+            "seeding",
+            Some("ptp.me"),
+        )];
+
+        // Disabled by default -> 404.
+        let app_disabled = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    enable_qbit_compat: false,
+                    ..Default::default()
+                },
+                control: tc.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r_404 = app_disabled
+            .oneshot(
+                Request::builder()
+                    .uri("/qbit/api/v2/app/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        // Enabled with auth_token -> login cookie + torrents/info + multipart upload + 403 on lock.
+        let app_enabled = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("qbit-secret")),
+                    enable_qbit_compat: true,
+                    ..Default::default()
+                },
+                control: tc.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_login = app_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/auth/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=qbit-secret"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_login.status(), StatusCode::OK);
+        let cookie = r_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let r_info = app_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/qbit/api/v2/torrents/info?category=radarr")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let info_arr: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_info.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info_arr.as_array().unwrap().len(), 1);
+        assert_eq!(info_arr[0]["hash"], "abc123");
+
+        let boundary = "----monarrBoundary";
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"category\"\r\n\r\nmovies\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"test.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\nd4:info0:e\r\n--{boundary}--\r\n"
+        );
+        let r_add = app_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/torrents/add")
+                    .header(header::COOKIE, &cookie)
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(multipart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_add.status(), StatusCode::OK);
+        assert_eq!(tc.transfers.read().await.len(), 2);
+
+        // Lock mutations -> fail-closed 403 via compat shim.
+        tc.cfg.write().await.general.lock_runtime_mutations = true;
+        let r_locked = app_enabled
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/torrents/pause")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("hashes=abc123"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_locked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn calendar_endpoint_requires_auth_and_returns_sorted_items() {
+        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        *tc.library.write().await = vec![
+            serde_json::from_value(json!({
+                "id": "2",
+                "kind": "movie",
+                "title": "Later Film",
+                "year": 2027,
+                "external_id": null,
+                "monitored": true,
+                "quality_profile": "default",
+                "root_path": "/movies",
+                "status": "wanted",
+                "metadata_json": { "release_date": "2027-03-15" },
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "1",
+                "kind": "tv",
+                "title": "Earlier Show",
+                "year": 2026,
+                "external_id": null,
+                "monitored": true,
+                "quality_profile": "default",
+                "root_path": "/tv",
+                "status": "wanted",
+                "metadata_json": { "release_date": "2026-12-10" },
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        ];
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("cal-secret")),
+                    ..Default::default()
+                },
+                control: tc,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/calendar")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/calendar")
+                    .header(header::AUTHORIZATION, "Bearer cal-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(r_ok.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["items"][0]["title"], "Earlier Show");
+        assert_eq!(body["items"][1]["title"], "Later Film");
+    }
+
+    fn make_catalog_item(
+        id: &str,
+        kind: &str,
+        title: &str,
+        year: u16,
+        ext_id: Option<&str>,
+        root: &str,
+    ) -> monarr_core::CatalogItem {
+        serde_json::from_value(json!({
+            "id": id,
+            "kind": kind,
+            "title": title,
+            "year": year,
+            "external_id": ext_id,
+            "monitored": true,
+            "quality_profile": "default",
+            "root_path": root,
+            "status": "available",
+            "metadata_json": {},
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn arr_discover_port_indexers_sync_and_library_endpoints_work_with_auth() {
+        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        *tc.library.write().await = vec![
+            make_catalog_item(
+                "1",
+                "tv",
+                "Severance",
+                2022,
+                Some("tt11280740"),
+                "/data/tv/Severance",
+            ),
+            make_catalog_item(
+                "2",
+                "movie",
+                "Dune",
+                2021,
+                Some("tt1160419"),
+                "/data/movies/Dune",
+            ),
+            make_catalog_item(
+                "3",
+                "movie",
+                "Dune: Part Two",
+                2024,
+                Some("tt15239678"),
+                "/data/movies/Dune2",
+            ),
+            make_catalog_item(
+                "4",
+                "music",
+                "Random Access Memories",
+                2013,
+                None,
+                "/data/music/DaftPunk",
+            ),
+        ];
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("arr-secret")),
+                    ..Default::default()
+                },
+                control: tc,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Unauthenticated calls return 401.
+        for (method, uri) in [
+            ("GET", "/api/v1/arr/discover"),
+            ("POST", "/api/v1/arr/port"),
+            ("POST", "/api/v1/indexers/sync"),
+            ("POST", "/api/v1/library/discover"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        // GET /api/v1/arr/discover
+        let r_disc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/arr/discover")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_disc.status(), StatusCode::OK);
+        let v_disc: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_disc.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_disc["detected_count"], 2);
+
+        // POST /api/v1/arr/port with empty body falls back to {}
+        let r_port_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/arr/port")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_port_empty.status(), StatusCode::OK);
+        let v_port: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_port_empty.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_port["dry_run"], false);
+
+        // POST /api/v1/indexers/sync
+        let r_sync = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers/sync")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sync.status(), StatusCode::OK);
+        let v_sync: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_sync.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_sync["synced_count"], 2);
+
+        // POST /api/v1/library/discover with empty body and with JSON body
+        let r_lib_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/discover")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lib_empty.status(), StatusCode::OK);
+
+        let r_lib_body = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/discover")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"roots":["/data/Library"],"dry_run":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lib_body.status(), StatusCode::OK);
+        let v_lib_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_lib_body.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_lib_body["req"]["dry_run"], true);
+
+        // GET /api/v1/library unpaginated includes total
+        let r_lib_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lib_all.status(), StatusCode::OK);
+        let v_lib_all: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_lib_all.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_lib_all["total"], 4);
+        assert_eq!(v_lib_all["items"].as_array().unwrap().len(), 4);
+        assert!(v_lib_all.get("offset").is_none());
+
+        // GET /api/v1/library?kind=movie&q=dune&offset=1&limit=1
+        let r_lib_page = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library?kind=movie&q=DUNE&offset=1&limit=1")
+                    .header(header::AUTHORIZATION, "Bearer arr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lib_page.status(), StatusCode::OK);
+        let v_lib_page: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_lib_page.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_lib_page["total"], 2);
+        assert_eq!(v_lib_page["offset"], 1);
+        assert_eq!(v_lib_page["limit"], 1);
+        assert_eq!(v_lib_page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v_lib_page["items"][0]["title"], "Dune: Part Two");
     }
 }

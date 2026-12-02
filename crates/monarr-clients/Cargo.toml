@@ -12,6 +12,7 @@ workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+futures.workspace = true
 monarr-bt.workspace = true
 monarr-core.workspace = true
 reqwest.workspace = true

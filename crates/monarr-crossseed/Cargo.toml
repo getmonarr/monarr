@@ -16,11 +16,13 @@ monarr-clients.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-storage.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+sha1.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-sha1.workspace = true
+axum.workspace = true
 tempfile.workspace = true

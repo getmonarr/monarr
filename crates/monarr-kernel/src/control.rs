@@ -19,6 +19,9 @@ pub trait ControlPlane: Send + Sync {
     async fn list_indexers(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
+    async fn sync_indexers(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
     async fn test_indexer(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
@@ -46,6 +49,16 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn add_library_item(&self, _req: Value) -> Result<CatalogItem> {
         Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn discover_library(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+
+    async fn discover_local_arr(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("arr_discover".into()))
+    }
+    async fn port_local_arr(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("arr_port".into()))
     }
 
     async fn crossseed_scan(&self, _torrent_bytes: Vec<u8>, _dry_run: bool) -> Result<Value> {

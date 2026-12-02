@@ -354,12 +354,26 @@ pub struct InodeRecord {
     pub source_transfer_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientVersionInfo {
+    pub backend: TransferBackendKind,
+    pub client_name: String,
+    pub app_version: String,
+    pub api_version: Option<String>,
+    pub engine_version: Option<String>,
+    pub read_only: bool,
+    pub reachable: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardianClassification {
     ProtectedHnR,
+    ProtectedTag,
     ProtectedHardlink,
     ProtectedBonus,
+    PendingReannounce,
     Unregistered,
     EligibleForPrune,
     ActiveDownloading,
@@ -372,10 +386,16 @@ pub struct GuardianAuditEntry {
     pub name: String,
     pub backend: TransferBackendKind,
     pub tracker_domain: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub classification: GuardianClassification,
     pub reason: String,
     pub seed_time_hours: f64,
     pub ratio: f64,
     pub shared_hardlinks: usize,
+    #[serde(default)]
+    pub missing_files: usize,
     pub recommended_action: String,
 }

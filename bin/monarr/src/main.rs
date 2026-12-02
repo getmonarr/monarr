@@ -49,6 +49,32 @@ enum Commands {
     Check,
     /// Print compiled and enabled module status as JSON
     Status,
+    /// List active transfers as JSON (CLI parity with MCP monarr_transfers_list)
+    Transfers {
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Run read-only Guardian audit as JSON (CLI parity with MCP monarr_guardian_audit)
+    GuardianAudit,
+    /// List compiled and enabled modules as JSON (CLI parity with MCP monarr_modules_list)
+    Modules,
+    /// Non-destructively import catalog items or indexers from Sonarr, Radarr, or Prowlarr
+    ImportArr {
+        /// Source app kind: sonarr | radarr | prowlarr
+        #[arg(long)]
+        kind: String,
+        /// Base URL of the upstream *arr instance (e.g. http://127.0.0.1:8989)
+        #[arg(long)]
+        url: String,
+        /// Upstream API key (or ARR_API_KEY env var)
+        #[arg(long, env = "ARR_API_KEY")]
+        api_key: String,
+        /// Persist imported catalog items into Monarr's DB (omit for safe dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
     /// Parse and score a release title against a quality profile
     ExplainRelease {
         title: String,
@@ -163,8 +189,38 @@ async fn main() -> Result<()> {
         }
         Commands::Check => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let dl_roots = cfg.storage.download_roots.clone();
+            let media_roots = cfg.storage.media_roots.clone();
             let rt = MonarrRuntime::build(cfg).await?;
-            let status = rt.status_json().await?;
+            let mut status = rt.status_json().await?;
+            let mut preflight = Vec::new();
+            if !dl_roots.is_empty() && !media_roots.is_empty() {
+                for dl in &dl_roots {
+                    for media in &media_roots {
+                        let (same, warning) =
+                            match monarr_storage::StorageEngine::same_filesystem(dl, media) {
+                                Ok(true) => (true, None),
+                                Ok(false) => (
+                                    false,
+                                    Some("download_root and media_root are on different filesystems; hardlinks will fall back to copies".to_string()),
+                                ),
+                                Err(e) => (false, Some(format!("stat failed: {e}"))),
+                            };
+                        preflight.push(serde_json::json!({
+                            "download_root": dl,
+                            "media_root": media,
+                            "same_filesystem": same,
+                            "warning": warning,
+                        }));
+                    }
+                }
+            }
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert(
+                    "hardlink_preflight".into(),
+                    serde_json::Value::Array(preflight),
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
@@ -182,13 +238,97 @@ async fn main() -> Result<()> {
             );
             return Ok(());
         }
+        Commands::Transfers { q, limit } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let mut transfers = rt.list_transfers().await?;
+            if let Some(ref needle) = q {
+                let n = needle.to_ascii_lowercase();
+                transfers.retain(|t| {
+                    t.name.to_ascii_lowercase().contains(&n)
+                        || t.info_hash.to_ascii_lowercase().contains(&n)
+                });
+            }
+            let total = transfers.len();
+            if let Some(lim) = limit {
+                transfers.truncate(lim);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "total": total,
+                    "count": transfers.len(),
+                    "transfers": transfers,
+                }))?
+            );
+            return Ok(());
+        }
+        Commands::GuardianAudit => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let audit = rt.guardian_audit().await?;
+            println!("{}", serde_json::to_string_pretty(&audit)?);
+            return Ok(());
+        }
+        Commands::Modules => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let modules = rt.list_modules().await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "modules": modules }))?
+            );
+            return Ok(());
+        }
+        Commands::ImportArr {
+            kind,
+            url,
+            api_key,
+            apply,
+        } => {
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            {
+                let src =
+                    monarr_media::import_arr::ArrSourceKind::parse(&kind).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown --kind '{kind}' (expected sonarr, radarr, or prowlarr)"
+                        )
+                    })?;
+                let cfg = MonarrConfig::load_or_default(&cli.config)?;
+                let db = monarr_db::Database::open(&cfg.resolved_db_path())?;
+                let summary =
+                    monarr_media::import_arr::import_from_arr(src, &url, &api_key, &db, !apply)
+                        .await?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(());
+            }
+            #[cfg(not(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )))]
+            {
+                let _ = (kind, url, api_key, apply);
+                anyhow::bail!("at least one 'media-*' Cargo feature is required for import-arr");
+            }
+        }
         Commands::Mcp => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             init_logging(&cfg.general.log_level, cfg.general.log_json, true);
             #[cfg(feature = "mcp")]
             {
+                let mcp_cfg = cfg.mcp.clone();
                 let rt = MonarrRuntime::build(cfg).await?;
-                let server = monarr_mcp::McpServer::new(rt);
+                let db = rt.db.clone();
+                let server = monarr_mcp::McpServer::with_config_and_db(rt, mcp_cfg, db);
                 server.serve_stdio().await?;
                 return Ok(());
             }

@@ -3,6 +3,7 @@ use monarr_core::{DeletePolicy, ImportMode, InodeRecord, MonarrError, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -358,6 +359,56 @@ impl StorageEngine {
             })
             .count()
     }
+
+    fn existing_ancestor(path: &Path) -> PathBuf {
+        for anc in path.ancestors() {
+            if anc.exists() {
+                return anc.to_path_buf();
+            }
+        }
+        path.to_path_buf()
+    }
+
+    /// Check whether paths `a` and `b` reside on the same filesystem (`st_dev`),
+    /// walking up to the nearest existing ancestor when a configured root has not
+    /// been created yet.
+    pub fn same_filesystem(a: &Path, b: &Path) -> Result<bool> {
+        let ea = Self::existing_ancestor(a);
+        let eb = Self::existing_ancestor(b);
+        let id_a = Self::inspect_file(&ea)?;
+        let id_b = Self::inspect_file(&eb)?;
+
+        #[cfg(unix)]
+        {
+            Ok(id_a.dev == id_b.dev)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (id_a, id_b);
+            Ok(true)
+        }
+    }
+
+    /// Collect `(dev, ino)` pairs for all readable paths, ignoring `ENOENT` or
+    /// unreadable entries gracefully. Follows symlinks via `fs::metadata`.
+    pub fn collect_active_inodes(paths: &[PathBuf]) -> HashSet<(u64, u64)> {
+        let mut set = HashSet::new();
+        for p in paths {
+            if let Ok(id) = Self::inspect_file(p) {
+                if id.ino != 0 {
+                    set.insert((id.dev, id.ino));
+                }
+            }
+        }
+        set
+    }
+
+    /// Return true if `path` shares `(dev, ino)` with any active inode in `active_inodes`.
+    pub fn is_active_inode(path: &Path, active_inodes: &HashSet<(u64, u64)>) -> bool {
+        Self::inspect_file(path)
+            .map(|id| id.ino != 0 && active_inodes.contains(&(id.dev, id.ino)))
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -413,5 +464,27 @@ mod tests {
             .unwrap();
         assert!(final_res.deleted);
         assert!(!lib_file.exists());
+    }
+
+    #[test]
+    fn same_filesystem_and_active_inode_helpers_work() {
+        let dir = tempdir().unwrap();
+        let sub_a = dir.path().join("downloads");
+        let sub_b_nonexistent = dir.path().join("media/tv/season1");
+        fs::create_dir_all(&sub_a).unwrap();
+
+        assert!(StorageEngine::same_filesystem(&sub_a, &sub_b_nonexistent).unwrap());
+
+        let orig = sub_a.join("release.mkv");
+        let hardlink = dir.path().join("linked.mkv");
+        let unrelated = dir.path().join("orphan.mkv");
+        fs::write(&orig, b"payload").unwrap();
+        fs::hard_link(&orig, &hardlink).unwrap();
+        fs::write(&unrelated, b"orphan").unwrap();
+
+        let active =
+            StorageEngine::collect_active_inodes(&[orig, dir.path().join("ghost_enoent.mkv")]);
+        assert!(StorageEngine::is_active_inode(&hardlink, &active));
+        assert!(!StorageEngine::is_active_inode(&unrelated, &active));
     }
 }

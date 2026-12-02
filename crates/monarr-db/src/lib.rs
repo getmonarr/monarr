@@ -47,6 +47,18 @@ pub struct WatchProgressRow {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpAuditRow {
+    pub id: i64,
+    pub tool: String,
+    pub action: String,
+    pub dry_run: bool,
+    pub confirmed: bool,
+    pub outcome: String,
+    pub detail: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Thread-safe embedded SQLite database handle configured in WAL mode.
 /// All blocking SQLite operations are dispatched through `spawn_blocking` on a
 /// single serialized connection to eliminate `SQLITE_BUSY` write contention.
@@ -117,6 +129,21 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mcp_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool TEXT NOT NULL,
+                action TEXT NOT NULL,
+                dry_run INTEGER NOT NULL,
+                confirmed INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at);",
+        )
+        .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
         Ok(())
     }
 
@@ -766,6 +793,123 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Persist a full Guardian audit batch in one SQLite WAL transaction and prune rows
+    /// older than `retention_days` to bound disk/WAL growth.
+    pub async fn record_guardian_audit_batch(
+        &self,
+        rows: Vec<(String, String, String, bool, String)>,
+        retention_days: u32,
+    ) -> Result<usize> {
+        self.with_conn(move |conn| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let cutoff_str =
+                (now - chrono::Duration::days(i64::from(retention_days.max(1)))).to_rfc3339();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO guardian_audit_log (id, info_hash, classification, action, dry_run, reason, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for (ih, cls, act, dry_run, rsn) in &rows {
+                    stmt.execute(params![
+                        Uuid::new_v4().to_string(),
+                        ih,
+                        cls,
+                        act,
+                        i64::from(*dry_run),
+                        rsn,
+                        now_str,
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM guardian_audit_log WHERE created_at < ?1",
+                params![cutoff_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(rows.len())
+        })
+        .await
+    }
+
+    // ---- MCP Audit Log ----
+
+    pub async fn record_mcp_audit(
+        &self,
+        tool: &str,
+        action: &str,
+        dry_run: bool,
+        confirmed: bool,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let tool = tool.to_string();
+        let action = action.to_string();
+        let outcome = outcome.to_string();
+        let detail = detail.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO mcp_audit_log (tool, action, dry_run, confirmed, outcome, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    tool,
+                    action,
+                    i64::from(dry_run),
+                    i64::from(confirmed),
+                    outcome,
+                    detail,
+                    Utc::now().to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_mcp_audit(&self, limit: usize) -> Result<Vec<McpAuditRow>> {
+        let limit = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, tool, action, dry_run, confirmed, outcome, detail, created_at
+                     FROM mcp_audit_log ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![limit], |row| {
+                    let created: String = row.get(7)?;
+                    Ok(McpAuditRow {
+                        id: row.get(0)?,
+                        tool: row.get(1)?,
+                        action: row.get(2)?,
+                        dry_run: row.get::<_, i64>(3)? != 0,
+                        confirmed: row.get::<_, i64>(4)? != 0,
+                        outcome: row.get(5)?,
+                        detail: row.get(6)?,
+                        created_at: DateTime::parse_from_rfc3339(&created)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
         })
         .await
     }

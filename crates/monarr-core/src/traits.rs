@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::types::{
-    AddTransferRequest, DeletePolicy, ModuleId, ReleaseCandidate, SearchQuery, TransferAction,
-    TransferBackendKind, TransferInfo,
+    AddTransferRequest, ClientVersionInfo, DeletePolicy, ModuleId, ReleaseCandidate, SearchQuery,
+    TransferAction, TransferBackendKind, TransferInfo,
 };
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,21 @@ pub trait TransferBackend: Send + Sync {
         delete_policy: DeletePolicy,
     ) -> Result<()>;
     async fn health_check(&self) -> Result<()>;
+
+    /// Report real wrapped client & engine versions (e.g., `qBittorrent v5.2.3`, `libtorrent 2.0.14.0`).
+    async fn client_version(&self) -> Option<ClientVersionInfo> {
+        None
+    }
+
+    /// Optional deep per-transfer hydration (file lists, per-tracker status messages) for exhaustive audits.
+    async fn hydrate_transfer_details(&self, _transfers: &mut [TransferInfo]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Request an immediate tracker reannounce for a stalled or newly-added transfer.
+    async fn reannounce_transfer(&self, _info_hash: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Unified indexer client trait implemented by Torznab, Newznab, Gazelle, UNIT3D, etc.
