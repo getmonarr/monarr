@@ -1780,6 +1780,16 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
+        if !enabled {
+            self.ensure_mutations_allowed("bt_native_set_strict_mode")
+                .await?;
+        }
+        let snap = self.bt_native.set_strict_private_mode(enabled).await;
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
     #[cfg(any(
         feature = "bt-native",
         feature = "bt-external",

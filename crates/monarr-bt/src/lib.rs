@@ -1,5 +1,8 @@
 pub mod bencode;
+#[cfg(feature = "bt-public-discovery")]
+pub mod dht;
 pub mod metainfo;
+pub mod pex;
 pub mod piece_picker;
 pub mod policy;
 pub mod resume;
@@ -12,7 +15,7 @@ pub mod wire;
 use async_trait::async_trait;
 use chrono::Utc;
 use metainfo::TorrentMetainfo;
-use monarr_core::config::BtNativeConfig;
+use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits,
     MigratedSeedStats, Module, ModuleId, MonarrError, MonarrEvent, Result, TransferAction,
@@ -75,9 +78,9 @@ impl NativeBtEngine {
             .build()
             .map_err(|e| MonarrError::Network(e.to_string()))?;
 
-        let disk = DiskIoEngine::default();
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = Arc::new(BtTelemetryCounters::default());
+        let disk = DiskIoEngine::with_counters(16 * 1024 * 1024, Arc::clone(&telemetry));
         let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
         let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
         let alt_speed_enabled = Arc::new(AtomicBool::new(false));
@@ -145,7 +148,19 @@ impl NativeBtEngine {
                     );
                     continue;
                 }
-                let policy = SwarmPolicy::derive(&meta, &self.cfg);
+                if self.cfg.private_tracker_mode == PrivateTrackerMode::Auto
+                    && (meta.is_private || policy::has_strict_whitelist_domain(&meta))
+                {
+                    self.coordinator
+                        .strict_private_mode
+                        .store(true, Ordering::SeqCst);
+                    self.coordinator.stop_dht();
+                }
+                let policy = SwarmPolicy::derive_with_strict(
+                    &meta,
+                    &self.cfg,
+                    self.coordinator.is_strict_private_mode(),
+                );
                 if policy.is_private {
                     self.telemetry
                         .bep27_private_guards_enforced
@@ -263,13 +278,24 @@ impl NativeBtEngine {
             && self.peer_id[7] == b'-';
 
         let mut strict_whitelist_interlock_active = true;
+        let strict_active = self.coordinator.is_strict_private_mode();
+        let dht_running = self.coordinator.is_dht_running();
+        let dht_socket_closed_when_strict = !strict_active || !dht_running;
         let mut zero_bep27_leaks = true;
+        let mut zero_pex_or_dht_on_private = true;
         let mut downloaded_matches_verified_only = true;
         let mut completed_fired_at_most_once = true;
         let mut min_interval_respected = true;
         let mut persistent_session_key_verified = true;
         let file_permissions_0600 = check_resume_file_permissions(&self.cfg.resume_dir);
         let mut violations = Vec::new();
+
+        if !dht_socket_closed_when_strict {
+            violations.push(
+                "strict_private_mode is active while public DHT UDP socket is still running"
+                    .to_string(),
+            );
+        }
 
         if !honest_immutable_identity {
             violations.push(format!(
@@ -359,18 +385,24 @@ impl NativeBtEngine {
                     entry.metainfo.info_hash_v1_hex
                 ));
             }
-            if entry.metainfo.is_private
+            if (entry.metainfo.is_private || policy::has_strict_whitelist_domain(&entry.metainfo))
                 && (!entry.policy.is_private
                     || entry.policy.dht_enabled
                     || entry.policy.pex_enabled
                     || entry.policy.lsd_enabled
+                    || entry.policy.bep10_enabled
+                    || entry.policy.webseed_enabled
                     || entry.policy.allow_fallback_trackers)
             {
                 zero_bep27_leaks = false;
+                zero_pex_or_dht_on_private = false;
                 violations.push(format!(
-                    "torrent {} leaked BEP-27 private=1 capability",
+                    "torrent {} leaked BEP-27 private/strict capability",
                     entry.metainfo.info_hash_v1_hex
                 ));
+            }
+            if entry.policy.is_private && (entry.policy.dht_enabled || entry.policy.pex_enabled) {
+                zero_pex_or_dht_on_private = false;
             }
             if (total_bytes > 0
                 && verified_bytes < total_bytes
@@ -472,6 +504,13 @@ impl NativeBtEngine {
             .map(|g| g.len())
             .unwrap_or(0);
 
+        let private_tracker_mode = match self.cfg.private_tracker_mode {
+            PrivateTrackerMode::Auto => "auto",
+            PrivateTrackerMode::AlwaysStrict => "always_strict",
+            PrivateTrackerMode::PublicAllowed => "public_allowed",
+        }
+        .to_string();
+
         BtEngineTelemetry {
             captured_at: Utc::now(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -479,6 +518,9 @@ impl NativeBtEngine {
             user_agent: self.cfg.user_agent.clone(),
             listen_port: self.listen_port(),
             listener_running: self.coordinator.listener_running.load(Ordering::Relaxed),
+            private_tracker_mode,
+            strict_private_mode_active: strict_active,
+            dht_socket_running: dht_running,
             active_torrents: torrents.len(),
             connected_peers_total,
             banned_ips_count,
@@ -489,6 +531,8 @@ impl NativeBtEngine {
                 honest_immutable_identity,
                 strict_whitelist_interlock_active,
                 zero_bep27_leaks,
+                dht_socket_closed_when_strict,
+                zero_pex_or_dht_on_private,
                 downloaded_matches_verified_only,
                 completed_fired_at_most_once,
                 min_interval_respected,
@@ -499,6 +543,30 @@ impl NativeBtEngine {
             },
             torrents,
         }
+    }
+
+    pub async fn set_strict_private_mode(&self, enabled: bool) -> BtEngineTelemetry {
+        let forced_strict = if !enabled {
+            match self.cfg.private_tracker_mode {
+                PrivateTrackerMode::AlwaysStrict => true,
+                PrivateTrackerMode::Auto => self.entries.read().await.values().any(|e| {
+                    e.metainfo.is_private || policy::has_strict_whitelist_domain(&e.metainfo)
+                }),
+                PrivateTrackerMode::PublicAllowed => false,
+            }
+        } else {
+            false
+        };
+        let target_strict = enabled || forced_strict;
+        self.coordinator
+            .strict_private_mode
+            .store(target_strict, Ordering::SeqCst);
+        if target_strict {
+            self.coordinator.stop_dht();
+        } else {
+            self.coordinator.start_dht();
+        }
+        self.telemetry_snapshot().await
     }
 
     /// Gracefully flush `event=stopped` announces to trackers for all active torrents on shutdown.
@@ -568,7 +636,19 @@ impl NativeBtEngine {
             )));
         }
 
-        let policy = SwarmPolicy::derive(&meta, &self.cfg);
+        if self.cfg.private_tracker_mode == PrivateTrackerMode::Auto
+            && (meta.is_private || policy::has_strict_whitelist_domain(&meta))
+        {
+            self.coordinator
+                .strict_private_mode
+                .store(true, Ordering::SeqCst);
+            self.coordinator.stop_dht();
+        }
+        let policy = SwarmPolicy::derive_with_strict(
+            &meta,
+            &self.cfg,
+            self.coordinator.is_strict_private_mode(),
+        );
         if policy.is_private {
             self.telemetry
                 .bep27_private_guards_enforced
@@ -580,12 +660,18 @@ impl NativeBtEngine {
         std::fs::create_dir_all(&save_path)?;
 
         let piece_map = Arc::new(PieceMap::from_metainfo(&meta, &save_path));
-        let all_files_exist = meta
-            .resolved_file_paths(&save_path)
-            .iter()
-            .all(|(p, _)| p.exists());
+        let file_paths = meta.resolved_file_paths(&save_path);
+        let any_file_exists = file_paths.iter().any(|(p, _)| p.exists());
+        let all_files_exist = file_paths.iter().all(|(p, _)| p.exists());
+        if !all_files_exist {
+            if let Err(e) = self.disk.preallocate_files(Arc::clone(&piece_map)).await {
+                warn!(error = %e, "file preallocation failed (continuing with sparse writes)");
+            }
+        }
 
-        let bitfield = if req.skip_hash_check && all_files_exist {
+        let bitfield = if !any_file_exists {
+            Bitfield::new(meta.pieces_v1.len())
+        } else if req.skip_hash_check && all_files_exist {
             Bitfield::full(meta.pieces_v1.len())
         } else if meta.pieces_v1.is_empty() {
             Bitfield::new(0)
@@ -1078,6 +1164,9 @@ impl Module for NativeBtEngine {
                 warn!(addr = %self.cfg.listen_addr, error = %e, "native_bt TCP listener bind failed (continuing outbound-only)");
             }
         }
+        if !self.coordinator.is_strict_private_mode() {
+            let _ = self.coordinator.start_dht();
+        }
 
         // Resume persisted active torrents cleanly.
         let to_resume: Vec<Arc<TorrentRuntimeEntry>> = {
@@ -1106,6 +1195,7 @@ impl Module for NativeBtEngine {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    self.coordinator.stop_dht();
                     self.flush_stopped_announces().await;
                     let final_snap = self.telemetry_snapshot().await;
                     let _ = append_telemetry_jsonl(&self.cfg.resume_dir, &final_snap);
@@ -1332,7 +1422,7 @@ mod tests {
                 PeerMessage::Piece {
                     index,
                     begin,
-                    block: seed_data[start..end].to_vec(),
+                    block: bytes::Bytes::copy_from_slice(&seed_data[start..end]),
                 }
                 .write_to(&mut sock)
                 .await

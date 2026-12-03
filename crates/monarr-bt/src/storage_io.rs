@@ -1,16 +1,23 @@
 use crate::metainfo::TorrentMetainfo;
+use crate::telemetry::BtTelemetryCounters;
 use crate::wire::BLOCK_SIZE;
 use bytes::Bytes;
 use monarr_core::{MonarrError, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OPEN_FILES: usize = 64;
+const WRITE_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WRITE_WORKERS: usize = 12;
+const READ_AHEAD_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitfield {
@@ -251,13 +258,19 @@ pub struct DiskCacheStats {
 }
 
 #[derive(Debug)]
+struct CacheEntry {
+    data: Bytes,
+    last_tick: u64,
+}
+
+#[derive(Debug)]
 struct BlockCache {
     max_bytes: usize,
     used_bytes: usize,
     hits: u64,
     misses: u64,
-    entries: HashMap<CacheKey, Bytes>,
-    order: VecDeque<CacheKey>,
+    tick: u64,
+    entries: HashMap<CacheKey, CacheEntry>,
 }
 
 impl BlockCache {
@@ -267,15 +280,17 @@ impl BlockCache {
             used_bytes: 0,
             hits: 0,
             misses: 0,
+            tick: 0,
             entries: HashMap::new(),
-            order: VecDeque::new(),
         }
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<Bytes> {
-        if let Some(val) = self.entries.get(key).cloned() {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_tick = self.tick;
             self.hits = self.hits.saturating_add(1);
-            Some(val)
+            Some(entry.data.clone())
         } else {
             self.misses = self.misses.saturating_add(1);
             None
@@ -287,26 +302,155 @@ impl BlockCache {
         if sz == 0 || sz > self.max_bytes {
             return;
         }
-        if let Some(old) = self.entries.insert(key, data) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.len());
-        } else {
-            self.order.push_back(key);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(old) = self.entries.insert(
+            key,
+            CacheEntry {
+                data,
+                last_tick: tick,
+            },
+        ) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.data.len());
         }
         self.used_bytes = self.used_bytes.saturating_add(sz);
         while self.used_bytes > self.max_bytes {
-            let Some(evict) = self.order.pop_front() else {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_tick)
+                .map(|(k, _)| *k)
+            else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&evict) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.len());
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct FilePoolInner {
+    max_open: usize,
+    tick: u64,
+    handles: HashMap<PathBuf, (Arc<File>, u64, bool)>,
+}
+
+#[derive(Debug)]
+struct FileHandlePool {
+    inner: Mutex<FilePoolInner>,
+    counters: Option<Arc<BtTelemetryCounters>>,
+}
+
+impl FileHandlePool {
+    fn new(max_open: usize, counters: Option<Arc<BtTelemetryCounters>>) -> Self {
+        Self {
+            inner: Mutex::new(FilePoolInner {
+                max_open: max_open.max(4),
+                tick: 0,
+                handles: HashMap::new(),
+            }),
+            counters,
+        }
+    }
+
+    fn get_or_open(&self, path: &Path, need_write: bool) -> Result<Arc<File>> {
+        if let Ok(mut g) = self.inner.lock() {
+            let mut next_tick = g.tick;
+            if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
+                if !need_write || *writable {
+                    next_tick = next_tick.wrapping_add(1);
+                    *last_tick = next_tick;
+                    let cloned = Arc::clone(file);
+                    g.tick = next_tick;
+                    if let Some(ref c) = self.counters {
+                        c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(cloned);
+                }
+            }
+        }
+
+        if let Some(ref c) = self.counters {
+            c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        if need_write {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let opened = if need_write {
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+        } else {
+            File::open(path)
+        }
+        .map_err(|e| MonarrError::Storage(format!("open '{}' failed: {e}", path.display())))?;
+        let arc_file = Arc::new(opened);
+
+        if let Ok(mut g) = self.inner.lock() {
+            if g.handles.len() >= g.max_open && !g.handles.contains_key(path) {
+                if let Some(evict) = g
+                    .handles
+                    .iter()
+                    .min_by_key(|(_, (_, t, _))| *t)
+                    .map(|(p, _)| p.clone())
+                {
+                    g.handles.remove(&evict);
+                }
+            }
+            g.tick = g.tick.wrapping_add(1);
+            let tick = g.tick;
+            g.handles.insert(
+                path.to_path_buf(),
+                (Arc::clone(&arc_file), tick, need_write),
+            );
+        }
+
+        Ok(arc_file)
+    }
+}
+
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
+fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.write_all(buf)
     }
 }
 
 #[derive(Clone)]
 pub struct DiskIoEngine {
     cache: Arc<Mutex<BlockCache>>,
+    pool: Arc<FileHandlePool>,
+    write_byte_sem: Arc<Semaphore>,
+    write_worker_sem: Arc<Semaphore>,
 }
 
 impl Default for DiskIoEngine {
@@ -317,9 +461,51 @@ impl Default for DiskIoEngine {
 
 impl DiskIoEngine {
     pub fn new(max_cache_bytes: usize) -> Self {
+        Self::build(max_cache_bytes, None)
+    }
+
+    pub fn with_counters(max_cache_bytes: usize, counters: Arc<BtTelemetryCounters>) -> Self {
+        Self::build(max_cache_bytes, Some(counters))
+    }
+
+    fn build(max_cache_bytes: usize, counters: Option<Arc<BtTelemetryCounters>>) -> Self {
         Self {
             cache: Arc::new(Mutex::new(BlockCache::new(max_cache_bytes.max(64 * 1024)))),
+            pool: Arc::new(FileHandlePool::new(MAX_OPEN_FILES, counters)),
+            write_byte_sem: Arc::new(Semaphore::new(WRITE_QUEUE_MAX_BYTES)),
+            write_worker_sem: Arc::new(Semaphore::new(WRITE_WORKERS)),
         }
+    }
+
+    pub async fn acquire_write_budget(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
+        let permits = bytes.clamp(1, WRITE_QUEUE_MAX_BYTES) as u32;
+        self.write_byte_sem
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|e| MonarrError::Internal(format!("write budget semaphore closed: {e}")))
+    }
+
+    pub async fn preallocate_files(&self, map: Arc<PieceMap>) -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for f in &map.files {
+                if let Some(parent) = f.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let handle = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&f.path)?;
+                if handle.metadata()?.len() < f.length {
+                    handle.set_len(f.length)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("preallocate join error: {e}")))?
     }
 
     pub fn cache_stats(&self) -> DiskCacheStats {
@@ -376,16 +562,56 @@ impl DiskIoEngine {
         let global_offset = (piece as u64) * map.piece_length + (begin as u64);
         let slices = map.map_range(global_offset, len as usize)?;
         let cache = Arc::clone(&self.cache);
+        let pool = Arc::clone(&self.pool);
+
+        // Compute bounded single-file sequential read-ahead inside current piece & file bounds.
+        let single_file_ra = if slices.len() == 1 && len == BLOCK_SIZE {
+            let s = &slices[0];
+            map.files
+                .iter()
+                .find(|mf| mf.path == s.path && s.file_offset < mf.length)
+                .map(|mf| {
+                    let file_rem = (mf.length - s.file_offset) as usize;
+                    let piece_rem = piece_sz.saturating_sub(begin as usize);
+                    file_rem
+                        .min(piece_rem)
+                        .min(READ_AHEAD_BYTES)
+                        .max(len as usize)
+                })
+        } else {
+            None
+        };
 
         tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            if let Some(ra_len) = single_file_ra {
+                let s = &slices[0];
+                let file = pool.get_or_open(&s.path, false)?;
+                let mut ra_buf = vec![0u8; ra_len];
+                read_exact_at_file(&file, s.file_offset, &mut ra_buf)?;
+                let requested = Bytes::copy_from_slice(&ra_buf[..len as usize]);
+                if let Ok(mut guard) = cache.lock() {
+                    let mut off = 0usize;
+                    let step = BLOCK_SIZE as usize;
+                    while off < ra_len {
+                        let take = step.min(ra_len - off);
+                        let k = CacheKey {
+                            info_hash,
+                            piece,
+                            begin: begin.saturating_add(off as u32),
+                            len: take as u32,
+                        };
+                        guard.insert(k, Bytes::copy_from_slice(&ra_buf[off..off + take]));
+                        off += take;
+                    }
+                }
+                return Ok(requested);
+            }
+
             let mut out = vec![0u8; len as usize];
             let mut pos = 0usize;
             for slice in slices {
-                let mut f = File::open(&slice.path).map_err(|e| {
-                    MonarrError::Storage(format!("open '{}' failed: {e}", slice.path.display()))
-                })?;
-                f.seek(SeekFrom::Start(slice.file_offset))?;
-                f.read_exact(&mut out[pos..pos + slice.len])?;
+                let file = pool.get_or_open(&slice.path, false)?;
+                read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
             let bytes = Bytes::from(out);
@@ -400,7 +626,7 @@ impl DiskIoEngine {
 
     pub async fn write_verified_piece(
         &self,
-        info_hash: [u8; 20],
+        _info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
@@ -408,7 +634,7 @@ impl DiskIoEngine {
         let expected_len = map
             .piece_size(piece)
             .ok_or_else(|| MonarrError::Storage(format!("invalid piece index {piece}")))?;
-        let expected_hash = map
+        let expected_hash = *map
             .expected_hash(piece)
             .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
         if data.len() != expected_len {
@@ -420,48 +646,32 @@ impl DiskIoEngine {
                 ),
             });
         }
-        if Sha1::digest(&data).as_slice() != expected_hash {
-            return Err(MonarrError::Transfer {
-                backend: "native_bt".into(),
-                message: format!("SHA-1 mismatch on piece {piece}"),
-            });
-        }
 
-        let global_offset = (piece as u64) * map.piece_length;
-        let slices = map.map_range(global_offset, data.len())?;
-        let cache = Arc::clone(&self.cache);
+        let _worker_permit = self
+            .write_worker_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MonarrError::Internal(format!("write worker semaphore closed: {e}")))?;
+
+        let pool = Arc::clone(&self.pool);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut pos = 0usize;
-            for slice in slices {
-                if let Some(parent) = slice.path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&slice.path)?;
-                f.seek(SeekFrom::Start(slice.file_offset))?;
-                f.write_all(&data[pos..pos + slice.len])?;
-                pos += slice.len;
+            if Sha1::digest(&data).as_slice() != expected_hash {
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!("SHA-1 mismatch on piece {piece}"),
+                });
             }
 
-            if let Ok(mut guard) = cache.lock() {
-                let mut off = 0usize;
-                let step = BLOCK_SIZE as usize;
-                while off < data.len() {
-                    let take = step.min(data.len() - off);
-                    let key = CacheKey {
-                        info_hash,
-                        piece,
-                        begin: off as u32,
-                        len: take as u32,
-                    };
-                    guard.insert(key, Bytes::copy_from_slice(&data[off..off + take]));
-                    off += take;
-                }
+            let global_offset = (piece as u64) * map.piece_length;
+            let slices = map.map_range(global_offset, data.len())?;
+
+            let mut pos = 0usize;
+            for slice in slices {
+                let file = pool.get_or_open(&slice.path, true)?;
+                write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                pos += slice.len;
             }
             Ok(())
         })
@@ -642,5 +852,52 @@ mod tests {
             std::fs::read(dir.path().join("Test.Release/extras/sub.srt")).unwrap(),
             file2
         );
+    }
+
+    #[tokio::test]
+    async fn lru_read_ahead_and_file_pool_achieve_high_hit_rate_on_sequential_reads() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..(512 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..256 * 1024], &data[256 * 1024..], 262_144);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let counters = Arc::new(BtTelemetryCounters::default());
+        let disk = DiskIoEngine::with_counters(1024 * 1024, Arc::clone(&counters));
+
+        disk.preallocate_files(Arc::clone(&map)).await.unwrap();
+        // Write only first piece directly without polluting cache via separate engine
+        let writer = DiskIoEngine::new(64 * 1024);
+        writer
+            .write_verified_piece(
+                meta.info_hash_v1,
+                Arc::clone(&map),
+                0,
+                data[..262_144].to_vec(),
+            )
+            .await
+            .unwrap();
+
+        // Sequentially read 16 blocks of piece 0 from cold cache; 256 KiB read-ahead should make blocks 1..15 hit!
+        for b in 0..16u32 {
+            let blk = disk
+                .read_block(meta.info_hash_v1, Arc::clone(&map), 0, b * 16_384, 16_384)
+                .await
+                .unwrap();
+            assert_eq!(
+                blk.as_ref(),
+                &data[(b as usize * 16_384)..((b as usize + 1) * 16_384)]
+            );
+        }
+
+        let stats = disk.cache_stats();
+        assert_eq!(stats.misses, 1, "only block 0 should miss");
+        assert_eq!(stats.hits, 15, "blocks 1..15 should hit read-ahead cache");
+        assert_eq!(counters.file_pool_misses.load(Ordering::Relaxed), 1);
+
+        // Next read on same file evicting or bypassing cache still reuses open File handle
+        let _ = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 8192)
+            .await
+            .unwrap();
+        assert!(counters.file_pool_hits.load(Ordering::Relaxed) >= 1);
     }
 }

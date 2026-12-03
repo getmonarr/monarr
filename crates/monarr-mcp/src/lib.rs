@@ -418,6 +418,17 @@ impl McpServer {
                 "name": "monarr_bt_telemetry",
                 "description": "Inspect live telemetry, piece/tracker/wire counters, RSS/disk cache metrics, and runtime BTN/BEP-27 compliance audit for native_bt.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_bt_strict_mode",
+                "description": "Toggle native_bt strict private-tracker kill-switch (immediately closes DHT UDP socket and drops BEP-10/PEX when enabled).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["enabled"],
+                    "properties": {
+                        "enabled": { "type": "boolean" }
+                    }
+                }
             }
         ]) {
             base.extend(bt_ops);
@@ -1471,6 +1482,28 @@ impl McpServer {
                 Ok(self.fence_payload(res))
             }
             "monarr_bt_telemetry" => self.control.bt_native_telemetry().await,
+            "monarr_bt_strict_mode" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| {
+                        MonarrError::Config("monarr_bt_strict_mode requires boolean 'enabled'".into())
+                    })?;
+                if !enabled {
+                    self.check_read_only(name, "bt_strict_mode").await?;
+                }
+                let res = self.control.bt_native_set_strict_mode(enabled).await?;
+                self.audit(
+                    name,
+                    "bt_strict_mode",
+                    false,
+                    true,
+                    "ok",
+                    if enabled { "strict_enabled" } else { "strict_disabled" },
+                )
+                .await;
+                Ok(res)
+            }
             "monarr_library_list" => {
                 let kind = args
                     .get("kind")

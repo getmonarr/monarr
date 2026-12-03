@@ -500,6 +500,10 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/transfers/routing", get(api_transfer_routing_get))
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
         .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
+        .route(
+            "/api/v1/transfers/bt-strict-mode",
+            post(api_bt_strict_mode_set),
+        )
         .route("/api/v1/transfers/migrate", post(api_transfer_migrate))
         .route("/api/v1/transfers/ban-peers", post(api_transfer_ban_peers))
         .route("/api/v1/transfers/{hash}", get(api_transfer_inspect))
@@ -1253,6 +1257,26 @@ async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> 
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bt_native_telemetry().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_strict_mode_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must contain boolean 'enabled'",
+        );
+    };
+    match st.control.bt_native_set_strict_mode(enabled).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

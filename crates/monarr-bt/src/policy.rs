@@ -1,5 +1,5 @@
 use crate::metainfo::TorrentMetainfo;
-use monarr_core::config::BtNativeConfig;
+use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
 use monarr_core::{MonarrError, Result};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -16,14 +16,30 @@ pub struct SwarmPolicy {
     pub dht_enabled: bool,
     pub pex_enabled: bool,
     pub lsd_enabled: bool,
+    pub bep10_enabled: bool,
+    pub webseed_enabled: bool,
     pub allow_fallback_trackers: bool,
 }
 
 impl SwarmPolicy {
-    /// Derive swarm capabilities honoring BEP-27 (`private=1`).
-    /// Private torrents unconditionally force DHT, PEX, LSD, and fallback trackers OFF.
+    /// Derive swarm capabilities honoring BEP-27 (`private=1`) and global strict-mode config.
     pub fn derive(meta: &TorrentMetainfo, cfg: &BtNativeConfig) -> Self {
-        if meta.is_private {
+        Self::derive_with_strict(
+            meta,
+            cfg,
+            cfg.private_tracker_mode == PrivateTrackerMode::AlwaysStrict,
+        )
+    }
+
+    /// Derive swarm capabilities honoring BEP-27 (`private=1`), strict-whitelist domains,
+    /// and whether the engine's global private-tracker kill-switch is currently engaged.
+    pub fn derive_with_strict(
+        meta: &TorrentMetainfo,
+        cfg: &BtNativeConfig,
+        strict_mode: bool,
+    ) -> Self {
+        let strict_domain = has_strict_whitelist_domain(meta);
+        if meta.is_private || strict_domain {
             if cfg.allow_private_override {
                 warn!("ignoring deprecated allow_private_override=true; BEP-27 private=1 isolation is mandatory");
             }
@@ -32,7 +48,19 @@ impl SwarmPolicy {
                 dht_enabled: false,
                 pex_enabled: false,
                 lsd_enabled: false,
+                bep10_enabled: false,
+                webseed_enabled: false,
                 allow_fallback_trackers: false,
+            }
+        } else if strict_mode {
+            Self {
+                is_private: false,
+                dht_enabled: false,
+                pex_enabled: false,
+                lsd_enabled: false,
+                bep10_enabled: false,
+                webseed_enabled: false,
+                allow_fallback_trackers: true,
             }
         } else {
             Self {
@@ -40,10 +68,31 @@ impl SwarmPolicy {
                 dht_enabled: cfg.enable_dht_public,
                 pex_enabled: cfg.enable_pex_public,
                 lsd_enabled: cfg.enable_lsd_public,
+                bep10_enabled: cfg.enable_pex_public,
+                webseed_enabled: false,
                 allow_fallback_trackers: true,
             }
         }
     }
+}
+
+/// Returns `true` if any announce URL belongs to a strict-whitelist private tracker domain.
+pub fn has_strict_whitelist_domain(meta: &TorrentMetainfo) -> bool {
+    for raw_url in meta.all_announce_urls() {
+        let Ok(parsed) = url::Url::parse(&raw_url) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if STRICT_WHITELIST_TRACKER_DOMAINS
+            .iter()
+            .any(|restricted| host_matches_domain(host, restricted))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
@@ -228,8 +277,46 @@ mod tests {
             "https://please.passthepopcorn.me/xyz/announce".to_string()
         ]];
         assert!(check_strict_whitelist_interlock(&meta, &[]).is_err());
+        assert!(meta.announce.is_some());
         assert!(
             check_strict_whitelist_interlock(&meta, &["passthepopcorn.me".to_string()]).is_ok()
         );
+    }
+
+    #[test]
+    fn three_layer_strict_mode_and_whitelist_gate_bep10_dht_pex() {
+        let mut pub_meta = sample_torrent(0);
+        pub_meta.is_private = false;
+        pub_meta.announce = Some("https://tracker.opentrackr.org:1337/announce".into());
+        pub_meta.announce_list = vec![];
+
+        let cfg = BtNativeConfig {
+            enable_dht_public: true,
+            enable_pex_public: true,
+            enable_lsd_public: true,
+            private_tracker_mode: monarr_core::config::PrivateTrackerMode::PublicAllowed,
+            ..Default::default()
+        };
+        let pub_pol = SwarmPolicy::derive_with_strict(&pub_meta, &cfg, false);
+        assert!(pub_pol.dht_enabled && pub_pol.pex_enabled && pub_pol.bep10_enabled);
+
+        // Runtime kill-switch or AlwaysStrict locks down even public torrents.
+        let strict_pol = SwarmPolicy::derive_with_strict(&pub_meta, &cfg, true);
+        assert!(!strict_pol.dht_enabled && !strict_pol.pex_enabled && !strict_pol.bep10_enabled);
+
+        let always_strict_cfg = BtNativeConfig {
+            private_tracker_mode: monarr_core::config::PrivateTrackerMode::AlwaysStrict,
+            ..cfg
+        };
+        let always_pol = SwarmPolicy::derive(&pub_meta, &always_strict_cfg);
+        assert!(!always_pol.dht_enabled && !always_pol.pex_enabled && !always_pol.bep10_enabled);
+
+        // Unmarked strict-whitelist domain (even if private=0) forces full isolation.
+        let mut btn_meta = sample_torrent(0);
+        btn_meta.is_private = false;
+        btn_meta.announce = Some("https://landof.tv/passkey/announce".into());
+        assert!(has_strict_whitelist_domain(&btn_meta));
+        let btn_pol = SwarmPolicy::derive_with_strict(&btn_meta, &always_strict_cfg, false);
+        assert!(btn_pol.is_private && !btn_pol.dht_enabled && !btn_pol.bep10_enabled);
     }
 }

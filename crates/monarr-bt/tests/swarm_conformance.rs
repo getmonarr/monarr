@@ -478,7 +478,7 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
                         let _ = PeerMessage::Piece {
                             index,
                             begin,
-                            block: vec![0xFFu8; length as usize],
+                            block: bytes::Bytes::from(vec![0xFFu8; length as usize]),
                         }
                         .write_to(&mut sock)
                         .await;
@@ -1185,4 +1185,449 @@ fn merge_peer_candidates_evicts_rotated_port_on_same_ip() {
     let q = entry.peer_candidates.lock().unwrap();
     assert!(!q.contains(&old_addr));
     assert!(q.contains(&new_addr));
+}
+
+fn build_singlefile_torrent(
+    announce_url: &str,
+    name: &str,
+    payload: &[u8],
+    piece_len: usize,
+    is_private: bool,
+) -> (Vec<u8>, TorrentMetainfo) {
+    let mut pieces = Vec::new();
+    for chunk in payload.chunks(piece_len) {
+        pieces.extend_from_slice(&Sha1::digest(chunk));
+    }
+    let mut info = BTreeMap::new();
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(name.as_bytes().to_vec()),
+    );
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(piece_len as i64),
+    );
+    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+    if is_private {
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(announce_url.as_bytes().to_vec()),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let raw = BencodeValue::Dict(root).encode();
+    let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+    (raw, meta)
+}
+
+#[tokio::test]
+async fn btn_kill_switch_drops_dht_socket_and_bep10_immediately() {
+    use monarr_core::config::PrivateTrackerMode;
+    use monarr_core::Module;
+
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let storage = StorageEngine::new(db.clone());
+    let cfg = BtNativeConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        download_dir: dl_dir.clone(),
+        resume_dir: dir.path().join("resume"),
+        enable_dht_public: true,
+        enable_pex_public: true,
+        private_tracker_mode: PrivateTrackerMode::Auto,
+        ..Default::default()
+    };
+    let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+    let cancel = CancellationToken::new();
+    let eng_run = engine.clone();
+    let run_tok = cancel.clone();
+    tokio::spawn(async move {
+        let _ = eng_run.run(run_tok).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let t0 = engine.telemetry_snapshot().await;
+    assert!(
+        t0.dht_socket_running,
+        "DHT should start in Auto public mode"
+    );
+    assert!(!t0.strict_private_mode_active);
+    assert!(t0.compliance_audit.overall_compliant);
+
+    // Flip live kill-switch and verify UDP socket drops immediately.
+    let t1 = engine.set_strict_private_mode(true).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(t1.strict_private_mode_active);
+    assert!(!t1.dht_socket_running);
+    assert!(t1.compliance_audit.dht_socket_closed_when_strict);
+    assert!(t1.compliance_audit.overall_compliant);
+
+    // Re-enable public discovery, then add a private=1 torrent -> Auto kill-switch must re-engage.
+    let t2 = engine.set_strict_private_mode(false).await;
+    assert!(!t2.strict_private_mode_active);
+    assert!(t2.dht_socket_running);
+
+    let payload = vec![0x5Au8; 16_384];
+    std::fs::write(dl_dir.join("Private.Kill.mkv"), &payload).unwrap();
+    let app = Router::new().route(
+        "/announce",
+        get(|| async { b"d8:intervali120e12:min intervali60e5:peers0:e".to_vec() }),
+    );
+    let trk = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_addr = trk.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk, app).await;
+    });
+    let (raw_priv, _) = build_singlefile_torrent(
+        &format!("http://{trk_addr}/announce"),
+        "Private.Kill.mkv",
+        &payload,
+        16_384,
+        true,
+    );
+    engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(raw_priv),
+            save_path: Some(dl_dir),
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let t3 = engine.telemetry_snapshot().await;
+    assert!(
+        t3.strict_private_mode_active,
+        "Auto mode must trip strict kill-switch when a private=1 torrent loads"
+    );
+    assert!(!t3.dht_socket_running);
+    assert!(t3.compliance_audit.dht_socket_closed_when_strict);
+    assert!(t3.compliance_audit.zero_pex_or_dht_on_private);
+    assert!(t3.compliance_audit.overall_compliant);
+
+    // Attempt to re-open while private=1 torrent is loaded -> Auto must stay locked strict!
+    let t4 = engine.set_strict_private_mode(false).await;
+    assert!(t4.strict_private_mode_active);
+    assert!(!t4.dht_socket_running);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn public_ut_pex_discovers_second_seeder_and_completes() {
+    use monarr_bt::pex::{encode_ext_handshake, encode_ut_pex};
+    use monarr_core::config::PrivateTrackerMode;
+
+    let payload = vec![0x3Cu8; 65_536];
+    let (raw_torrent, meta) = build_singlefile_torrent(
+        "http://127.0.0.1:0/announce",
+        "Pex.Discovery.bin",
+        &payload,
+        32_768,
+        false,
+    );
+    let info_hash = meta.info_hash_v1;
+    let hash_hex = meta.info_hash_v1_hex.clone();
+
+    // Seeder #2 holds the actual bytes, NOT listed in initial tracker response.
+    let s2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s2_addr = s2_listener.local_addr().unwrap();
+    let s2_payload = payload.clone();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = s2_listener.accept().await {
+            let hs = Handshake::read_from(&mut sock).await.unwrap();
+            assert_eq!(hs.info_hash, info_hash);
+            let sid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
+            let _ = sock
+                .write_all(&Handshake::new_with_caps(info_hash, sid, true, true).encode())
+                .await;
+            let _ = PeerMessage::HaveAll.write_to(&mut sock).await;
+            let _ = PeerMessage::Unchoke.write_to(&mut sock).await;
+            while let Ok(msg) = PeerMessage::read_from(&mut sock).await {
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let off = (index as usize) * 32_768 + (begin as usize);
+                    let end = (off + length as usize).min(s2_payload.len());
+                    let _ = PeerMessage::Piece {
+                        index,
+                        begin,
+                        block: bytes::Bytes::copy_from_slice(&s2_payload[off..end]),
+                    }
+                    .write_to(&mut sock)
+                    .await;
+                }
+            }
+        }
+    });
+
+    // Peer #1 has NO pieces, advertises BEP-10 and sends ut_pex pointing to s2_addr.
+    let p1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p1_addr = p1_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = p1_listener.accept().await {
+            let hs = Handshake::read_from(&mut sock).await.unwrap();
+            assert!(
+                hs.supports_extensions(),
+                "public swarm must advertise BEP-10"
+            );
+            let pid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
+            let _ = sock
+                .write_all(&Handshake::new_with_caps(info_hash, pid, true, true).encode())
+                .await;
+            let _ = PeerMessage::Extended {
+                ext_id: 0,
+                payload: encode_ext_handshake(true, 100),
+            }
+            .write_to(&mut sock)
+            .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = PeerMessage::Extended {
+                ext_id: 1,
+                payload: encode_ut_pex(&[s2_addr]),
+            }
+            .write_to(&mut sock)
+            .await;
+            while PeerMessage::read_from(&mut sock).await.is_ok() {}
+        }
+    });
+
+    let p1_compact = match p1_addr {
+        SocketAddr::V4(v4) => {
+            let mut b = v4.ip().octets().to_vec();
+            b.extend_from_slice(&v4.port().to_be_bytes());
+            b
+        }
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let trk_app = Router::new().route(
+        "/announce",
+        get(move || {
+            let peers = p1_compact.clone();
+            async move {
+                let mut d = BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(120));
+                d.insert(b"min interval".to_vec(), BencodeValue::Int(60));
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(peers));
+                BencodeValue::Dict(d).encode()
+            }
+        }),
+    );
+    let trk = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_addr = trk.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk, trk_app).await;
+    });
+
+    // Rebuild torrent pointing to live tracker returning only p1_addr.
+    let _ = raw_torrent;
+    let (live_torrent, _) = build_singlefile_torrent(
+        &format!("http://{trk_addr}/announce"),
+        "Pex.Discovery.bin",
+        &payload,
+        32_768,
+        false,
+    );
+
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let storage = StorageEngine::new(db.clone());
+    let events = EventBus::default();
+    let mut rx = events.subscribe();
+    let cfg = BtNativeConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        download_dir: dl_dir.clone(),
+        resume_dir: dir.path().join("resume"),
+        enable_dht_public: false,
+        enable_pex_public: true,
+        private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+        ..Default::default()
+    };
+    let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
+    engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(live_torrent),
+            save_path: Some(dl_dir.clone()),
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap();
+
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(MonarrEvent::TransferCompleted { info_hash: h, .. }) = rx.recv().await {
+                if h == hash_hex {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        done.is_ok(),
+        "PEX-discovered seeder download should complete"
+    );
+    let snap = engine.telemetry_snapshot().await;
+    assert!(snap.counters.pex_messages_rx >= 1);
+    assert!(snap.counters.pex_peers_discovered >= 1);
+    assert!(snap.compliance_audit.overall_compliant);
+    assert_eq!(
+        std::fs::read(dl_dir.join("Pex.Discovery.bin")).unwrap(),
+        payload
+    );
+    engine.flush_stopped_announces().await;
+}
+
+#[tokio::test]
+async fn high_latency_loopback_bdp_completes_cleanly() {
+    use monarr_core::config::PrivateTrackerMode;
+
+    // 32 pieces * 32 KiB = 1 MiB across an 80 ms RTT simulated link.
+    let payload: Vec<u8> = (0..(32 * 32_768)).map(|i| (i % 251) as u8).collect();
+    let trk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_addr = trk_listener.local_addr().unwrap();
+
+    let seeder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seed_addr = seeder.local_addr().unwrap();
+
+    let (raw_torrent, meta) = build_singlefile_torrent(
+        &format!("http://{trk_addr}/announce"),
+        "High.Rtt.bin",
+        &payload,
+        32_768,
+        false,
+    );
+    let info_hash = meta.info_hash_v1;
+    let hash_hex = meta.info_hash_v1_hex.clone();
+
+    let seed_compact = match seed_addr {
+        SocketAddr::V4(v4) => {
+            let mut b = v4.ip().octets().to_vec();
+            b.extend_from_slice(&v4.port().to_be_bytes());
+            b
+        }
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let trk_app = Router::new().route(
+        "/announce",
+        get(move || {
+            let peers = seed_compact.clone();
+            async move {
+                let mut d = BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(120));
+                d.insert(b"min interval".to_vec(), BencodeValue::Int(60));
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(peers));
+                BencodeValue::Dict(d).encode()
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(trk_listener, trk_app).await;
+    });
+
+    let s_payload = payload.clone();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = seeder.accept().await {
+            let _ = Handshake::read_from(&mut sock).await.unwrap();
+            let sid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
+            let _ = sock
+                .write_all(&Handshake::new_with_caps(info_hash, sid, true, true).encode())
+                .await;
+            let _ = PeerMessage::HaveAll.write_to(&mut sock).await;
+            let _ = PeerMessage::Unchoke.write_to(&mut sock).await;
+            let mut first = true;
+            while let Ok(msg) = PeerMessage::read_from(&mut sock).await {
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = msg
+                {
+                    if first {
+                        // One RTT latency penalty per burst instead of serial blocking.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        first = false;
+                    }
+                    let off = (index as usize) * 32_768 + (begin as usize);
+                    let end = (off + length as usize).min(s_payload.len());
+                    let _ = PeerMessage::Piece {
+                        index,
+                        begin,
+                        block: bytes::Bytes::copy_from_slice(&s_payload[off..end]),
+                    }
+                    .write_to(&mut sock)
+                    .await;
+                }
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let storage = StorageEngine::new(db.clone());
+    let events = EventBus::default();
+    let mut rx = events.subscribe();
+    let cfg = BtNativeConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        download_dir: dl_dir.clone(),
+        resume_dir: dir.path().join("resume"),
+        enable_dht_public: false,
+        enable_pex_public: true,
+        private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+        ..Default::default()
+    };
+    let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
+    engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(raw_torrent),
+            save_path: Some(dl_dir.clone()),
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap();
+
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(MonarrEvent::TransferCompleted { info_hash: h, .. }) = rx.recv().await {
+                if h == hash_hex {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "high-RTT pipelined transfer timed out");
+    let snap = engine.telemetry_snapshot().await;
+    assert_eq!(snap.counters.protocol_errors, 0);
+    assert_eq!(snap.counters.total_corrupt_pieces, 0);
+    assert_eq!(snap.counters.write_queue_pending_bytes, 0);
+    assert!(snap.compliance_audit.overall_compliant);
+    assert_eq!(std::fs::read(dl_dir.join("High.Rtt.bin")).unwrap(), payload);
+    engine.flush_stopped_announces().await;
 }

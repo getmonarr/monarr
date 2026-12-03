@@ -47,6 +47,15 @@ pub struct BtTelemetryCounters {
     pub bep10_private_drops: AtomicU64,
     pub strict_whitelist_blocks: AtomicU64,
     pub infohash_collision_blocks: AtomicU64,
+    pub dht_queries_sent: AtomicU64,
+    pub dht_peers_discovered: AtomicU64,
+    pub pex_messages_rx: AtomicU64,
+    pub pex_messages_tx: AtomicU64,
+    pub pex_peers_discovered: AtomicU64,
+    pub write_queue_pending_bytes: AtomicU64,
+    pub file_pool_hits: AtomicU64,
+    pub file_pool_misses: AtomicU64,
+    pub snubbed_peers_evicted: AtomicU64,
 }
 
 impl BtTelemetryCounters {
@@ -95,6 +104,15 @@ impl BtTelemetryCounters {
             bep10_private_drops: self.bep10_private_drops.load(Ordering::Relaxed),
             strict_whitelist_blocks: self.strict_whitelist_blocks.load(Ordering::Relaxed),
             infohash_collision_blocks: self.infohash_collision_blocks.load(Ordering::Relaxed),
+            dht_queries_sent: self.dht_queries_sent.load(Ordering::Relaxed),
+            dht_peers_discovered: self.dht_peers_discovered.load(Ordering::Relaxed),
+            pex_messages_rx: self.pex_messages_rx.load(Ordering::Relaxed),
+            pex_messages_tx: self.pex_messages_tx.load(Ordering::Relaxed),
+            pex_peers_discovered: self.pex_peers_discovered.load(Ordering::Relaxed),
+            write_queue_pending_bytes: self.write_queue_pending_bytes.load(Ordering::Relaxed),
+            file_pool_hits: self.file_pool_hits.load(Ordering::Relaxed),
+            file_pool_misses: self.file_pool_misses.load(Ordering::Relaxed),
+            snubbed_peers_evicted: self.snubbed_peers_evicted.load(Ordering::Relaxed),
         }
     }
 }
@@ -134,6 +152,24 @@ pub struct BtGlobalCountersSnapshot {
     pub bep10_private_drops: u64,
     pub strict_whitelist_blocks: u64,
     pub infohash_collision_blocks: u64,
+    #[serde(default)]
+    pub dht_queries_sent: u64,
+    #[serde(default)]
+    pub dht_peers_discovered: u64,
+    #[serde(default)]
+    pub pex_messages_rx: u64,
+    #[serde(default)]
+    pub pex_messages_tx: u64,
+    #[serde(default)]
+    pub pex_peers_discovered: u64,
+    #[serde(default)]
+    pub write_queue_pending_bytes: u64,
+    #[serde(default)]
+    pub file_pool_hits: u64,
+    #[serde(default)]
+    pub file_pool_misses: u64,
+    #[serde(default)]
+    pub snubbed_peers_evicted: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +177,8 @@ pub struct BtComplianceAuditReport {
     pub honest_immutable_identity: bool,
     pub strict_whitelist_interlock_active: bool,
     pub zero_bep27_leaks: bool,
+    pub dht_socket_closed_when_strict: bool,
+    pub zero_pex_or_dht_on_private: bool,
     pub downloaded_matches_verified_only: bool,
     pub completed_fired_at_most_once: bool,
     pub min_interval_respected: bool,
@@ -197,6 +235,12 @@ pub struct BtEngineTelemetry {
     pub user_agent: String,
     pub listen_port: u16,
     pub listener_running: bool,
+    #[serde(default)]
+    pub private_tracker_mode: String,
+    #[serde(default)]
+    pub strict_private_mode_active: bool,
+    #[serde(default)]
+    pub dht_socket_running: bool,
     pub active_torrents: usize,
     pub connected_peers_total: usize,
     pub banned_ips_count: usize,

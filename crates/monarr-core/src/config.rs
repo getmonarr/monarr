@@ -484,6 +484,20 @@ impl Default for StorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateTrackerMode {
+    /// Automatically engage global strict private mode (closing DHT/PEX/BEP-10)
+    /// whenever approved_private_trackers is non-empty or any private=1 torrent is active.
+    #[default]
+    Auto,
+    /// Always keep DHT, PEX, LSD, BEP-10, and WebSeeds hard-disabled engine-wide.
+    AlwaysStrict,
+    /// Allow public discovery (DHT/PEX) for non-private torrents while still enforcing
+    /// BEP-27 isolation per private torrent.
+    PublicAllowed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BtNativeConfig {
@@ -495,6 +509,8 @@ pub struct BtNativeConfig {
     pub user_agent: String,
     /// Deprecated no-op field kept for config compatibility; BEP-27 `private=1` is always enforced.
     pub allow_private_override: bool,
+    #[serde(default)]
+    pub private_tracker_mode: PrivateTrackerMode,
     pub enable_dht_public: bool,
     pub enable_pex_public: bool,
     pub enable_lsd_public: bool,
@@ -522,6 +538,7 @@ impl Default for BtNativeConfig {
             peer_id_prefix: "-MN0100-".to_string(),
             user_agent: "Monarr/0.1.0".to_string(),
             allow_private_override: false,
+            private_tracker_mode: PrivateTrackerMode::Auto,
             enable_dht_public: true,
             enable_pex_public: true,
             enable_lsd_public: false,

@@ -373,6 +373,9 @@ pub trait ControlPlane: Send + Sync {
     async fn bt_native_telemetry(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
+    async fn bt_native_set_strict_mode(&self, _enabled: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
 
     // -------------------------------------------------------------------------
     // Native TV Automation & Temporary Sonarr v3 Compatibility Surface

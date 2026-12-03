@@ -1,3 +1,4 @@
+use bytes::{Bytes, BytesMut};
 use monarr_core::{MonarrError, Result};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -96,7 +97,7 @@ pub enum PeerMessage {
     Piece {
         index: u32,
         begin: u32,
-        block: Vec<u8>,
+        block: Bytes,
     },
     Cancel {
         index: u32,
@@ -231,6 +232,14 @@ impl PeerMessage {
     }
 
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
+        let mut scratch = BytesMut::with_capacity(32 * 1024);
+        Self::read_from_buf(reader, &mut scratch).await
+    }
+
+    pub async fn read_from_buf<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        scratch: &mut BytesMut,
+    ) -> Result<Self> {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
@@ -242,10 +251,21 @@ impl PeerMessage {
                 "peer message length {len} exceeds safety bound"
             )));
         }
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await?;
-        let msg_id = payload[0];
-        let body = &payload[1..];
+        scratch.clear();
+        scratch.resize(len, 0);
+        reader.read_exact(scratch).await?;
+        let msg_id = scratch[0];
+        if msg_id == 7 && len >= 9 {
+            let index = u32::from_be_bytes(scratch[1..5].try_into().unwrap_or([0; 4]));
+            let begin = u32::from_be_bytes(scratch[5..9].try_into().unwrap_or([0; 4]));
+            let block = scratch.split_off(9).freeze();
+            return Ok(Self::Piece {
+                index,
+                begin,
+                block,
+            });
+        }
+        let body = &scratch[1..];
         match msg_id {
             0 => Ok(Self::Choke),
             1 => Ok(Self::Unchoke),
@@ -259,11 +279,6 @@ impl PeerMessage {
                 index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
                 begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
                 length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
-            }),
-            7 if body.len() >= 8 => Ok(Self::Piece {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
-                block: body[8..].to_vec(),
             }),
             8 if body.len() == 12 => Ok(Self::Cancel {
                 index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
