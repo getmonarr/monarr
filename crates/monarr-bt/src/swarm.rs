@@ -1989,6 +1989,9 @@ impl SwarmCoordinator {
                     }
                 } => {
                     if let Ok(idx) = hv {
+                        in_flight_map.retain(|&(p_idx, _), _| p_idx != idx);
+                        hot.in_flight_blocks
+                            .store(in_flight_map.len() as u32, Ordering::Relaxed);
                         if !local_peer_bf.has(idx) {
                             let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Have(idx)));
                         }

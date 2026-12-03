@@ -549,7 +549,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_wide_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 2600,
+        default: 2400,
         hard_min: 500,
         hard_max: 6000,
         regime: "endgame",
@@ -714,7 +714,7 @@ impl BtTuningDials {
             endgame_max_fanout: AtomicU64::new(3),
             endgame_budget_tail: AtomicU64::new(2),
             endgame_in_flight_expiry_ms: AtomicU64::new(5000),
-            endgame_wide_age_gate_ms: AtomicU64::new(2600),
+            endgame_wide_age_gate_ms: AtomicU64::new(2400),
             write_queue_max_mib: AtomicU64::new(48),
             write_workers_target: AtomicU64::new(4),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
@@ -958,7 +958,7 @@ mod tests {
         assert_eq!(snap.get("peer_turnover_interval_secs"), Some(&300));
         assert_eq!(snap.get("max_peers_per_torrent"), Some(&50));
         assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&384));
-        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2600));
+        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2400));
         assert_eq!(snap.get("default_peer_reqq"), Some(&500));
         assert_eq!(snap.get("max_pipeline_depth"), Some(&1024));
     }
