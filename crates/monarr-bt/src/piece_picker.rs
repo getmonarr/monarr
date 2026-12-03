@@ -145,6 +145,7 @@ pub struct PiecePicker {
     dials: Arc<BtTuningDials>,
     telemetry: Option<Arc<BtTelemetryCounters>>,
     buf_pool: Option<Arc<PieceBufferPool>>,
+    pending_timeout_cancels: Vec<(u64, u32, u32, u32)>,
     pub duplicate_blocks: u64,
     pub duplicate_block_bytes: u64,
     pub request_timeouts: u64,
@@ -178,6 +179,7 @@ impl PiecePicker {
             dials: Arc::new(BtTuningDials::default()),
             telemetry: None,
             buf_pool: None,
+            pending_timeout_cancels: Vec::new(),
             duplicate_blocks: 0,
             duplicate_block_bytes: 0,
             request_timeouts: 0,
@@ -234,10 +236,15 @@ impl PiecePicker {
         self.have.is_complete()
     }
 
+    pub fn take_timeout_cancels(&mut self) -> Vec<(u64, u32, u32, u32)> {
+        std::mem::take(&mut self.pending_timeout_cancels)
+    }
+
     pub fn is_endgame_tail(&self) -> bool {
         let thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
+        let expiry_thresh = thresh.max(24);
         !self.in_flight.is_empty()
-            && self.in_flight.len() <= thresh
+            && self.in_flight.len() <= expiry_thresh
             && self.have.count_ones() + self.in_flight.len() >= self.piece_sizes.len()
     }
 
@@ -340,9 +347,10 @@ impl PiecePicker {
         }
 
         let endgame_thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
+        let expiry_thresh = endgame_thresh.max(24);
         let any_unopened = self.have.count_ones() + self.in_flight.len() < self.piece_sizes.len();
         let in_tight_endgame =
-            !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= endgame_thresh;
+            !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= expiry_thresh;
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
             self.last_timeout_sweep = now;
             let timeout = if in_tight_endgame {
@@ -354,12 +362,19 @@ impl PiecePicker {
             } else {
                 self.request_timeout
             };
-            for piece in self.in_flight.values_mut() {
+            for (&piece_idx, piece) in &mut self.in_flight {
                 for b in &mut piece.blocks {
                     if !b.received && !b.requested_by.is_empty() {
                         let before = b.requested_by.len();
-                        b.requested_by
-                            .retain(|(_, ts)| now.saturating_duration_since(*ts) <= timeout);
+                        b.requested_by.retain(|&(p_key, ts)| {
+                            if now.saturating_duration_since(ts) <= timeout {
+                                true
+                            } else {
+                                self.pending_timeout_cancels
+                                    .push((p_key, piece_idx, b.begin, b.length));
+                                false
+                            }
+                        });
                         let removed = before.saturating_sub(b.requested_by.len());
                         self.request_timeouts =
                             self.request_timeouts.saturating_add(removed as u64);
@@ -1070,10 +1085,10 @@ mod tests {
     #[test]
     fn endgame_waits_for_bounded_tail_and_caps_duplicates_per_pump() {
         let now = Instant::now();
-        let later_1100 = now + Duration::from_millis(1100);
+        let later_1600 = now + Duration::from_millis(1600);
         let later_2000 = now + Duration::from_millis(2000);
 
-        // > 12 in-flight pieces (all opened): wide-tail age gate (2200ms) blocks duplicates at +2000ms.
+        // > 12 in-flight pieces (all opened): wide-tail age gate (2800ms) blocks duplicates at +2000ms.
         let large_map = dummy_map(25, 16_384, 25 * 16_384);
         let mut large_picker = PiecePicker::new(Bitfield::new(25), &large_map);
         let mut large_bf = Bitfield::new(25);
@@ -1091,7 +1106,7 @@ mod tests {
         );
 
         // <= 12 (and > 4) in-flight pieces: age gate blocks now, skips < 1 MiB/s peer before 2500ms,
-        // and emits 1 duplicate onto >= 1 MiB/s peer at +1100ms.
+        // and emits 1 duplicate onto >= 1 MiB/s peer at +1600ms (age gate 1500ms).
         let tail_map = dummy_map(10, 16_384, 10 * 16_384);
         let mut tail_picker = PiecePicker::new(Bitfield::new(10), &tail_map);
         let mut tail_bf = Bitfield::new(10);
@@ -1109,13 +1124,13 @@ mod tests {
         );
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_1100, 64 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 64 * 1024)
                 .len(),
             0
         );
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_1100, 2 * 1024 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 2 * 1024 * 1024)
                 .len(),
             1
         );
@@ -1302,32 +1317,32 @@ mod tests {
     #[test]
     fn endgame_wide_rescue_triggers_when_no_unopened_pieces_remain() {
         let now = Instant::now();
-        let map = dummy_map(20, 16_384, 20 * 16_384);
-        let mut picker = PiecePicker::new(Bitfield::new(20), &map);
-        let bf = Bitfield::full(20);
+        let map = dummy_map(28, 16_384, 28 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(28), &map);
+        let bf = Bitfield::full(28);
         picker.on_peer_bitfield(&bf);
         picker.on_peer_bitfield(&bf);
 
-        assert_eq!(picker.next_requests(1, &bf, 20, now).len(), 20);
+        assert_eq!(picker.next_requests(1, &bf, 28, now).len(), 28);
         assert!(!picker.is_endgame_tail());
 
-        // Before 2200ms wide-tail gate, fast peer gets 0 duplicates when >12 pieces are in flight.
+        // Before 2800ms wide-tail gate, fast peer gets 0 duplicates when >12 pieces are in flight.
         assert_eq!(
             picker
                 .next_requests_with_rate(
                     2,
                     &bf,
                     8,
-                    now + Duration::from_millis(1900),
+                    now + Duration::from_millis(2500),
                     2 * 1024 * 1024
                 )
                 .len(),
             0
         );
-        // Past 2200ms wide-tail gate, fast (>= 2 MiB/s) peer rescues 1 straggler block (budget=1 in wide tail); <2 MiB/s peer does not.
+        // Past 2800ms wide-tail gate, fast (>= 2 MiB/s) peer rescues 1 straggler block (budget=1 in wide tail); <2 MiB/s peer does not.
         assert_eq!(
             picker
-                .next_requests_with_rate(3, &bf, 8, now + Duration::from_millis(2300), 1024 * 1024)
+                .next_requests_with_rate(3, &bf, 8, now + Duration::from_millis(2900), 1024 * 1024)
                 .len(),
             0
         );
@@ -1335,7 +1350,7 @@ mod tests {
             2,
             &bf,
             8,
-            now + Duration::from_millis(2300),
+            now + Duration::from_millis(2900),
             2 * 1024 * 1024,
         );
         assert_eq!(rescue.len(), 1);
@@ -1354,7 +1369,7 @@ mod tests {
         // Peer 1 requests all 32 blocks across 16 pieces at `past` (-3200ms).
         let initial = picker.next_requests_with_rate(1, &bf, 32, past, 2 * 1024 * 1024);
         assert_eq!(initial.len(), 32);
-        assert!(!picker.is_endgame_tail());
+        assert!(picker.is_endgame_tail());
 
         // Deliver block 0 of piece 0 now -> piece 0 is actively streaming so it must not be duplicated;
         // also leave pieces 1..15 idle for 3200ms -> rescue must target an idle piece, not piece 0.
@@ -1375,29 +1390,33 @@ mod tests {
     fn wide_tail_does_not_silently_expire_blocks_at_5s_without_cancel() {
         let now = Instant::now();
 
-        // Wide tail (20 > 12): 6s (> 5s endgame expiry, < 30s normal timeout) must NOT expire blocks silently.
-        let wide_map = dummy_map(20, 16_384, 20 * 16_384);
-        let mut wide_picker = PiecePicker::new(Bitfield::new(20), &wide_map);
-        let wide_bf = Bitfield::full(20);
+        // Wide tail (28 > 24): 6s (> 5s endgame expiry, < 30s normal timeout) must NOT expire blocks silently.
+        let wide_map = dummy_map(28, 16_384, 28 * 16_384);
+        let mut wide_picker = PiecePicker::new(Bitfield::new(28), &wide_map);
+        let wide_bf = Bitfield::full(28);
         wide_picker.on_peer_bitfield(&wide_bf);
-        assert_eq!(wide_picker.next_requests(1, &wide_bf, 20, now).len(), 20);
+        assert_eq!(wide_picker.next_requests(1, &wide_bf, 28, now).len(), 28);
         let _ =
             wide_picker.next_requests_with_rate(2, &wide_bf, 4, now + Duration::from_secs(6), 0);
         assert_eq!(wide_picker.request_timeouts, 0);
+        assert!(wide_picker.take_timeout_cancels().is_empty());
         assert!(wide_picker
             .in_flight
             .values()
             .all(|p| p.unrequested_blocks == 0));
 
-        // Tight tail (6 <= 12): 6s (> 5s endgame expiry) MUST expire blocks cleanly for re-request.
-        let tight_map = dummy_map(6, 16_384, 6 * 16_384);
-        let mut tight_picker = PiecePicker::new(Bitfield::new(6), &tight_map);
-        let tight_bf = Bitfield::full(6);
+        // Tight tail (20 <= 24): 6s (> 5s endgame expiry) MUST expire blocks cleanly AND emit BEP-3 Cancel tuples.
+        let tight_map = dummy_map(20, 16_384, 20 * 16_384);
+        let mut tight_picker = PiecePicker::new(Bitfield::new(20), &tight_map);
+        let tight_bf = Bitfield::full(20);
         tight_picker.on_peer_bitfield(&tight_bf);
-        assert_eq!(tight_picker.next_requests(1, &tight_bf, 6, now).len(), 6);
+        assert_eq!(tight_picker.next_requests(1, &tight_bf, 20, now).len(), 20);
         let _ =
             tight_picker.next_requests_with_rate(2, &tight_bf, 4, now + Duration::from_secs(6), 0);
         assert!(tight_picker.request_timeouts > 0);
+        let cancels = tight_picker.take_timeout_cancels();
+        assert_eq!(cancels.len(), 20);
+        assert!(cancels.iter().all(|(p, _, _, _)| *p == 1));
     }
 
     #[test]
@@ -1410,14 +1429,14 @@ mod tests {
         picker.on_peer_bitfield(&bf);
 
         assert_eq!(picker.next_requests(1, &bf, 60, now).len(), 60);
-        // Calling 40 times for Peer 2 at +2300ms yields strictly 32 total hedged blocks (capped by wide_tail 32-block cap).
+        // Calling 40 times for Peer 2 at +2900ms yields strictly 32 total hedged blocks (capped by wide_tail 32-block cap).
         let mut total_peer2 = 0usize;
         for _ in 0..40 {
             let r = picker.next_requests_with_rate(
                 2,
                 &bf,
                 8,
-                now + Duration::from_millis(2300),
+                now + Duration::from_millis(2900),
                 2 * 1024 * 1024,
             );
             total_peer2 += r.len();
@@ -1429,7 +1448,7 @@ mod tests {
                     2,
                     &bf,
                     8,
-                    now + Duration::from_millis(2300),
+                    now + Duration::from_millis(2900),
                     2 * 1024 * 1024,
                 )
                 .len(),
@@ -1449,7 +1468,7 @@ mod tests {
                 2,
                 &dl_bf,
                 8,
-                now + Duration::from_millis(2300),
+                now + Duration::from_millis(2900),
                 2 * 1024 * 1024,
             );
         }

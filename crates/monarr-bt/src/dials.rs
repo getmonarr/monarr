@@ -381,7 +381,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "max_in_flight_pieces_cap",
         subsystem: "picker",
         unit: "pieces",
-        default: 384,
+        default: 416,
         hard_min: 64,
         hard_max: 512,
         regime: "steady_state",
@@ -489,7 +489,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 1000,
+        default: 1500,
         hard_min: 150,
         hard_max: 3000,
         regime: "endgame",
@@ -501,7 +501,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_tail_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 500,
+        default: 900,
         hard_min: 100,
         hard_max: 2000,
         regime: "endgame",
@@ -549,7 +549,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_wide_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 2200,
+        default: 2800,
         hard_min: 500,
         hard_max: 6000,
         regime: "endgame",
@@ -700,7 +700,7 @@ impl BtTuningDials {
             msg_burst_drain_limit: AtomicU64::new(16),
             pump_tick_ms: AtomicU64::new(250),
             rate_meter_mid_window_ms: AtomicU64::new(500),
-            max_in_flight_pieces_cap: AtomicU64::new(384),
+            max_in_flight_pieces_cap: AtomicU64::new(416),
             in_flight_mem_budget_mib: AtomicU64::new(128),
             owner_quota_fast_8m: AtomicU64::new(56),
             owner_quota_med_3m: AtomicU64::new(36),
@@ -709,12 +709,12 @@ impl BtTuningDials {
             ttfb_rescue_age_ms: AtomicU64::new(150),
             ttfb_rescue_max_blocks: AtomicU64::new(16),
             endgame_piece_threshold: AtomicU64::new(12),
-            endgame_age_gate_ms: AtomicU64::new(1000),
-            endgame_tail_age_gate_ms: AtomicU64::new(500),
+            endgame_age_gate_ms: AtomicU64::new(1500),
+            endgame_tail_age_gate_ms: AtomicU64::new(900),
             endgame_max_fanout: AtomicU64::new(3),
             endgame_budget_tail: AtomicU64::new(2),
             endgame_in_flight_expiry_ms: AtomicU64::new(5000),
-            endgame_wide_age_gate_ms: AtomicU64::new(2200),
+            endgame_wide_age_gate_ms: AtomicU64::new(2800),
             write_queue_max_mib: AtomicU64::new(48),
             write_workers_target: AtomicU64::new(4),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
@@ -957,8 +957,8 @@ mod tests {
         assert_eq!(snap.get("dht_upload_rate_limit_bps"), Some(&8000));
         assert_eq!(snap.get("peer_turnover_interval_secs"), Some(&300));
         assert_eq!(snap.get("max_peers_per_torrent"), Some(&50));
-        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&384));
-        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2200));
+        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&416));
+        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2800));
         assert_eq!(snap.get("default_peer_reqq"), Some(&500));
         assert_eq!(snap.get("max_pipeline_depth"), Some(&1024));
     }

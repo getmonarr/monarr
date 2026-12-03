@@ -2721,17 +2721,24 @@ impl SwarmCoordinator {
         }
         let room = target_depth - current_in_flight;
         let now = Instant::now();
-        let reqs = match entry.picker.lock() {
-            Ok(mut pk) => pk.next_requests_with_context(
-                peer_key,
-                peer_bf,
-                room,
-                now,
-                rate_bps,
-                Some(current_in_flight),
-            ),
+        let (reqs, timeout_cancels) = match entry.picker.lock() {
+            Ok(mut pk) => {
+                let reqs = pk.next_requests_with_context(
+                    peer_key,
+                    peer_bf,
+                    room,
+                    now,
+                    rate_bps,
+                    Some(current_in_flight),
+                );
+                let cancels = pk.take_timeout_cancels();
+                (reqs, cancels)
+            }
             Err(_) => return,
         };
+        for (cp_key, c_idx, c_begin, c_len) in timeout_cancels {
+            self.send_cancels_simple(entry, c_idx, c_begin, c_len, &[cp_key]);
+        }
         for r in reqs {
             if tx
                 .try_send(OutboundWireItem::control(PeerMessage::Request {
