@@ -29,6 +29,7 @@ pub struct MonarrConfig {
     pub horizon: HorizonConfig,
     pub email: EmailConfig,
     pub globe: GlobeConfig,
+    pub plex: PlexConfig,
 }
 
 impl MonarrConfig {
@@ -54,6 +55,29 @@ impl MonarrConfig {
             .db_path
             .clone()
             .unwrap_or_else(|| self.general.data_dir.join("monarr.db"))
+    }
+
+    /// Resolve effective Plex configuration, transparently falling back to legacy
+    /// `media.plex_refresh_url`, `media.plex_token`, and `media.plex_tv_section_ids`
+    /// when dedicated `[plex]` fields are unset.
+    pub fn effective_plex_config(&self) -> PlexConfig {
+        let mut eff = self.plex.clone();
+        if eff.url.as_ref().is_none_or(|s| s.trim().is_empty()) {
+            eff.url = self.media.plex_refresh_url.clone();
+        }
+        if eff.token.as_ref().is_none_or(|s| s.is_empty()) {
+            eff.token = self.media.plex_token.clone();
+        }
+        if eff.sections.is_empty() {
+            eff.sections = self.media.resolved_plex_tv_section_ids();
+        }
+        if !eff.enabled
+            && eff.url.as_ref().is_some_and(|s| !s.trim().is_empty())
+            && eff.token.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            eff.enabled = true;
+        }
+        eff
     }
 
     /// Returns a JSON representation with all `SecretString` fields redacted automatically.
@@ -119,6 +143,7 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     keep_if_redacted(&mut updated.media.tmdb_api_key, &prev.media.tmdb_api_key);
     keep_if_redacted(&mut updated.media.tvdb_api_key, &prev.media.tvdb_api_key);
     keep_if_redacted(&mut updated.media.plex_token, &prev.media.plex_token);
+    keep_if_redacted(&mut updated.plex.token, &prev.plex.token);
     keep_if_redacted(
         &mut updated.media.opensubtitles_api_key,
         &prev.media.opensubtitles_api_key,
@@ -266,6 +291,7 @@ pub struct ModulesConfig {
     pub live_tv: bool,
     pub horizon: bool,
     pub mediaserver: bool,
+    pub plex: bool,
     pub web: bool,
     pub mcp: bool,
 }
@@ -304,6 +330,7 @@ impl Default for ModulesConfig {
             live_tv: false,
             horizon: true,
             mediaserver: true,
+            plex: true,
             web: true,
             mcp: true,
         }
@@ -344,6 +371,7 @@ impl ModulesConfig {
             ModuleId::LiveTv => self.live_tv,
             ModuleId::Horizon => self.horizon,
             ModuleId::MediaServer => self.mediaserver,
+            ModuleId::Plex => self.plex,
             ModuleId::Web => self.web,
             ModuleId::Mcp => self.mcp,
         }
@@ -382,6 +410,7 @@ impl ModulesConfig {
             ModuleId::LiveTv => self.live_tv = enabled,
             ModuleId::Horizon => self.horizon = enabled,
             ModuleId::MediaServer => self.mediaserver = enabled,
+            ModuleId::Plex => self.plex = enabled,
             ModuleId::Web => self.web = enabled,
             ModuleId::Mcp => self.mcp = enabled,
         }
@@ -1841,6 +1870,56 @@ impl Default for GlobeConfig {
 impl GlobeConfig {
     pub fn clamped_tick_ms(&self) -> u64 {
         self.tick_ms.clamp(250, 5000)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlexPathMapping {
+    pub monarr_prefix: String,
+    pub plex_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlexConfig {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub token: Option<SecretString>,
+    pub machine_id: Option<String>,
+    pub client_identifier: Option<String>,
+    pub sections: Vec<u32>,
+    pub path_mappings: Vec<PlexPathMapping>,
+    pub scan_debounce_secs: u64,
+    pub sync_interval_secs: u64,
+    pub session_poll_fallback_secs: u64,
+    /// `"off"` | `"fallback"` | `"prefer_plex"`
+    pub artwork_mode: String,
+    pub artwork_cache_max_mb: u64,
+    pub defer_maintenance_during_streams: bool,
+    pub mask_usernames_in_ui: bool,
+    pub log_player_ips: bool,
+}
+
+impl Default for PlexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            token: None,
+            machine_id: None,
+            client_identifier: None,
+            sections: Vec::new(),
+            path_mappings: Vec::new(),
+            scan_debounce_secs: 8,
+            sync_interval_secs: 21600,
+            session_poll_fallback_secs: 30,
+            artwork_mode: "fallback".to_string(),
+            artwork_cache_max_mb: 64,
+            defer_maintenance_during_streams: true,
+            mask_usernames_in_ui: false,
+            log_player_ips: false,
+        }
     }
 }
 

@@ -248,6 +248,34 @@ impl McpServer {
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
+                "name": "monarr_plex_status",
+                "description": "Inspect connected Plex Media Server health, sections, active stream count, and recent coalesced scans.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_sessions",
+                "description": "List live active Plex playback sessions (Direct Play vs Transcode, user, player, progress).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_drift",
+                "description": "Run 3-way Plex drift audit across Disk, Monarr Catalog, and Plex Library (missing_in_plex, unmatched, plex_only, stale).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_scan",
+                "description": "Trigger a targeted path-scoped Plex library scan (defaults to dry_run=true; pass dry_run=false with confirm_token when required).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Monarr or Plex folder path to scan" },
+                        "section_key": { "type": "string", "description": "Optional Plex library section key (auto-resolved from path if omitted)" },
+                        "dry_run": { "type": "boolean", "description": "Default true; set false to actually call Plex refresh" },
+                        "confirm_token": { "type": "string", "description": "Confirmation token returned when dry_run=false requires explicit confirm" }
+                    }
+                }
+            },
+            {
                 "name": "monarr_secrets_status",
                 "description": "Inspect write-only encrypted vault status (configured secret slots and masked hints; never returns plaintext secret values).",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -1693,6 +1721,63 @@ impl McpServer {
                 })))
             }
             "monarr_mediaserver_status" => self.control.mediaserver_status().await,
+            "monarr_plex_status" => self.control.plex_status().await,
+            "monarr_plex_sessions" => {
+                let res = self.control.plex_sessions().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_plex_drift" => {
+                let res = self.control.plex_drift().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_plex_scan" => {
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let action_desc = format!(
+                    "plex_scan:section={:?}:path={:?}",
+                    args.get("section_key").and_then(|v| v.as_str()),
+                    args.get("path").and_then(|v| v.as_str()),
+                );
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                    if self.cfg.require_explicit_confirm_for_destructive {
+                        let provided = args.get("confirm_token").and_then(|v| v.as_str());
+                        if let Err(token) = self.check_or_issue_confirm(&action_desc, provided) {
+                            self.audit(
+                                name,
+                                &action_desc,
+                                true,
+                                false,
+                                "confirmation_required",
+                                &action_desc,
+                            )
+                            .await;
+                            return Ok(json!({
+                                "confirmation_required": true,
+                                "dry_run": true,
+                                "confirm_token": token,
+                                "expires_in_secs": 300,
+                                "tool": name,
+                                "planned_action": action_desc,
+                                "message": "Re-invoke with confirm_token to execute live Plex scan."
+                            }));
+                        }
+                    }
+                }
+                let res = self
+                    .control
+                    .plex_scan(json!({
+                        "path": args.get("path").and_then(|v| v.as_str()),
+                        "section_key": args.get("section_key").and_then(|v| v.as_str()),
+                        "dry_run": dry_run,
+                    }))
+                    .await?;
+                self.audit(name, &action_desc, dry_run, !dry_run, "ok", "plex_scan")
+                    .await;
+                Ok(res)
+            }
             "monarr_secrets_status" => self.control.secrets_list().await,
             "monarr_btn_intel" => {
                 let res = self.control.guardian_btn_intel().await?;
@@ -3024,6 +3109,10 @@ mod tests {
             "monarr_youtube_channel_add",
             "monarr_youtube_poll",
             "monarr_youtube_grab",
+            "monarr_plex_status",
+            "monarr_plex_sessions",
+            "monarr_plex_drift",
+            "monarr_plex_scan",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }

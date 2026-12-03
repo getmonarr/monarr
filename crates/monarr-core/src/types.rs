@@ -40,6 +40,7 @@ pub enum ModuleId {
     LiveTv,
     Horizon,
     MediaServer,
+    Plex,
     Web,
     Mcp,
 }
@@ -77,6 +78,7 @@ impl ModuleId {
         ModuleId::LiveTv,
         ModuleId::Horizon,
         ModuleId::MediaServer,
+        ModuleId::Plex,
         ModuleId::Web,
         ModuleId::Mcp,
     ];
@@ -114,6 +116,7 @@ impl ModuleId {
             Self::LiveTv => "live-tv",
             Self::Horizon => "horizon",
             Self::MediaServer => "mediaserver",
+            Self::Plex => "plex",
             Self::Web => "web",
             Self::Mcp => "mcp",
         }
@@ -166,6 +169,7 @@ impl ModuleId {
             "live-tv" | "live_tv" | "dispatcharr" | "tunarr" => Some(Self::LiveTv),
             "horizon" => Some(Self::Horizon),
             "mediaserver" | "media-server" | "stream" => Some(Self::MediaServer),
+            "plex" | "pms" => Some(Self::Plex),
             "web" | "ui" => Some(Self::Web),
             "mcp" => Some(Self::Mcp),
             _ => None,
@@ -203,6 +207,7 @@ impl ModuleId {
             | Self::Invites
             | Self::LiveTv
             | Self::MediaServer
+            | Self::Plex
             | Self::Web
             | Self::Mcp => ArrArchetype::RequestsAndOps,
         }

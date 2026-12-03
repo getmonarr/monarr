@@ -35,12 +35,14 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div id="sidebar-backdrop" class="drawer-backdrop hidden" style="z-index:35;" onclick="toggleMobileSidebar(false)"></div>
 <header class="arr-header">
 <div class="arr-logo-zone">
-<button class="header-icon-btn mobile-only" type="button" onclick="toggleMobileSidebar(true)" aria-label="Open menu">Menu</button>
+<button class="header-icon-btn mobile-only" type="button" onclick="toggleMobileSidebar()" aria-label="Toggle menu">Menu</button>
+<button class="arr-brand-btn" type="button" onclick="showTab('overview')" title="Return to System Status &amp; Overview">
 <span class="brand-mark" style="width:28px;height:28px;" data-ico="brand" data-ico-size="20"></span>
-<div style="min-width:0;">
+<span style="min-width:0;display:block;">
 <span class="sb-title">MONARR</span>
 <span class="sb-sub trunc" id="sb-instance">control plane</span>
-</div>
+</span>
+</button>
 </div>
 <div class="topbar-left">
 <button class="cmd-trigger" type="button" onclick="openCmdPalette()">
@@ -70,6 +72,14 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </header>
 <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
 <nav class="sb-nav">
+<button class="nav-item nav-item-globe" data-tab="globe" title="Live 3D/2D Swarm Globe" onclick="showTab('globe', this)">
+<span class="nav-item-main"><span data-ico="globe"></span><span>Swarm Globe</span></span>
+<span class="nav-item-meta">
+<span id="nav-globe-dot" class="nav-globe-dot" aria-hidden="true"></span>
+<span class="nav-badge blue hidden" id="nav-badge-globe">0</span>
+</span>
+</button>
+<div class="nav-sep" role="separator"></div>
 <button class="nav-item" data-tab="tv" title="TV (Sonarr)" onclick="showTab('tv', this)">
 <span class="nav-item-main"><span data-ico="tv"></span><span>Series</span></span>
 <span class="nav-badge blue hidden" id="nav-badge-tv">0</span>
@@ -100,9 +110,6 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </button>
 <button class="nav-subitem" data-tab="transfers" onclick="showTab('transfers', this)">
 <span>Transfers</span><span class="nav-badge hidden" id="nav-badge-transfers">0</span>
-</button>
-<button class="nav-subitem" data-tab="globe" onclick="showTab('globe', this)">
-<span>Swarm Globe</span><span class="nav-badge blue hidden" id="nav-badge-globe">0</span>
 </button>
 <button class="nav-subitem" data-tab="wanted" data-wsub="history" onclick="showWantedSub('history', this)"><span>History</span></button>
 <button class="nav-subitem" data-tab="wanted" data-wsub="blocklist" onclick="showWantedSub('blocklist', this)"><span>Blocklist</span></button>
@@ -138,6 +145,9 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <span>HnR Guardian</span><span class="nav-badge orange hidden" id="nav-badge-guardian">0</span>
 </button>
 <button class="nav-subitem" data-tab="automation" onclick="showTab('automation', this)"><span>Automation &amp; Ops</span></button>
+<button class="nav-subitem" data-tab="plex" onclick="showTab('plex', this)">
+<span>Plex Server</span><span class="nav-badge blue hidden" id="nav-badge-plex">0</span>
+</button>
 </div>
 </div>
 <div id="nav-group-system" class="nav-group open has-active">
@@ -175,6 +185,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-toolbar">
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
+<button class="tb-btn" type="button" onclick="showTab('globe')"><span data-ico="globe"></span><span>Swarm Globe</span></button>
 <button class="tb-btn" type="button" onclick="showTab('tv')"><span data-ico="tv"></span><span>Series</span></button>
 <button class="tb-btn" type="button" onclick="showTab('movies')"><span data-ico="movie"></span><span>Movies</span></button>
 <button class="tb-btn" type="button" onclick="showWantedSub('missing')"><span data-ico="wanted"></span><span>Wanted</span></button>
@@ -186,6 +197,16 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-page-body">
 <div id="overview-onboarding-banner" class="onb-overview-banner hidden"></div>
 <div id="overview-kpis" class="kpi-grid"></div>
+<div id="overview-plex-sessions" class="card hidden">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>Now Playing on Plex</h2>
+<span id="overview-plex-stream-pill" class="pill info">0 playing</span>
+</div>
+<button class="btn sm" type="button" onclick="showTab('plex')">Plex Details</button>
+</div>
+<div id="overview-plex-sessions-list" class="plex-sessions-strip"></div>
+</div>
 <div class="two-col">
 <div class="card">
 <div class="card-head">
@@ -291,28 +312,46 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <section id="tab-youtube" class="view-stack hidden" style="gap:0;">
 <div class="arr-toolbar">
 <div class="tb-group">
-<button class="tb-btn primary" id="yt-sync-subs-btn" type="button" onclick="syncYoutubeSubscriptions()"><span data-ico="refresh"></span><span>Sync Subscriptions</span></button>
-<button class="tb-btn" type="button" onclick="pollYoutubeChannels()"><span data-ico="activity"></span><span>Poll Enabled</span></button>
-<button class="tb-btn" type="button" onclick="runYoutubeQueue()"><span data-ico="play"></span><span>Run Queue</span></button>
-<button class="tb-btn" id="yt-oauth-toggle-btn" type="button" onclick="toggleYoutubeOAuthPanel()"><span data-ico="settings"></span><span>OAuth Setup</span></button>
+<button class="tb-btn primary" id="yt-quick-grab-btn" type="button" onclick="toggleYoutubeGrabPanel()"><span data-ico="play"></span><span>Quick Grab</span></button>
+<button class="tb-btn" id="yt-add-ch-open-btn" type="button" onclick="focusYoutubeAddChannel()"><span data-ico="list"></span><span>Add Channel</span></button>
+<button class="tb-btn" id="yt-sync-subs-btn" type="button" onclick="syncYoutubeSubscriptions()"><span data-ico="refresh"></span><span>Sync Subs</span></button>
+<button class="tb-btn" id="yt-poll-enabled-btn" type="button" onclick="pollYoutubeChannels()"><span data-ico="activity"></span><span>Poll Enabled</span></button>
+<button class="tb-btn" id="yt-run-queue-btn" type="button" onclick="runYoutubeQueue()"><span data-ico="play"></span><span>Run Queue</span></button>
+<button class="tb-btn" id="yt-oauth-toggle-btn" type="button" onclick="toggleYoutubeOAuthPanel()"><span data-ico="settings"></span><span>OAuth &amp; Engine</span></button>
 </div>
 <div class="tb-group">
+<div class="tb-group" id="yt-view-switch" role="group" aria-label="Channel layout">
+<button class="tb-btn active" id="yt-view-cards" type="button" onclick="setYoutubeChannelView('cards')"><span data-ico="grid"></span><span>Cards</span></button>
+<button class="tb-btn" id="yt-view-table" type="button" onclick="setYoutubeChannelView('table')"><span data-ico="table"></span><span>Table</span></button>
+</div>
+<div class="tb-sep"></div>
 <div id="yt-health-pills" class="flex" style="gap:6px;flex-wrap:wrap;"></div>
 </div>
 </div>
 <div class="arr-page-body" style="gap:14px;">
-<div id="yt-module-banner" class="alert-warn hidden">
-<span>The <span class="mono">media-feeds</span> background scheduler is currently paused.</span>
-<button class="btn sm primary" type="button" onclick="enableMediaFeedsModule()">Enable Auto-Polling</button>
+<!-- KPI SUMMARY STRIP -->
+<div id="yt-kpis" class="kpi-grid"></div>
+<!-- GUIDED READINESS STEPPER (auto-hides when ready) -->
+<div id="yt-onboarding-card" class="panel hidden">
+<div class="card-head" style="margin-bottom:10px;">
+<div>
+<h3 style="margin:0;font-size:14.5px;">YouTube &amp; yt-dlp Setup Checklist</h3>
+<div class="small muted">Complete these steps once to mirror selected YouTube channels automatically.</div>
 </div>
-<!-- OAUTH SETUP PANEL -->
-<div id="yt-oauth-panel" class="panel">
-<div class="panel-head">
+</div>
+<div id="yt-onboarding-steps" class="yt-stepper"></div>
+</div>
+<!-- COLLAPSIBLE OAUTH & ENGINE PANEL -->
+<div id="yt-oauth-panel" class="panel hidden">
+<div class="card-head" style="margin-bottom:10px;">
 <div>
 <h3 style="margin:0;font-size:14.5px;">YouTube OAuth Account Sync</h3>
-<div class="small muted">Syncs your YouTube subscriptions read-only (<span class="mono">youtube.readonly</span>). Channels stay OFF until you select them.</div>
+<div class="small muted">Read-only subscription sync (<span class="mono">youtube.readonly</span>). Channels stay OFF until selected.</div>
 </div>
+<div class="flex" style="gap:8px;align-items:center;">
 <div id="yt-account-badge" class="flex" style="gap:8px;align-items:center;"></div>
+<button class="btn sm" type="button" onclick="toggleYoutubeOAuthPanel()">Hide</button>
+</div>
 </div>
 <div class="view-stack" style="gap:12px;">
 <div class="yt-oauth-grid">
@@ -321,44 +360,51 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <input id="yt-client-id" type="text" placeholder="1234567890-xxxx.apps.googleusercontent.com" />
 </div>
 <div class="view-stack" style="gap:4px;">
-<label class="small soft" for="yt-client-secret">Client Secret (leave blank to keep existing)</label>
+<label class="small soft" for="yt-client-secret">Client Secret (blank keeps existing)</label>
 <input id="yt-client-secret" type="password" placeholder="GOCSPX-..." autocomplete="off" />
 </div>
 <div class="view-stack" style="gap:4px;">
-<label class="small soft" for="yt-redirect-uri">Web Redirect URI (optional, for Browser OAuth)</label>
+<label class="small soft" for="yt-redirect-uri">Web Redirect URI (optional, Browser OAuth)</label>
 <input id="yt-redirect-uri" type="text" placeholder="http://localhost:8787/api/v1/youtube/oauth/callback" />
 </div>
 </div>
 <div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
-<button class="btn primary" type="button" onclick="saveYoutubeOAuthConfig()">Save Credentials</button>
-<button class="btn" type="button" onclick="startYoutubeDeviceAuth()">Device Sign-In (NAS / LAN)</button>
-<button class="btn" type="button" onclick="startYoutubeWebAuth()">Browser OAuth Sign-In</button>
+<button class="btn primary" id="yt-save-oauth-btn" type="button" onclick="saveYoutubeOAuthConfig()">Save Credentials</button>
+<button class="btn" id="yt-device-auth-btn" type="button" onclick="startYoutubeDeviceAuth()">Device Sign-In (NAS / LAN)</button>
+<button class="btn" id="yt-web-auth-btn" type="button" onclick="startYoutubeWebAuth()">Browser OAuth Sign-In</button>
 <button class="btn danger hidden" id="yt-disconnect-btn" type="button" onclick="disconnectYoutubeOAuth()">Disconnect Account</button>
 </div>
 <div id="yt-device-box" class="yt-device-box hidden">
 <div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:10px;align-items:center;">
 <div>
 <div class="small soft">1. Open Google device activation and enter this code:</div>
-<div class="flex" style="gap:10px;align-items:center;margin-top:6px;">
+<div class="flex" style="gap:10px;align-items:center;margin-top:6px;flex-wrap:wrap;">
 <span id="yt-device-code" class="yt-user-code">----</span>
 <a id="yt-device-link" class="btn sm primary" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open Google Device Page</a>
 <button class="btn sm" type="button" onclick="copyYoutubeDeviceCode()">Copy Code</button>
+<button class="btn sm" type="button" onclick="cancelYoutubeDeviceAuth()">Cancel</button>
 </div>
 </div>
-<div id="yt-device-status" class="small muted">Waiting for authorization...</div>
+<div class="view-stack" style="gap:2px;text-align:right;">
+<div id="yt-device-status" class="small soft">Waiting for authorization...</div>
+<div id="yt-device-countdown" class="small muted mono"></div>
+</div>
 </div>
 </div>
 <div class="hint-box small">
-Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and Limited Input devices</strong> for NAS/LAN Device Sign-In, or <strong>Web application</strong> with callback <span class="mono">/api/v1/youtube/oauth/callback</span> for localhost) with the <strong>YouTube Data API v3</strong> enabled.
+Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create an OAuth 2.0 Client ID (<strong>TVs and Limited Input devices</strong> for NAS/LAN Device Sign-In, or <strong>Web application</strong> with callback <span class="mono">/api/v1/youtube/oauth/callback</span> for localhost).
 </div>
 </div>
 </div>
-<!-- AD-HOC YT-DLP GRAB BAR -->
-<div class="panel">
+<!-- COLLAPSIBLE QUICK GRAB BAR -->
+<div id="yt-grab-panel" class="panel hidden">
+<div class="card-head" style="margin-bottom:8px;">
+<strong style="font-size:13.5px;">Quick Grab (yt-dlp)</strong>
+<button class="btn sm" type="button" onclick="toggleYoutubeGrabPanel()">Close</button>
+</div>
 <div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
-<strong style="font-size:13px;white-space:nowrap;">Quick Grab (yt-dlp):</strong>
-<input id="yt-grab-url" type="text" placeholder="Paste any YouTube or yt-dlp supported URL..." style="flex:1;min-width:240px;" />
-<select id="yt-grab-quality" style="width:130px;">
+<input id="yt-grab-url" type="text" placeholder="Paste any YouTube or yt-dlp supported URL and press Enter..." onkeydown="onYoutubeGrabKeydown(event)" style="flex:1;min-width:240px;" />
+<select id="yt-grab-quality" style="width:150px;" aria-label="Download quality">
 <option value="">Default Quality</option>
 <option value="2160p">2160p (4K)</option>
 <option value="1440p">1440p</option>
@@ -367,37 +413,40 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <option value="best">Best Available</option>
 <option value="audio">Audio Only (MP3)</option>
 </select>
-<button class="btn primary" type="button" onclick="grabYoutubeUrl()">Download Now</button>
+<button class="btn primary" id="yt-grab-submit-btn" type="button" onclick="grabYoutubeUrl()">Download Now</button>
 </div>
 </div>
-<!-- SUB-TABS & FILTERS -->
+<!-- SUB-TABS & SUMMARY -->
 <div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:10px;align-items:center;">
 <div class="segmented" role="tablist" aria-label="YouTube workspace view">
-<button class="seg-btn active" id="yt-subtab-channels" type="button" onclick="setYoutubeSubtab('channels')">Channels (<span id="yt-count-channels">0</span>)</button>
-<button class="seg-btn" id="yt-subtab-videos" type="button" onclick="setYoutubeSubtab('videos')">Videos &amp; Queue (<span id="yt-count-videos">0</span>)</button>
+<button class="seg-btn active" id="yt-subtab-channels" role="tab" aria-selected="true" type="button" onclick="setYoutubeSubtab('channels')">Channels (<span id="yt-count-channels">0</span>)</button>
+<button class="seg-btn" id="yt-subtab-videos" role="tab" aria-selected="false" type="button" onclick="setYoutubeSubtab('videos')">Videos &amp; Queue (<span id="yt-count-videos">0</span>)</button>
 </div>
 <div id="yt-stats-summary" class="small muted"></div>
 </div>
 <!-- CHANNELS SUB-VIEW -->
 <div id="yt-view-channels" class="view-stack" style="gap:10px;">
 <div class="panel" style="padding:10px 12px;">
-<div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;">
-<div class="flex" style="gap:6px;flex-wrap:wrap;align-items:center;">
-<input id="yt-ch-search" type="text" placeholder="Filter channels..." oninput="onYoutubeChannelFilterChange()" style="width:200px;" />
-<select id="yt-ch-filter" onchange="onYoutubeChannelFilterChange()">
-<option value="all">All Channels</option>
-<option value="enabled">Auto-Download ON</option>
-<option value="disabled">Auto-Download OFF</option>
-<option value="oauth">OAuth Synced</option>
-<option value="manual">Manual</option>
-</select>
-<button class="btn sm" type="button" onclick="bulkSelectYoutubeChannels(true)">Enable Selected</button>
-<button class="btn sm" type="button" onclick="bulkSelectYoutubeChannels(false)">Disable Selected</button>
+<div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:10px;align-items:center;">
+<div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
+<input id="yt-ch-search" type="text" placeholder="Search channels or @handles..." oninput="onYoutubeChannelFilterChange()" style="width:210px;" />
+<div id="yt-ch-chips" class="chip-bar" role="group" aria-label="Channel filters"></div>
 </div>
 <div class="flex" style="gap:6px;flex-wrap:wrap;align-items:center;">
-<input id="yt-add-channel-input" type="text" placeholder="Add channel (@handle, URL, or UC...)" style="width:240px;" />
-<button class="btn sm primary" type="button" onclick="addYoutubeChannel()">Add Channel</button>
+<input id="yt-add-channel-input" type="text" placeholder="Add @handle, URL, or UC... &amp; Enter" onkeydown="onYoutubeAddChannelKeydown(event)" style="width:235px;" />
+<button class="btn sm primary" id="yt-add-channel-btn" type="button" onclick="addYoutubeChannel()">Add Channel</button>
 </div>
+</div>
+</div>
+<div id="yt-bulk-bar" class="yt-bulk-bar hidden" role="region" aria-label="Selected channels actions">
+<div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
+<span id="yt-bulk-count" class="pill info">0 selected</span>
+<button class="btn sm primary" id="yt-bulk-enable-btn" type="button" onclick="bulkSelectYoutubeChannels(true)">Enable Auto-Download</button>
+<button class="btn sm" id="yt-bulk-disable-btn" type="button" onclick="bulkSelectYoutubeChannels(false)">Disable Auto-Download</button>
+</div>
+<div class="flex" style="gap:6px;align-items:center;">
+<button class="btn sm" type="button" onclick="selectAllVisibleYoutubeChannels()">Select All Visible</button>
+<button class="btn sm" type="button" onclick="clearYoutubeChannelSelection()">Clear</button>
 </div>
 </div>
 <div id="yt-channels-container"></div>
@@ -405,19 +454,12 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <!-- VIDEOS & QUEUE SUB-VIEW -->
 <div id="yt-view-videos" class="view-stack hidden" style="gap:10px;">
 <div class="panel" style="padding:10px 12px;">
+<div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;">
 <div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
-<input id="yt-vid-search" type="text" placeholder="Filter videos..." oninput="onYoutubeVideoFilterChange()" style="width:220px;" />
-<select id="yt-vid-status" onchange="onYoutubeVideoFilterChange()">
-<option value="">All Statuses</option>
-<option value="queued">Queued</option>
-<option value="downloading">Downloading</option>
-<option value="downloaded">Downloaded</option>
-<option value="discovered">Discovered</option>
-<option value="failed">Failed</option>
-<option value="skipped">Skipped</option>
-<option value="deleted">Deleted</option>
-</select>
-<select id="yt-vid-channel" onchange="onYoutubeVideoFilterChange()" style="max-width:240px;">
+<input id="yt-vid-search" type="text" placeholder="Search video title or ID..." oninput="onYoutubeVideoFilterChange()" style="width:220px;" />
+<div id="yt-vid-chips" class="chip-bar" role="group" aria-label="Video status filters"></div>
+</div>
+<select id="yt-vid-channel" onchange="onYoutubeVideoFilterChange()" style="max-width:240px;" aria-label="Filter by channel">
 <option value="">All Channels</option>
 </select>
 </div>
@@ -569,6 +611,7 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddMagnetModal()"><span data-ico="plus"></span><span>Add Magnet</span></button>
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
+<button class="tb-btn" type="button" onclick="showTab('globe')"><span data-ico="globe"></span><span>Swarm Globe</span></button>
 </div>
 <div class="tb-group">
 <input id="transfer-search" type="text" placeholder="Filter name, hash, category, tracker..." oninput="onTransferFilterChange()" style="width:230px;" />
@@ -604,6 +647,9 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <!-- Zone 1: Unified Top Telemetry Bar -->
 <header class="globe-topbar" aria-label="Swarm Globe Controls">
 <div class="globe-topbar-left">
+<button id="globe-exit-btn" class="globe-exit-btn" type="button" data-gaction="exitGlobe" title="Return to previous view (Esc)">
+<span aria-hidden="true">&#8592;</span><span id="globe-exit-label">Overview</span>
+</button>
 <div id="globe-backend-seg" class="globe-seg" role="tablist" aria-label="Download client source">
 <button class="globe-seg-btn active" type="button" role="tab" aria-selected="true" data-gbackend="all">
 <span class="globe-dot ok"></span><span>All</span><span class="globe-seg-count" data-gcount="all">0</span>
@@ -1124,6 +1170,100 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div class="card">
 <div class="card-head"><h2>Active Configuration (Secrets Redacted)</h2></div>
 <pre id="config-out" class="code-out"></pre>
+</div>
+</div>
+</section>
+<!-- PLEX INTEGRATION -->
+<section id="tab-plex" class="view-stack hidden" style="gap:0;">
+<div class="arr-toolbar">
+<div class="tb-group">
+<button class="tb-btn" id="plex-sync-btn" type="button" onclick="syncPlexIndexNow()"><span data-ico="refresh"></span><span>Sync Plex Index</span></button>
+<button class="tb-btn" type="button" onclick="loadPlexTab()"><span data-ico="activity"></span><span>Refresh Status</span></button>
+</div>
+<div class="tb-group">
+<span id="plex-health-pill" class="pill muted">Checking...</span>
+</div>
+</div>
+<div class="arr-page-body">
+<div class="two-col">
+<div class="card">
+<div class="card-head">
+<h2>Plex Connection &amp; PIN Sign-In</h2>
+<button class="btn sm primary" id="plex-oauth-btn" type="button" onclick="startPlexPinOAuth()">Sign in with Plex</button>
+</div>
+<div id="plex-oauth-box" class="subbox hidden" style="margin-bottom:10px;"></div>
+<div class="view-stack" style="gap:8px;">
+<div class="field-row">
+<label class="small muted" style="width:92px;">Server URL</label>
+<input id="plex-cfg-url" type="text" placeholder="http://192.168.1.50:32400" style="flex:1;" />
+</div>
+<div class="field-row">
+<label class="small muted" style="width:92px;">X-Plex-Token</label>
+<input id="plex-cfg-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep stored vault token" style="flex:1;" />
+</div>
+<div class="flex" style="gap:8px;justify-content:flex-end;">
+<button class="btn sm" type="button" onclick="testPlexConnection()">Test &amp; Discover Sections</button>
+<button class="btn sm primary" type="button" onclick="savePlexSettings()">Save Settings</button>
+</div>
+</div>
+<div id="plex-test-preview" class="small" style="margin-top:10px;"></div>
+</div>
+<div class="card">
+<div class="card-head">
+<h2>Path Mappings &amp; Behavior</h2>
+<button class="btn sm" type="button" onclick="addPlexPathMappingRow()">+ Add Mapping</button>
+</div>
+<div class="view-stack" style="gap:10px;">
+<div class="field-row">
+<label class="small muted" style="width:120px;">Artwork Mode</label>
+<select id="plex-cfg-artwork-mode" style="flex:1;">
+<option value="fallback">Fallback (native posters primary, Plex fills gaps)</option>
+<option value="prefer_plex">Prefer Plex (mirror Plex custom posters)</option>
+<option value="off">Off (never proxy Plex posters)</option>
+</select>
+</div>
+<label class="check-label" title="Pauses heavy Tdarr transcodes and Checkrr integrity scans whenever anyone is actively streaming on Plex, preventing buffering on shared NAS hardware.">
+<input id="plex-cfg-defer-maint" type="checkbox" checked />
+<span>Defer heavy maintenance (Tdarr / Checkrr) while streams are active</span>
+</label>
+<div>
+<div class="small muted" style="margin-bottom:6px;">Container Path Mappings (Monarr Path &rarr; Plex Path)</div>
+<div id="plex-mappings-list" class="view-stack" style="gap:6px;"></div>
+</div>
+</div>
+</div>
+</div>
+<div class="card">
+<div class="card-head">
+<h2>Active Playback Sessions</h2>
+<span id="plex-sessions-meta" class="small muted">0 active</span>
+</div>
+<div id="plex-sessions-list" class="small muted">No active Plex streams right now.</div>
+</div>
+<div class="card">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>3-Way Library Drift Audit</h2>
+<span id="plex-drift-summary" class="small muted">Disk &harr; Monarr &harr; Plex</span>
+</div>
+<div class="chip-bar" id="plex-drift-tabs">
+<button class="chip active" data-drift="missing_in_plex" type="button" onclick="setPlexDriftBucket('missing_in_plex')">Missing in Plex</button>
+<button class="chip" data-drift="unmatched_in_plex" type="button" onclick="setPlexDriftBucket('unmatched_in_plex')">Unmatched</button>
+<button class="chip" data-drift="plex_only" type="button" onclick="setPlexDriftBucket('plex_only')">Plex Only</button>
+<button class="chip" data-drift="stale_in_plex" type="button" onclick="setPlexDriftBucket('stale_in_plex')">Stale</button>
+</div>
+</div>
+<div id="plex-drift-table" class="small muted">Click &quot;Sync Plex Index&quot; to reconcile libraries.</div>
+</div>
+<div class="two-col">
+<div class="card">
+<div class="card-head"><h2>Discovered Library Sections</h2></div>
+<div id="plex-sections-list" class="small muted">No sections synced yet.</div>
+</div>
+<div class="card">
+<div class="card-head"><h2>Recent Coalesced Scans</h2></div>
+<div id="plex-scans-list" class="small muted">No scans triggered yet.</div>
+</div>
 </div>
 </div>
 </section>

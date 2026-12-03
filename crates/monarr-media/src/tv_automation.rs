@@ -1477,6 +1477,7 @@ impl MediaManager {
             .and_then(|e| e.value.parse::<u64>().ok())
             .or_else(|| item.metadata_json.get("tvmaze_id").and_then(Value::as_u64));
 
+        let mut resolved_poster_url: Option<String> = None;
         if tvmaze_id.is_none() {
             let show_val = if let Some(ref tid) = tvdb {
                 self.tvmaze_get_json(&format!(
@@ -1512,6 +1513,13 @@ impl MediaManager {
                 }
             };
             tvmaze_id = show_val.get("id").and_then(Value::as_u64);
+            resolved_poster_url = show_val
+                .pointer("/image/original")
+                .or_else(|| show_val.pointer("/image/medium"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://"))
+                .map(ToOwned::to_owned);
             if let Some(tid) = show_val
                 .pointer("/externals/thetvdb")
                 .and_then(Value::as_u64)
@@ -1543,6 +1551,41 @@ impl MediaManager {
                 item.title
             )));
         };
+        if resolved_poster_url.is_none()
+            && item
+                .metadata_json
+                .get("poster_url")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            if let Ok(show_val) = self
+                .tvmaze_get_json(&format!("https://api.tvmaze.com/shows/{maze_id}"))
+                .await
+            {
+                resolved_poster_url = show_val
+                    .pointer("/image/original")
+                    .or_else(|| show_val.pointer("/image/medium"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .map(ToOwned::to_owned);
+            }
+        }
+        if let Some(ref poster_url) = resolved_poster_url {
+            if item
+                .metadata_json
+                .get("poster_url")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let mut updated = item.clone();
+                if let Some(obj) = updated.metadata_json.as_object_mut() {
+                    obj.insert("poster_url".to_string(), json!(poster_url));
+                }
+                updated.updated_at = Utc::now();
+                let _ = self.db.upsert_catalog_item(&updated).await;
+            }
+        }
         let _ = self
             .db
             .upsert_external_id(&ExternalIdRef {
@@ -2194,6 +2237,7 @@ impl MediaManager {
             .and_then(Value::as_str)
             .unwrap_or("standard");
         let now = Utc::now();
+        let (poster_url, fanart_url) = crate::extract_arr_artwork_urls(&body);
         let item = CatalogItem {
             id: item_id.clone(),
             kind: MediaKind::Tv,
@@ -2219,6 +2263,8 @@ impl MediaManager {
                 "runtime": body.get("runtime").and_then(Value::as_u64).unwrap_or(30),
                 "network": body.get("network").and_then(Value::as_str),
                 "overview": body.get("overview").and_then(Value::as_str),
+                "poster_url": poster_url,
+                "fanart_url": fanart_url,
                 "root_folder_path": root_folder_path.to_string_lossy().to_string(),
             }),
             created_at: now,

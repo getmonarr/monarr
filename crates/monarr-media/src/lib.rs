@@ -112,6 +112,7 @@ pub struct MediaManager {
     arr_sources: Vec<ArrSourceConfig>,
     boot_discovered: Arc<AtomicBool>,
     event_loop_started: Arc<AtomicBool>,
+    plex_handled_externally: Arc<AtomicBool>,
     pub(crate) irc_announce_seen: Arc<std::sync::Mutex<HashMap<String, DateTime<Utc>>>>,
     db: Database,
     storage: StorageEngine,
@@ -176,6 +177,7 @@ impl MediaManager {
             arr_sources,
             boot_discovered: Arc::new(AtomicBool::new(false)),
             event_loop_started: Arc::new(AtomicBool::new(false)),
+            plex_handled_externally: Arc::new(AtomicBool::new(false)),
             irc_announce_seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             db,
             storage,
@@ -918,6 +920,10 @@ impl MediaManager {
     }
 
     /// Background event subscriber linking `TransferCompleted` -> `process_completed_transfer`.
+    pub fn set_plex_handled_externally(&self, handled: bool) {
+        self.plex_handled_externally.store(handled, Ordering::SeqCst);
+    }
+
     pub async fn handle_event_loop(&self, cancel: CancellationToken) {
         if self.event_loop_started.swap(true, Ordering::SeqCst) {
             cancel.cancelled().await;
@@ -941,10 +947,12 @@ impl MediaManager {
                             dest_path,
                             ..
                         }) => {
-                            let mgr = self.clone();
-                            tokio::spawn(async move {
-                                mgr.notify_plex_tv_refresh(Some(&dest_path)).await;
-                            });
+                            if !self.plex_handled_externally.load(Ordering::SeqCst) {
+                                let mgr = self.clone();
+                                tokio::spawn(async move {
+                                    mgr.notify_plex_tv_refresh(Some(&dest_path)).await;
+                                });
+                            }
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1464,6 +1472,54 @@ fn build_safety_verdict(nlink: u64, hnr_locked: bool) -> SafetyVerdict {
     }
 }
 
+pub(crate) fn extract_arr_artwork_urls(row: &Value) -> (Option<String>, Option<String>) {
+    let mut poster_url: Option<String> = None;
+    let mut fanart_url: Option<String> = None;
+
+    if let Some(images) = row.get("images").and_then(Value::as_array) {
+        for img in images {
+            let cover = img
+                .get("coverType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let candidate = img
+                .get("remoteUrl")
+                .or_else(|| img.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .map(|s| {
+                    if let Some(rest) = s.strip_prefix("http://") {
+                        format!("https://{rest}")
+                    } else {
+                        s.to_string()
+                    }
+                });
+            let Some(url) = candidate else {
+                continue;
+            };
+            if cover.eq_ignore_ascii_case("poster") && poster_url.is_none() {
+                poster_url = Some(url);
+            } else if (cover.eq_ignore_ascii_case("fanart")
+                || cover.eq_ignore_ascii_case("banner"))
+                && fanart_url.is_none()
+            {
+                fanart_url = Some(url);
+            }
+        }
+    }
+    if poster_url.is_none() {
+        poster_url = row
+            .get("poster_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
+            .map(ToOwned::to_owned);
+    }
+    (poster_url, fanart_url)
+}
+
 fn arr_row_to_catalog_item(
     src: &ArrSourceConfig,
     kind: ArrAppKind,
@@ -1500,6 +1556,7 @@ fn arr_row_to_catalog_item(
         .get("rootFolderPath")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let (poster_url, fanart_url) = extract_arr_artwork_urls(row);
 
     match kind {
         ArrAppKind::Sonarr => {
@@ -1564,6 +1621,8 @@ fn arr_row_to_catalog_item(
                     "network": row.get("network").and_then(Value::as_str),
                     "certification": row.get("certification").and_then(Value::as_str),
                     "overview": row.get("overview").and_then(Value::as_str),
+                    "poster_url": poster_url,
+                    "fanart_url": fanart_url,
                     "season_count": season_count,
                     "episode_file_count": episode_file_count,
                     "episode_count": episode_count,
@@ -1616,6 +1675,8 @@ fn arr_row_to_catalog_item(
                     "certification": row.get("certification").and_then(Value::as_str),
                     "studio": row.get("studio").and_then(Value::as_str),
                     "overview": row.get("overview").and_then(Value::as_str),
+                    "poster_url": poster_url,
+                    "fanart_url": fanart_url,
                     "collection_tmdb_id": row.pointer("/collection/tmdbId").and_then(Value::as_u64),
                     "collection_title": row.pointer("/collection/title").and_then(Value::as_str),
                     "has_file": has_file,
@@ -2539,6 +2600,10 @@ mod tests {
                                 "qualityProfileId": 4,
                                 "path": severance_path,
                                 "rootFolderPath": tv_root_str,
+                                "images": [
+                                    { "coverType": "poster", "remoteUrl": "https://artworks.thetvdb.com/banners/posters/severance.jpg" },
+                                    { "coverType": "fanart", "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/severance.jpg" }
+                                ],
                                 "statistics": {
                                     "seasonCount": 2,
                                     "episodeFileCount": 9,
@@ -2608,6 +2673,9 @@ mod tests {
                                 "qualityProfileId": 6,
                                 "path": arrival_path,
                                 "rootFolderPath": movie_root_str,
+                                "images": [
+                                    { "coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/arrival.jpg" }
+                                ],
                                 "hasFile": true,
                                 "sizeOnDisk": 654321
                             }]))
@@ -2732,6 +2800,14 @@ mod tests {
         assert_eq!(sev.quality_profile, "HD-1080p");
         assert_eq!(sev.status, "available");
         assert_eq!(sev.metadata_json["episode_file_count"], 9);
+        assert_eq!(
+            sev.metadata_json["poster_url"],
+            "https://artworks.thetvdb.com/banners/posters/severance.jpg"
+        );
+        assert_eq!(
+            sev.metadata_json["fanart_url"],
+            "https://artworks.thetvdb.com/banners/fanart/severance.jpg"
+        );
 
         let arr = items
             .iter()
@@ -2740,6 +2816,10 @@ mod tests {
         assert_eq!(arr.quality_profile, "UHD-Remux");
         assert_eq!(arr.status, "available");
         assert_eq!(arr.metadata_json["has_file"], true);
+        assert_eq!(
+            arr.metadata_json["poster_url"],
+            "https://image.tmdb.org/t/p/original/arrival.jpg"
+        );
 
         let ported_sonarr = db
             .get_kv("ported:sonarr-main")

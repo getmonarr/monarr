@@ -106,6 +106,11 @@ enum Commands {
         #[command(subcommand)]
         action: HorizonCommands,
     },
+    /// First-class Plex Media Server integration (status, sections, drift audit, path-scoped scan)
+    Plex {
+        #[command(subcommand)]
+        action: PlexCommands,
+    },
     /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs native_bt)
     BtRoute {
         /// Tracker domain pattern to route (e.g. passthepopcorn.me)
@@ -244,6 +249,25 @@ enum SecretsCommands {
         /// Overwrite existing stored passkey if a different passkey is extracted
         #[arg(long)]
         overwrite: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlexCommands {
+    /// Print Plex connection health, active sessions, sections, and recent scans as JSON
+    Status,
+    /// Print discovered Plex library sections and mapped locations
+    Sections,
+    /// Run 3-way drift audit across Disk, Monarr Catalog, and Plex Library
+    Drift,
+    /// Trigger a targeted path-scoped Plex scan (dry-run by default; pass --apply to execute)
+    Scan {
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -819,6 +843,32 @@ async fn async_main() -> Result<()> {
                             "reasoning": reason,
                         }),
                     )
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Plex { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                PlexCommands::Status => rt.plex_status().await?,
+                PlexCommands::Sections => {
+                    let st = rt.plex_status().await?;
+                    st.get("sections").cloned().unwrap_or_else(|| serde_json::json!([]))
+                }
+                PlexCommands::Drift => rt.plex_drift().await?,
+                PlexCommands::Scan {
+                    path,
+                    section,
+                    apply,
+                } => {
+                    rt.plex_scan(serde_json::json!({
+                        "path": path,
+                        "section_key": section,
+                        "dry_run": !apply,
+                    }))
                     .await?
                 }
             };

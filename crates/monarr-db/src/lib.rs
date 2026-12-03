@@ -1,5 +1,6 @@
 pub mod globe;
 pub mod horizon;
+pub mod plex;
 pub mod youtube;
 
 pub use globe::GlobeFlowDeltaRow;
@@ -27,6 +28,7 @@ const MIGRATION_0007: &str = include_str!("../migrations/0007_tracker_snatch_led
 const MIGRATION_0008: &str = include_str!("../migrations/0008_secrets_vault.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_globe_history.sql");
 const MIGRATION_0010: &str = include_str!("../migrations/0010_globe_backend.sql");
+const MIGRATION_0011: &str = include_str!("../migrations/0011_plex_integration.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -537,6 +539,25 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("migration 0010 failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v11: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 11",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v11.is_none() {
+            conn.execute_batch(MIGRATION_0011)
+                .map_err(|e| MonarrError::Database(format!("migration 0011 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;

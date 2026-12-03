@@ -15,8 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPEN_FILES: usize = 64;
-const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
-const WRITE_WORKERS: usize = 3;
+const WRITE_QUEUE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const WRITE_WORKERS: usize = 6;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

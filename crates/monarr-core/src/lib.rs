@@ -10,7 +10,7 @@ pub mod types;
 pub mod vault;
 
 pub use arr::*;
-pub use config::{GlobeConfig, MonarrConfig};
+pub use config::{GlobeConfig, MonarrConfig, PlexConfig, PlexPathMapping};
 pub use error::{MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{

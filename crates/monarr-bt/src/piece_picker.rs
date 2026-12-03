@@ -40,6 +40,7 @@ struct BlockSlot {
 struct InFlightPiece {
     data: Vec<u8>,
     blocks: Vec<BlockSlot>,
+    received_blocks: usize,
     owner_peer: Option<u64>,
 }
 
@@ -62,12 +63,13 @@ impl InFlightPiece {
         Self {
             data: vec![0u8; piece_size],
             blocks,
+            received_blocks: 0,
             owner_peer,
         }
     }
 
     fn all_received(&self) -> bool {
-        self.blocks.iter().all(|b| b.received)
+        self.received_blocks == self.blocks.len()
     }
 
     fn release_peer(&mut self, peer_key: u64) {
@@ -102,7 +104,7 @@ impl PiecePicker {
             .map(|i| map.piece_size(i as u32).unwrap_or(0))
             .collect();
         let max_in_flight_pieces =
-            ((96 * 1024 * 1024) / map.piece_length.max(16_384) as usize).clamp(32, 256);
+            ((128 * 1024 * 1024) / map.piece_length.max(16_384) as usize).clamp(32, 256);
         let cursor = if count > 1 {
             rand::thread_rng().gen_range(0..count)
         } else {
@@ -134,6 +136,11 @@ impl PiecePicker {
 
     pub fn is_complete(&self) -> bool {
         self.have.is_complete()
+    }
+
+    pub fn is_endgame_tail(&self) -> bool {
+        self.in_flight.len() <= 12
+            && self.have.count_ones() + self.in_flight.len() >= self.piece_sizes.len()
     }
 
     pub fn verified_bytes(&self) -> u64 {
@@ -208,9 +215,18 @@ impl PiecePicker {
         }
 
         // Reclaim stale timed-out block requests at most once per second to avoid O(in_flight) scans per block.
+        let in_endgame = self.in_flight.len() <= 12
+            && !(0..self.piece_sizes.len()).any(|i| {
+                let idx = i as u32;
+                !self.have.has(idx) && !self.in_flight.contains_key(&idx)
+            });
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
             self.last_timeout_sweep = now;
-            let timeout = self.request_timeout;
+            let timeout = if in_endgame {
+                Duration::from_secs(5)
+            } else {
+                self.request_timeout
+            };
             for piece in self.in_flight.values_mut() {
                 for b in &mut piece.blocks {
                     if !b.received {
@@ -256,6 +272,49 @@ impl PiecePicker {
             }
         }
 
+        let bootstrap_collab = self.piece_sizes.len() >= 64 && self.have.count_ones() < 2;
+        if bootstrap_collab && out.len() < max_count && !self.in_flight.is_empty() {
+            self.assist_in_flight_blocks(peer_key, peer_bf, max_count, now, &mut out);
+        }
+
+        // First-piece TTFB rescue: while have == 0 on multi-piece swarms, allow a fast idle peer
+        // to duplicate up to 16 blocks (>= 150ms old, held by a single peer) on the first in-flight piece.
+        if self.piece_sizes.len() >= 64
+            && self.have.count_ones() == 0
+            && out.len() < max_count
+            && (peer_rate_bps == 0 || peer_rate_bps >= 256 * 1024)
+        {
+            if let Some((&piece_idx, piece)) =
+                self.in_flight.iter_mut().find(|(&idx, _)| peer_bf.has(idx))
+            {
+                let mut rescued = 0usize;
+                for b in &mut piece.blocks {
+                    if out.len() >= max_count || rescued >= 16 {
+                        break;
+                    }
+                    let oldest_ts = b
+                        .requested_by
+                        .iter()
+                        .map(|(_, ts)| *ts)
+                        .min()
+                        .unwrap_or(now);
+                    if !b.received
+                        && b.requested_by.len() == 1
+                        && !b.requested_by.iter().any(|(p, _)| *p == peer_key)
+                        && now.saturating_duration_since(oldest_ts) >= Duration::from_millis(150)
+                    {
+                        b.requested_by.push((peer_key, now));
+                        out.push(BlockRequest {
+                            index: piece_idx,
+                            begin: b.begin,
+                            length: b.length,
+                        });
+                        rescued += 1;
+                    }
+                }
+            }
+        }
+
         // 2. Evict orphaned in-flight pieces with zero availability when slots are full,
         // then open missing pieces in strict rarest-first order with cyclic sequential tie-breaking.
         if self.in_flight.len() >= self.max_in_flight_pieces {
@@ -263,11 +322,26 @@ impl PiecePicker {
             self.in_flight
                 .retain(|&idx, _| avail.get(idx as usize).copied().unwrap_or(0) > 0);
         }
+        let mut owned_by_peer = self
+            .in_flight
+            .values()
+            .filter(|p| p.owner_peer == Some(peer_key))
+            .count();
+        let mut peer_has_any_req = !out.is_empty()
+            || self.in_flight.values().any(|p| {
+                p.blocks
+                    .iter()
+                    .any(|b| !b.received && b.requested_by.iter().any(|(pk, _)| *pk == peer_key))
+            });
         let n_pieces = self.availability.len();
         while n_pieces > 0
             && out.len() < max_count
-            && self.in_flight.len() < self.max_in_flight_pieces
+            && (self.in_flight.len() < self.max_in_flight_pieces
+                || (!peer_has_any_req && self.in_flight.len() < self.max_in_flight_pieces + 32))
         {
+            if self.in_flight.len() >= (self.max_in_flight_pieces * 3) / 4 && owned_by_peer >= 12 {
+                break;
+            }
             let start = self.cursor % n_pieces;
             let mut best: Option<(u32, u32)> = None;
             for offset in 0..n_pieces {
@@ -298,7 +372,12 @@ impl PiecePicker {
                 self.have.set(next_idx);
                 continue;
             }
-            let owner = if peer_rate_bps.saturating_mul(20) >= piece_sz as u64 {
+            // Only grant exclusive whole-piece ownership to peers actually pulling >= 512 KiB/s
+            // and fast enough to finish the piece within ~4 seconds (skipped during first-2-piece bootstrap).
+            let owner = if !bootstrap_collab
+                && peer_rate_bps >= 512 * 1024
+                && peer_rate_bps.saturating_mul(4) >= piece_sz as u64
+            {
                 Some(peer_key)
             } else {
                 None
@@ -315,75 +394,73 @@ impl PiecePicker {
                     length: b.length,
                 });
             }
+            if owner == Some(peer_key) {
+                owned_by_peer += 1;
+            }
+            peer_has_any_req = true;
             self.in_flight.insert(next_idx, piece);
         }
 
-        // 1b. If peer still has pipeline room, assist with unrequested blocks of any peer's in-flight piece.
+        // 1b. If peer still has pipeline room, assist with unrequested blocks of any peer's in-flight piece
+        // in finish-first order (fewest remaining unrequested blocks first).
         if out.len() < max_count {
-            for (&piece_idx, piece) in &mut self.in_flight {
-                if out.len() >= max_count {
-                    break;
-                }
-                if !peer_bf.has(piece_idx) {
-                    continue;
-                }
-                for b in &mut piece.blocks {
-                    if out.len() >= max_count {
-                        break;
-                    }
-                    if !b.received && b.requested_by.is_empty() {
-                        b.requested_by.push((peer_key, now));
-                        out.push(BlockRequest {
-                            index: piece_idx,
-                            begin: b.begin,
-                            length: b.length,
-                        });
-                    }
-                }
-            }
+            self.assist_in_flight_blocks(peer_key, peer_bf, max_count, now, &mut out);
         }
 
         // 3. Endgame mode: when all missing pieces are already in-flight and the remaining
-        // tail is bounded (<= 20 pieces), duplicate the oldest straggler blocks onto fast idle
+        // tail is bounded (<= 12 pieces), duplicate the oldest straggler blocks onto fast idle
         // peers only after an age gate so fast peers are not needlessly duplicated.
-        if out.len() < max_count && self.in_flight.len() <= 20 {
+        if out.len() < max_count && self.in_flight.len() <= 12 {
             let any_unopened = (0..self.piece_sizes.len()).any(|i| {
                 let idx = i as u32;
                 !self.have.has(idx) && !self.in_flight.contains_key(&idx)
             });
             if !any_unopened {
-                if self.in_flight.len() > 4 && peer_rate_bps > 0 && peer_rate_bps < 256 * 1024 {
-                    return out;
-                }
+                let slow_peer =
+                    self.in_flight.len() > 4 && peer_rate_bps > 0 && peer_rate_bps < 256 * 1024;
                 let min_age = if self.piece_sizes.len() <= 2 {
                     Duration::ZERO
                 } else if self.in_flight.len() <= 4 {
                     Duration::from_millis(300)
-                } else if self.in_flight.len() <= 10 {
-                    Duration::from_millis(500)
                 } else {
-                    Duration::from_millis(800)
+                    Duration::from_millis(550)
                 };
-                let endgame_budget = max_count.saturating_sub(out.len()).min(2);
+                let endgame_budget = max_count
+                    .saturating_sub(out.len())
+                    .min(if self.in_flight.len() <= 4 { 4 } else { 2 });
                 let mut candidates: Vec<(Instant, u32, usize)> = Vec::new();
                 for (&piece_idx, piece) in &self.in_flight {
                     if !peer_bf.has(piece_idx) {
                         continue;
                     }
                     for (b_idx, b) in piece.blocks.iter().enumerate() {
-                        if !b.received
-                            && b.requested_by.len() < 2
-                            && !b.requested_by.iter().any(|(p, _)| *p == peer_key)
+                        let oldest_ts = b
+                            .requested_by
+                            .iter()
+                            .map(|(_, ts)| *ts)
+                            .min()
+                            .unwrap_or(now);
+                        let age = now.saturating_duration_since(oldest_ts);
+                        if slow_peer && age < Duration::from_millis(1200) {
+                            continue;
+                        }
+                        let max_fanout = if self.in_flight.len() <= 4
+                            && age >= Duration::from_secs(3)
                         {
-                            let oldest_ts = b
-                                .requested_by
-                                .iter()
-                                .map(|(_, ts)| *ts)
-                                .min()
-                                .unwrap_or(now);
-                            if now.saturating_duration_since(oldest_ts) >= min_age {
-                                candidates.push((oldest_ts, piece_idx, b_idx));
-                            }
+                            4
+                        } else if (self.in_flight.len() <= 4 && age >= Duration::from_millis(1500))
+                            || age >= Duration::from_secs(4)
+                        {
+                            3
+                        } else {
+                            2
+                        };
+                        if !b.received
+                            && b.requested_by.len() < max_fanout
+                            && !b.requested_by.iter().any(|(p, _)| *p == peer_key)
+                            && age >= min_age
+                        {
+                            candidates.push((oldest_ts, piece_idx, b_idx));
                         }
                     }
                 }
@@ -403,6 +480,50 @@ impl PiecePicker {
         }
 
         out
+    }
+
+    fn assist_in_flight_blocks(
+        &mut self,
+        peer_key: u64,
+        peer_bf: &Bitfield,
+        max_count: usize,
+        now: Instant,
+        out: &mut Vec<BlockRequest>,
+    ) {
+        let mut order: Vec<(usize, u32)> = self
+            .in_flight
+            .iter()
+            .filter(|(&piece_idx, _)| peer_bf.has(piece_idx))
+            .filter_map(|(&piece_idx, piece)| {
+                let unreq = piece
+                    .blocks
+                    .iter()
+                    .filter(|b| !b.received && b.requested_by.is_empty())
+                    .count();
+                (unreq > 0).then_some((unreq, piece_idx))
+            })
+            .collect();
+        order.sort_unstable();
+        for (_, piece_idx) in order {
+            if out.len() >= max_count {
+                break;
+            }
+            if let Some(piece) = self.in_flight.get_mut(&piece_idx) {
+                for b in &mut piece.blocks {
+                    if out.len() >= max_count {
+                        break;
+                    }
+                    if !b.received && b.requested_by.is_empty() {
+                        b.requested_by.push((peer_key, now));
+                        out.push(BlockRequest {
+                            index: piece_idx,
+                            begin: b.begin,
+                            length: b.length,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn on_block(
@@ -426,7 +547,8 @@ impl PiecePicker {
                 cancel_peers: Vec::new(),
             };
         };
-        let Some(slot) = piece.blocks.iter_mut().find(|b| b.begin == begin) else {
+        let slot_idx = (begin / BLOCK_SIZE) as usize;
+        let Some(slot) = piece.blocks.get_mut(slot_idx).filter(|b| b.begin == begin) else {
             return BlockOutcome::Pending {
                 cancel_peers: Vec::new(),
             };
@@ -457,6 +579,7 @@ impl PiecePicker {
         piece.data[start..start + block.len()].copy_from_slice(block);
         slot.received = true;
         slot.received_from = Some(peer_key);
+        piece.received_blocks = piece.received_blocks.saturating_add(1);
 
         let cancel_peers: Vec<(u64, u32, u32)> = slot
             .requested_by
@@ -757,5 +880,119 @@ mod tests {
                 "equal-availability pieces should open sequentially from cyclic cursor"
             );
         }
+    }
+
+    #[test]
+    fn endgame_escalates_fanout_for_stalled_tail_blocks() {
+        let map = dummy_map(2, 16_384, 2 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(2), &map);
+        let bf = Bitfield::full(2);
+        for _ in 0..4 {
+            picker.on_peer_bitfield(&bf);
+        }
+        let now = Instant::now();
+        assert_eq!(picker.next_requests(1, &bf, 2, now).len(), 2);
+        // Peer 2 duplicates both blocks immediately (piece_sizes.len() <= 2 -> min_age=0).
+        assert_eq!(picker.next_requests(2, &bf, 2, now).len(), 2);
+        // At +500ms, max_fanout is still 2 -> peer 3 gets 0.
+        assert_eq!(
+            picker
+                .next_requests(3, &bf, 2, now + Duration::from_millis(500))
+                .len(),
+            0
+        );
+        // At +1500ms, in_flight.len() <= 4 allows max_fanout=3 -> peer 3 gets both blocks.
+        assert_eq!(
+            picker
+                .next_requests(3, &bf, 2, now + Duration::from_millis(1500))
+                .len(),
+            2
+        );
+        // At +3500ms, age >= 3s allows max_fanout=4 -> peer 4 rescues both blocks too.
+        assert_eq!(
+            picker
+                .next_requests(4, &bf, 2, now + Duration::from_millis(3500))
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn finish_first_assist_completes_bootstrapping_and_lowest_remaining_first() {
+        let map = dummy_map(64, 65_536, 64 * 65_536);
+        let mut picker = PiecePicker::new(Bitfield::new(64), &map);
+        let bf = Bitfield::full(64);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+        let now = Instant::now();
+
+        // First fast peer opens a piece (2/4 blocks of 16 KiB each), leaving 2 unrequested blocks.
+        let r1 = picker.next_requests_with_rate(1, &bf, 2, now, 10_000_000);
+        assert_eq!(r1.len(), 2);
+        let p_idx = r1[0].index;
+
+        // Second fast peer during first-2-piece bootstrap collaborates to finish p_idx before opening new pieces.
+        let r2 = picker.next_requests_with_rate(2, &bf, 2, now, 10_000_000);
+        assert_eq!(r2.len(), 2);
+        assert!(
+            r2.iter().all(|r| r.index == p_idx),
+            "bootstrap peer should help finish first piece before opening another"
+        );
+    }
+
+    #[test]
+    fn in_flight_quota_prevents_single_peer_starving_other_peers() {
+        // 300 pieces @ 1 MiB -> max_in_flight_pieces = 128, 64 blocks/piece.
+        // Fast peer 1 opens 128 owned pieces (taking 100% of nominal slots), yet newly
+        // unchoked idle peer 2 must still receive requests via the +32 fair overflow allowance.
+        let n = 300usize;
+        let map = dummy_map(n, 1024 * 1024, n as u64 * 1024 * 1024);
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        picker.have.set(0);
+        picker.have.set(1);
+        let bf = Bitfield::full(n);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+        let now = Instant::now();
+
+        // Fast peer 1 opens owned pieces up to the 75% saturation guard (96 pieces).
+        let r1 = picker.next_requests_with_rate(1, &bf, 128 * 64, now, 10_000_000);
+        assert_eq!(r1.len(), 96 * 64);
+        assert_eq!(picker.in_flight_count(), 96);
+
+        // Second peer fills remaining slots up to max_in_flight_pieces (128).
+        let r_fill = picker.next_requests_with_rate(3, &bf, 32 * 64, now, 100_000);
+        assert_eq!(r_fill.len(), 32 * 64);
+        assert_eq!(picker.in_flight_count(), 128);
+
+        // Idle peer 2 with zero requests must still get blocks via the +32 fair overflow allowance.
+        let r2 = picker.next_requests_with_rate(2, &bf, 32, now, 0);
+        assert!(
+            !r2.is_empty(),
+            "idle peer 2 must not be starved when active peers fill max_in_flight_pieces"
+        );
+    }
+
+    #[test]
+    fn endgame_rescues_stalled_blocks_even_after_peer_rate_decays() {
+        let now = Instant::now();
+        let map = dummy_map(6, 16_384, 6 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(6), &map);
+        let bf = Bitfield::full(6);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+        assert_eq!(picker.next_requests(1, &bf, 6, now).len(), 6);
+
+        // Decayed peer (32 KiB/s) at +600ms is gated out (< 1200ms).
+        assert_eq!(
+            picker
+                .next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(600), 32 * 1024)
+                .len(),
+            0
+        );
+        // Once straggler block reaches >= 1500ms, even a decayed-rate peer rescues it cleanly.
+        let rescue =
+            picker.next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(1500), 32 * 1024);
+        assert_eq!(rescue.len(), 2);
     }
 }

@@ -674,6 +674,24 @@ impl ArrEcosystemRegistry {
                 },
             },
             ArrModuleMeta {
+                id: ModuleId::Plex,
+                archetype: ArrArchetype::RequestsAndOps,
+                upstream_projects: vec!["Plex Media Server"],
+                display_name: "Plex Integration",
+                shared_foundation: "CatalogItem + ExternalIdRef + watch_events + EventBus",
+                dissimilar_axes: vec![
+                    "Coalesced path-scoped scans, SSE live sessions, 3-way drift audit & signed artwork proxy",
+                ],
+                supported_kinds: vec![MediaKind::Tv, MediaKind::Movie],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "plex",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["stream-gated"],
+                },
+            },
+            ArrModuleMeta {
                 id: ModuleId::Web,
                 archetype: ArrArchetype::RequestsAndOps,
                 upstream_projects: vec!["Homarr", "Monarr UI"],

@@ -1191,6 +1191,7 @@ dependencies = [
  "monarr-mcp",
  "monarr-media",
  "monarr-mediaserver",
+ "monarr-plex",
  "monarr-racer",
  "monarr-scoring",
  "monarr-storage",
@@ -1512,6 +1513,32 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "monarr-plex"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "hex",
+ "monarr-core",
+ "monarr-db",
+ "percent-encoding",
+ "quick-xml",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

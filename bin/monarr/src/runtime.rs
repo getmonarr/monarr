@@ -107,6 +107,8 @@ use monarr_mcp::McpServer;
 use monarr_media::{AddCatalogRequest, DiscoverLibraryRequest, MediaManager};
 #[cfg(feature = "mediaserver")]
 use monarr_mediaserver::MediaServerEngine;
+#[cfg(feature = "plex")]
+use monarr_plex::{PlexAuthClient, PlexEngine};
 #[cfg(feature = "racer")]
 use monarr_racer::RacerEngine;
 #[cfg(feature = "unpack")]
@@ -162,6 +164,8 @@ pub struct MonarrRuntime {
     pub guardian: GuardianEngine,
     #[cfg(feature = "mediaserver")]
     pub mediaserver: MediaServerEngine,
+    #[cfg(feature = "plex")]
+    pub plex: PlexEngine,
     #[cfg(feature = "hunter")]
     pub huntarr: HuntarrEngine,
     #[cfg(feature = "media-subtitles")]
@@ -209,6 +213,54 @@ impl MonarrRuntime {
             }
         };
         resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
+        if let Ok(Some(val)) = db.get_kv("plex:runtime_config").await {
+            if let Ok(saved) = serde_json::from_value::<serde_json::Value>(val) {
+                if cfg.plex.url.is_none() {
+                    cfg.plex.url = saved.get("url").and_then(Value::as_str).map(ToOwned::to_owned);
+                }
+                if cfg.plex.machine_id.is_none() {
+                    cfg.plex.machine_id = saved
+                        .get("machine_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                if let Some(en) = saved.get("enabled").and_then(Value::as_bool) {
+                    cfg.plex.enabled = en;
+                }
+                if let Some(am) = saved.get("artwork_mode").and_then(Value::as_str) {
+                    cfg.plex.artwork_mode = am.to_string();
+                }
+                if let Some(dm) = saved
+                    .get("defer_maintenance_during_streams")
+                    .and_then(Value::as_bool)
+                {
+                    cfg.plex.defer_maintenance_during_streams = dm;
+                }
+                if let Some(pms) = saved.get("path_mappings") {
+                    if let Ok(maps) =
+                        serde_json::from_value::<Vec<monarr_core::PlexPathMapping>>(pms.clone())
+                    {
+                        if cfg.plex.path_mappings.is_empty() {
+                            cfg.plex.path_mappings = maps;
+                        }
+                    }
+                }
+                if let Some(secs) = saved.get("sections") {
+                    if let Ok(s) = serde_json::from_value::<Vec<u32>>(secs.clone()) {
+                        if cfg.plex.sections.is_empty() {
+                            cfg.plex.sections = s;
+                        }
+                    }
+                }
+            }
+        }
+        if cfg.plex.token.is_none() && cfg.media.plex_token.is_none() {
+            if let Ok(Some(blob)) = db.get_vault_secret_blob("plex.token").await {
+                if let Ok(secret) = vault.open("plex.token", &blob.ciphertext, &blob.nonce) {
+                    cfg.plex.token = Some(secret);
+                }
+            }
+        }
         if let Ok(Some(val)) = db.get_kv("clients:tracker_routes").await {
             if let Ok(routes) = serde_json::from_value::<
                 std::collections::BTreeMap<String, monarr_core::TransferBackendKind>,
@@ -484,6 +536,37 @@ impl MonarrRuntime {
             )
             .await;
 
+        #[cfg(feature = "plex")]
+        let plex = {
+            let hmac_hex = db
+                .get_or_init_kv_string("artwork.hmac_secret", || {
+                    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+                })
+                .await
+                .unwrap_or_else(|_| "monarr-ephemeral-artwork-hmac-key".to_string());
+            PlexEngine::new(&cfg, db.clone(), events.clone(), hmac_hex.into_bytes()).await?
+        };
+        #[cfg(feature = "plex")]
+        registry
+            .register(
+                Arc::new(plex.clone()),
+                cfg.modules.is_enabled(ModuleId::Plex),
+            )
+            .await;
+        #[cfg(all(
+            feature = "plex",
+            any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )
+        ))]
+        if cfg.modules.is_enabled(ModuleId::Plex) {
+            media.set_plex_handled_externally(true);
+        }
+
         #[cfg(feature = "media-comics")]
         registry
             .register(
@@ -693,6 +776,8 @@ impl MonarrRuntime {
             guardian,
             #[cfg(feature = "mediaserver")]
             mediaserver,
+            #[cfg(feature = "plex")]
+            plex,
             #[cfg(feature = "hunter")]
             huntarr,
             #[cfg(feature = "media-subtitles")]
@@ -1660,6 +1745,19 @@ impl ControlPlane for MonarrRuntime {
         let desc = self.registry.set_enabled(id, enabled).await?;
         let mut cfg = self.config.write().await;
         cfg.modules.set_enabled(id, enabled);
+        #[cfg(all(
+            feature = "plex",
+            any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )
+        ))]
+        if id == ModuleId::Plex {
+            self.media.set_plex_handled_externally(enabled);
+        }
         Ok(desc)
     }
 
@@ -1669,9 +1767,30 @@ impl ControlPlane for MonarrRuntime {
 
     async fn patch_config(&self, patch: Value) -> Result<Value> {
         self.ensure_mutations_allowed("patch_config").await?;
-        let mut cfg = self.config.write().await;
-        cfg.apply_json_patch(&patch)?;
-        cfg.to_redacted_json()
+        let (redacted, plex_snapshot_opt) = {
+            let mut cfg = self.config.write().await;
+            cfg.apply_json_patch(&patch)?;
+            #[cfg(feature = "plex")]
+            self.plex.update_config(&cfg);
+            let plex_rt = if patch.get("plex").is_some() {
+                Some(json!({
+                    "enabled": cfg.plex.enabled,
+                    "url": cfg.plex.url,
+                    "machine_id": cfg.plex.machine_id,
+                    "sections": cfg.plex.sections,
+                    "path_mappings": cfg.plex.path_mappings,
+                    "artwork_mode": cfg.plex.artwork_mode,
+                    "defer_maintenance_during_streams": cfg.plex.defer_maintenance_during_streams,
+                }))
+            } else {
+                None
+            };
+            (cfg.to_redacted_json()?, plex_rt)
+        };
+        if let Some(plex_rt) = plex_snapshot_opt {
+            let _ = self.db.set_kv("plex:runtime_config", &plex_rt).await;
+        }
+        Ok(redacted)
     }
 
     #[cfg(feature = "indexers")]
@@ -2101,11 +2220,18 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn discover_local_arr(&self) -> Result<Value> {
-        let (arr_sync, has_qbit) = {
+        let (arr_sync, has_qbit, has_plex) = {
             let cfg = self.config.read().await;
+            let eff_plex = cfg.effective_plex_config();
+            let plex_ok = eff_plex
+                .url
+                .as_ref()
+                .is_some_and(|u| !u.trim().is_empty())
+                && eff_plex.token.as_ref().is_some_and(|t| !t.is_empty());
             (
                 cfg.arr_sync.clone(),
                 cfg.clients.qbittorrent.is_some() || !cfg.clients.qbittorrent_instances.is_empty(),
+                plex_ok,
             )
         };
 
@@ -2179,7 +2305,7 @@ impl ControlPlane for MonarrRuntime {
                 name: "Plex",
                 default_port: 32400,
                 ping_path: "/identity",
-                recommended_modules: &["mediaserver"],
+                recommended_modules: &["plex"],
             },
             TargetSpec {
                 id: "chaptarr",
@@ -2263,7 +2389,7 @@ impl ControlPlane for MonarrRuntime {
 
             let configured = match spec.id {
                 "qbittorrent" => has_qbit,
-                "plex" => false,
+                "plex" => has_plex,
                 _ => !arr_matches.is_empty(),
             };
             let configured_ids: Vec<String> = arr_matches.iter().map(|s| s.id.clone()).collect();
@@ -2648,7 +2774,38 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
         let prov = self.media.provenance_for_item(item_id).await?;
-        serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut val = serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        #[cfg(feature = "plex")]
+        if let Some(obj) = val.as_object_mut() {
+            let plex_item = self.db.get_plex_item_for_catalog(item_id).await.ok().flatten();
+            let snap = self.plex.status_snapshot().await;
+            let machine_id = match snap.health {
+                monarr_plex::PlexHealth::Connected { machine_id, .. } => Some(machine_id),
+                _ => self.config.read().await.effective_plex_config().machine_id,
+            };
+            let plex_obj = if let Some(pi) = plex_item {
+                let web_url = machine_id.as_deref().map(|mid| {
+                    format!(
+                        "https://app.plex.tv/desktop/#!/server/{mid}/details?key=%2Flibrary%2Fmetadata%2F{}",
+                        pi.rating_key
+                    )
+                });
+                json!({
+                    "matched": true,
+                    "rating_key": pi.rating_key,
+                    "section_key": pi.section_key,
+                    "match_confidence": pi.match_confidence,
+                    "view_count": pi.view_count,
+                    "last_viewed_at": pi.last_viewed_at,
+                    "file_path": pi.file_path,
+                    "web_url": web_url,
+                })
+            } else {
+                json!({ "matched": false })
+            };
+            obj.insert("plex".to_string(), plex_obj);
+        }
+        Ok(val)
     }
 
     #[cfg(any(
@@ -2878,6 +3035,18 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "transcode")]
     async fn plan_transcode(&self, dry_run: Option<bool>) -> Result<Value> {
+        #[cfg(feature = "plex")]
+        if dry_run == Some(false) {
+            if let Some(reason) = self.plex.should_defer_maintenance() {
+                return Ok(json!({
+                    "deferred": true,
+                    "reason": reason,
+                    "dry_run": false,
+                    "total_files": 0,
+                    "jobs": [],
+                }));
+            }
+        }
         let rep = self.tdarr.plan_library_transcodes(dry_run).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -2893,6 +3062,18 @@ impl ControlPlane for MonarrRuntime {
         limit: Option<usize>,
         time_budget_ms: Option<u64>,
     ) -> Result<Value> {
+        #[cfg(feature = "plex")]
+        if let Some(reason) = self.plex.should_defer_maintenance() {
+            return Ok(json!({
+                "deferred": true,
+                "reason": reason,
+                "scanned": 0,
+                "total_library_files": 0,
+                "healthy": 0,
+                "corrupt": 0,
+                "results": [],
+            }));
+        }
         let eff_limit = limit.unwrap_or(100).clamp(1, 2000);
         let eff_budget = time_budget_ms.unwrap_or(4_000).clamp(250, 10_000);
         let rep = self
@@ -4700,6 +4881,12 @@ impl ControlPlane for MonarrRuntime {
 
         let wired = if key == "btn.api_key" {
             self.wire_btn_secret().await?
+        } else if key == "plex.token" {
+            let mut cfg = self.config.write().await;
+            cfg.plex.token = Some(monarr_core::SecretString::new(raw_value.to_string()));
+            #[cfg(feature = "plex")]
+            self.plex.update_config(&cfg);
+            true
         } else {
             false
         };
@@ -4735,6 +4922,11 @@ impl ControlPlane for MonarrRuntime {
         let deleted = self.db.delete_vault_secret(&key).await?;
         if key == "btn.api_key" {
             let _ = self.wire_btn_secret().await;
+        } else if key == "plex.token" {
+            let mut cfg = self.config.write().await;
+            cfg.plex.token = None;
+            #[cfg(feature = "plex")]
+            self.plex.update_config(&cfg);
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -5110,6 +5302,214 @@ impl ControlPlane for MonarrRuntime {
         let results = self.globe.geocode_location(query).await?;
         Ok(json!({ "results": results }))
     }
+
+    #[cfg(feature = "plex")]
+    async fn plex_status(&self) -> Result<Value> {
+        let snap = self.plex.status_snapshot().await;
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_sessions(&self) -> Result<Value> {
+        let snap = self.plex.status_snapshot().await;
+        Ok(json!({
+            "count": snap.active_sessions.len(),
+            "transcode_count": snap.active_sessions.iter().filter(|s| s.is_transcode).count(),
+            "defer_maintenance": self.plex.should_defer_maintenance(),
+            "sessions": snap.active_sessions,
+        }))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_drift(&self) -> Result<Value> {
+        let rep = self.plex.drift_report().await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_sync(&self) -> Result<Value> {
+        let rep = self.plex.sync_now().await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_scan(&self, req: Value) -> Result<Value> {
+        let dry_run = req
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !dry_run {
+            self.ensure_mutations_allowed("plex_scan").await?;
+        }
+        let section_key = req
+            .get("section_key")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let path = req
+            .get("path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let entry = self.plex.scan_path_now(section_key, path, dry_run).await?;
+        serde_json::to_value(entry).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_test(&self, req: Value) -> Result<Value> {
+        let url = req.get("url").and_then(Value::as_str);
+        let token = req.get("token").and_then(Value::as_str);
+        let mappings = req
+            .get("path_mappings")
+            .and_then(|v| serde_json::from_value::<Vec<monarr_core::PlexPathMapping>>(v.clone()).ok());
+        self.plex
+            .test_connection_and_mappings(url, token, mappings)
+            .await
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_auth_pin_create(&self) -> Result<Value> {
+        let auth = PlexAuthClient::new(None)?;
+        let pin = auth.create_pin(self.plex.client_id()).await?;
+        serde_json::to_value(pin).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_auth_pin_check(
+        &self,
+        pin_id: u64,
+        apply: bool,
+        server_url: Option<String>,
+    ) -> Result<Value> {
+        let auth = PlexAuthClient::new(None)?;
+        let check = auth.check_pin(self.plex.client_id(), pin_id).await?;
+        let mut applied = false;
+        let mut chosen_url: Option<String> = None;
+        if apply && check.authenticated {
+            self.ensure_mutations_allowed("plex_auth_pin_apply").await?;
+            if let Some(ref secret) = check.auth_token {
+                let target_url = server_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        check
+                            .servers
+                            .iter()
+                            .find_map(|s| s.recommended_url.clone())
+                    });
+                let machine_id = check
+                    .servers
+                    .iter()
+                    .find(|s| {
+                        target_url.as_ref().is_some_and(|u| {
+                            s.connections.iter().any(|c| &c.uri == u)
+                                || s.recommended_url.as_ref() == Some(u)
+                        })
+                    })
+                    .or_else(|| check.servers.first())
+                    .map(|s| s.machine_id.clone());
+
+                let hint = mask_secret_hint(secret.expose_secret());
+                let (ciphertext, nonce) = self.vault.seal("plex.token", secret.expose_secret())?;
+                self.db
+                    .upsert_vault_secret(
+                        "plex.token",
+                        &ciphertext,
+                        &nonce,
+                        "Plex X-Plex-Token",
+                        &hint,
+                    )
+                    .await?;
+
+                let rt_snapshot = {
+                    let mut cfg = self.config.write().await;
+                    cfg.plex.enabled = true;
+                    cfg.plex.token = Some(secret.clone());
+                    if let Some(ref u) = target_url {
+                        cfg.plex.url = Some(u.clone());
+                    }
+                    if let Some(ref mid) = machine_id {
+                        cfg.plex.machine_id = Some(mid.clone());
+                    }
+                    self.plex.update_config(&cfg);
+                    json!({
+                        "enabled": cfg.plex.enabled,
+                        "url": cfg.plex.url,
+                        "machine_id": cfg.plex.machine_id,
+                        "sections": cfg.plex.sections,
+                        "path_mappings": cfg.plex.path_mappings,
+                        "artwork_mode": cfg.plex.artwork_mode,
+                        "defer_maintenance_during_streams": cfg.plex.defer_maintenance_during_streams,
+                    })
+                };
+                let _ = self.db.set_kv("plex:runtime_config", &rt_snapshot).await;
+                chosen_url = target_url;
+                applied = true;
+            }
+        }
+        Ok(json!({
+            "authenticated": check.authenticated,
+            "expires_at": check.expires_at,
+            "servers": check.servers,
+            "applied": applied,
+            "applied_url": chosen_url,
+        }))
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_artwork_signed(
+        &self,
+        item_id: &str,
+        exp: i64,
+        sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        if !self.plex.artwork_cache().verify_sig(item_id, exp, sig) {
+            return Err(MonarrError::Policy(
+                "invalid or expired artwork signature".into(),
+            ));
+        }
+        self.plex.get_signed_artwork_bytes(item_id).await
+    }
+
+    #[cfg(feature = "plex")]
+    async fn plex_library_enrichment(&self) -> Result<Value> {
+        let cfg = self.config.read().await.effective_plex_config();
+        if cfg.artwork_mode.eq_ignore_ascii_case("off") && !cfg.enabled {
+            return Ok(json!({ "artwork_mode": cfg.artwork_mode, "items": {} }));
+        }
+        let plex_items = self.db.list_plex_items(None).await.unwrap_or_default();
+        let cache = self.plex.artwork_cache();
+        let mut map = serde_json::Map::new();
+        for p in plex_items {
+            let Some(cid) = p.catalog_item_id else {
+                continue;
+            };
+            if !matches!(p.item_type.as_str(), "show" | "movie") {
+                continue;
+            }
+            let signed_artwork_url = p
+                .thumb_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|_| cache.sign_url(&cid));
+            map.insert(
+                cid,
+                json!({
+                    "matched": true,
+                    "rating_key": p.rating_key,
+                    "section_key": p.section_key,
+                    "match_confidence": p.match_confidence,
+                    "view_count": p.view_count,
+                    "last_viewed_at": p.last_viewed_at,
+                    "signed_artwork_url": signed_artwork_url,
+                }),
+            );
+        }
+        Ok(json!({
+            "artwork_mode": cfg.artwork_mode,
+            "items": Value::Object(map),
+        }))
+    }
 }
 
 impl MonarrRuntime {
@@ -5281,6 +5681,7 @@ async fn resolve_config_vault_placeholders(
         resolve_opt_secret_placeholder(db, vault, &mut tr.password).await;
     }
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.plex_token).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.plex.token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.web.auth_token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
     for net in &mut cfg.racer.irc_networks {

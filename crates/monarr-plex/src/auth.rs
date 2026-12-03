@@ -1,0 +1,249 @@
+use monarr_core::{MonarrError, Result, SecretString};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+pub const DEFAULT_PLEX_TV_BASE: &str = "https://plex.tv";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexPin {
+    pub id: u64,
+    pub code: String,
+    pub auth_url: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlexPinCheckResult {
+    pub authenticated: bool,
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing)]
+    pub auth_token: Option<SecretString>,
+    pub servers: Vec<PlexDiscoveredServer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexConnectionUri {
+    pub uri: String,
+    pub local: bool,
+    pub relay: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexDiscoveredServer {
+    pub name: String,
+    pub machine_id: String,
+    pub product_version: Option<String>,
+    pub owned: bool,
+    pub recommended_url: Option<String>,
+    pub connections: Vec<PlexConnectionUri>,
+}
+
+#[derive(Clone)]
+pub struct PlexAuthClient {
+    base_url: String,
+    http: Client,
+}
+
+impl PlexAuthClient {
+    pub fn new(base_url: Option<&str>) -> Result<Self> {
+        let base = base_url
+            .unwrap_or(DEFAULT_PLEX_TV_BASE)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let http = Client::builder()
+            .user_agent("Monarr/0.1.0")
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        Ok(Self {
+            base_url: base,
+            http,
+        })
+    }
+
+    pub async fn create_pin(&self, client_id: &str) -> Result<PlexPin> {
+        let url = format!("{}/api/v2/pins?strong=true", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Product", "Monarr")
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Client-Identifier", client_id)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("plex.tv create_pin failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "plex.tv create_pin HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("plex.tv pin JSON error: {e}")))?;
+        let id = val
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| MonarrError::Parse("plex.tv pin response missing id".into()))?;
+        let code = val
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("plex.tv pin response missing code".into()))?
+            .to_string();
+        let expires_at = val
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let auth_url = format!(
+            "https://app.plex.tv/auth#?clientID={}&code={}&context%5Bdevice%5D%5Bproduct%5D=Monarr",
+            percent_encoding::utf8_percent_encode(client_id, percent_encoding::NON_ALPHANUMERIC),
+            percent_encoding::utf8_percent_encode(&code, percent_encoding::NON_ALPHANUMERIC),
+        );
+        Ok(PlexPin {
+            id,
+            code,
+            auth_url,
+            expires_at,
+        })
+    }
+
+    pub async fn check_pin(&self, client_id: &str, pin_id: u64) -> Result<PlexPinCheckResult> {
+        let url = format!("{}/api/v2/pins/{pin_id}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Product", "Monarr")
+            .header("X-Plex-Client-Identifier", client_id)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("plex.tv check_pin failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "plex.tv check_pin HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("plex.tv pin poll JSON error: {e}")))?;
+        let expires_at = val
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let tok = val
+            .get("authToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| SecretString::new(s.to_string()));
+
+        if let Some(ref secret) = tok {
+            let servers = self
+                .discover_servers(client_id, secret)
+                .await
+                .unwrap_or_default();
+            return Ok(PlexPinCheckResult {
+                authenticated: true,
+                expires_at,
+                auth_token: tok,
+                servers,
+            });
+        }
+
+        Ok(PlexPinCheckResult {
+            authenticated: false,
+            expires_at,
+            auth_token: None,
+            servers: Vec::new(),
+        })
+    }
+
+    pub async fn discover_servers(
+        &self,
+        client_id: &str,
+        auth_token: &SecretString,
+    ) -> Result<Vec<PlexDiscoveredServer>> {
+        let url = format!(
+            "{}/api/v2/resources?includeHttps=1&includeRelay=0",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Product", "Monarr")
+            .header("X-Plex-Client-Identifier", client_id)
+            .header("X-Plex-Token", auth_token.expose_secret())
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("plex.tv resources failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "plex.tv resources HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let rows: Vec<Value> = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("plex.tv resources JSON error: {e}")))?;
+
+        let mut servers = Vec::new();
+        for r in rows {
+            let provides = r.get("provides").and_then(Value::as_str).unwrap_or("");
+            if !provides.split(',').any(|p| p.trim() == "server") {
+                continue;
+            }
+            let name = r
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Plex Media Server")
+                .to_string();
+            let machine_id = r
+                .get("clientIdentifier")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let product_version = r
+                .get("productVersion")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let owned = r.get("owned").and_then(Value::as_bool).unwrap_or(true);
+            let mut connections: Vec<PlexConnectionUri> = r
+                .get("connections")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let uri = c.get("uri").and_then(Value::as_str)?.to_string();
+                            let local = c.get("local").and_then(Value::as_bool).unwrap_or(false);
+                            let relay = c.get("relay").and_then(Value::as_bool).unwrap_or(false);
+                            Some(PlexConnectionUri { uri, local, relay })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Prefer local non-relay connections first (ideal for LAN/NAS Monarr -> Plex).
+            connections.sort_by_key(|c| (!c.local, c.relay, c.uri.starts_with("https://")));
+            let recommended_url = connections.first().map(|c| c.uri.clone());
+
+            servers.push(PlexDiscoveredServer {
+                name,
+                machine_id,
+                product_version,
+                owned,
+                recommended_url,
+                connections,
+            });
+        }
+        Ok(servers)
+    }
+}

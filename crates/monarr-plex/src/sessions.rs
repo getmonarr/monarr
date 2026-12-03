@@ -1,0 +1,282 @@
+use crate::client::{PlexClient, PlexSessionSummary};
+use crate::sync::PlexSyncReport;
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use monarr_core::{EventBus, MonarrError, MonarrEvent, Result};
+use monarr_db::Database;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PlexHealth {
+    Unconfigured,
+    Connected {
+        machine_id: String,
+        version: Option<String>,
+        friendly_name: Option<String>,
+        latency_ms: u64,
+    },
+    Degraded {
+        consecutive_failures: u32,
+        last_error: String,
+        next_retry_at: Option<DateTime<Utc>>,
+    },
+    AuthFailed {
+        last_error: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexLiveState {
+    pub health: PlexHealth,
+    pub active_sessions: Vec<PlexSessionSummary>,
+    pub last_sync: Option<PlexSyncReport>,
+    pub last_sessions_at: Option<DateTime<Utc>>,
+}
+
+impl Default for PlexLiveState {
+    fn default() -> Self {
+        Self {
+            health: PlexHealth::Unconfigured,
+            active_sessions: Vec::new(),
+            last_sync: None,
+            last_sessions_at: None,
+        }
+    }
+}
+
+pub fn backoff_secs_for_failures(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 => 0,
+        1 => 5,
+        2 => 15,
+        3 => 60,
+        _ => 300,
+    }
+}
+
+pub async fn refresh_sessions_once(
+    client: &PlexClient,
+    db: &Database,
+    live: &Arc<RwLock<PlexLiveState>>,
+    events: &EventBus,
+    mask_usernames: bool,
+    include_ips: bool,
+) -> Result<Vec<PlexSessionSummary>> {
+    let mut sessions = client.sessions(mask_usernames, include_ips).await?;
+    if !sessions.is_empty() {
+        let plex_items = db.list_plex_items(None).await.unwrap_or_default();
+        let cat_by_rk: HashMap<String, String> = plex_items
+            .into_iter()
+            .filter_map(|p| p.catalog_item_id.map(|cid| (p.rating_key, cid)))
+            .collect();
+        for s in &mut sessions {
+            s.catalog_item_id = cat_by_rk
+                .get(&s.rating_key)
+                .or_else(|| {
+                    s.parent_rating_key
+                        .as_ref()
+                        .and_then(|pk| cat_by_rk.get(pk))
+                })
+                .cloned();
+        }
+    }
+
+    let prev_count = {
+        let g = live.read().expect("live read");
+        g.active_sessions.len()
+    };
+    let transcode_count = sessions.iter().filter(|s| s.is_transcode).count();
+    let summaries: Vec<String> = sessions
+        .iter()
+        .map(|s| {
+            let label = match (&s.grandparent_title, &s.title) {
+                (Some(gp), t) => format!("{gp} — {t}"),
+                (None, t) => t.clone(),
+            };
+            format!("{} ({}, {})", label, s.user, s.decision)
+        })
+        .collect();
+
+    {
+        let mut g = live.write().expect("live write");
+        g.active_sessions = sessions.clone();
+        g.last_sessions_at = Some(Utc::now());
+    }
+
+    if !sessions.is_empty() || prev_count != 0 {
+        events.publish(MonarrEvent::PlexSessionUpdated {
+            active_count: sessions.len(),
+            transcode_count,
+            sessions_summary: summaries,
+            at: Utc::now(),
+        });
+    }
+    Ok(sessions)
+}
+
+pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -> u64 {
+    let mut g = live.write().expect("live write");
+    match err {
+        MonarrError::Policy(msg) => {
+            g.health = PlexHealth::AuthFailed {
+                last_error: msg.clone(),
+            };
+            g.active_sessions.clear();
+            300
+        }
+        _ => {
+            let prev_fail = match &g.health {
+                PlexHealth::Degraded {
+                    consecutive_failures,
+                    ..
+                } => *consecutive_failures,
+                _ => 0,
+            };
+            let next_fail = prev_fail.saturating_add(1);
+            let wait_secs = backoff_secs_for_failures(next_fail);
+            let next_at = Utc::now() + chrono::Duration::seconds(wait_secs as i64);
+            g.health = PlexHealth::Degraded {
+                consecutive_failures: next_fail,
+                last_error: err.to_string(),
+                next_retry_at: Some(next_at),
+            };
+            wait_secs
+        }
+    }
+}
+
+/// Listen to Plex Server-Sent Events (`/:/eventsource/notifications`) and notify `on_activity`
+/// whenever a playback or timeline notification arrives. Returns on disconnect/error.
+pub async fn pump_plex_sse(
+    client: &PlexClient,
+    cancel: &CancellationToken,
+    mut on_activity: impl FnMut(bool),
+) -> Result<()> {
+    let resp = client.open_event_stream().await?;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::<u8>::with_capacity(4096);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            chunk_opt = stream.next() => {
+                let Some(chunk_res) = chunk_opt else {
+                    return Ok(());
+                };
+                let chunk = chunk_res.map_err(|e| MonarrError::Network(format!("plex SSE read error: {e}")))?;
+                buf.extend_from_slice(&chunk);
+                if buf.len() > 256 * 1024 {
+                    buf.clear();
+                }
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let trimmed = line.trim();
+                    if let Some(data) = trimmed.strip_prefix("data:") {
+                        let d = data.trim();
+                        if d.contains("\"playing\"") || d.contains("\"state\":\"stopped\"") {
+                            let is_stop = d.contains("\"stopped\"");
+                            debug!("plex SSE playing notification (stop={is_stop})");
+                            on_activity(is_stop);
+                        } else if d.contains("\"timeline\"") {
+                            on_activity(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sse_supervisor_step(
+    client: &PlexClient,
+    db: &Database,
+    live: &Arc<RwLock<PlexLiveState>>,
+    events: &EventBus,
+    mask_usernames: bool,
+    include_ips: bool,
+    cancel: &CancellationToken,
+    poll_fallback_secs: u64,
+) -> Duration {
+    match client.identity().await {
+        Ok(id) => {
+            let mut g = live.write().expect("live write");
+            g.health = PlexHealth::Connected {
+                machine_id: id.machine_identifier,
+                version: id.version,
+                friendly_name: id.friendly_name,
+                latency_ms: id.latency_ms,
+            };
+        }
+        Err(e) => {
+            let wait = mark_client_error(live, &e);
+            warn!(error = %e, retry_secs = wait, "plex identity check failed (circuit breaker)");
+            return Duration::from_secs(wait.max(5));
+        }
+    }
+
+    if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
+        let wait = mark_client_error(live, &e);
+        return Duration::from_secs(wait.max(5));
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(16);
+    let sse_client = client.clone();
+    let sse_cancel = cancel.child_token();
+    let sse_cancel_clone = sse_cancel.clone();
+    let sse_handle = tokio::spawn(async move {
+        let _ = pump_plex_sse(&sse_client, &sse_cancel_clone, |is_stop| {
+            let _ = tx.try_send(is_stop);
+        })
+        .await;
+    });
+
+    let mut fallback_tick = tokio::time::interval(Duration::from_secs(poll_fallback_secs.max(10)));
+    fallback_tick.tick().await;
+    let mut last_hydrate = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                sse_cancel.cancel();
+                let _ = sse_handle.await;
+                return Duration::from_secs(0);
+            }
+            maybe_stop = rx.recv() => {
+                let Some(is_stop) = maybe_stop else {
+                    // SSE stream disconnected; return short backoff to reconnect.
+                    sse_cancel.cancel();
+                    let _ = sse_handle.await;
+                    return Duration::from_secs(5);
+                };
+                if is_stop || last_hydrate.elapsed() >= Duration::from_secs(2) {
+                    last_hydrate = tokio::time::Instant::now();
+                    if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
+                        let wait = mark_client_error(live, &e);
+                        sse_cancel.cancel();
+                        let _ = sse_handle.await;
+                        return Duration::from_secs(wait.max(5));
+                    }
+                    if is_stop {
+                        let _ = crate::history::sync_watch_history(client, db, events, mask_usernames).await;
+                    }
+                }
+            }
+            _ = fallback_tick.tick() => {
+                if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
+                    let wait = mark_client_error(live, &e);
+                    sse_cancel.cancel();
+                    let _ = sse_handle.await;
+                    return Duration::from_secs(wait.max(5));
+                }
+            }
+        }
+    }
+}

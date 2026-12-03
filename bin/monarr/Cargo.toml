@@ -42,6 +42,7 @@ full = [
     "live-tv",
     "horizon",
     "mediaserver",
+    "plex",
     "web",
     "mcp",
 ]
@@ -92,6 +93,7 @@ notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
 invites = ["dep:monarr-arr", "monarr-arr/wizarr"]
 live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
 mediaserver = ["dep:monarr-mediaserver"]
+plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
 web = ["dep:monarr-web", "dep:monarr-mcp"]
 mcp = ["dep:monarr-mcp"]
@@ -134,6 +136,7 @@ monarr-maker = { workspace = true, optional = true }
 monarr-mcp = { workspace = true, optional = true }
 monarr-media = { workspace = true, optional = true, default-features = false }
 monarr-mediaserver = { workspace = true, optional = true }
+monarr-plex = { workspace = true, optional = true }
 monarr-racer = { workspace = true, optional = true }
 monarr-unpack = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }

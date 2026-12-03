@@ -42,6 +42,7 @@ invites = false
 live_tv = false
 horizon = true
 mediaserver = true
+plex = true
 web = true
 mcp = true
 
@@ -232,6 +233,25 @@ enable_dlna = false
 ffmpeg_bin = "ffmpeg"
 # none | vaapi | qsv | nvenc | video_toolbox
 hw_accel = "none"
+
+[plex]
+enabled = false
+# url = "http://127.0.0.1:32400"
+# token = "${secret:plex.token}"
+# sections = [2, 6]
+scan_debounce_secs = 8
+sync_interval_secs = 21600
+session_poll_fallback_secs = 30
+# "fallback" | "prefer_plex" | "off"
+artwork_mode = "fallback"
+artwork_cache_max_mb = 64
+defer_maintenance_during_streams = true
+mask_usernames_in_ui = false
+log_player_ips = false
+
+# [[plex.path_mappings]]
+# monarr_prefix = "/data/tv"
+# plex_prefix = "/share/Media/TV"
 
 # ---- Full *arr Ecosystem Module Configuration ----
 

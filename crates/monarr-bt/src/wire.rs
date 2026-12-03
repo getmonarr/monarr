@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use monarr_core::{MonarrError, Result};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -251,21 +251,24 @@ impl PeerMessage {
                 "peer message length {len} exceeds safety bound"
             )));
         }
-        scratch.clear();
+        if scratch.capacity() < len {
+            scratch.reserve(len.max(256 * 1024));
+        }
         scratch.resize(len, 0);
-        reader.read_exact(scratch).await?;
-        let msg_id = scratch[0];
+        reader.read_exact(&mut scratch[..len]).await?;
+        let mut frame = scratch.split_to(len);
+        let msg_id = frame[0];
         if msg_id == 7 && len >= 9 {
-            let index = u32::from_be_bytes(scratch[1..5].try_into().unwrap_or([0; 4]));
-            let begin = u32::from_be_bytes(scratch[5..9].try_into().unwrap_or([0; 4]));
-            let block = scratch.split_off(9).freeze();
+            let index = u32::from_be_bytes(frame[1..5].try_into().unwrap_or([0; 4]));
+            let begin = u32::from_be_bytes(frame[5..9].try_into().unwrap_or([0; 4]));
+            frame.advance(9);
             return Ok(Self::Piece {
                 index,
                 begin,
-                block,
+                block: frame.freeze(),
             });
         }
-        let body = &scratch[1..];
+        let body = &frame[1..];
         match msg_id {
             0 => Ok(Self::Choke),
             1 => Ok(Self::Unchoke),
@@ -412,4 +415,63 @@ pub async fn fetch_verified_piece<S: AsyncRead + AsyncWrite + Unpin>(
         });
     }
     Ok(piece)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn read_from_buf_reuses_slab_for_multiple_piece_frames() {
+        let mut wire = Vec::new();
+        let b1 = vec![0x11u8; BLOCK_SIZE as usize];
+        let b2 = vec![0x22u8; BLOCK_SIZE as usize];
+        PeerMessage::Piece {
+            index: 3,
+            begin: 0,
+            block: Bytes::from(b1.clone()),
+        }
+        .write_no_flush(&mut wire)
+        .await
+        .unwrap();
+        PeerMessage::Piece {
+            index: 3,
+            begin: BLOCK_SIZE,
+            block: Bytes::from(b2.clone()),
+        }
+        .write_no_flush(&mut wire)
+        .await
+        .unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let mut scratch = BytesMut::with_capacity(64 * 1024);
+        let m1 = PeerMessage::read_from_buf(&mut reader, &mut scratch)
+            .await
+            .unwrap();
+        let cap_after_first = scratch.capacity();
+        assert!(
+            cap_after_first >= 32 * 1024,
+            "slab capacity must stay reusable after Piece split_to, got {cap_after_first}"
+        );
+        let m2 = PeerMessage::read_from_buf(&mut reader, &mut scratch)
+            .await
+            .unwrap();
+        assert_eq!(
+            m1,
+            PeerMessage::Piece {
+                index: 3,
+                begin: 0,
+                block: Bytes::from(b1),
+            }
+        );
+        assert_eq!(
+            m2,
+            PeerMessage::Piece {
+                index: 3,
+                begin: BLOCK_SIZE,
+                block: Bytes::from(b2),
+            }
+        );
+    }
 }

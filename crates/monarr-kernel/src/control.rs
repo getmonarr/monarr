@@ -607,4 +607,49 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_geocode(&self, _query: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+
+    // -------------------------------------------------------------------------
+    // First-Class Plex Integration
+    // -------------------------------------------------------------------------
+
+    async fn plex_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_sessions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_drift(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_sync(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_scan(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_test(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_auth_pin_create(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_auth_pin_check(
+        &self,
+        _pin_id: u64,
+        _apply: bool,
+        _server_url: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_artwork_signed(
+        &self,
+        _item_id: &str,
+        _exp: i64,
+        _sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_library_enrichment(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "artwork_mode": "off", "items": {} }))
+    }
 }

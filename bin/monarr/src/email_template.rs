@@ -425,6 +425,10 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+const SANS_FONT: &str =
+    "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif";
+const MONO_FONT: &str = "ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace";
+
 #[derive(Debug, Clone, Copy)]
 struct AccentBadge<'a> {
     bar_hex: &'a str,
@@ -438,7 +442,14 @@ struct AccentBadge<'a> {
 
 fn render_pill_html(label: &str, bg: &str, border: &str, fg: &str) -> String {
     format!(
-        r#"<span style="display:inline-block;margin:0 6px 6px 0;padding:3px 9px;border-radius:999px;background-color:{bg};border:1px solid {border};color:{fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:600;line-height:1.4;letter-spacing:0.02em;">{}</span>"#,
+        r#"<span style="display:inline-block;margin:0 6px 6px 0;padding:4px 10px;border-radius:999px;background-color:{bg};border:1px solid {border};color:{fg};font-family:{SANS_FONT};font-size:11px;font-weight:600;line-height:1.35;letter-spacing:0.02em;">{}</span>"#,
+        escape_html(label)
+    )
+}
+
+fn render_status_pill_html(label: &str, dot_hex: &str, bg: &str, border: &str, fg: &str) -> String {
+    format!(
+        r#"<span style="display:inline-block;margin:0 6px 6px 0;padding:4px 10px;border-radius:999px;background-color:{bg};border:1px solid {border};color:{fg};font-family:{SANS_FONT};font-size:11px;font-weight:600;line-height:1.35;letter-spacing:0.02em;"><span style="display:inline-block;width:6px;height:6px;border-radius:999px;background-color:{dot_hex};vertical-align:middle;margin-right:6px;"></span><span style="vertical-align:middle;">{}</span></span>"#,
         escape_html(label)
     )
 }
@@ -447,18 +458,18 @@ fn render_detail_row(label: &str, value_html: &str, is_last: bool) -> String {
     let border_css = if is_last {
         ""
     } else {
-        "border-bottom:1px solid #e2e8f0;"
+        "border-bottom:1px solid #f1f5f9;"
     };
     format!(
         r#"<tr>
-<td style="padding:10px 14px;{border_css}width:130px;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase;letter-spacing:0.04em;">{}</td>
-<td style="padding:10px 14px;{border_css}vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:1.5;color:#0f172a;">{value_html}</td>
+<td style="padding:11px 0;{border_css}width:132px;vertical-align:top;font-family:{SANS_FONT};font-size:12px;font-weight:600;color:#64748b;letter-spacing:0.02em;">{}</td>
+<td style="padding:11px 0 11px 12px;{border_css}vertical-align:top;font-family:{SANS_FONT};font-size:13px;line-height:1.55;color:#0f172a;">{value_html}</td>
 </tr>"#,
         escape_html(label)
     )
 }
 
-fn render_details_table(rows: &[(String, String)]) -> String {
+fn render_details_section(heading: &str, rows: &[(String, String)]) -> String {
     if rows.is_empty() {
         return String::new();
     }
@@ -467,10 +478,46 @@ fn render_details_table(rows: &[(String, String)]) -> String {
         rows_html.push_str(&render_detail_row(label, val_html, idx + 1 == rows.len()));
     }
     format!(
-        r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:separate;border-spacing:0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;">
+        r#"<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#64748b;text-transform:uppercase;margin:0 0 8px 0;">{}</div>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;">
 {rows_html}
-</table>"#
+</table>"#,
+        escape_html(heading)
     )
+}
+
+fn render_inline_prose(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let before = &rest[..open];
+        if !before.is_empty() {
+            out.push_str(&escape_html(before).replace('\n', "<br />"));
+        }
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('`') {
+            let code = &after_open[..close];
+            if !code.is_empty() && !code.contains('\n') {
+                out.push_str(&format!(
+                    r#"<code style="padding:2px 6px;border-radius:5px;background-color:#f1f5f9;border:1px solid #e2e8f0;font-family:{MONO_FONT};font-size:13px;color:#0f172a;">{}</code>"#,
+                    escape_html(code)
+                ));
+            } else {
+                out.push('`');
+                out.push_str(&escape_html(code).replace('\n', "<br />"));
+                out.push('`');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('`');
+            out.push_str(&escape_html(after_open).replace('\n', "<br />"));
+            rest = "";
+        }
+    }
+    if !rest.is_empty() {
+        out.push_str(&escape_html(rest).replace('\n', "<br />"));
+    }
+    out
 }
 
 fn render_monarr_shell(preheader: &str, badge: AccentBadge<'_>, body_html: &str) -> String {
@@ -488,47 +535,53 @@ fn render_monarr_shell(preheader: &str, badge: AccentBadge<'_>, body_html: &str)
 <meta name="color-scheme" content="light">
 <title>Monarr</title>
 </head>
-<body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-font-smoothing:antialiased;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#f1f5f9;">{preheader_esc}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;</div>
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;background-color:#f1f5f9;border-collapse:collapse;">
+<body style="margin:0;padding:0;background-color:#eef2f7;-webkit-font-smoothing:antialiased;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#eef2f7;">{preheader_esc}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;</div>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;background-color:#eef2f7;border-collapse:collapse;">
 <tr>
-<td align="center" style="padding:28px 16px;">
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;border-collapse:separate;">
+<td align="center" style="padding:36px 16px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #dde3ec;border-radius:16px;overflow:hidden;border-collapse:separate;box-shadow:0 10px 30px rgba(15,23,42,0.07),0 1px 3px rgba(15,23,42,0.04);">
 <tr>
-<td style="height:4px;line-height:4px;font-size:1px;background-color:{bar_hex};">&nbsp;</td>
-</tr>
-<tr>
-<td style="background-color:#141921;padding:18px 26px;">
+<td style="background-color:#0b1120;background-image:linear-gradient(135deg,#0b1120 0%,#131c31 60%,#0d1b2a 100%);border-radius:16px 16px 0 0;border-bottom:2px solid {bar_hex};padding:22px 32px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;">
 <tr>
 <td valign="middle" style="vertical-align:middle;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
 <tr>
-<td valign="middle" style="vertical-align:middle;padding-right:11px;">
-<div style="width:32px;height:32px;border-radius:8px;background-color:#1f2937;border:1px solid #334155;text-align:center;line-height:32px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;font-weight:800;color:#ffffff;">M<span style="color:#35c5f4;">.</span></div>
+<td valign="middle" style="vertical-align:middle;padding-right:12px;">
+<div style="width:36px;height:36px;border-radius:10px;background-color:#35c5f4;background-image:linear-gradient(135deg,#38bdf8 0%,#0284c7 100%);text-align:center;line-height:36px;font-family:{SANS_FONT};font-size:17px;font-weight:800;color:#ffffff;box-shadow:0 2px 8px rgba(56,189,248,0.28);">M</div>
 </td>
 <td valign="middle" style="vertical-align:middle;">
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;font-weight:800;letter-spacing:0.12em;color:#f8fafc;line-height:1.2;">MONARR</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:10px;font-weight:600;letter-spacing:0.08em;color:#94a3b8;line-height:1.3;margin-top:1px;">{subtitle_esc}</div>
+<div style="font-family:{SANS_FONT};font-size:15px;font-weight:800;letter-spacing:0.14em;color:#f8fafc;line-height:1.2;">MONARR</div>
+<div style="font-family:{SANS_FONT};font-size:11px;font-weight:500;letter-spacing:0.01em;color:#94a3b8;line-height:1.35;margin-top:2px;">{subtitle_esc}</div>
 </td>
 </tr>
 </table>
 </td>
 <td align="right" valign="middle" style="vertical-align:middle;text-align:right;">
-<span style="display:inline-block;padding:4px 10px;border-radius:999px;background-color:{pill_bg};border:1px solid {pill_border};color:{pill_fg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:10px;font-weight:700;letter-spacing:0.06em;line-height:1.4;white-space:nowrap;">{pill_label_esc}</span>
+<span style="display:inline-block;padding:5px 12px;border-radius:999px;background-color:{pill_bg};border:1px solid {pill_border};color:{pill_fg};font-family:{SANS_FONT};font-size:10px;font-weight:700;letter-spacing:0.07em;line-height:1.3;white-space:nowrap;"><span style="display:inline-block;width:6px;height:6px;border-radius:999px;background-color:{bar_hex};vertical-align:middle;margin-right:6px;"></span><span style="vertical-align:middle;">{pill_label_esc}</span></span>
 </td>
 </tr>
 </table>
 </td>
 </tr>
 <tr>
-<td style="padding:26px 26px 22px 26px;background-color:#ffffff;">
+<td style="padding:30px 32px 28px 32px;background-color:#ffffff;">
 {body_html}
 </td>
 </tr>
 <tr>
-<td style="padding:14px 26px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:12px;line-height:1.5;color:#64748b;">
+<td style="padding:16px 32px;background-color:#f8fafc;border-top:1px solid #e2e8f0;border-radius:0 0 16px 16px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;">
+<tr>
+<td valign="middle" style="font-family:{SANS_FONT};font-size:12px;line-height:1.5;color:#64748b;">
 <strong style="color:#334155;">Monarr</strong> &middot; {footer_note_esc}
+</td>
+<td align="right" valign="middle" style="font-family:{SANS_FONT};font-size:11px;font-weight:600;color:#94a3b8;white-space:nowrap;text-align:right;">
+getmonarr.com
+</td>
+</tr>
+</table>
 </td>
 </tr>
 </table>
@@ -648,29 +701,41 @@ pub fn render_event_notification(
 
             let mut pills_html = String::new();
             for tag in &parsed.quality_tags {
-                pills_html.push_str(&render_pill_html(tag, "#f1f5f9", "#cbd5e1", "#334155"));
+                pills_html.push_str(&render_pill_html(tag, "#1e293b", "#334155", "#e2e8f0"));
             }
             if let Some(cont) = &parsed.container {
-                pills_html.push_str(&render_pill_html(cont, "#f1f5f9", "#cbd5e1", "#334155"));
-            }
-            if *hardlinked {
-                pills_html.push_str(&render_pill_html("Hardlinked", "#ecfdf5", "#a7f3d0", "#047857"));
-            } else {
-                pills_html.push_str(&render_pill_html("Copied", "#fffbeb", "#fde68a", "#b45309"));
+                pills_html.push_str(&render_pill_html(cont, "#1e293b", "#334155", "#e2e8f0"));
             }
             if let Some(size) = ctx.and_then(|c| c.file_size_bytes) {
                 pills_html.push_str(&render_pill_html(
                     &format_bytes_human(size),
-                    "#eff6ff",
-                    "#bfdbfe",
-                    "#1d4ed8",
+                    "#0c4a6e",
+                    "#0369a1",
+                    "#bae6fd",
+                ));
+            }
+            if *hardlinked {
+                pills_html.push_str(&render_status_pill_html(
+                    "Hardlinked",
+                    "#10b981",
+                    "#064e3b",
+                    "#065f46",
+                    "#6ee7b7",
+                ));
+            } else {
+                pills_html.push_str(&render_status_pill_html(
+                    "Copied",
+                    "#f59e0b",
+                    "#451a03",
+                    "#78350f",
+                    "#fcd34d",
                 ));
             }
 
             let title_block_html = format!(
-                r#"<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#0284c7;margin-bottom:4px;">{}</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:22px;font-weight:700;line-height:1.25;color:#0f172a;margin-bottom:4px;">{}</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:15px;font-weight:500;line-height:1.4;color:#475569;margin-bottom:12px;">{}</div>
+                r#"<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#38bdf8;margin-bottom:6px;">{}</div>
+<div style="font-family:{SANS_FONT};font-size:22px;font-weight:700;letter-spacing:-0.02em;line-height:1.25;color:#f8fafc;margin-bottom:5px;">{}</div>
+<div style="font-family:{SANS_FONT};font-size:15px;font-weight:500;line-height:1.45;color:#cbd5e1;margin-bottom:14px;">{}</div>
 <div style="line-height:1;">{pills_html}</div>"#,
                 escape_html(&eyebrow),
                 escape_html(&parsed.title),
@@ -680,12 +745,12 @@ pub fn render_event_notification(
             let poster_url = ctx
                 .and_then(|c| c.poster_url.as_deref())
                 .and_then(safe_https_url);
-            let hero_html = if let Some(url) = poster_url {
+            let hero_inner = if let Some(url) = poster_url {
                 format!(
-                    r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;margin-bottom:18px;">
+                    r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;">
 <tr>
-<td width="98" valign="top" style="width:98px;vertical-align:top;padding-right:16px;">
-<img src="{}" alt="{}" width="84" height="126" style="display:block;width:84px;height:126px;object-fit:cover;border-radius:8px;border:1px solid #e2e8f0;background-color:#0f172a;" />
+<td width="106" valign="top" style="width:106px;vertical-align:top;padding-right:18px;">
+<img src="{}" alt="{}" width="88" height="132" style="display:block;width:88px;height:132px;object-fit:cover;border-radius:8px;border:1px solid #334155;background-color:#020617;" />
 </td>
 <td valign="top" style="vertical-align:top;">
 {title_block_html}
@@ -696,8 +761,12 @@ pub fn render_event_notification(
                     escape_html(&parsed.title),
                 )
             } else {
-                format!(r#"<div style="margin-bottom:18px;">{title_block_html}</div>"#)
+                title_block_html
             };
+
+            let hero_html = format!(
+                r#"<div style="background-color:#0f172a;background-image:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);border:1px solid #1e293b;border-radius:12px;padding:22px;margin-bottom:22px;">{hero_inner}</div>"#
+            );
 
             let overview_html = ctx
                 .and_then(|c| c.overview.as_deref())
@@ -706,7 +775,7 @@ pub fn render_event_notification(
                 .map(|ov| {
                     let snippet = truncate_chars(ov, 200);
                     format!(
-                        r#"<p style="margin:0 0 18px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:1.6;color:#475569;">{}</p>"#,
+                        r#"<p style="margin:0 0 22px 0;font-family:{SANS_FONT};font-size:14px;line-height:1.65;color:#475569;">{}</p>"#,
                         escape_html(&snippet)
                     )
                 })
@@ -716,14 +785,11 @@ pub fn render_event_notification(
                 (
                     "Destination".to_string(),
                     format!(
-                        r#"<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
+                        r#"<span style="display:inline-block;padding:4px 8px;border-radius:6px;background-color:#f1f5f9;font-family:{MONO_FONT};font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
                         escape_html(&dest_str)
                     ),
                 ),
-                (
-                    "Import Mode".to_string(),
-                    escape_html(import_mode_str),
-                ),
+                ("Import Mode".to_string(), escape_html(import_mode_str)),
             ];
             if let Some(qp) = ctx
                 .and_then(|c| c.quality_profile.as_deref())
@@ -735,7 +801,7 @@ pub fn render_event_notification(
             detail_rows.push((
                 "Catalog ID".to_string(),
                 format!(
-                    r#"<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#475569;">{}</span>"#,
+                    r#"<span style="font-family:{MONO_FONT};font-size:12px;color:#475569;">{}</span>"#,
                     escape_html(catalog_item_id)
                 ),
             ));
@@ -743,7 +809,7 @@ pub fn render_event_notification(
 
             let body_html = format!(
                 "{hero_html}{overview_html}{}",
-                render_details_table(&detail_rows)
+                render_details_section("Import Details", &detail_rows)
             );
             let pill_label = match kind {
                 MediaKind::Tv => "TV IMPORTED",
@@ -759,8 +825,8 @@ pub fn render_event_notification(
                     pill_bg: "#0e2a38",
                     pill_border: "#164e63",
                     pill_fg: "#67e8f9",
-                    subtitle: "MEDIA CONTROL PLANE",
-                    footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+                    subtitle: "Media Automation",
+                    footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
                 },
                 &body_html,
             );
@@ -790,7 +856,7 @@ pub fn render_event_notification(
                 (
                     "Indexer".to_string(),
                     format!(
-                        r#"<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;font-weight:600;color:#0f172a;">{}</span>"#,
+                        r#"<span style="font-family:{MONO_FONT};font-size:12px;font-weight:600;color:#0f172a;">{}</span>"#,
                         escape_html(indexer_id)
                     ),
                 ),
@@ -799,13 +865,13 @@ pub fn render_event_notification(
             ];
 
             let body_html = format!(
-                r#"<div style="padding:14px 16px;margin-bottom:18px;border-radius:10px;background-color:#fef2f2;border:1px solid #fecaca;">
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#b91c1c;margin-bottom:4px;">HEALTH ALERT</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:19px;font-weight:700;color:#7f1d1d;line-height:1.3;">Indexer '{}' is unhealthy</div>
+                r#"<div style="padding:16px 18px;margin-bottom:22px;border-left:4px solid #ef4444;border-radius:0 10px 10px 0;background-color:#fef2f2;">
+<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#b91c1c;margin-bottom:4px;">HEALTH ALERT</div>
+<div style="font-family:{SANS_FONT};font-size:20px;font-weight:700;letter-spacing:-0.015em;color:#7f1d1d;line-height:1.3;">Indexer '{}' is unhealthy</div>
 </div>
 {}"#,
                 escape_html(indexer_id),
-                render_details_table(&detail_rows),
+                render_details_section("Details", &detail_rows),
             );
 
             let html = render_monarr_shell(
@@ -816,8 +882,8 @@ pub fn render_event_notification(
                     pill_bg: "#3b1219",
                     pill_border: "#7f1d1d",
                     pill_fg: "#fca5a5",
-                    subtitle: "MEDIA CONTROL PLANE",
-                    footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+                    subtitle: "Media Automation",
+                    footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
                 },
                 &body_html,
             );
@@ -846,7 +912,7 @@ pub fn render_event_notification(
                 (
                     "Release".to_string(),
                     format!(
-                        r#"<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
+                        r#"<span style="display:inline-block;padding:4px 8px;border-radius:6px;background-color:#f1f5f9;font-family:{MONO_FONT};font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
                         escape_html(release_title)
                     ),
                 ),
@@ -855,12 +921,12 @@ pub fn render_event_notification(
             ];
 
             let body_html = format!(
-                r#"<div style="padding:14px 16px;margin-bottom:18px;border-radius:10px;background-color:#fffbeb;border:1px solid #fde68a;">
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#b45309;margin-bottom:4px;">ACQUISITION BLOCKLIST</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:19px;font-weight:700;color:#78350f;line-height:1.3;">Release blocklisted</div>
+                r#"<div style="padding:16px 18px;margin-bottom:22px;border-left:4px solid #f59e0b;border-radius:0 10px 10px 0;background-color:#fffbeb;">
+<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#b45309;margin-bottom:4px;">ACQUISITION BLOCKLIST</div>
+<div style="font-family:{SANS_FONT};font-size:20px;font-weight:700;letter-spacing:-0.015em;color:#78350f;line-height:1.3;">Release blocklisted</div>
 </div>
 {}"#,
-                render_details_table(&detail_rows),
+                render_details_section("Details", &detail_rows),
             );
 
             let html = render_monarr_shell(
@@ -871,8 +937,8 @@ pub fn render_event_notification(
                     pill_bg: "#3b280b",
                     pill_border: "#78350f",
                     pill_fg: "#fcd34d",
-                    subtitle: "MEDIA CONTROL PLANE",
-                    footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+                    subtitle: "Media Automation",
+                    footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
                 },
                 &body_html,
             );
@@ -906,7 +972,7 @@ pub fn render_event_notification(
                 (
                     "Transfer Hash".to_string(),
                     format!(
-                        r#"<span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
+                        r#"<span style="display:inline-block;padding:4px 8px;border-radius:6px;background-color:#f1f5f9;font-family:{MONO_FONT};font-size:12px;color:#0f172a;word-break:break-all;">{}</span>"#,
                         escape_html(info_hash)
                     ),
                 ),
@@ -915,13 +981,13 @@ pub fn render_event_notification(
             ];
 
             let body_html = format!(
-                r#"<div style="padding:14px 16px;margin-bottom:18px;border-radius:10px;background-color:#eef2ff;border:1px solid #c7d2fe;">
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#4338ca;margin-bottom:4px;">HNR &amp; HARDLINK GUARDIAN</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:19px;font-weight:700;color:#1e1b4b;line-height:1.3;">Guardian executed '{}'</div>
+                r#"<div style="padding:16px 18px;margin-bottom:22px;border-left:4px solid #6366f1;border-radius:0 10px 10px 0;background-color:#eef2ff;">
+<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#4338ca;margin-bottom:4px;">HNR &amp; HARDLINK GUARDIAN</div>
+<div style="font-family:{SANS_FONT};font-size:20px;font-weight:700;letter-spacing:-0.015em;color:#1e1b4b;line-height:1.3;">Guardian executed '{}'</div>
 </div>
 {}"#,
                 escape_html(action),
-                render_details_table(&detail_rows),
+                render_details_section("Details", &detail_rows),
             );
 
             let html = render_monarr_shell(
@@ -932,8 +998,8 @@ pub fn render_event_notification(
                     pill_bg: "#1e1b4b",
                     pill_border: "#4338ca",
                     pill_fg: "#c7d2fe",
-                    subtitle: "MEDIA CONTROL PLANE",
-                    footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+                    subtitle: "Media Automation",
+                    footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
                 },
                 &body_html,
             );
@@ -987,16 +1053,16 @@ pub fn render_event_notification(
             ];
 
             let body_html = format!(
-                r#"<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#7c3aed;margin-bottom:4px;">{}</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:21px;font-weight:700;color:#0f172a;line-height:1.3;margin-bottom:14px;">{}</div>
-<div style="padding:14px 16px;margin-bottom:18px;background-color:#faf5ff;border-left:4px solid #8b5cf6;border-radius:0 8px 8px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.55;color:#1e1b4b;word-break:break-word;">&lt;{}&gt; {}</div>
+                r#"<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#7c3aed;margin-bottom:4px;">{}</div>
+<div style="font-family:{SANS_FONT};font-size:22px;font-weight:700;letter-spacing:-0.02em;color:#0f172a;line-height:1.3;margin-bottom:16px;">{}</div>
+<div style="padding:14px 18px;margin-bottom:20px;background-color:#faf5ff;border-left:4px solid #8b5cf6;border-radius:0 10px 10px 0;font-family:{MONO_FONT};font-size:13px;line-height:1.6;color:#1e1b4b;word-break:break-word;"><strong>&lt;{}&gt;</strong> {}</div>
 {}
-<div style="margin-top:14px;padding:10px 14px;border-radius:8px;background-color:#f8fafc;border:1px solid #e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:12px;color:#64748b;">Monarr is running in listen-only mode and did not reply.</div>"#,
+<div style="margin-top:16px;padding:12px 16px;border-radius:10px;background-color:#f8fafc;border:1px solid #e2e8f0;font-family:{SANS_FONT};font-size:12px;color:#64748b;">Monarr is running in listen-only mode and did not reply.</div>"#,
                 escape_html(&eyebrow),
                 escape_html(&heading),
                 escape_html(sender),
                 escape_html(message),
-                render_details_table(&detail_rows),
+                render_details_section("Context", &detail_rows),
             );
 
             let html = render_monarr_shell(
@@ -1007,8 +1073,8 @@ pub fn render_event_notification(
                     pill_bg: "#2e1065",
                     pill_border: "#6d28d9",
                     pill_fg: "#ddd6fe",
-                    subtitle: "MEDIA CONTROL PLANE",
-                    footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+                    subtitle: "Media Automation",
+                    footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
                 },
                 &body_html,
             );
@@ -1080,14 +1146,16 @@ pub fn render_irc_bridge_email(
 
     let summary_html = if let Some(summary) = clean_summary {
         format!(
-            r#"<div style="padding:14px 16px;margin-bottom:16px;border-radius:10px;background-color:#f5f3ff;border:1px solid #ddd6fe;">
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#6d28d9;margin-bottom:6px;">AGY CONTEXT SUMMARY</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:1.6;color:#2e1065;">{}</div>
+            r#"<div style="padding:15px 18px;margin-bottom:18px;border-radius:10px;background-color:#f5f3ff;border:1px solid #ddd6fe;">
+<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#6d28d9;margin-bottom:6px;">AGY CONTEXT SUMMARY</div>
+<div style="font-family:{SANS_FONT};font-size:13px;line-height:1.65;color:#2e1065;">{}</div>
 </div>"#,
             escape_html(summary).replace('\n', "<br />")
         )
     } else {
-        r#"<div style="padding:12px 16px;margin-bottom:16px;border-radius:10px;background-color:#f8fafc;border:1px solid #e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:12px;color:#64748b;">AGY summary unavailable — showing raw recent transcript below.</div>"#.to_string()
+        format!(
+            r#"<div style="padding:12px 16px;margin-bottom:18px;border-radius:10px;background-color:#f8fafc;border:1px solid #e2e8f0;font-family:{SANS_FONT};font-size:12px;color:#64748b;">AGY summary unavailable — showing raw recent transcript below.</div>"#
+        )
     };
 
     let transcript_inner = if context_lines.is_empty() {
@@ -1102,16 +1170,16 @@ pub fn render_irc_bridge_email(
 
     let pill_label = format!("#{thread_id}");
     let body_html = format!(
-        r#"<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#7c3aed;margin-bottom:4px;">{} &middot; {}</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:21px;font-weight:700;color:#0f172a;line-height:1.3;margin-bottom:14px;">Message from {}</div>
-<div style="padding:14px 16px;margin-bottom:16px;background-color:#faf5ff;border-left:4px solid #8b5cf6;border-radius:0 8px 8px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.55;color:#1e1b4b;word-break:break-word;"><strong>&lt;{}&gt;</strong> {}</div>
+        r#"<div style="font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#7c3aed;margin-bottom:4px;">{} &middot; {}</div>
+<div style="font-family:{SANS_FONT};font-size:22px;font-weight:700;letter-spacing:-0.02em;color:#0f172a;line-height:1.3;margin-bottom:16px;">Message from {}</div>
+<div style="padding:14px 18px;margin-bottom:18px;background-color:#faf5ff;border-left:4px solid #8b5cf6;border-radius:0 10px 10px 0;font-family:{MONO_FONT};font-size:13px;line-height:1.6;color:#1e1b4b;word-break:break-word;"><strong>&lt;{}&gt;</strong> {}</div>
 {summary_html}
-<div style="margin-bottom:16px;border-radius:10px;overflow:hidden;background-color:#0f172a;border:1px solid #1e293b;">
-<div style="padding:9px 14px;background-color:#1e293b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#94a3b8;">RECENT CHANNEL TRANSCRIPT ({} LINES)</div>
-<div style="padding:12px 14px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.6;color:#cbd5e1;word-break:break-word;">{transcript_inner}</div>
+<div style="margin-bottom:18px;border-radius:12px;overflow:hidden;background-color:#0f172a;border:1px solid #1e293b;">
+<div style="padding:10px 16px;background-color:#1e293b;font-family:{SANS_FONT};font-size:11px;font-weight:700;letter-spacing:0.08em;color:#94a3b8;">RECENT CHANNEL TRANSCRIPT ({} LINES)</div>
+<div style="padding:14px 16px;font-family:{MONO_FONT};font-size:12px;line-height:1.65;color:#cbd5e1;word-break:break-word;">{transcript_inner}</div>
 </div>
-<div style="padding:12px 16px;border-radius:10px;background-color:#eff6ff;border:1px solid #bfdbfe;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:1.5;color:#1e3a8a;">
-<strong>Reply to post:</strong> Reply directly to this email to post back into <span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">{}</span> as your IRC nick (up to 3 lines; quoted history is stripped automatically).
+<div style="padding:13px 16px;border-radius:10px;background-color:#eff6ff;border:1px solid #bfdbfe;font-family:{SANS_FONT};font-size:13px;line-height:1.55;color:#1e3a8a;">
+<strong>Reply to post:</strong> Reply directly to this email to post back into <span style="font-family:{MONO_FONT};">{}</span> as your IRC nick (up to 3 lines; quoted history is stripped automatically).
 </div>"#,
         escape_html(&network.to_ascii_uppercase()),
         escape_html(location_display),
@@ -1130,7 +1198,7 @@ pub fn render_irc_bridge_email(
             pill_bg: "#2e1065",
             pill_border: "#6d28d9",
             pill_fg: "#ddd6fe",
-            subtitle: "IRC EMAIL BRIDGE",
+            subtitle: "IRC Email Bridge",
             footer_note: "Monarr Two-Way IRC Bridge · DKIM/SPF verified.",
         },
         &body_html,
@@ -1143,22 +1211,71 @@ pub fn render_irc_bridge_email(
     }
 }
 
+fn parse_bullet_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("• "))
+        .or_else(|| trimmed.strip_prefix("* "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Wrap a manual or test email in the standard Monarr HTML card shell.
 pub fn render_generic_email(subject: &str, text_body: &str) -> RenderedEmail {
     let normalized = text_body.replace("\r\n", "\n").replace('\r', "\n");
-    let mut paragraphs_html = String::new();
-    for para in normalized.split("\n\n") {
-        let trimmed = para.trim();
-        if trimmed.is_empty() {
-            continue;
+    let blocks: Vec<&str> = normalized
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .collect();
+
+    let mut content_html = String::new();
+    if blocks.is_empty() {
+        content_html = format!(
+            r#"<p style="margin:0;font-family:{SANS_FONT};font-size:15px;line-height:1.7;color:#64748b;">(No message body)</p>"#
+        );
+    } else {
+        for (idx, block) in blocks.iter().enumerate() {
+            let is_last = idx + 1 == blocks.len();
+            let margin_bottom = if is_last { "0" } else { "16px" };
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let all_bullets = !lines.is_empty() && lines.iter().all(|l| parse_bullet_line(l).is_some());
+
+            if all_bullets {
+                let mut rows_html = String::new();
+                for (b_idx, line) in lines.iter().enumerate() {
+                    if let Some(item_text) = parse_bullet_line(line) {
+                        let pad_bottom = if b_idx + 1 == lines.len() { "0" } else { "10px" };
+                        rows_html.push_str(&format!(
+                            r#"<tr>
+<td width="16" valign="top" style="width:16px;vertical-align:top;padding:7px 8px {pad_bottom} 0;">
+<div style="width:6px;height:6px;border-radius:999px;background-color:#35c5f4;"></div>
+</td>
+<td valign="top" style="vertical-align:top;padding:0 0 {pad_bottom} 0;font-family:{SANS_FONT};font-size:14px;line-height:1.6;color:#334155;">{}</td>
+</tr>"#,
+                            render_inline_prose(item_text)
+                        ));
+                    }
+                }
+                content_html.push_str(&format!(
+                    r#"<div style="margin:0 0 {margin_bottom} 0;padding:16px 20px;border-radius:12px;background-color:#f8fafc;border:1px solid #e2e8f0;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;border-collapse:collapse;">
+{rows_html}
+</table>
+</div>"#
+                ));
+            } else {
+                content_html.push_str(&format!(
+                    r#"<p style="margin:0 0 {margin_bottom} 0;font-family:{SANS_FONT};font-size:15px;line-height:1.7;color:#334155;">{}</p>"#,
+                    render_inline_prose(block)
+                ));
+            }
         }
-        paragraphs_html.push_str(&format!(
-            r#"<p style="margin:0 0 14px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:1.65;color:#1e293b;">{}</p>"#,
-            escape_html(trimmed).replace('\n', "<br />")
-        ));
-    }
-    if paragraphs_html.is_empty() {
-        paragraphs_html = r#"<p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:1.65;color:#64748b;">(No message body)</p>"#.to_string();
     }
 
     let clean_heading = subject
@@ -1169,9 +1286,9 @@ pub fn render_generic_email(subject: &str, text_body: &str) -> RenderedEmail {
         .unwrap_or_else(|| subject.trim());
 
     let body_html = format!(
-        r#"<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.06em;color:#0284c7;margin-bottom:4px;">MONARR NOTIFICATION</div>
-<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:20px;font-weight:700;color:#0f172a;line-height:1.3;margin-bottom:16px;">{}</div>
-<div style="padding:16px 18px;border-radius:10px;background-color:#f8fafc;border:1px solid #e2e8f0;">{paragraphs_html}</div>"#,
+        r#"<h1 style="margin:0 0 14px 0;font-family:{SANS_FONT};font-size:24px;font-weight:700;letter-spacing:-0.025em;line-height:1.25;color:#0f172a;">{}</h1>
+<div style="width:36px;height:3px;border-radius:999px;background-color:#35c5f4;margin:0 0 20px 0;"></div>
+{content_html}"#,
         escape_html(clean_heading),
     );
 
@@ -1183,8 +1300,8 @@ pub fn render_generic_email(subject: &str, text_body: &str) -> RenderedEmail {
             pill_bg: "#0e2a38",
             pill_border: "#164e63",
             pill_fg: "#67e8f9",
-            subtitle: "MEDIA CONTROL PLANE",
-            footer_note: "Manage event alerts in Monarr → Setup Guide → Email Alerts.",
+            subtitle: "Media Automation",
+            footer_note: "Manage event alerts in Setup Guide → Email Alerts.",
         },
         &body_html,
     );
@@ -1247,6 +1364,9 @@ mod tests {
         assert_eq!(basic.subject, "[Monarr] Abbott Elementary · S06E07 — One Hundred");
         assert!(!basic.subject.contains("Imported Tv:"));
         assert!(!basic.html.contains("<svg"));
+        assert!(basic.html.contains("background-color:#0f172a"));
+        assert!(basic.html.contains("background-color:#10b981"));
+        assert!(basic.html.contains("Import Details"));
         assert!(basic.html.contains("Hardlinked"));
         assert!(basic.html.contains("WEB-DL"));
         assert!(basic.html.contains("720p"));
@@ -1344,5 +1464,23 @@ mod tests {
         assert!(bridge.html.contains("AGY CONTEXT SUMMARY"));
         assert!(bridge.html.contains("RECENT CHANNEL TRANSCRIPT"));
         assert!(bridge.html.contains("&lt;bob&gt; hi &amp; welcome"));
+    }
+
+    #[test]
+    fn renders_generic_email_with_bullets_inline_code_and_xss_escaping() {
+        let mail = render_generic_email(
+            "[Monarr] Upgraded HTML Email Notifications",
+            "Intro with `safe_token` and `<script>alert(1)</script>`.\n\n- First item with `irc@getmonarr.com`\n- Second item <b>bold</b>",
+        );
+        assert!(!mail.html.contains("MONARR NOTIFICATION"));
+        assert!(!mail.html.contains("<svg"));
+        assert!(!mail.html.contains("<script>"));
+        assert!(mail.html.contains("<h1 "));
+        assert!(mail.html.contains("Upgraded HTML Email Notifications"));
+        assert!(mail.html.contains("<code "));
+        assert!(mail.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(mail.html.contains("&lt;b&gt;bold&lt;/b&gt;"));
+        assert!(mail.html.contains("irc@getmonarr.com"));
+        assert!(mail.html.contains("Media Automation"));
     }
 }

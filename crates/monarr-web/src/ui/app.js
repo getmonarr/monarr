@@ -19,6 +19,7 @@
   guardian: 'HnR Guardian',
   automation: 'Automation & Ops',
   rules: 'Profiles & Naming',
+  plex: 'Plex Server',
   modules: 'Modules & *arr Port',
   config: 'Config & MCP',
  };
@@ -32,11 +33,11 @@
  };
  const TAB_GROUPS = {
   transfers: 'activity',
-  globe: 'activity',
   rules: 'settings',
   indexers: 'settings',
   guardian: 'settings',
   automation: 'settings',
+  plex: 'settings',
   overview: 'system',
   modules: 'system',
   config: 'system',
@@ -191,18 +192,35 @@
   },
   youtube: {
    subtab: 'channels',
+   channelView: (() => {
+    try { return localStorage.getItem('monarr_yt_view') === 'table' ? 'table' : 'cards'; } catch (_) { return 'cards'; }
+   })(),
    q: '',
    filter: 'all',
    vq: '',
    vstatus: '',
    vchannel: '',
    selected: new Set(),
-   oauthOpen: null,
+   lastCheckedIdx: null,
+   oauthOpen: false,
+   grabOpen: false,
    devicePollTimer: null,
+   deviceCountdownTimer: null,
+   deviceExpiresAt: 0,
+   devicePollDelayMs: 5000,
    deviceCode: '',
    status: null,
    channels: [],
    videos: [],
+   drawerVideos: [],
+  },
+  plex: {
+   status: null,
+   drift: null,
+   driftBucket: 'missing_in_plex',
+   pinPollTimer: null,
+   pinId: null,
+   servers: [],
   },
   wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
   calendar: {
@@ -239,7 +257,11 @@
    q: '',
   },
   transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
+  prevTab: 'overview',
+  prevWantedSub: 'missing',
+  _inPopstate: false,
   globePendingHash: '',
+  globePendingBackend: '',
   guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
   rules: { kind: 'tv', cfs: [] },
   modules: { list: [], eco: null, arch: 'all' },
@@ -600,19 +622,69 @@
  window.toggleMobileSidebar = (open) => {
   const sb = document.getElementById('sidebar');
   const bd = document.getElementById('sidebar-backdrop');
-  sb.classList.toggle('open', open);
-  bd.classList.toggle('hidden', !open);
+  if (!sb || !bd) return;
+  const next = typeof open === 'boolean' ? open : !sb.classList.contains('open');
+  sb.classList.toggle('open', next);
+  bd.classList.toggle('hidden', !next);
  };
  function applyStatusHeader(s) {
   state.mutationsLocked = Boolean(s.runtime_mutations_locked);
+  state.lastClients = s.clients || [];
   document.getElementById('sb-instance').textContent = s.instance_name || 'monarr';
   document.getElementById('status-pill').textContent = `${s.running_modules}/${s.compiled_modules} modules`;
   document.getElementById('shadow-pill').classList.toggle('hidden', !state.mutationsLocked);
+  renderTopbarBadges(state.lastClients);
+ }
+ function renderTopbarBadges(clients) {
   const cb = document.getElementById('client-badges');
-  const items = (s.clients || []).map(c => {
+  if (!cb) return;
+  const items = (clients || []).map(c => {
    const lbl = `${c.client_name || c.backend} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
+   const b = String(c.backend || '').trim().toLowerCase();
+   const bkey = b === 'monarr_bt' || b === 'monarr-bt' || b === 'native_bt' || b === 'native-bt'
+    ? 'native_bt'
+    : b.includes('qbit')
+    ? 'qbittorrent'
+    : '';
+   if (bkey) {
+    return el('button', {
+     type: 'button',
+     class: `pill ${c.reachable ? 'ok' : 'bad'}`,
+     style: 'cursor:pointer;',
+     title: `Inspect ${c.client_name || c.backend} peers on Swarm Globe`,
+     onclick: () => window.openGlobeForBackend(bkey),
+    }, lbl);
+   }
    return pill(lbl, c.reachable ? 'ok' : 'bad');
   });
+  const px = state.plex.status;
+  if (px && px.configured) {
+   const streams = (px.active_sessions || []).length;
+   const transcodes = (px.active_sessions || []).filter(x => x.is_transcode).length;
+   let lbl = 'Plex';
+   let tone = 'muted';
+   if (px.health?.state === 'connected') {
+    const ver = px.health.version ? `v${String(px.health.version).split('.')[0]}.${String(px.health.version).split('.')[1] || '0'}` : '';
+    if (streams > 0) {
+     lbl = `Plex · ${streams} playing`;
+     tone = transcodes > 0 ? 'warn' : 'info';
+    } else {
+     lbl = ver ? `Plex ${ver}` : 'Plex Ready';
+     tone = 'ok';
+    }
+   } else if (px.health?.state === 'degraded' || px.health?.state === 'auth_failed') {
+    lbl = 'Plex Offline';
+    tone = 'bad';
+   }
+   items.push(el('button', {
+    type: 'button',
+    class: `pill ${tone}`,
+    style: 'cursor:pointer;',
+    title: px.health?.last_error || 'Open Plex Server settings & live sessions',
+    onclick: () => window.showTab('plex'),
+    text: lbl,
+   }));
+  }
   cb.replaceChildren(...items);
  }
  function updateWsStatusUi() {
@@ -675,6 +747,20 @@
      if (parsed && (parsed.type === 'site_error_captured' || parsed.type === 'auto_remediation_updated')) {
       loadActiveErrorStack().catch(() => {});
      }
+     if (parsed && parsed.type === 'plex_session_updated') {
+      refreshPlexLiveHeader().catch(() => {});
+     }
+     if (parsed && parsed.type === 'file_imported' && parsed.kind === 'channel_feed') {
+      refreshBadges();
+      if (state.activeTab === 'youtube') {
+       debounce('yt-ws-refresh', () => {
+        loadYoutube();
+        if (state.drawer && state.drawer.kind === 'youtube_channel' && !document.getElementById('detail-drawer')?.classList.contains('hidden')) {
+         loadYoutubeDrawerVideos(state.drawer.itemId);
+        }
+       }, 400);
+      }
+     }
      const evMeta = formatEvent(parsed);
      if (evMeta.tone === 'bad' || evMeta.category === 'warn' || evMeta.secondaryWarn) {
       if (state.overview.incidentWsDebounce) clearTimeout(state.overview.incidentWsDebounce);
@@ -708,7 +794,7 @@
  }
  async function refreshBadges() {
   try {
-   const [tv, mv, tr, wm, wc, aq, cal, dop, yt] = await Promise.all([
+   const [tv, mv, tr, wm, wc, aq, cal, dop, yt, px, gl] = await Promise.all([
     apiJson('/api/v1/library?kind=tv&limit=1').catch(() => null),
     apiJson('/api/v1/library?kind=movie&limit=1').catch(() => null),
     apiJson('/api/v1/transfers?limit=1').catch(() => null),
@@ -718,6 +804,8 @@
     apiJson('/api/v1/calendar').catch(() => null),
     apiJson('/api/v1/horizon/status').catch(() => null),
     apiJson('/api/v1/youtube/status').catch(() => null),
+    apiJson('/api/v1/plex/status').catch(() => null),
+    apiJson('/api/v1/globe/snapshot').catch(() => null),
    ]);
    const setB = (id, val, hideZero = false) => {
     const node = document.getElementById(id);
@@ -731,8 +819,21 @@
     const ytActive = (yt.stats.videos_queued || 0) + (yt.stats.videos_downloading || 0);
     setB('nav-badge-youtube', ytActive, true);
    }
+   if (px) {
+    state.plex.status = px;
+    const activeN = (px.active_sessions || []).length;
+    setB('nav-badge-plex', activeN, true);
+    renderOverviewPlexSessions(px.active_sessions || []);
+    renderTopbarBadges(state.lastClients || []);
+   }
    const trCount = tr ? (tr.total ?? 0) : null;
    if (trCount != null) setB('nav-badge-transfers', trCount);
+   const glPeers = gl?.stats?.mapped_peers ?? null;
+   if (glPeers != null) {
+    setB('nav-badge-globe', glPeers, true);
+    const glDot = document.getElementById('nav-globe-dot');
+    if (glDot) glDot.classList.toggle('live', glPeers > 0);
+   }
    const qCount = aq ? (aq.total ?? (aq.items || []).length) : null;
    if (qCount != null) setB('nav-badge-queue', qCount, true);
    if (qCount != null || trCount != null) {
@@ -797,7 +898,34 @@
   }
   syncNavTree();
  };
+ function syncGlobeExitLabel() {
+  const el = document.getElementById('globe-exit-label');
+  if (!el) return;
+  const prev = state.prevTab || 'overview';
+  if (prev === 'overview') {
+   el.textContent = 'Overview';
+   return;
+  }
+  if (prev === 'wanted') {
+   const sub = state.prevWantedSub || 'missing';
+   const full = WANTED_SUB_TITLES[sub] || 'Wanted';
+   el.textContent = full.split('—').pop().trim();
+   return;
+  }
+  el.textContent = TAB_TITLES[prev] || 'Back';
+ }
+ function pushNavHistory(tab, sub) {
+  if (state._inPopstate || !window.history || !window.history.pushState) return;
+  const hash = tab === 'wanted' && sub ? `#wanted/${sub}` : `#${tab}`;
+  if (window.location.hash === hash) return;
+  try {
+   window.history.pushState({ tab, sub: sub || null }, '', hash);
+  } catch (_) {}
+ }
  window.showWantedSub = (sub) => {
+  if (state.activeTab === 'globe' && window.MonarrGlobe) {
+   window.MonarrGlobe.pause();
+  }
   state.wanted.sub = sub;
   state.wanted.stage = '';
   state.wanted.offset = 0;
@@ -805,7 +933,10 @@
   window.toggleMobileSidebar(false);
   document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
   const mainContent = document.querySelector('main.content');
-  if (mainContent) mainContent.classList.remove('cal-wide');
+  if (mainContent) {
+   mainContent.classList.remove('cal-wide');
+   mainContent.classList.remove('globe-wide');
+  }
   const target = document.getElementById('tab-wanted');
   if (target) target.classList.remove('hidden');
   const heading = document.getElementById('wanted-heading');
@@ -813,11 +944,33 @@
   document.getElementById('topbar-title').textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
   syncNavTree();
   attachHelpBubbles();
+  pushNavHistory('wanted', sub);
   window.setWantedSub(sub);
  };
  window.openTorrentOnGlobe = (infoHash) => {
   state.globePendingHash = infoHash || '';
   window.showTab('globe');
+ };
+ window.openGlobeForBackend = (backend) => {
+  const b = String(backend || 'all').trim().toLowerCase() || 'all';
+  if (state.activeTab === 'globe' && window.MonarrGlobe) {
+   window.MonarrGlobe.setBackendFilter(b);
+   return;
+  }
+  state.globePendingBackend = b;
+  window.showTab('globe');
+ };
+ window.leaveGlobe = () => {
+  const prev = state.prevTab;
+  if (prev && prev !== 'globe') {
+   if (prev === 'wanted') {
+    window.showWantedSub(state.prevWantedSub || 'missing');
+   } else {
+    window.showTab(prev);
+   }
+  } else {
+   window.showTab('overview');
+  }
  };
  window.showTab = (tab) => {
   if (tab === 'horizon') {
@@ -828,6 +981,11 @@
   const prevTab = state.activeTab;
   if (prevTab === 'globe' && tab !== 'globe' && window.MonarrGlobe) {
    window.MonarrGlobe.pause();
+  }
+  if (tab === 'globe' && prevTab && prevTab !== 'globe') {
+   state.prevTab = prevTab;
+   state.prevWantedSub = state.wanted.sub;
+   syncGlobeExitLabel();
   }
   state.activeTab = tab;
   window.toggleMobileSidebar(false);
@@ -845,6 +1003,7 @@
    ? (WANTED_SUB_TITLES[state.wanted.sub] || TAB_TITLES.wanted)
    : (TAB_TITLES[tab] || tab);
   document.getElementById('topbar-title').textContent = title;
+  pushNavHistory(tab, null);
   window.refreshActiveTab();
  };
  window.refreshActiveTab = (includeBadges = false) => {
@@ -859,13 +1018,17 @@
   if (t === 'transfers') loadTransfers();
   if (t === 'globe' && window.MonarrGlobe) {
    const h = state.globePendingHash;
+   const b = state.globePendingBackend;
    state.globePendingHash = '';
+   state.globePendingBackend = '';
+   if (b) window.MonarrGlobe.backendFilter = b;
    window.MonarrGlobe.mount(h);
   }
   if (t === 'indexers') loadIndexers();
   if (t === 'guardian') loadGuardian();
   if (t === 'automation') loadAutomationOps();
   if (t === 'rules') loadRulesTab();
+  if (t === 'plex') loadPlexTab();
   if (t === 'modules') loadModulesTab();
   if (t === 'config') loadConfig();
  };
@@ -958,6 +1121,7 @@
   'media-movies': 'movies',
   'media-feeds': 'youtube',
   guardian: 'guardian',
+  plex: 'plex',
   web: 'config',
   mcp: 'config',
  };
@@ -1366,6 +1530,28 @@
      catalogId: d.catalog_item_id || null,
      dryRun: false,
      groupKey: `imp:${d.catalog_item_id || ''}`,
+    };
+   case 'plex_session_updated':
+    return {
+     category: 'activity',
+     tone: (d.transcode_count || 0) > 0 ? 'warn' : 'info',
+     badge: 'Plex Playback',
+     headline: `${d.active_count || 0} active stream(s)${(d.transcode_count || 0) > 0 ? ` (${d.transcode_count} transcoding)` : ''}`,
+     detail: (d.sessions_summary || []).join(' · ') || 'Playback stopped',
+     catalogId: null,
+     dryRun: false,
+     groupKey: 'plex:sessions',
+    };
+   case 'plex_scan_triggered':
+    return {
+     category: 'activity',
+     tone: 'ok',
+     badge: 'Plex Scan',
+     headline: `Section ${d.section_key || '?'} refreshed (${d.batched_files || 1} file${(d.batched_files || 1) === 1 ? '' : 's'})`,
+     detail: d.path || 'Full section scan',
+     catalogId: null,
+     dryRun: Boolean(d.dry_run),
+     groupKey: `plex:scan:${d.section_key || ''}:${d.path || ''}`,
     };
    case 'transfer_added':
     return {
@@ -1857,9 +2043,9 @@
    default: return availState || 'Unknown';
   }
  }
- function buildPosterMedia(title, year, eyebrow, monitored, posterUrl, seedText, cls = 'media-poster') {
+ function buildPosterMedia(title, year, eyebrow, monitored, posterUrl, seedText, cls = 'media-poster', watchedCount = 0) {
   const box = el('div', { class: cls, style: `background:${bannerGradient(seedText)};` });
-  const safeUrl = safeHttpsUrl(posterUrl);
+  const safeUrl = safePosterUrl(posterUrl);
   if (safeUrl) {
    const img = el('img', {
     class: 'media-poster-img',
@@ -1871,10 +2057,14 @@
    box.appendChild(img);
   }
   if (cls === 'media-poster') {
+   const rightBadges = el('div', { class: 'flex', style: 'gap:4px;align-items:center;' },
+    watchedCount > 0 ? el('span', { class: 'media-poster-watched', title: `Watched ${watchedCount}x in Plex`, text: watchedCount > 1 ? `✓ ${watchedCount}×` : '✓' }) : null,
+    year ? el('span', { class: 'media-poster-year', text: String(year) }) : null
+   );
    box.appendChild(
     el('div', { class: 'media-poster-top' },
      el('span', { title: monitored ? 'Monitored' : 'Unmonitored' }, svgIcon(monitored ? 'bookmarkOn' : 'bookmarkOff', 14)),
-     year ? el('span', { class: 'media-poster-year', text: String(year) }) : null
+     rightBadges
     )
    );
    box.appendChild(
@@ -1957,7 +2147,7 @@
   const tone = tvStatusTone(item);
   const eyebrow = [m.network, m.certification].filter(Boolean).join(' · ') || 'TV Series';
   return el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
-   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster'),
+   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: `width:${pct}%;` })
    ),
@@ -2076,7 +2266,7 @@
   const statusText = movieStatusText(item, availState);
   const eyebrow = m.studio || m.collection_title || 'Movie';
   return el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
-   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster'),
+   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: 'width:100%;' })
    ),
@@ -2261,6 +2451,35 @@
    try {
     const pv = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/provenance`);
     const ov = pv.overall_safety || {};
+    const px = pv.plex || {};
+    const firstFile = pv.files && pv.files[0] && (pv.files[0].file?.path || pv.files[0].path);
+    const scanDir = firstFile ? String(firstFile).replace(/\/[^/]+$/, '') : (pv.item?.root_path ? String(pv.item.root_path) : '');
+    const plexWebUrl = safeHttpsUrl(px.web_url);
+    const plexBox = el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+     el('div', { class: 'row', style: 'flex-wrap:wrap;gap:8px;' },
+      el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+       pill(px.matched ? `Matched in Plex${px.section_key ? ' · Sec ' + px.section_key : ''}` : 'Not Indexed in Plex', px.matched ? 'ok' : 'warn'),
+       px.match_confidence ? pill(px.match_confidence, 'info') : null,
+       px.matched ? pill(px.view_count > 0 ? `Watched ${px.view_count}×` : 'Unwatched', px.view_count > 0 ? 'ok' : 'muted') : null
+      ),
+      el('div', { class: 'flex', style: 'gap:6px;' },
+       scanDir ? el('button', {
+        class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+        onclick: () => scanPlexFolder(scanDir, px.section_key || null),
+        text: 'Scan Folder in Plex',
+       }) : null,
+       plexWebUrl ? el('a', {
+        class: 'btn sm primary',
+        href: plexWebUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: 'Open in Plex',
+       }) : null
+      )
+     ),
+     px.last_viewed_at ? el('div', { class: 'small muted', text: `Last watched: ${fmtDate(px.last_viewed_at)}` }) : null,
+     px.file_path ? el('div', { class: 'small mono muted', text: `Plex file: ${px.file_path}` }) : null
+    );
     body.replaceChildren(
      el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
       el('div', { class: 'flex' },
@@ -2271,6 +2490,7 @@
       el('div', { class: 'small soft', text: pv.explain_summary || (ov.reasons || []).join('; ') || '-' }),
       el('div', { class: 'flex' }, ...(pv.external_ids || []).map(x => pill(`${x.scheme}: ${x.value}`, 'info')))
      ),
+     plexBox,
      el('div', { class: 'subbox' },
       el('div', { style: 'font-weight:600;margin-bottom:6px;', text: `Disk Files (${(pv.files || []).length})` }),
       ...(pv.files || []).length === 0
@@ -2967,14 +3187,59 @@
   }
   renderCalendar();
  };
- // ---- YOUTUBE & YT-DLP ----
- function clearYoutubeDevicePoll() {
+ // ---- YOUTUBE & YT-DLP (HUMAN-FACTORS WORKSPACE) ----
+ function clearYoutubeDeviceTimers() {
   if (state.youtube.devicePollTimer) {
-   clearInterval(state.youtube.devicePollTimer);
+   clearTimeout(state.youtube.devicePollTimer);
    state.youtube.devicePollTimer = null;
   }
+  if (state.youtube.deviceCountdownTimer) {
+   clearInterval(state.youtube.deviceCountdownTimer);
+   state.youtube.deviceCountdownTimer = null;
+  }
+  state.youtube.deviceExpiresAt = 0;
+ }
+ async function withBusyButton(btnOrId, busyLabel, fn) {
+  const btn = typeof btnOrId === 'string' ? document.getElementById(btnOrId) : btnOrId;
+  if (!btn) return fn();
+  if (btn.disabled) return;
+  const origDisabled = btn.disabled;
+  const span = btn.querySelector('span:last-child');
+  const prevText = span ? span.textContent : btn.textContent;
+  btn.disabled = true;
+  if (busyLabel) {
+   if (span) span.textContent = busyLabel;
+   else btn.textContent = busyLabel;
+  }
+  try {
+   return await fn();
+  } finally {
+   btn.disabled = origDisabled;
+   if (busyLabel) {
+    if (span) span.textContent = prevText;
+    else btn.textContent = prevText;
+   }
+  }
+ }
+ function fmtDurationSecs(sec) {
+  const s = Number(sec || 0);
+  if (!Number.isFinite(s) || s <= 0) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = Math.floor(s % 60);
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+ }
+ function buildYoutubeVideosUrl() {
+  const p = new URLSearchParams();
+  p.set('limit', '200');
+  if (state.youtube.vstatus) p.set('status', state.youtube.vstatus);
+  if (state.youtube.vchannel) p.set('channel_id', state.youtube.vchannel);
+  if (state.youtube.vq) p.set('q', state.youtube.vq);
+  return '/api/v1/youtube/videos?' + p.toString();
  }
  async function loadYoutube() {
+  syncYoutubeViewButtons();
   try {
    const [st, chData, vidData] = await Promise.all([
     apiJson('/api/v1/youtube/status'),
@@ -2985,27 +3250,39 @@
    state.youtube.channels = chData.items || [];
    state.youtube.videos = vidData.items || [];
    renderYoutubeHeader(st, chData.total ?? state.youtube.channels.length, vidData.total ?? state.youtube.videos.length);
+   renderYoutubeKpis(st);
+   renderYoutubeOnboarding(st);
    populateYoutubeChannelSelect(state.youtube.channels);
+   renderYoutubeChannelChips();
+   renderYoutubeVideoChips(st);
+   syncYoutubeBulkBar();
    if (state.youtube.subtab === 'channels') renderYoutubeChannels();
    else renderYoutubeVideos();
+   attachHelpBubbles();
   } catch (e) {
    toast('YouTube load error: ' + (e && e.message ? e.message : e), 'bad');
   }
  }
- function buildYoutubeVideosUrl() {
-  const p = new URLSearchParams();
-  p.set('limit', '200');
-  if (state.youtube.vstatus) p.set('status', state.youtube.vstatus);
-  if (state.youtube.vchannel) p.set('channel_id', state.youtube.vchannel);
-  if (state.youtube.vq) p.set('q', state.youtube.vq);
-  return '/api/v1/youtube/videos?' + p.toString();
+ function syncYoutubeViewButtons() {
+  const v = state.youtube.channelView === 'table' ? 'table' : 'cards';
+  document.getElementById('yt-view-cards')?.classList.toggle('active', v === 'cards');
+  document.getElementById('yt-view-table')?.classList.toggle('active', v === 'table');
+ }
+ function getYoutubeConnectedAccount(st) {
+  const accounts = st?.oauth?.accounts || [];
+  return accounts.find(a => a.status === 'connected') || accounts[0] || null;
  }
  function renderYoutubeHeader(st, chTotal, vidTotal) {
   const pills = document.getElementById('yt-health-pills');
-  const modBanner = document.getElementById('yt-module-banner');
   const oauthPanel = document.getElementById('yt-oauth-panel');
+  const grabPanel = document.getElementById('yt-grab-panel');
   const acctBadge = document.getElementById('yt-account-badge');
   const discBtn = document.getElementById('yt-disconnect-btn');
+  const syncBtn = document.getElementById('yt-sync-subs-btn');
+  const pollBtn = document.getElementById('yt-poll-enabled-btn');
+  const queueBtn = document.getElementById('yt-run-queue-btn');
+  const addChBtn = document.getElementById('yt-add-channel-btn');
+  const grabBtn = document.getElementById('yt-grab-submit-btn');
   const cidInput = document.getElementById('yt-client-id');
   const ruriInput = document.getElementById('yt-redirect-uri');
   const statsBox = document.getElementById('yt-stats-summary');
@@ -3013,19 +3290,47 @@
   const vidCountEl = document.getElementById('yt-count-videos');
   const ytBin = st?.binaries?.yt_dlp;
   const ffBin = st?.binaries?.ffmpeg;
-  const accounts = st?.oauth?.accounts || [];
-  const connected = accounts.find(a => a.status === 'connected') || accounts[0] || null;
+  const connected = getYoutubeConnectedAccount(st);
+  const locked = Boolean(state.mutationsLocked);
   if (pills) {
-   pills.replaceChildren(
-    pill(ytBin && ytBin.available ? `yt-dlp ${ytBin.version || 'ok'}` : 'yt-dlp missing', ytBin && ytBin.available ? 'ok' : 'bad'),
-    pill(ffBin && ffBin.available ? 'ffmpeg ok' : 'ffmpeg missing', ffBin && ffBin.available ? 'ok' : 'warn'),
-    pill(connected ? `OAuth: ${connected.account_label}` : 'OAuth: Not Connected', connected && connected.status === 'connected' ? 'ok' : 'muted')
-   );
+   const ytChip = el('button', {
+    type: 'button',
+    class: 'pill yt-clickable ' + (ytBin && ytBin.available ? 'ok' : 'bad'),
+    title: ytBin && ytBin.available ? `yt-dlp ${ytBin.version || 'ready'}` : 'yt-dlp missing — click to open setup',
+    onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); },
+    text: ytBin && ytBin.available ? `yt-dlp ${ytBin.version || 'ok'}` : 'yt-dlp missing',
+   });
+   const ffChip = el('button', {
+    type: 'button',
+    class: 'pill yt-clickable ' + (ffBin && ffBin.available ? 'ok' : 'warn'),
+    title: ffBin && ffBin.available ? 'ffmpeg ready' : 'ffmpeg missing — required for merging 1080p/4K streams',
+    onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); },
+    text: ffBin && ffBin.available ? 'ffmpeg ok' : 'ffmpeg missing',
+   });
+   const oauthChip = el('button', {
+    type: 'button',
+    class: 'pill yt-clickable ' + (connected && connected.status === 'connected' ? 'ok' : 'muted'),
+    title: 'Click to configure or view YouTube OAuth account',
+    onclick: () => window.toggleYoutubeOAuthPanel(),
+    text: connected ? `OAuth: ${connected.account_label}` : 'OAuth: Not Linked',
+   });
+   pills.replaceChildren(ytChip, ffChip, oauthChip);
   }
-  if (modBanner) modBanner.classList.toggle('hidden', st?.module_enabled !== false);
+  if (syncBtn) {
+   syncBtn.disabled = locked || !connected || connected.status !== 'connected';
+   syncBtn.title = locked
+    ? 'Disabled in Shadow Read-Only mode'
+    : (!connected ? 'Connect YouTube OAuth first to sync subscriptions' : 'Fetch your YouTube subscriptions without changing existing selections');
+  }
+  for (const b of [pollBtn, queueBtn, addChBtn, grabBtn]) {
+   if (b) {
+    b.disabled = locked;
+    if (locked) b.title = 'Disabled in Shadow Read-Only mode';
+   }
+  }
   if (cidInput && st?.oauth?.client_id && !cidInput.value) cidInput.value = st.oauth.client_id;
   if (ruriInput && st?.oauth?.redirect_uri && !ruriInput.value) ruriInput.value = st.oauth.redirect_uri;
-  if (discBtn) discBtn.classList.toggle('hidden', !connected);
+  if (discBtn) discBtn.classList.toggle('hidden', !connected || locked);
   if (acctBadge) {
    if (connected) {
     acctBadge.replaceChildren(
@@ -3037,16 +3342,140 @@
     acctBadge.replaceChildren(pill('Not Linked', 'muted'));
    }
   }
-  if (state.youtube.oauthOpen === null) {
-   state.youtube.oauthOpen = !connected;
-  }
   if (oauthPanel) oauthPanel.classList.toggle('hidden', !state.youtube.oauthOpen);
+  if (grabPanel) grabPanel.classList.toggle('hidden', !state.youtube.grabOpen);
   if (chCountEl) chCountEl.textContent = String(chTotal);
   if (vidCountEl) vidCountEl.textContent = String(vidTotal);
   if (statsBox && st?.stats) {
    const s = st.stats;
-   statsBox.textContent = `${s.channels_enabled}/${s.channels_total} channels enabled · ${s.videos_queued} queued · ${s.videos_downloading} active · ${s.videos_downloaded} downloaded`;
+   statsBox.textContent = `${s.channels_enabled}/${s.channels_total} auto-downloading · ${s.videos_queued} queued · ${s.videos_downloaded} saved`;
   }
+ }
+ function renderYoutubePanelsVisibility() {
+  document.getElementById('yt-oauth-panel')?.classList.toggle('hidden', !state.youtube.oauthOpen);
+  document.getElementById('yt-grab-panel')?.classList.toggle('hidden', !state.youtube.grabOpen);
+ }
+ function renderYoutubeKpis(st) {
+  const box = document.getElementById('yt-kpis');
+  if (!box) return;
+  const s = st?.stats || {};
+  const enabledN = s.channels_enabled ?? 0;
+  const totalCh = s.channels_total ?? 0;
+  const queuedN = (s.videos_queued ?? 0) + (s.videos_downloading ?? 0);
+  const savedN = s.videos_downloaded ?? 0;
+  const attentionN = (s.videos_failed ?? 0) + (st?.binaries?.yt_dlp?.available === false ? 1 : 0);
+  const cards = [
+   {
+    id: 'kpi:yt-selected',
+    label: 'Selected Channels',
+    val: `${enabledN} / ${totalCh}`,
+    sub: enabledN === 0 ? 'Toggle channels ON to auto-mirror' : 'Auto-polling RSS feeds',
+    tone: enabledN > 0 ? 'ok' : 'info',
+    run: () => { state.youtube.filter = 'enabled'; window.setYoutubeSubtab('channels'); },
+   },
+   {
+    id: 'kpi:yt-queue',
+    label: 'Download Queue',
+    val: String(queuedN),
+    sub: (s.videos_downloading || 0) > 0 ? `${s.videos_downloading} downloading now` : 'Pending yt-dlp jobs',
+    tone: queuedN > 0 ? 'info' : 'muted',
+    run: () => { state.youtube.vstatus = 'queued'; window.setYoutubeSubtab('videos'); },
+   },
+   {
+    id: 'kpi:yt-saved',
+    label: 'Library Saved',
+    val: String(savedN),
+    sub: 'Plex/Jellyfin Season layout + .nfo',
+    tone: savedN > 0 ? 'ok' : 'muted',
+    run: () => { state.youtube.vstatus = 'downloaded'; window.setYoutubeSubtab('videos'); },
+   },
+   {
+    id: 'kpi:yt-attention',
+    label: 'Attention Needed',
+    val: String(attentionN),
+    sub: (s.videos_failed || 0) > 0 ? `${s.videos_failed} failed video(s)` : (st?.binaries?.yt_dlp?.available === false ? 'yt-dlp binary missing' : 'All systems healthy'),
+    tone: attentionN > 0 ? 'bad' : 'ok',
+    run: () => {
+     if (st?.binaries?.yt_dlp?.available === false) {
+      state.youtube.oauthOpen = true;
+      renderYoutubePanelsVisibility();
+     } else {
+      state.youtube.vstatus = 'failed';
+      window.setYoutubeSubtab('videos');
+     }
+    },
+   },
+  ];
+  box.replaceChildren(...cards.map(k =>
+   el('div', { class: 'kpi-card', onclick: k.run },
+    makeHelpBtn(k.id, k.label, `${k.val} — ${k.sub}`, k.tone === 'bad' ? 'bad' : ''),
+    el('div', { class: 'kpi-label', text: k.label }),
+    el('div', { class: 'kpi-val', text: k.val }),
+    el('div', { class: 'kpi-sub', text: k.sub })
+   )
+  ));
+ }
+ function renderYoutubeOnboarding(st) {
+  const card = document.getElementById('yt-onboarding-card');
+  const stepsBox = document.getElementById('yt-onboarding-steps');
+  if (!card || !stepsBox) return;
+  const ytOk = Boolean(st?.binaries?.yt_dlp?.available);
+  const ffOk = Boolean(st?.binaries?.ffmpeg?.available);
+  const connected = getYoutubeConnectedAccount(st);
+  const oauthOk = Boolean(connected && connected.status === 'connected');
+  const modOn = st?.module_enabled !== false;
+  const chTotal = st?.stats?.channels_total || 0;
+  const chEnabled = st?.stats?.channels_enabled || 0;
+  const allReady = ytOk && modOn && (oauthOk || chTotal > 0) && chEnabled > 0;
+  card.classList.toggle('hidden', allReady);
+  if (allReady) return;
+
+  const s1Class = ytOk && ffOk ? 'done' : (ytOk ? 'warn' : 'warn');
+  const s2Class = oauthOk || chTotal > 0 ? 'done' : 'active';
+  const s3Class = chEnabled > 0 && modOn ? 'done' : ((oauthOk || chTotal > 0) ? 'active' : '');
+
+  stepsBox.replaceChildren(
+   el('div', { class: 'yt-step ' + s1Class },
+    el('div', {},
+     el('div', { class: 'yt-step-head' },
+      el('span', { class: 'yt-step-num', text: ytOk ? '✓' : '1' }),
+      el('strong', { style: 'font-size:13px;', text: 'yt-dlp & ffmpeg' })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:6px;', text: ytOk ? (ffOk ? 'Both binaries detected on PATH.' : 'yt-dlp ready; install ffmpeg to merge 1080p/4K.') : 'Install yt-dlp + ffmpeg in PATH or set [arr.feeds].yt_dlp_bin.' })
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;' },
+     el('button', { class: 'btn sm', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Engine Info')
+    )
+   ),
+   el('div', { class: 'yt-step ' + s2Class },
+    el('div', {},
+     el('div', { class: 'yt-step-head' },
+      el('span', { class: 'yt-step-num', text: (oauthOk || chTotal > 0) ? '✓' : '2' }),
+      el('strong', { style: 'font-size:13px;', text: 'Link Account or Add Channel' })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:6px;', text: oauthOk ? `Linked ${connected.account_label}. Sync subscriptions anytime.` : 'Sign in via Google OAuth (Device or Browser) or paste any @handle below.' })
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+     !oauthOk
+      ? el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Configure OAuth')
+      : el('button', { class: 'btn sm primary', type: 'button', disabled: Boolean(state.mutationsLocked), onclick: () => window.syncYoutubeSubscriptions() }, 'Sync Subs'),
+     el('button', { class: 'btn sm', type: 'button', onclick: () => window.focusYoutubeAddChannel() }, 'Add @handle')
+    )
+   ),
+   el('div', { class: 'yt-step ' + s3Class },
+    el('div', {},
+     el('div', { class: 'yt-step-head' },
+      el('span', { class: 'yt-step-num', text: (chEnabled > 0 && modOn) ? '✓' : '3' }),
+      el('strong', { style: 'font-size:13px;', text: 'Select Channels & Enable Poll' })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:6px;', text: !modOn ? 'Background scheduler (media-feeds) is paused.' : (chEnabled > 0 ? `${chEnabled} channel(s) mirroring automatically.` : 'Flip Auto-Download ON for only the channels you want on your media server.') })
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+     !modOn ? el('button', { class: 'btn sm primary', type: 'button', disabled: Boolean(state.mutationsLocked), onclick: () => window.enableMediaFeedsModule() }, 'Enable Auto-Polling') : null,
+     chEnabled > 0 && modOn ? pill('Ready', 'ok') : null
+    )
+   )
+  );
  }
  function populateYoutubeChannelSelect(channels) {
   const sel = document.getElementById('yt-vid-channel');
@@ -3054,10 +3483,58 @@
   const cur = state.youtube.vchannel || '';
   const opts = [el('option', { value: '', text: 'All Channels' })];
   for (const ch of channels) {
-   opts.push(el('option', { value: ch.channel_id, text: ch.title }));
+   opts.push(el('option', { value: ch.channel_id, text: ch.title || ch.channel_id }));
   }
   sel.replaceChildren(...opts);
   sel.value = cur;
+ }
+ function renderYoutubeChannelChips() {
+  const box = document.getElementById('yt-ch-chips');
+  if (!box) return;
+  const all = state.youtube.channels || [];
+  const defs = [
+   { key: 'all', label: 'All', count: all.length },
+   { key: 'enabled', label: 'Auto-Download ON', count: all.filter(c => c.download_enabled).length },
+   { key: 'disabled', label: 'OFF', count: all.filter(c => !c.download_enabled).length },
+   { key: 'oauth', label: 'OAuth Synced', count: all.filter(c => c.source === 'oauth_subscription').length },
+   { key: 'manual', label: 'Manual', count: all.filter(c => c.source === 'manual').length },
+  ];
+  box.replaceChildren(...defs.map(d =>
+   el('button', {
+    type: 'button',
+    class: 'chip' + (state.youtube.filter === d.key ? ' active' : ''),
+    onclick: () => {
+     state.youtube.filter = d.key;
+     renderYoutubeChannelChips();
+     renderYoutubeChannels();
+    },
+   }, `${d.label} (${d.count})`)
+  ));
+ }
+ function renderYoutubeVideoChips(st) {
+  const box = document.getElementById('yt-vid-chips');
+  if (!box) return;
+  const s = st?.stats || {};
+  const defs = [
+   { key: '', label: 'All', count: s.videos_total ?? (state.youtube.videos || []).length },
+   { key: 'queued', label: 'Queued', count: s.videos_queued ?? 0 },
+   { key: 'downloading', label: 'Downloading', count: s.videos_downloading ?? 0 },
+   { key: 'downloaded', label: 'Downloaded', count: s.videos_downloaded ?? 0 },
+   { key: 'failed', label: 'Failed', count: s.videos_failed ?? 0 },
+   { key: 'skipped', label: 'Skipped', count: s.videos_skipped ?? 0 },
+   { key: 'discovered', label: 'Discovered', count: null },
+  ];
+  box.replaceChildren(...defs.map(d =>
+   el('button', {
+    type: 'button',
+    class: 'chip' + (state.youtube.vstatus === d.key ? ' active' : ''),
+    onclick: () => {
+     state.youtube.vstatus = d.key;
+     renderYoutubeVideoChips(state.youtube.status);
+     loadYoutube();
+    },
+   }, d.count == null ? d.label : `${d.label} (${d.count})`)
+  ));
  }
  function filteredYoutubeChannels() {
   const q = (state.youtube.q || '').trim().toLowerCase();
@@ -3074,57 +3551,154 @@
    return true;
   });
  }
+ function syncYoutubeBulkBar() {
+  const bar = document.getElementById('yt-bulk-bar');
+  const cnt = document.getElementById('yt-bulk-count');
+  const enBtn = document.getElementById('yt-bulk-enable-btn');
+  const disBtn = document.getElementById('yt-bulk-disable-btn');
+  if (!bar) return;
+  const n = state.youtube.selected.size;
+  bar.classList.toggle('hidden', n === 0);
+  if (cnt) cnt.textContent = `${n} channel${n === 1 ? '' : 's'} selected`;
+  const locked = Boolean(state.mutationsLocked);
+  if (enBtn) enBtn.disabled = locked;
+  if (disBtn) disBtn.disabled = locked;
+ }
+ function handleYoutubeChannelCheckbox(ev, rows, idx, channelId) {
+  const checked = Boolean(ev.target.checked);
+  if (ev.shiftKey && state.youtube.lastCheckedIdx != null && state.youtube.lastCheckedIdx < rows.length) {
+   const lo = Math.min(state.youtube.lastCheckedIdx, idx);
+   const hi = Math.max(state.youtube.lastCheckedIdx, idx);
+   for (let i = lo; i <= hi; i++) {
+    if (checked) state.youtube.selected.add(rows[i].channel_id);
+    else state.youtube.selected.delete(rows[i].channel_id);
+   }
+   renderYoutubeChannels();
+  } else {
+   if (checked) state.youtube.selected.add(channelId);
+   else state.youtube.selected.delete(channelId);
+  }
+  state.youtube.lastCheckedIdx = idx;
+  syncYoutubeBulkBar();
+ }
+ function makeYoutubeSwitch(ch) {
+  return el('button', {
+   type: 'button',
+   role: 'switch',
+   class: 'yt-switch',
+   'aria-checked': ch.download_enabled ? 'true' : 'false',
+   'aria-label': `Auto-download for ${ch.title || ch.channel_id}`,
+   disabled: Boolean(state.mutationsLocked),
+   title: state.mutationsLocked ? 'Disabled in Shadow Read-Only mode' : (ch.download_enabled ? 'Auto-Download ON (click to pause)' : 'Auto-Download OFF (click to enable)'),
+   onclick: (ev) => {
+    ev.stopPropagation();
+    toggleYoutubeChannelDownload(ch.channel_id, !ch.download_enabled, ev.currentTarget);
+   },
+  }, el('span', { class: 'yt-switch-knob' }));
+ }
  function renderYoutubeChannels() {
   const box = document.getElementById('yt-channels-container');
   if (!box) return;
   const rows = filteredYoutubeChannels();
   if (rows.length === 0) {
-   box.replaceChildren(el('div', { class: 'panel empty-state', text: 'No YouTube channels match this filter. Connect OAuth and click Sync Subscriptions, or add a channel by @handle/URL.' }));
+   box.replaceChildren(
+    el('div', { class: 'panel empty-state view-stack', style: 'gap:10px;align-items:center;' },
+     el('div', { text: (state.youtube.channels || []).length === 0 ? 'No YouTube channels tracked yet.' : 'No channels match your current filter.' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Connect Google OAuth'),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => window.focusYoutubeAddChannel() }, 'Add Channel by @handle')
+     )
+    )
+   );
    return;
   }
-  const tbody = el('tbody', {}, ...rows.map(ch => {
+  const locked = Boolean(state.mutationsLocked);
+  if (state.youtube.channelView === 'cards') {
+   box.replaceChildren(
+    el('div', { class: 'yt-channel-grid' }, ...rows.map((ch, idx) => {
+     const isSel = state.youtube.selected.has(ch.channel_id);
+     const cb = el('input', {
+      type: 'checkbox',
+      checked: isSel,
+      'aria-label': `Select ${ch.title || ch.channel_id}`,
+      onclick: (ev) => ev.stopPropagation(),
+      onchange: (ev) => handleYoutubeChannelCheckbox(ev, rows, idx, ch.channel_id),
+     });
+     return el('div', { class: 'yt-channel-card' + (ch.download_enabled ? ' is-enabled' : '') + (isSel ? ' is-selected' : '') },
+      el('div', { class: 'yt-card-top' },
+       el('div', { class: 'flex', style: 'gap:10px;align-items:flex-start;min-width:0;flex:1;' },
+        cb,
+        ch.thumbnail_url ? el('img', { class: 'yt-avatar', src: ch.thumbnail_url, alt: '' }) : null,
+        el('div', { style: 'min-width:0;flex:1;' },
+         el('button', {
+          type: 'button',
+          class: 'yt-card-title trunc',
+          style: 'max-width:100%;display:block;',
+          onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'videos'),
+          text: ch.title || ch.channel_id,
+         }),
+         el('div', { class: 'small muted mono trunc', text: ch.handle || ch.channel_id })
+        )
+       ),
+       makeYoutubeSwitch(ch)
+      ),
+      el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' },
+       pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
+       !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
+       ch.quality_override ? pill(ch.quality_override, 'muted') : null,
+       ch.last_error ? pill('Poll Error', 'bad') : null
+      ),
+      el('div', { class: 'yt-card-metrics' },
+       el('span', { class: 'mono', text: `${ch.downloaded_count || 0} saved · ${ch.queued_count || 0} queued` }),
+       el('span', { text: ch.last_polled_at ? fmtTime(ch.last_polled_at) : 'Not polled' })
+      ),
+      el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+       el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'videos') }, 'Browse Videos'),
+       el('button', { class: 'btn sm', type: 'button', disabled: locked, onclick: (ev) => pollSingleYoutubeChannel(ch.channel_id, null, ev.currentTarget) }, 'Poll'),
+       el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'rules') }, 'Rules'),
+       el('button', { class: 'btn sm danger', type: 'button', disabled: locked, onclick: () => confirmDeleteYoutubeChannel(ch) }, 'Remove')
+      )
+     );
+    }))
+   );
+   return;
+  }
+
+  const tbody = el('tbody', {}, ...rows.map((ch, idx) => {
    const isSel = state.youtube.selected.has(ch.channel_id);
    const cb = el('input', {
     type: 'checkbox',
     checked: isSel,
-    onchange: (ev) => {
-     if (ev.target.checked) state.youtube.selected.add(ch.channel_id);
-     else state.youtube.selected.delete(ch.channel_id);
-    },
+    'aria-label': `Select ${ch.title || ch.channel_id}`,
+    onchange: (ev) => handleYoutubeChannelCheckbox(ev, rows, idx, ch.channel_id),
    });
-   const toggleBtn = el('button', {
-    type: 'button',
-    class: 'yt-toggle-pill' + (ch.download_enabled ? ' on' : ''),
-    onclick: () => toggleYoutubeChannelDownload(ch.channel_id, !ch.download_enabled),
-    text: ch.download_enabled ? 'ON' : 'OFF',
-   });
-   const badges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;margin-top:3px;' },
-    pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
-    !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
-    ch.quality_override ? pill(ch.quality_override, 'muted') : null,
-    ch.last_error ? pill('Error', 'bad') : null
-   );
    return el('tr', {},
     el('td', { style: 'width:32px;' }, cb),
     el('td', {},
      el('div', { class: 'flex', style: 'gap:10px;align-items:center;' },
       ch.thumbnail_url ? el('img', { class: 'yt-avatar', src: ch.thumbnail_url, alt: '' }) : null,
       el('div', { style: 'min-width:0;' },
-       el('div', { style: 'font-weight:600;' }, ch.title || ch.channel_id),
+       el('button', { type: 'button', class: 'yt-card-title', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'videos'), text: ch.title || ch.channel_id }),
        el('div', { class: 'small muted mono trunc' }, ch.handle || ch.channel_id),
-       badges
+       el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;margin-top:3px;' },
+        pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
+        !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
+        ch.quality_override ? pill(ch.quality_override, 'muted') : null,
+        ch.last_error ? pill('Error', 'bad') : null
+       )
       )
      )
     ),
-    el('td', {}, toggleBtn),
+    el('td', {}, makeYoutubeSwitch(ch)),
     el('td', { class: 'mono small' }, `${ch.downloaded_count || 0} / ${ch.queued_count || 0}`),
     el('td', { class: 'small muted' }, ch.last_polled_at ? fmtTime(ch.last_polled_at) : 'never'),
     el('td', {},
      el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' },
-      el('button', { class: 'btn sm', type: 'button', onclick: () => pollSingleYoutubeChannel(ch.channel_id, null) }, 'Poll'),
-      el('button', { class: 'btn sm', type: 'button', onclick: () => pollSingleYoutubeChannel(ch.channel_id, 10) }, 'Backfill 10'),
-      el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelModal(ch) }, 'Settings'),
-      el('button', { class: 'btn sm danger', type: 'button', onclick: () => deleteYoutubeChannel(ch.channel_id) }, 'Remove')
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'videos') }, 'Videos'),
+      el('button', { class: 'btn sm', type: 'button', disabled: locked, onclick: (ev) => pollSingleYoutubeChannel(ch.channel_id, null, ev.currentTarget) }, 'Poll'),
+      el('button', { class: 'btn sm', type: 'button', disabled: locked, onclick: () => openBackfillModal(ch) }, 'Backfill...'),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'rules') }, 'Rules'),
+      el('button', { class: 'btn sm danger', type: 'button', disabled: locked, onclick: () => confirmDeleteYoutubeChannel(ch) }, 'Remove')
      )
     )
    );
@@ -3133,11 +3707,13 @@
   const selectAll = el('input', {
    type: 'checkbox',
    checked: allChecked,
+   'aria-label': 'Select all visible channels',
    onchange: (ev) => {
     for (const r of rows) {
      if (ev.target.checked) state.youtube.selected.add(r.channel_id);
      else state.youtube.selected.delete(r.channel_id);
     }
+    syncYoutubeBulkBar();
     renderYoutubeChannels();
    },
   });
@@ -3159,14 +3735,8 @@
    )
   );
  }
- function renderYoutubeVideos() {
-  const box = document.getElementById('yt-videos-container');
-  if (!box) return;
-  const rows = state.youtube.videos || [];
-  if (rows.length === 0) {
-   box.replaceChildren(el('div', { class: 'panel empty-state', text: 'No YouTube videos in this view yet. Poll an enabled channel or paste a URL above.' }));
-   return;
-  }
+ function makeYoutubeVideoRow(v, includeChannelName = true) {
+  const locked = Boolean(state.mutationsLocked);
   const statusTone = (st) => {
    if (st === 'downloaded') return 'ok';
    if (st === 'queued' || st === 'downloading') return 'info';
@@ -3174,48 +3744,66 @@
    if (st === 'skipped') return 'warn';
    return 'muted';
   };
-  const tbody = el('tbody', {}, ...rows.map(v => {
-   const actions = [];
-   if (v.status !== 'downloaded' && v.status !== 'downloading') {
-    actions.push(el('button', {
-     class: 'btn sm primary',
-     type: 'button',
-     onclick: () => runYoutubeVideoAction(v.video_id, 'download'),
-    }, v.status === 'failed' ? 'Retry' : 'Download'));
-   }
-   if (v.status === 'queued' || v.status === 'discovered') {
-    actions.push(el('button', {
-     class: 'btn sm',
-     type: 'button',
-     onclick: () => runYoutubeVideoAction(v.video_id, 'skip'),
-    }, 'Skip'));
-   }
-   if (v.status === 'downloaded' && v.file_path) {
-    actions.push(el('button', {
-     class: 'btn sm danger',
-     type: 'button',
-     onclick: () => runYoutubeVideoAction(v.video_id, 'delete_file'),
-    }, 'Delete File'));
-   }
-   return el('tr', {},
-    el('td', {},
-     el('div', { class: 'flex', style: 'gap:10px;align-items:center;' },
-      v.thumbnail_url ? el('img', { class: 'yt-vthumb', src: v.thumbnail_url, alt: '' }) : null,
-      el('div', { style: 'min-width:0;' },
-       el('div', { style: 'font-weight:600;' }, v.title || v.video_id),
-       el('div', { class: 'small muted' }, `${v.channel_title || v.extractor} · ${v.video_id}`),
-       v.error_message ? el('div', { class: 'small', style: 'color:var(--bad-fg);' }, v.error_message) : null,
-       v.skip_reason ? el('div', { class: 'small muted' }, `Skip: ${v.skip_reason}`) : null
-      )
+  const actions = [];
+  if (v.status !== 'downloaded' && v.status !== 'downloading') {
+   actions.push(el('button', {
+    class: 'btn sm primary',
+    type: 'button',
+    disabled: locked,
+    onclick: (ev) => runYoutubeVideoAction(v.video_id, 'download', ev.currentTarget),
+   }, v.status === 'failed' ? 'Retry' : 'Download'));
+  }
+  if (v.status === 'queued' || v.status === 'discovered') {
+   actions.push(el('button', {
+    class: 'btn sm',
+    type: 'button',
+    disabled: locked,
+    onclick: (ev) => runYoutubeVideoAction(v.video_id, 'skip', ev.currentTarget),
+   }, 'Skip'));
+  }
+  if (v.status === 'downloaded' && v.file_path) {
+   actions.push(el('button', {
+    class: 'btn sm danger',
+    type: 'button',
+    disabled: locked,
+    onclick: () => confirmDeleteYoutubeVideoFile(v),
+   }, 'Delete File'));
+  }
+  const dur = fmtDurationSecs(v.duration_secs);
+  const thumbNode = v.thumbnail_url
+   ? el('div', { class: 'yt-vthumb-wrap' },
+      el('img', { class: 'yt-vthumb', src: v.thumbnail_url, alt: '' }),
+      dur ? el('span', { class: 'yt-dur-badge', text: dur }) : null
      )
-    ),
-    el('td', {}, pill(v.status, statusTone(v.status))),
-    el('td', { class: 'small mono' }, v.quality_label || '-'),
-    el('td', { class: 'small mono' }, v.file_size_bytes ? fmtBytes(v.file_size_bytes) : '-'),
-    el('td', { class: 'small muted' }, v.published_at ? fmtTime(v.published_at) : '-'),
-    el('td', {}, el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' }, ...actions))
-   );
-  }));
+   : null;
+  return el('tr', {},
+   el('td', {},
+    el('div', { class: 'flex', style: 'gap:10px;align-items:center;' },
+     thumbNode,
+     el('div', { style: 'min-width:0;' },
+      el('div', { style: 'font-weight:600;' }, v.title || v.video_id),
+      el('div', { class: 'small muted' }, `${includeChannelName ? (v.channel_title || v.extractor) + ' · ' : ''}${v.video_id}${v.is_short ? ' · Short' : ''}`),
+      v.error_message ? el('div', { class: 'yt-video-err' }, v.error_message) : null,
+      v.skip_reason ? el('div', { class: 'small muted' }, `Filtered: ${v.skip_reason}`) : null
+     )
+    )
+   ),
+   el('td', {}, pill(v.status, statusTone(v.status))),
+   el('td', { class: 'small mono' }, v.quality_label || '-'),
+   el('td', { class: 'small mono' }, v.file_size_bytes ? fmtBytes(v.file_size_bytes) : '-'),
+   el('td', { class: 'small muted' }, v.published_at ? fmtTime(v.published_at) : '-'),
+   el('td', {}, el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' }, ...actions))
+  );
+ }
+ function renderYoutubeVideos() {
+  const box = document.getElementById('yt-videos-container');
+  if (!box) return;
+  const rows = state.youtube.videos || [];
+  if (rows.length === 0) {
+   box.replaceChildren(el('div', { class: 'panel empty-state', text: 'No YouTube videos match this filter. Poll an enabled channel or click Quick Grab above.' }));
+   return;
+  }
+  const tbody = el('tbody', {}, ...rows.map(v => makeYoutubeVideoRow(v, true)));
   box.replaceChildren(
    el('div', { class: 'panel', style: 'padding:0;overflow-x:auto;' },
     el('table', {},
@@ -3234,130 +3822,394 @@
    )
   );
  }
- async function toggleYoutubeChannelDownload(channelId, enabled) {
+ async function toggleYoutubeChannelDownload(channelId, enabled, switchEl) {
+  const ch = (state.youtube.channels || []).find(c => c.channel_id === channelId);
+  const prev = ch ? ch.download_enabled : !enabled;
+  if (ch) {
+   ch.download_enabled = enabled;
+   if (switchEl) switchEl.setAttribute('aria-checked', enabled ? 'true' : 'false');
+   renderYoutubeChannelChips();
+   renderYoutubeChannels();
+  }
   try {
-   await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}`, {
+   const updated = await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ download_enabled: enabled }),
    });
-   toast(`Channel auto-download ${enabled ? 'enabled' : 'disabled'}`, 'ok');
-   loadYoutube();
+   if (ch && updated) Object.assign(ch, updated);
+   toast(`Auto-download ${enabled ? 'enabled' : 'disabled'} for ${ch ? ch.title : channelId}`, 'ok');
+   apiJson('/api/v1/youtube/status').then(st => {
+    state.youtube.status = st;
+    renderYoutubeKpis(st);
+    renderYoutubeOnboarding(st);
+   }).catch(() => {});
   } catch (e) {
+   if (ch) ch.download_enabled = prev;
+   renderYoutubeChannelChips();
+   renderYoutubeChannels();
    toast('Update failed: ' + (e && e.message ? e.message : e), 'bad');
   }
  }
- async function pollSingleYoutubeChannel(channelId, backfillLimit) {
-  try {
-   const body = backfillLimit ? { backfill_limit: backfillLimit } : {};
-   const res = await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}/poll`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-   });
-   toast(`Polled: ${res.queued || 0} queued, ${res.discovered_new || 0} new`, 'ok');
-   loadYoutube();
-   refreshBadges();
-  } catch (e) {
-   toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+ async function pollSingleYoutubeChannel(channelId, backfillLimit, btnEl) {
+  await withBusyButton(btnEl, backfillLimit ? 'Backfilling...' : 'Polling...', async () => {
+   try {
+    const body = backfillLimit ? { backfill_limit: backfillLimit } : {};
+    const res = await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}/poll`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(body),
+    });
+    toast(`Polled: ${res.queued || 0} queued, ${res.discovered_new || 0} new`, 'ok');
+    await loadYoutube();
+    if (state.drawer && state.drawer.kind === 'youtube_channel' && state.drawer.itemId === channelId) {
+     await loadYoutubeDrawerVideos(channelId);
+    }
+    refreshBadges();
+   } catch (e) {
+    toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  }
- async function deleteYoutubeChannel(channelId) {
-  try {
-   await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}`, { method: 'DELETE' });
-   state.youtube.selected.delete(channelId);
-   toast('Channel removed', 'ok');
-   loadYoutube();
-  } catch (e) {
-   toast('Delete failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+ async function runYoutubeVideoAction(videoId, action, btnEl) {
+  await withBusyButton(btnEl, 'Working...', async () => {
+   try {
+    await apiJson(`/api/v1/youtube/videos/${encodeURIComponent(videoId)}/action`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ action }),
+    });
+    toast(`Video action '${action}' applied`, 'ok');
+    await loadYoutube();
+    if (state.drawer && state.drawer.kind === 'youtube_channel') {
+     await loadYoutubeDrawerVideos(state.drawer.itemId);
+    }
+    refreshBadges();
+   } catch (e) {
+    toast('Action failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  }
- async function runYoutubeVideoAction(videoId, action) {
-  try {
-   await apiJson(`/api/v1/youtube/videos/${encodeURIComponent(videoId)}/action`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action }),
-   });
-   toast(`Video action '${action}' applied`, 'ok');
-   loadYoutube();
-   refreshBadges();
-  } catch (e) {
-   toast('Action failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
- }
- function openYoutubeChannelModal(ch) {
-  document.getElementById('add-modal-title').textContent = `Channel Settings — ${ch.title || ch.channel_id}`;
-  const qSel = el('select', {},
-   el('option', { value: '', text: 'Global Default' }),
-   el('option', { value: '2160p', text: '2160p (4K)' }),
-   el('option', { value: '1440p', text: '1440p' }),
-   el('option', { value: '1080p', text: '1080p' }),
-   el('option', { value: '720p', text: '720p' }),
-   el('option', { value: 'best', text: 'Best' }),
-   el('option', { value: 'audio', text: 'Audio Only (MP3)' })
-  );
-  qSel.value = ch.quality_override || '';
-  const shortsSel = el('select', {},
-   el('option', { value: '', text: 'Global Default' }),
-   el('option', { value: 'true', text: 'Skip Shorts' }),
-   el('option', { value: 'false', text: 'Include Shorts' })
-  );
-  shortsSel.value = ch.skip_shorts == null ? '' : String(ch.skip_shorts);
-  const minDur = el('input', { type: 'number', value: ch.min_duration_secs != null ? String(ch.min_duration_secs) : '', placeholder: 'Global default (e.g. 65)' });
-  const maxDur = el('input', { type: 'number', value: ch.max_duration_secs != null ? String(ch.max_duration_secs) : '', placeholder: 'No limit' });
-  const incRe = el('input', { type: 'text', value: ch.title_include_regex || '', placeholder: 'Optional include regex' });
-  const excRe = el('input', { type: 'text', value: ch.title_exclude_regex || '', placeholder: 'Optional exclude regex' });
-  const retDays = el('input', { type: 'number', value: ch.retention_days != null ? String(ch.retention_days) : '', placeholder: 'Global default' });
-  const maxKeep = el('input', { type: 'number', value: ch.max_videos_keep != null ? String(ch.max_videos_keep) : '', placeholder: 'Unlimited' });
-  const clearCutoff = el('input', { type: 'checkbox' });
+ function openYoutubeConfirmModal({ title, message, detail, confirmLabel, danger = true, onConfirm }) {
+  document.getElementById('add-modal-title').textContent = title;
+  const confirmBtn = el('button', {
+   class: 'btn ' + (danger ? 'danger' : 'primary'),
+   type: 'button',
+   onclick: async () => {
+    await withBusyButton(confirmBtn, 'Applying...', async () => {
+     await onConfirm();
+     window.closeAddModal();
+    });
+   },
+  }, confirmLabel);
   document.getElementById('add-modal-body').replaceChildren(
-   el('div', { class: 'view-stack', style: 'gap:10px;' },
-    el('label', { class: 'small soft' }, 'Quality Override'), qSel,
-    el('label', { class: 'small soft' }, 'YouTube Shorts'), shortsSel,
-    el('label', { class: 'small soft' }, 'Min Duration (seconds)'), minDur,
-    el('label', { class: 'small soft' }, 'Max Duration (seconds)'), maxDur,
-    el('label', { class: 'small soft' }, 'Title Include Regex'), incRe,
-    el('label', { class: 'small soft' }, 'Title Exclude Regex'), excRe,
-    el('label', { class: 'small soft' }, 'Retention Days (0 = keep forever)'), retDays,
-    el('label', { class: 'small soft' }, 'Max Videos to Keep'), maxKeep,
-    el('label', { class: 'check-label' }, clearCutoff, 'Clear download_after cutoff (allow full history)'),
-    el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;margin-top:6px;' },
+   el('div', { class: 'view-stack', style: 'gap:12px;' },
+    el('div', { class: 'soft', text: message }),
+    detail ? el('div', { class: 'subbox small mono muted', text: detail }) : null,
+    el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;' },
      el('button', { class: 'btn', type: 'button', onclick: () => window.closeAddModal() }, 'Cancel'),
-     el('button', {
-      class: 'btn primary',
-      type: 'button',
-      onclick: async () => {
-       const patch = {
-        quality_override: qSel.value ? qSel.value : null,
-        skip_shorts: shortsSel.value === '' ? null : shortsSel.value === 'true',
-        min_duration_secs: minDur.value.trim() === '' ? null : Number(minDur.value),
-        max_duration_secs: maxDur.value.trim() === '' ? null : Number(maxDur.value),
-        title_include_regex: incRe.value.trim() === '' ? null : incRe.value.trim(),
-        title_exclude_regex: excRe.value.trim() === '' ? null : excRe.value.trim(),
-        retention_days: retDays.value.trim() === '' ? null : Number(retDays.value),
-        max_videos_keep: maxKeep.value.trim() === '' ? null : Number(maxKeep.value),
-       };
-       if (clearCutoff.checked) patch.download_after = null;
-       await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-       });
-       window.closeAddModal();
-       toast('Channel settings saved', 'ok');
-       loadYoutube();
-      },
-     }, 'Save Settings')
+     confirmBtn
     )
    )
   );
   document.getElementById('add-modal').classList.remove('hidden');
  }
+ function confirmDeleteYoutubeChannel(ch) {
+  openYoutubeConfirmModal({
+   title: `Remove ${ch.title || ch.channel_id}?`,
+   message: 'This removes the channel and its queue history from Monarr. Video files already downloaded to disk will NOT be deleted.',
+   detail: ch.channel_url,
+   confirmLabel: 'Remove Channel',
+   danger: true,
+   onConfirm: async () => {
+    await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, { method: 'DELETE' });
+    state.youtube.selected.delete(ch.channel_id);
+    if (state.drawer && state.drawer.kind === 'youtube_channel' && state.drawer.itemId === ch.channel_id) {
+     window.closeDrawer();
+    }
+    toast('Channel removed from Monarr', 'ok');
+    await loadYoutube();
+   },
+  });
+ }
+ function confirmDeleteYoutubeVideoFile(v) {
+  openYoutubeConfirmModal({
+   title: 'Delete Video File from Disk?',
+   message: 'This permanently deletes the media file and .nfo metadata from disk and removes it from Monarr MediaServer.',
+   detail: `${v.file_path || v.title} (${v.file_size_bytes ? fmtBytes(v.file_size_bytes) : 'unknown size'})`,
+   confirmLabel: 'Delete File Permanently',
+   danger: true,
+   onConfirm: async () => {
+    await runYoutubeVideoAction(v.video_id, 'delete_file');
+   },
+  });
+ }
+ function openBackfillModal(ch) {
+  document.getElementById('add-modal-title').textContent = `Backfill History — ${ch.title || ch.channel_id}`;
+  const countSel = el('select', {},
+   el('option', { value: '5', text: 'Last 5 uploads' }),
+   el('option', { value: '10', selected: true, text: 'Last 10 uploads' }),
+   el('option', { value: '25', text: 'Last 25 uploads' }),
+   el('option', { value: '50', text: 'Last 50 uploads' })
+  );
+  const goBtn = el('button', {
+   class: 'btn primary',
+   type: 'button',
+   onclick: async () => {
+    const limit = Number(countSel.value || 10);
+    await pollSingleYoutubeChannel(ch.channel_id, limit, goBtn);
+    window.closeAddModal();
+   },
+  }, 'Start Backfill');
+  document.getElementById('add-modal-body').replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:12px;' },
+    el('div', { class: 'small soft', text: 'Fetches historical uploads using yt-dlp --flat-playlist and queues items matching this channel’s Shorts/duration/regex filters (ignoring the download_after cutoff date).' }),
+    el('label', { class: 'small soft', text: 'How many recent uploads to scan?' }),
+    countSel,
+    el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;' },
+     el('button', { class: 'btn', type: 'button', onclick: () => window.closeAddModal() }, 'Cancel'),
+     goBtn
+    )
+   )
+  );
+  document.getElementById('add-modal').classList.remove('hidden');
+ }
+ async function openYoutubeChannelDrawer(channelId, initialTab = 'videos') {
+  const ch = (state.youtube.channels || []).find(c => c.channel_id === channelId);
+  if (!ch) return;
+  state.drawer = { kind: 'youtube_channel', itemId: channelId, sub: initialTab === 'rules' ? 'rules' : 'videos', data: ch };
+  document.getElementById('detail-drawer').classList.remove('hidden');
+  document.getElementById('drawer-title').textContent = ch.title || ch.channel_id;
+  document.getElementById('drawer-subtitle').textContent = [ch.handle, ch.channel_id, ch.source === 'oauth_subscription' ? 'OAuth Subscription' : 'Manual Channel'].filter(Boolean).join(' · ');
+  const locked = Boolean(state.mutationsLocked);
+  document.getElementById('drawer-actions').replaceChildren(
+   el('button', { class: 'btn sm', type: 'button', disabled: locked, onclick: (ev) => pollSingleYoutubeChannel(ch.channel_id, null, ev.currentTarget) }, 'Poll RSS'),
+   el('button', { class: 'btn sm primary', type: 'button', disabled: locked, onclick: () => openBackfillModal(ch) }, 'Backfill...')
+  );
+  const tabs = [
+   { id: 'videos', label: 'Videos & Cherry-Pick' },
+   { id: 'rules', label: 'Rules & Filters' },
+  ];
+  document.getElementById('drawer-tabs').replaceChildren(...tabs.map(t =>
+   el('button', {
+    class: 'chip' + (state.drawer.sub === t.id ? ' active' : ''),
+    text: t.label,
+    onclick: () => {
+     state.drawer.sub = t.id;
+     document.querySelectorAll('#drawer-tabs .chip').forEach(c => c.classList.toggle('active', c.textContent === t.label));
+     renderYoutubeDrawerBody();
+    },
+   })
+  ));
+  await renderYoutubeDrawerBody();
+ }
+ async function loadYoutubeDrawerVideos(channelId) {
+  try {
+   const res = await apiJson(`/api/v1/youtube/videos?channel_id=${encodeURIComponent(channelId)}&limit=100`);
+   state.youtube.drawerVideos = res.items || [];
+   if (state.drawer && state.drawer.kind === 'youtube_channel' && state.drawer.sub === 'videos') {
+    renderYoutubeDrawerVideosBody();
+   }
+  } catch (_) {}
+ }
+ async function renderYoutubeDrawerBody() {
+  const ch = (state.youtube.channels || []).find(c => c.channel_id === state.drawer.itemId) || state.drawer.data;
+  if (!ch) return;
+  if (state.drawer.sub === 'videos') {
+   document.getElementById('drawer-body').replaceChildren(el('div', { class: 'muted', text: 'Loading channel videos...' }));
+   await loadYoutubeDrawerVideos(ch.channel_id);
+   return;
+  }
+  renderYoutubeDrawerRulesBody(ch);
+ }
+ function renderYoutubeDrawerVideosBody() {
+  const body = document.getElementById('drawer-body');
+  const ch = (state.youtube.channels || []).find(c => c.channel_id === state.drawer.itemId) || state.drawer.data;
+  const vids = state.youtube.drawerVideos || [];
+  const hero = el('div', { class: 'subbox row', style: 'gap:12px;align-items:center;' },
+   el('div', { class: 'flex', style: 'gap:12px;align-items:center;min-width:0;' },
+    ch.thumbnail_url ? el('img', { class: 'yt-avatar-lg', src: ch.thumbnail_url, alt: '' }) : null,
+    el('div', { style: 'min-width:0;' },
+     el('div', { style: 'font-weight:600;', text: ch.download_enabled ? 'Auto-Download ON' : 'Auto-Download OFF (cherry-pick individual videos below)' }),
+     el('div', { class: 'small muted', text: ch.download_after ? `Auto-downloads uploads after ${fmtDate(ch.download_after)}` : 'No cutoff date set' })
+    )
+   ),
+   makeYoutubeSwitch(ch)
+  );
+  if (vids.length === 0) {
+   body.replaceChildren(
+    hero,
+    el('div', { class: 'panel empty-state view-stack', style: 'gap:8px;align-items:center;' },
+     el('div', { text: 'No videos discovered for this channel yet.' }),
+     el('button', { class: 'btn sm primary', type: 'button', disabled: Boolean(state.mutationsLocked), onclick: (ev) => pollSingleYoutubeChannel(ch.channel_id, null, ev.currentTarget) }, 'Poll RSS Feed Now')
+    )
+   );
+   return;
+  }
+  body.replaceChildren(
+   hero,
+   el('div', { class: 'panel', style: 'padding:0;overflow-x:auto;' },
+    el('table', {},
+     el('thead', {},
+      el('tr', {},
+       el('th', {}, 'Video'),
+       el('th', {}, 'Status'),
+       el('th', {}, 'Quality'),
+       el('th', {}, 'Size'),
+       el('th', {}, 'Published'),
+       el('th', {}, 'Action')
+      )
+     ),
+     el('tbody', {}, ...vids.map(v => makeYoutubeVideoRow(v, false)))
+    )
+   )
+  );
+ }
+ function renderYoutubeDrawerRulesBody(ch) {
+  const body = document.getElementById('drawer-body');
+  const g = state.youtube.status?.config || {};
+  const qSel = el('select', {},
+   el('option', { value: '', text: `Global Default (${g.default_quality || '1080p'})` }),
+   el('option', { value: '2160p', text: '2160p (4K)' }),
+   el('option', { value: '1440p', text: '1440p' }),
+   el('option', { value: '1080p', text: '1080p' }),
+   el('option', { value: '720p', text: '720p' }),
+   el('option', { value: 'best', text: 'Best Available' }),
+   el('option', { value: 'audio', text: 'Audio Only (MP3)' })
+  );
+  qSel.value = ch.quality_override || '';
+  const cSel = el('select', {},
+   el('option', { value: '', text: `Global Default (${g.container_format || 'mkv'})` }),
+   el('option', { value: 'mkv', text: 'MKV' }),
+   el('option', { value: 'mp4', text: 'MP4' }),
+   el('option', { value: 'webm', text: 'WEBM' })
+  );
+  cSel.value = ch.container_override || '';
+  const shortsSel = el('select', {},
+   el('option', { value: '', text: `Global Default (${g.skip_shorts_default !== false ? 'Skip Shorts' : 'Include Shorts'})` }),
+   el('option', { value: 'true', text: 'Skip Shorts' }),
+   el('option', { value: 'false', text: 'Include Shorts' })
+  );
+  shortsSel.value = ch.skip_shorts == null ? '' : String(ch.skip_shorts);
+  const minDur = el('input', { type: 'number', min: '0', value: ch.min_duration_secs != null ? String(ch.min_duration_secs) : '', placeholder: `Default (${g.min_duration_secs_default ?? 'none'}s)` });
+  const maxDur = el('input', { type: 'number', min: '0', value: ch.max_duration_secs != null ? String(ch.max_duration_secs) : '', placeholder: 'No max limit' });
+  const incRe = el('input', { type: 'text', value: ch.title_include_regex || '', placeholder: 'e.g. (?i)(deep dive|benchmark)' });
+  const excRe = el('input', { type: 'text', value: ch.title_exclude_regex || '', placeholder: 'e.g. (?i)(livestream|trailer)' });
+  const incHint = el('div', { class: 'yt-field-hint', text: 'Optional Rust/JS regex — only matching titles auto-queue.' });
+  const excHint = el('div', { class: 'yt-field-hint', text: 'Optional regex — matching titles are skipped.' });
+  const validateRegex = (inp, hint, baseText) => {
+   const v = inp.value.trim();
+   if (!v) { hint.textContent = baseText; hint.className = 'yt-field-hint'; return true; }
+   try {
+    new RegExp(v);
+    hint.textContent = 'Valid regex pattern';
+    hint.className = 'yt-field-hint';
+    return true;
+   } catch (err) {
+    hint.textContent = 'Invalid regex: ' + err.message;
+    hint.className = 'yt-field-hint invalid';
+    return false;
+   }
+  };
+  incRe.oninput = () => validateRegex(incRe, incHint, 'Optional regex — only matching titles auto-queue.');
+  excRe.oninput = () => validateRegex(excRe, excHint, 'Optional regex — matching titles are skipped.');
+
+  const retDays = el('input', { type: 'number', min: '0', value: ch.retention_days != null ? String(ch.retention_days) : '', placeholder: 'Global default (0 = keep forever)' });
+  const maxKeep = el('input', { type: 'number', min: '1', value: ch.max_videos_keep != null ? String(ch.max_videos_keep) : '', placeholder: 'Unlimited' });
+  const cutoffDate = el('input', { type: 'date', value: ch.download_after ? String(ch.download_after).slice(0, 10) : '' });
+  let clearCutoffRequested = false;
+  const clearCutoffBtn = el('button', {
+   class: 'btn sm',
+   type: 'button',
+   onclick: () => { cutoffDate.value = ''; clearCutoffRequested = true; toast('Cutoff cleared — click Save Rules to apply', 'info'); },
+  }, 'Clear Cutoff');
+
+  const saveBtn = el('button', {
+   class: 'btn primary',
+   type: 'button',
+   disabled: Boolean(state.mutationsLocked),
+   onclick: async () => {
+    if (!validateRegex(incRe, incHint, '') || !validateRegex(excRe, excHint, '')) {
+     toast('Fix invalid regex before saving', 'bad');
+     return;
+    }
+    const patch = {
+     quality_override: qSel.value ? qSel.value : null,
+     container_override: cSel.value ? cSel.value : null,
+     skip_shorts: shortsSel.value === '' ? null : shortsSel.value === 'true',
+     min_duration_secs: minDur.value.trim() === '' ? null : Number(minDur.value),
+     max_duration_secs: maxDur.value.trim() === '' ? null : Number(maxDur.value),
+     title_include_regex: incRe.value.trim() === '' ? null : incRe.value.trim(),
+     title_exclude_regex: excRe.value.trim() === '' ? null : excRe.value.trim(),
+     retention_days: retDays.value.trim() === '' ? null : Number(retDays.value),
+     max_videos_keep: maxKeep.value.trim() === '' ? null : Number(maxKeep.value),
+    };
+    if (cutoffDate.value) {
+     patch.download_after = cutoffDate.value + 'T00:00:00Z';
+    } else if (clearCutoffRequested || !ch.download_after) {
+     patch.download_after = null;
+    }
+    await withBusyButton(saveBtn, 'Saving...', async () => {
+     await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+     });
+     toast('Channel rules saved', 'ok');
+     await loadYoutube();
+    });
+   },
+  }, 'Save Rules');
+
+  body.replaceChildren(
+   el('div', { class: 'yt-rules-grid' },
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Quality Profile' }), qSel),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Container Format' }), cSel),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'YouTube Shorts' }), shortsSel),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Min Duration (sec)' }), minDur),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Max Duration (sec)' }), maxDur),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Retention Days (0 = forever)' }), retDays),
+    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Max Videos Kept' }), maxKeep),
+    el('div', { class: 'view-stack', style: 'gap:4px;' },
+     el('label', { class: 'small soft', text: 'Only Auto-Download After Date' }),
+     el('div', { class: 'flex', style: 'gap:6px;' }, cutoffDate, clearCutoffBtn)
+    )
+   ),
+   el('div', { class: 'view-stack', style: 'gap:4px;' },
+    el('label', { class: 'small soft', text: 'Title Include Regex' }),
+    incRe,
+    incHint
+   ),
+   el('div', { class: 'view-stack', style: 'gap:4px;' },
+    el('label', { class: 'small soft', text: 'Title Exclude Regex' }),
+    excRe,
+    excHint
+   ),
+   el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;padding-top:6px;' }, saveBtn)
+  );
+ }
+
  window.toggleYoutubeOAuthPanel = () => {
   state.youtube.oauthOpen = !state.youtube.oauthOpen;
-  const panel = document.getElementById('yt-oauth-panel');
-  if (panel) panel.classList.toggle('hidden', !state.youtube.oauthOpen);
+  renderYoutubePanelsVisibility();
+ };
+ window.toggleYoutubeGrabPanel = () => {
+  state.youtube.grabOpen = !state.youtube.grabOpen;
+  renderYoutubePanelsVisibility();
+  if (state.youtube.grabOpen) {
+   setTimeout(() => document.getElementById('yt-grab-url')?.focus(), 20);
+  }
+ };
+ window.focusYoutubeAddChannel = () => {
+  window.setYoutubeSubtab('channels');
+  setTimeout(() => document.getElementById('yt-add-channel-input')?.focus(), 20);
+ };
+ window.setYoutubeChannelView = (view) => {
+  const next = view === 'table' ? 'table' : 'cards';
+  state.youtube.channelView = next;
+  try { localStorage.setItem('monarr_yt_view', next); } catch (_) {}
+  syncYoutubeViewButtons();
+  renderYoutubeChannels();
  };
  window.enableMediaFeedsModule = async () => {
   try {
@@ -3366,7 +4218,7 @@
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled: true }),
    });
-   toast('media-feeds module enabled', 'ok');
+   toast('Background YouTube polling enabled', 'ok');
    loadYoutube();
   } catch (e) {
    toast('Enable failed: ' + (e && e.message ? e.message : e), 'bad');
@@ -3377,57 +4229,89 @@
   const clientSecret = (document.getElementById('yt-client-secret')?.value || '').trim();
   const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
   if (!clientId) { toast('Enter a Google OAuth Client ID first', 'warn'); return; }
-  try {
-   await apiJson('/api/v1/youtube/oauth/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-     client_id: clientId,
-     client_secret: clientSecret || null,
-     redirect_uri: redirectUri || null,
-    }),
-   });
-   toast('OAuth credentials saved', 'ok');
-   loadYoutube();
-  } catch (e) {
-   toast('Save failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-save-oauth-btn', 'Saving...', async () => {
+   try {
+    await apiJson('/api/v1/youtube/oauth/config', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({
+      client_id: clientId,
+      client_secret: clientSecret || null,
+      redirect_uri: redirectUri || null,
+     }),
+    });
+    toast('OAuth credentials saved', 'ok');
+    loadYoutube();
+   } catch (e) {
+    toast('Save failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
+ };
+ window.cancelYoutubeDeviceAuth = () => {
+  clearYoutubeDeviceTimers();
+  document.getElementById('yt-device-box')?.classList.add('hidden');
  };
  window.startYoutubeDeviceAuth = async () => {
-  clearYoutubeDevicePoll();
-  try {
-   const res = await apiJson('/api/v1/youtube/oauth/device/start', { method: 'POST' });
-   const box = document.getElementById('yt-device-box');
-   const codeEl = document.getElementById('yt-device-code');
-   const linkEl = document.getElementById('yt-device-link');
-   const statusEl = document.getElementById('yt-device-status');
-   state.youtube.deviceCode = res.user_code || '';
-   if (codeEl) codeEl.textContent = res.user_code || '----';
-   if (linkEl && res.verification_url) linkEl.href = res.verification_url;
-   if (statusEl) statusEl.textContent = 'Waiting for Google authorization...';
-   if (box) box.classList.remove('hidden');
-   const intervalMs = Math.max(5000, Number(res.interval || 5) * 1000);
-   state.youtube.devicePollTimer = setInterval(async () => {
-    try {
-     const poll = await apiJson('/api/v1/youtube/oauth/device/poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_code: res.device_code }),
-     });
-     if (poll.status === 'connected') {
-      clearYoutubeDevicePoll();
-      if (box) box.classList.add('hidden');
-      toast('YouTube OAuth connected! Syncing subscriptions...', 'ok');
-      await window.syncYoutubeSubscriptions();
-     } else if (poll.status === 'expired' || poll.status === 'denied') {
-      clearYoutubeDevicePoll();
-      if (statusEl) statusEl.textContent = poll.error || poll.status;
-     }
-    } catch (_) {}
-   }, intervalMs);
-  } catch (e) {
-   toast('Device sign-in failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  clearYoutubeDeviceTimers();
+  await withBusyButton('yt-device-auth-btn', 'Starting...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/oauth/device/start', { method: 'POST' });
+    const box = document.getElementById('yt-device-box');
+    const codeEl = document.getElementById('yt-device-code');
+    const linkEl = document.getElementById('yt-device-link');
+    const statusEl = document.getElementById('yt-device-status');
+    const cdEl = document.getElementById('yt-device-countdown');
+    state.youtube.deviceCode = res.user_code || '';
+    state.youtube.devicePollDelayMs = Math.max(5000, Number(res.interval || 5) * 1000);
+    state.youtube.deviceExpiresAt = Date.now() + Math.max(60, Number(res.expires_in || 1800)) * 1000;
+    if (codeEl) codeEl.textContent = res.user_code || '----';
+    if (linkEl && res.verification_url) linkEl.href = res.verification_url;
+    if (statusEl) statusEl.textContent = 'Waiting for Google authorization...';
+    if (box) box.classList.remove('hidden');
+
+    const updateCountdown = () => {
+     if (!cdEl) return;
+     const rem = Math.max(0, Math.floor((state.youtube.deviceExpiresAt - Date.now()) / 1000));
+     const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+     const ss = String(rem % 60).padStart(2, '0');
+     cdEl.textContent = rem > 0 ? `Expires in ${mm}:${ss}` : 'Code expired';
+    };
+    updateCountdown();
+    state.youtube.deviceCountdownTimer = setInterval(updateCountdown, 1000);
+
+    const scheduleNextPoll = () => {
+     state.youtube.devicePollTimer = setTimeout(async () => {
+      try {
+       const poll = await apiJson('/api/v1/youtube/oauth/device/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_code: res.device_code }),
+       });
+       if (poll.status === 'connected') {
+        clearYoutubeDeviceTimers();
+        if (box) box.classList.add('hidden');
+        state.youtube.oauthOpen = false;
+        toast('YouTube connected! Syncing your subscriptions...', 'ok');
+        await window.syncYoutubeSubscriptions();
+        return;
+       }
+       if (poll.status === 'expired' || poll.status === 'denied') {
+        clearYoutubeDeviceTimers();
+        if (statusEl) statusEl.textContent = poll.error || poll.status;
+        return;
+       }
+       if (poll.slow_down) {
+        state.youtube.devicePollDelayMs = Math.min(state.youtube.devicePollDelayMs + 5000, 30000);
+       }
+      } catch (_) {}
+      scheduleNextPoll();
+     }, state.youtube.devicePollDelayMs);
+    };
+    scheduleNextPoll();
+   } catch (e) {
+    toast('Device sign-in failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  };
  window.copyYoutubeDeviceCode = async () => {
   const code = state.youtube.deviceCode || '';
@@ -3438,134 +4322,174 @@
   } catch (_) {}
  };
  window.startYoutubeWebAuth = async () => {
-  try {
-   const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
-   const res = await apiJson('/api/v1/youtube/oauth/start', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ redirect_uri: redirectUri || null }),
-   });
-   if (res.auth_url) {
-    window.open(res.auth_url, '_blank', 'noopener');
-    toast('Complete Google sign-in in the opened tab, then click Sync Subscriptions', 'info');
+  await withBusyButton('yt-web-auth-btn', 'Opening...', async () => {
+   try {
+    const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
+    const res = await apiJson('/api/v1/youtube/oauth/start', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ redirect_uri: redirectUri || null }),
+    });
+    if (res.auth_url) {
+     window.open(res.auth_url, '_blank', 'noopener');
+     toast('Complete Google sign-in in the opened tab, then click Sync Subs', 'info');
+    }
+   } catch (e) {
+    toast('Web OAuth start failed: ' + (e && e.message ? e.message : e), 'bad');
    }
-  } catch (e) {
-   toast('Web OAuth start failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  });
  };
- window.disconnectYoutubeOAuth = async () => {
-  clearYoutubeDevicePoll();
-  try {
-   await apiJson('/api/v1/youtube/oauth/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-   toast('YouTube account disconnected', 'ok');
-   state.youtube.oauthOpen = true;
-   loadYoutube();
-  } catch (e) {
-   toast('Disconnect failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+ window.disconnectYoutubeOAuth = () => {
+  const acct = getYoutubeConnectedAccount(state.youtube.status);
+  openYoutubeConfirmModal({
+   title: 'Disconnect YouTube Account?',
+   message: 'Revokes stored OAuth tokens from Monarr. Your channel selections and downloaded files stay intact.',
+   detail: acct ? acct.account_label : null,
+   confirmLabel: 'Disconnect Account',
+   danger: true,
+   onConfirm: async () => {
+    clearYoutubeDeviceTimers();
+    await apiJson('/api/v1/youtube/oauth/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    toast('YouTube account disconnected', 'ok');
+    state.youtube.oauthOpen = true;
+    await loadYoutube();
+   },
+  });
  };
  window.syncYoutubeSubscriptions = async () => {
-  try {
-   const res = await apiJson('/api/v1/youtube/subscriptions/sync', { method: 'POST' });
-   const s = res.summary || {};
-   toast(`Synced ${s.total_fetched || 0} subscriptions (${s.added || 0} new)`, 'ok');
-   loadYoutube();
-  } catch (e) {
-   toast('Sync failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-sync-subs-btn', 'Syncing...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/subscriptions/sync', { method: 'POST' });
+    const s = res.summary || {};
+    toast(`Synced ${s.total_fetched || 0} subscriptions (${s.added || 0} new)`, 'ok');
+    await loadYoutube();
+   } catch (e) {
+    toast('Sync failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  };
  window.pollYoutubeChannels = async () => {
-  try {
-   const res = await apiJson('/api/v1/youtube/poll', { method: 'POST' });
-   toast(`Polled ${res.channels_polled || 0} enabled channels (${res.videos_queued || 0} queued)`, 'ok');
-   loadYoutube();
-   refreshBadges();
-  } catch (e) {
-   toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-poll-enabled-btn', 'Polling...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/poll', { method: 'POST' });
+    toast(`Polled ${res.channels_polled || 0} enabled channels (${res.videos_queued || 0} queued)`, 'ok');
+    await loadYoutube();
+    refreshBadges();
+   } catch (e) {
+    toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  };
  window.runYoutubeQueue = async () => {
-  try {
-   const res = await apiJson('/api/v1/youtube/queue/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-   toast(`Queue run: ${res.succeeded || 0} downloaded, ${res.failed || 0} failed`, res.failed ? 'warn' : 'ok');
-   loadYoutube();
-   refreshBadges();
-  } catch (e) {
-   toast('Queue run failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-run-queue-btn', 'Running...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/queue/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    toast(`Queue run: ${res.succeeded || 0} downloaded, ${res.failed || 0} failed`, res.failed ? 'warn' : 'ok');
+    await loadYoutube();
+    refreshBadges();
+   } catch (e) {
+    toast('Queue run failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
+ };
+ window.onYoutubeGrabKeydown = (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); window.grabYoutubeUrl(); }
  };
  window.grabYoutubeUrl = async () => {
   const inp = document.getElementById('yt-grab-url');
   const qSel = document.getElementById('yt-grab-quality');
   const url = (inp?.value || '').trim();
   if (!url) { toast('Paste a URL to download', 'warn'); return; }
-  try {
-   await apiJson('/api/v1/youtube/grab', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, quality: qSel?.value || null }),
-   });
-   if (inp) inp.value = '';
-   toast('Added to yt-dlp download queue', 'ok');
-   window.setYoutubeSubtab('videos');
-   refreshBadges();
-  } catch (e) {
-   toast('Grab failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-grab-submit-btn', 'Queueing...', async () => {
+   try {
+    await apiJson('/api/v1/youtube/grab', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ url, quality: qSel?.value || null }),
+    });
+    if (inp) inp.value = '';
+    toast('Added to yt-dlp download queue', 'ok');
+    window.setYoutubeSubtab('videos');
+    refreshBadges();
+   } catch (e) {
+    toast('Grab failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  };
  window.setYoutubeSubtab = (sub) => {
   state.youtube.subtab = sub === 'videos' ? 'videos' : 'channels';
-  document.getElementById('yt-subtab-channels')?.classList.toggle('active', state.youtube.subtab === 'channels');
-  document.getElementById('yt-subtab-videos')?.classList.toggle('active', state.youtube.subtab === 'videos');
+  const chBtn = document.getElementById('yt-subtab-channels');
+  const vidBtn = document.getElementById('yt-subtab-videos');
+  chBtn?.classList.toggle('active', state.youtube.subtab === 'channels');
+  vidBtn?.classList.toggle('active', state.youtube.subtab === 'videos');
+  chBtn?.setAttribute('aria-selected', state.youtube.subtab === 'channels' ? 'true' : 'false');
+  vidBtn?.setAttribute('aria-selected', state.youtube.subtab === 'videos' ? 'true' : 'false');
   document.getElementById('yt-view-channels')?.classList.toggle('hidden', state.youtube.subtab !== 'channels');
   document.getElementById('yt-view-videos')?.classList.toggle('hidden', state.youtube.subtab !== 'videos');
   loadYoutube();
  };
- window.onYoutubeChannelFilterChange = () => {
+ window.onYoutubeChannelFilterChange = () => debounce('yt-ch-filter', () => {
   state.youtube.q = document.getElementById('yt-ch-search')?.value || '';
-  state.youtube.filter = document.getElementById('yt-ch-filter')?.value || 'all';
+  renderYoutubeChannels();
+ }, 120);
+ window.selectAllVisibleYoutubeChannels = () => {
+  for (const ch of filteredYoutubeChannels()) state.youtube.selected.add(ch.channel_id);
+  syncYoutubeBulkBar();
+  renderYoutubeChannels();
+ };
+ window.clearYoutubeChannelSelection = () => {
+  state.youtube.selected.clear();
+  state.youtube.lastCheckedIdx = null;
+  syncYoutubeBulkBar();
   renderYoutubeChannels();
  };
  window.bulkSelectYoutubeChannels = async (enabled) => {
   const ids = Array.from(state.youtube.selected);
-  if (ids.length === 0) { toast('Select at least one channel checkbox first', 'warn'); return; }
-  try {
-   const res = await apiJson('/api/v1/youtube/channels/bulk-select', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel_ids: ids, download_enabled: enabled, set_cutoff_if_empty: true }),
-   });
-   toast(`${enabled ? 'Enabled' : 'Disabled'} ${res.updated || 0} channels`, 'ok');
-   loadYoutube();
-  } catch (e) {
-   toast('Bulk select failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  if (ids.length === 0) { toast('Select at least one channel first', 'warn'); return; }
+  await withBusyButton(enabled ? 'yt-bulk-enable-btn' : 'yt-bulk-disable-btn', 'Updating...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/channels/bulk-select', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ channel_ids: ids, download_enabled: enabled, set_cutoff_if_empty: true }),
+    });
+    toast(`${enabled ? 'Enabled' : 'Disabled'} ${res.updated || 0} channels`, 'ok');
+    await loadYoutube();
+   } catch (e) {
+    toast('Bulk select failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
+ };
+ window.onYoutubeAddChannelKeydown = (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); window.addYoutubeChannel(); }
  };
  window.addYoutubeChannel = async () => {
   const inp = document.getElementById('yt-add-channel-input');
   const raw = (inp?.value || '').trim();
   if (!raw) { toast('Enter a @handle, URL, or UC... channel ID', 'warn'); return; }
-  try {
-   await apiJson('/api/v1/youtube/channels', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ input: raw, download_enabled: true }),
-   });
-   if (inp) inp.value = '';
-   toast('Channel added & enabled', 'ok');
-   loadYoutube();
-  } catch (e) {
-   toast('Add channel failed: ' + (e && e.message ? e.message : e), 'bad');
-  }
+  await withBusyButton('yt-add-channel-btn', 'Adding...', async () => {
+   try {
+    await apiJson('/api/v1/youtube/channels', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ input: raw, download_enabled: true }),
+    });
+    if (inp) inp.value = '';
+    toast('Channel added & enabled', 'ok');
+    await loadYoutube();
+   } catch (e) {
+    toast('Add channel failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
  };
- window.onYoutubeVideoFilterChange = () => {
+ window.onYoutubeVideoFilterChange = () => debounce('yt-vid-filter', () => {
   state.youtube.vq = document.getElementById('yt-vid-search')?.value || '';
-  state.youtube.vstatus = document.getElementById('yt-vid-status')?.value || '';
   state.youtube.vchannel = document.getElementById('yt-vid-channel')?.value || '';
   loadYoutube();
- };
+ }, 200);
  window.addEventListener('message', (ev) => {
   if (ev.origin === window.location.origin && ev.data && ev.data.type === 'monarr-youtube-oauth' && ev.data.ok) {
+   state.youtube.oauthOpen = false;
    toast('YouTube OAuth connected!', 'ok');
    if (state.activeTab === 'youtube') loadYoutube();
   }
@@ -4320,6 +5244,12 @@
  }
  function safeHttpsUrl(url) {
   return typeof url === 'string' && url.startsWith('https://') ? url : null;
+ }
+ function safePosterUrl(url) {
+  if (typeof url !== 'string') return null;
+  if (url.startsWith('https://')) return url;
+  if (url.startsWith('/api/v1/artwork/') && !url.includes('..') && !url.startsWith('//')) return url;
+  return null;
  }
  function makeBackdropFallback(card) {
   return el('div', {
@@ -6085,12 +7015,24 @@
   let mediaHits = [];
   if (q.trim().length >= 2) {
    try {
-    const d = await apiJson(`/api/v1/library?q=${encodeURIComponent(q.trim())}&limit=8`);
+    const [d, ytD] = await Promise.all([
+     apiJson(`/api/v1/library?q=${encodeURIComponent(q.trim())}&limit=8`),
+     apiJson(`/api/v1/youtube/channels?q=${encodeURIComponent(q.trim())}&limit=5`).catch(() => null),
+    ]);
     mediaHits = (d.items || []).map(it => ({
      badge: it.kind === 'tv' ? 'TV' : 'Movie',
      label: `${it.title}${it.year ? ' (' + it.year + ')' : ''}`,
      run: () => openItemDrawer(it.kind === 'tv' ? 'tv' : 'movie', it.id),
     }));
+    const ytHits = (ytD?.items || []).map(ch => ({
+     badge: ch.download_enabled ? 'YT ON' : 'YouTube',
+     label: `${ch.title || ch.channel_id}${ch.handle ? ' (' + ch.handle + ')' : ''}`,
+     run: () => {
+      window.showTab('youtube');
+      setTimeout(() => openYoutubeChannelDrawer(ch.channel_id, 'videos'), 80);
+     },
+    }));
+    mediaHits = [...mediaHits, ...ytHits];
    } catch (_) {}
   }
   state.cmd.items = [...mediaHits, ...viewHits].slice(0, 12);
@@ -6166,6 +7108,31 @@
    what: 'Individual daemon event emitted by Monarr (guardian prune, post-op, grab, import, or warning).',
    why: 'Expand the row for full JSON context, or ask AGY below to diagnose why it triggered.',
    tips: 'Warning and error events pre-fill AGY with the raw event payload automatically.',
+  },
+  'kpi:yt-selected': {
+   what: 'Channels toggled ON for automatic RSS polling and yt-dlp mirroring.',
+   why: 'Syncing Google OAuth subscriptions imports channels OFF by default so only chosen channels consume storage.',
+   tips: 'Click any channel card to open its drawer, browse videos, cherry-pick one-offs, or tune filters.',
+  },
+  'kpi:yt-queue': {
+   what: 'Queued and currently executing yt-dlp downloads.',
+   why: 'Downloads are bounded by max_concurrent_downloads (default 1) with polite pacing between jobs.',
+   tips: 'Use Quick Grab in the toolbar for ad-hoc URLs without subscribing to a channel.',
+  },
+  'kpi:yt-saved': {
+   what: 'Videos downloaded, organized into Season YYYY folders with .nfo metadata, and registered in Monarr MediaServer.',
+   why: 'Works out-of-the-box with Plex, Jellyfin, and Monarr’s built-in /media server.',
+   tips: 'Deleting a video file uses a two-step confirmation modal and updates MediaServer immediately.',
+  },
+  'kpi:yt-attention': {
+   what: 'Failed yt-dlp jobs or missing runtime binary warnings.',
+   why: 'Surfaces actionable errors (such as missing yt-dlp/ffmpeg or age-gated cookie needs) in one click.',
+   tips: 'Click the card to inspect failed videos or open OAuth & Engine settings.',
+  },
+  'YouTube OAuth Account Sync': {
+   what: 'Connects your YouTube account read-only (youtube.readonly) to mirror your subscription list.',
+   why: 'Device Sign-In works on headless NAS LAN IPs where Google blocks raw-IP redirect URIs.',
+   tips: 'Re-syncing updates channel metadata and marks unsubscribed channels without overwriting your ON/OFF toggles.',
   },
  };
  function lookupHelpMeta(id, label, errorText = '') {
@@ -7517,6 +8484,34 @@
   btn.textContent = isPw ? 'Hide' : 'Show';
  });
  document.getElementById('cmd-input').addEventListener('input', (e) => debounce('cmd', () => updateCmdResults(e.target.value), 140));
+ window.addEventListener('popstate', (ev) => {
+  if (!state.unlocked) return;
+  let tab = ev.state && ev.state.tab ? String(ev.state.tab) : '';
+  let sub = ev.state && ev.state.sub ? String(ev.state.sub) : '';
+  if (!tab) {
+   const h = String(window.location.hash || '').replace(/^#/, '');
+   if (h.startsWith('wanted/')) {
+    tab = 'wanted';
+    sub = h.slice('wanted/'.length);
+   } else if (TAB_TITLES[h]) {
+    tab = h;
+   } else {
+    tab = 'overview';
+   }
+  }
+  state._inPopstate = true;
+  try {
+   if (tab === 'wanted' && sub && WANTED_SUB_TITLES[sub]) {
+    window.showWantedSub(sub);
+   } else if (TAB_TITLES[tab]) {
+    window.showTab(tab);
+   } else {
+    window.showTab('overview');
+   }
+  } finally {
+   state._inPopstate = false;
+  }
+ });
  document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
    e.preventDefault();
@@ -7524,7 +8519,7 @@
    return;
   }
   if (!document.getElementById('cmd-palette').classList.contains('hidden')) {
-   if (e.key === 'Escape') { window.closeCmdPalette(); return; }
+   if (e.key === 'Escape') { e.preventDefault(); window.closeCmdPalette(); return; }
    if (e.key === 'ArrowDown' && state.cmd.items.length) {
     e.preventDefault();
     state.cmd.sel = (state.cmd.sel + 1) % state.cmd.items.length;
@@ -7593,4 +8588,358 @@
   } catch (_) {}
   showGate('');
  })();
+
+ // ---- PLEX INTEGRATION ----
+ async function refreshPlexLiveHeader() {
+  try {
+   const st = await apiJson('/api/v1/plex/status');
+   state.plex.status = st;
+   const activeN = (st.active_sessions || []).length;
+   const badge = document.getElementById('nav-badge-plex');
+   if (badge) {
+    badge.textContent = String(activeN);
+    badge.classList.toggle('hidden', activeN === 0);
+   }
+   const status = await apiJson('/api/v1/status').catch(() => null);
+   if (status) renderTopbarBadges(status.clients || []);
+   renderOverviewPlexSessions(st.active_sessions || []);
+   if (state.activeTab === 'plex') renderPlexTabFromState();
+  } catch (_) {}
+ }
+
+ function renderOverviewPlexSessions(sessions) {
+  const card = document.getElementById('overview-plex-sessions');
+  const list = document.getElementById('overview-plex-sessions-list');
+  const pillEl = document.getElementById('overview-plex-stream-pill');
+  if (!card || !list) return;
+  if (!sessions || sessions.length === 0) {
+   card.classList.add('hidden');
+   list.replaceChildren();
+   return;
+  }
+  card.classList.remove('hidden');
+  const tc = sessions.filter(s => s.is_transcode).length;
+  if (pillEl) {
+   pillEl.textContent = tc > 0 ? `${sessions.length} playing (${tc} transcode)` : `${sessions.length} direct`;
+   pillEl.className = `pill ${tc > 0 ? 'warn' : 'info'}`;
+  }
+  list.replaceChildren(...sessions.map(renderPlexSessionCard));
+ }
+
+ function renderPlexSessionCard(s) {
+  const title = s.grandparent_title ? `${s.grandparent_title} — ${s.title}` : (s.title || 'Stream');
+  const pct = Math.max(0, Math.min(100, Math.round(s.progress_pct || 0)));
+  return el('div', { class: 'plex-session-card' },
+   el('div', { class: 'row' },
+    el('strong', { class: 'trunc', text: title }),
+    pill(s.decision || 'Direct Play', s.is_transcode ? 'warn' : 'ok')
+   ),
+   el('div', { class: 'small muted row' },
+    el('span', { text: `${s.user || 'User'} · ${s.player || 'Client'}` }),
+    el('span', { class: 'mono', text: `${pct}%${s.bitrate_kbps ? ' · ' + Math.round(s.bitrate_kbps / 1000) + ' Mbps' : ''}` })
+   ),
+   s.transcode_detail ? el('div', { class: 'small muted', text: s.transcode_detail }) : null,
+   el('div', { class: 'plex-progress-track' },
+    el('div', { class: 'plex-progress-fill', style: `width:${pct}%;` })
+   )
+  );
+ }
+
+ async function loadPlexTab() {
+  try {
+   const [st, cfg, drift] = await Promise.all([
+    apiJson('/api/v1/plex/status'),
+    apiJson('/api/v1/config').catch(() => null),
+    apiJson('/api/v1/plex/drift').catch(() => null),
+   ]);
+   state.plex.status = st;
+   state.plex.drift = drift;
+   const plexCfg = (cfg && cfg.plex) || {};
+   const urlInp = document.getElementById('plex-cfg-url');
+   if (urlInp && !urlInp.value) urlInp.value = plexCfg.url || st.url || '';
+   const artSel = document.getElementById('plex-cfg-artwork-mode');
+   if (artSel) artSel.value = plexCfg.artwork_mode || st.artwork_mode || 'fallback';
+   const defChk = document.getElementById('plex-cfg-defer-maint');
+   if (defChk) defChk.checked = plexCfg.defer_maintenance_during_streams ?? st.defer_maintenance_during_streams ?? true;
+   renderPlexMappingsEditor(plexCfg.path_mappings || []);
+   renderPlexTabFromState();
+  } catch (_) {}
+ }
+
+ function renderPlexTabFromState() {
+  const st = state.plex.status;
+  if (!st) return;
+  const hp = document.getElementById('plex-health-pill');
+  if (hp) {
+   if (!st.configured) { hp.className = 'pill muted'; hp.textContent = 'Not Configured'; }
+   else if (st.health?.state === 'connected') {
+    hp.className = 'pill ok';
+    hp.textContent = `Connected · ${st.health.friendly_name || 'Plex'} (${st.health.version || '?'}) · ${st.health.latency_ms ?? 0}ms`;
+   } else if (st.health?.state === 'auth_failed') {
+    hp.className = 'pill bad'; hp.textContent = 'Auth Failed';
+   } else if (st.health?.state === 'degraded') {
+    hp.className = 'pill bad'; hp.textContent = `Degraded (${st.health.consecutive_failures || 1}×)`;
+   } else {
+    hp.className = 'pill info'; hp.textContent = 'Configured';
+   }
+  }
+  const sessMeta = document.getElementById('plex-sessions-meta');
+  const sessList = document.getElementById('plex-sessions-list');
+  const sessions = st.active_sessions || [];
+  if (sessMeta) sessMeta.textContent = `${sessions.length} active`;
+  if (sessList) {
+   if (sessions.length === 0) sessList.replaceChildren(el('div', { class: 'small muted', text: 'No active Plex streams right now.' }));
+   else sessList.replaceChildren(el('div', { class: 'plex-sessions-strip' }, ...sessions.map(renderPlexSessionCard)));
+  }
+  const secList = document.getElementById('plex-sections-list');
+  if (secList) {
+   const secs = st.sections || [];
+   if (secs.length === 0) secList.replaceChildren(el('div', { class: 'small muted', text: 'No sections synced yet.' }));
+   else secList.replaceChildren(...secs.map(s => el('div', { class: 'subbox row', style: 'margin-bottom:6px;padding:8px 10px;' },
+    el('div', {},
+     el('strong', { text: `${s.title} (#${s.section_key})` }),
+     el('div', { class: 'small mono muted', text: (s.locations || []).join(', ') || '-' })
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;' },
+     pill(s.section_type || '-', 'info'),
+     pill(`${s.item_count ?? 0} items`, 'muted')
+    )
+   )));
+  }
+  const scanList = document.getElementById('plex-scans-list');
+  if (scanList) {
+   const scans = st.recent_scans || [];
+   if (scans.length === 0) scanList.replaceChildren(el('div', { class: 'small muted', text: 'No scans triggered yet.' }));
+   else scanList.replaceChildren(...scans.slice(0, 15).map(sc => el('div', { class: 'subbox row', style: 'margin-bottom:6px;padding:8px 10px;' },
+    el('div', { style: 'min-width:0;' },
+     el('div', { class: 'mono small trunc', text: sc.plex_path || `Section ${sc.section_key}` }),
+     el('div', { class: 'small muted', text: `${sc.batched_files || 1} file(s) · ${fmtDate(sc.at)}` })
+    ),
+    pill(sc.error ? 'Error' : (sc.dry_run ? 'Dry-Run' : `HTTP ${sc.status_code || 200}`), sc.error ? 'bad' : (sc.dry_run ? 'warn' : 'ok'))
+   )));
+  }
+  renderPlexDriftTable();
+ }
+
+ function renderPlexMappingsEditor(mappings) {
+  const box = document.getElementById('plex-mappings-list');
+  if (!box) return;
+  const rows = (mappings && mappings.length) ? mappings : [];
+  box.replaceChildren(...rows.map(m => makePlexMappingRow(m.monarr_prefix || '', m.plex_prefix || '')));
+ }
+
+ function makePlexMappingRow(monarrPrefix, plexPrefix) {
+  const row = el('div', { class: 'flex plex-map-row', style: 'gap:6px;align-items:center;' },
+   el('input', { class: 'plex-map-src mono', type: 'text', placeholder: '/data/tv', value: monarrPrefix, style: 'flex:1;' }),
+   el('span', { class: 'muted', text: '→' }),
+   el('input', { class: 'plex-map-dst mono', type: 'text', placeholder: '/share/Media/TV', value: plexPrefix, style: 'flex:1;' }),
+   el('button', { class: 'btn sm', type: 'button', onclick: () => row.remove(), text: '×' })
+  );
+  return row;
+ }
+
+ function collectPlexMappingsFromDom() {
+  return Array.from(document.querySelectorAll('#plex-mappings-list .plex-map-row')).map(r => ({
+   monarr_prefix: r.querySelector('.plex-map-src')?.value?.trim() || '',
+   plex_prefix: r.querySelector('.plex-map-dst')?.value?.trim() || '',
+  })).filter(m => m.monarr_prefix && m.plex_prefix);
+ }
+
+ window.addPlexPathMappingRow = () => {
+  const box = document.getElementById('plex-mappings-list');
+  if (box) box.appendChild(makePlexMappingRow('', ''));
+ };
+
+ window.startPlexPinOAuth = async () => {
+  const box = document.getElementById('plex-oauth-box');
+  if (state.plex.pinPollTimer) { clearInterval(state.plex.pinPollTimer); state.plex.pinPollTimer = null; }
+  try {
+   const pin = await apiJson('/api/v1/plex/auth/pin', { method: 'POST' });
+   state.plex.pinId = pin.id;
+   const safeAuth = safeHttpsUrl(pin.auth_url);
+   if (box) {
+    box.classList.remove('hidden');
+    box.replaceChildren(
+     el('div', { class: 'row', style: 'margin-bottom:6px;' },
+      el('strong', { text: `PIN Code: ${pin.code}` }),
+      pill('Waiting for Plex.tv sign-in...', 'info')
+     ),
+     safeAuth ? el('a', { class: 'btn sm primary', href: safeAuth, target: '_blank', rel: 'noopener noreferrer', text: 'Open Plex Sign-In Page' }) : null
+    );
+   }
+   if (safeAuth) window.open(safeAuth, '_blank', 'noopener,noreferrer');
+   state.plex.pinPollTimer = setInterval(async () => {
+    try {
+     const res = await apiJson(`/api/v1/plex/auth/pin/${encodeURIComponent(pin.id)}`);
+     if (res.authenticated) {
+      clearInterval(state.plex.pinPollTimer);
+      state.plex.pinPollTimer = null;
+      state.plex.servers = res.servers || [];
+      if (box) {
+       const sel = el('select', { id: 'plex-oauth-server-sel', style: 'flex:1;' },
+        ...state.plex.servers.map(srv => el('option', {
+         value: srv.recommended_url || '',
+         text: `${srv.name} (${srv.recommended_url || 'no URL'})`,
+        }))
+       );
+       box.replaceChildren(
+        el('div', { class: 'small ok', style: 'margin-bottom:6px;', text: `Authenticated! Select your Plex server (${state.plex.servers.length} found):` }),
+        el('div', { class: 'flex', style: 'gap:6px;' },
+         sel,
+         el('button', { class: 'btn sm primary', type: 'button', onclick: () => connectPlexServer(pin.id, sel.value), text: 'Connect Server' })
+        )
+       );
+      }
+     }
+    } catch (_) {}
+   }, 2500);
+  } catch (_) {}
+ };
+
+ async function connectPlexServer(pinId, serverUrl) {
+  try {
+   const q = new URLSearchParams({ apply: 'true', server_url: serverUrl || '' });
+   const res = await apiJson(`/api/v1/plex/auth/pin/${encodeURIComponent(pinId)}?${q.toString()}`);
+   if (res.applied) {
+    toast('Plex server connected & token sealed in vault', 'ok');
+    document.getElementById('plex-cfg-url').value = res.applied_url || serverUrl || '';
+    await loadPlexTab();
+    await syncPlexIndexNow();
+   }
+  } catch (_) {}
+ }
+
+ window.testPlexConnection = async () => {
+  const prev = document.getElementById('plex-test-preview');
+  try {
+   const body = {
+    url: document.getElementById('plex-cfg-url')?.value?.trim() || undefined,
+    token: document.getElementById('plex-cfg-token')?.value?.trim() || undefined,
+    path_mappings: collectPlexMappingsFromDom(),
+   };
+   const res = await apiJson('/api/v1/plex/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+   });
+   if (prev) {
+    const id = res.identity || {};
+    const previews = res.path_previews || [];
+    prev.replaceChildren(
+     el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+      el('div', { class: 'flex', style: 'gap:6px;' },
+       pill(`Connected: ${id.friendly_name || 'Plex'}`, 'ok'),
+       pill(`v${id.version || '?'}`, 'info'),
+       pill(`${(res.sections || []).length} sections`, 'muted')
+      ),
+      ...previews.map(p => el('div', { class: 'small row', style: 'gap:8px;' },
+       el('span', { class: 'mono trunc', text: `${p.monarr_path} → ${p.mapped_plex_path}` }),
+       pill(p.ok ? `Matches ${p.matched_section_title}` : 'No matching Plex section', p.ok ? 'ok' : 'warn')
+      ))
+     )
+    );
+   }
+   toast('Plex connection verified', 'ok');
+  } catch (e) {
+   if (prev) prev.replaceChildren(el('div', { class: 'small bad', text: e.message || 'Test failed' }));
+  }
+ };
+
+ window.savePlexSettings = async () => {
+  try {
+   const url = document.getElementById('plex-cfg-url')?.value?.trim();
+   const tok = document.getElementById('plex-cfg-token')?.value?.trim();
+   if (tok) {
+    await apiJson('/api/v1/secrets/plex.token', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ value: tok }),
+    });
+    document.getElementById('plex-cfg-token').value = '';
+   }
+   await apiJson('/api/v1/config', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     plex: {
+      enabled: Boolean(url),
+      url: url || null,
+      artwork_mode: document.getElementById('plex-cfg-artwork-mode')?.value || 'fallback',
+      defer_maintenance_during_streams: Boolean(document.getElementById('plex-cfg-defer-maint')?.checked),
+      path_mappings: collectPlexMappingsFromDom(),
+     },
+    }),
+   });
+   toast('Plex settings saved', 'ok');
+   await loadPlexTab();
+  } catch (_) {}
+ };
+
+ window.syncPlexIndexNow = async () => {
+  const btn = document.getElementById('plex-sync-btn');
+  if (btn) btn.disabled = true;
+  try {
+   const rep = await apiJson('/api/v1/plex/sync', { method: 'POST' });
+   toast(`Synced ${rep.items_synced || 0} Plex items (${rep.matched_exact_guid || 0} exact matches)`, 'ok');
+   await loadPlexTab();
+  } finally {
+   if (btn) btn.disabled = false;
+  }
+ };
+
+ window.setPlexDriftBucket = (bucket) => {
+  state.plex.driftBucket = bucket;
+  document.querySelectorAll('#plex-drift-tabs .chip').forEach(c => {
+   c.classList.toggle('active', c.dataset.drift === bucket);
+  });
+  renderPlexDriftTable();
+ };
+
+ function renderPlexDriftTable() {
+  const box = document.getElementById('plex-drift-table');
+  const sum = document.getElementById('plex-drift-summary');
+  const drift = state.plex.drift;
+  if (!box || !drift) return;
+  const c = drift.counts || {};
+  if (sum) {
+   sum.textContent = `${c.total_matched || 0} matched · ${c.missing_in_plex || 0} missing · ${c.unmatched_in_plex || 0} unmatched · ${c.plex_only || 0} Plex-only · ${c.stale_in_plex || 0} stale`;
+  }
+  const bucket = state.plex.driftBucket || 'missing_in_plex';
+  const rows = drift[bucket] || [];
+  if (rows.length === 0) {
+   box.replaceChildren(el('div', { class: 'small ok', text: 'Zero drift in this category.' }));
+   return;
+  }
+  box.replaceChildren(
+   el('table', { class: 'data-table' },
+    el('thead', {}, el('tr', {},
+     el('th', { text: 'Title' }),
+     el('th', { text: 'Path / Detail' }),
+     el('th', { text: 'Action' })
+    )),
+    el('tbody', {}, ...rows.slice(0, 100).map(r => {
+     const scanPath = r.scan_path || r.file_path || '';
+     return el('tr', {},
+      el('td', {}, el('strong', { text: r.title || '-' }), r.year ? el('span', { class: 'small muted', text: ` (${r.year})` }) : null),
+      el('td', { class: 'mono small trunc', text: r.reason || scanPath || '-' }),
+      el('td', {}, scanPath ? el('button', { class: 'btn sm', onclick: () => scanPlexFolder(scanPath, r.section_key || null), text: 'Scan Folder' }) : el('span', { class: 'muted', text: '-' }))
+     );
+    }))
+   )
+  );
+ }
+
+ async function scanPlexFolder(path, sectionKey) {
+  try {
+   const res = await apiJson('/api/v1/plex/scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, section_key: sectionKey, dry_run: false }),
+   });
+   toast(`Triggered Plex scan on section ${res.section_key || '?'}`, 'ok');
+   if (state.activeTab === 'plex') loadPlexTab();
+  } catch (_) {}
+ }
+
+ window.loadPlexTab = loadPlexTab;
 })();

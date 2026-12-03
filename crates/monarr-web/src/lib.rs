@@ -224,30 +224,24 @@ impl WebReadCache {
 
     pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
         #[derive(Serialize)]
-        struct EnrichedCatalogItem<'a> {
-            #[serde(flatten)]
-            item: &'a CatalogItem,
-            availability_state: &'static str,
-            effective_release_date: Option<String>,
-        }
-        #[derive(Serialize)]
         struct LibraryPayload<'a> {
-            items: &'a [EnrichedCatalogItem<'a>],
+            items: &'a [Value],
             total: usize,
         }
         self.library_full_json
             .get_or_fetch(|| async {
                 let items = self.get_library_all(st).await?;
+                let plex_enrich = st
+                    .control
+                    .plex_library_enrichment()
+                    .await
+                    .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
-                    let (availability_state, effective_release_date) =
-                        classify_movie_availability(item, now);
-                    enriched.push(EnrichedCatalogItem {
-                        item,
-                        availability_state,
-                        effective_release_date,
-                    });
+                    let mut val = enrich_library_item_value(item, now);
+                    apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                    enriched.push(val);
                 }
                 let raw = serde_json::to_vec(&LibraryPayload {
                     items: enriched.as_slice(),
@@ -587,6 +581,40 @@ fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::U
         obj.insert("effective_release_date".into(), json!(eff_date));
     }
     val
+}
+
+fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, plex_enrich: &Value) {
+    let mode = plex_enrich
+        .get("artwork_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fallback");
+    let Some(px) = plex_enrich.get("items").and_then(|m| m.get(item_id)) else {
+        return;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert("plex".to_string(), px.clone());
+    if mode.eq_ignore_ascii_case("off") {
+        return;
+    }
+    let Some(signed_url) = px
+        .get("signed_artwork_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let has_native_poster = obj
+        .get("metadata_json")
+        .and_then(|m| m.get("poster_url"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if mode.eq_ignore_ascii_case("prefer_plex") || !has_native_poster {
+        if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+            meta.insert("poster_url".to_string(), json!(signed_url));
+        }
+    }
 }
 
 pub(crate) fn bytes_json_response(bytes: Bytes) -> Response {
@@ -1919,6 +1947,18 @@ fn build_router_with_telemetry(
             post(api_secrets_set).delete(api_secrets_delete),
         )
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
+        .route("/api/v1/plex/status", get(api_plex_status))
+        .route("/api/v1/plex/sessions", get(api_plex_sessions))
+        .route("/api/v1/plex/drift", get(api_plex_drift))
+        .route("/api/v1/plex/sync", post(api_plex_sync))
+        .route("/api/v1/plex/scan", post(api_plex_scan))
+        .route("/api/v1/plex/test", post(api_plex_test))
+        .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
+        .route(
+            "/api/v1/plex/auth/pin/{id}",
+            get(api_plex_auth_pin_check),
+        )
+        .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
         .route("/api/v1/horizon/status", get(api_horizon_status))
         .route("/api/v1/horizon/recent", get(api_horizon_recent))
         .route("/api/v1/horizon/premieres", get(api_horizon_premieres))
@@ -2966,6 +3006,11 @@ async fn api_library_list(
         .collect();
 
     let total = matched.len();
+    let plex_enrich = st
+        .control
+        .plex_library_enrichment()
+        .await
+        .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
     if has_paging {
         let offset = p.offset.unwrap_or(0);
         let iter = matched.into_iter().skip(offset);
@@ -2975,7 +3020,11 @@ async fn api_library_list(
         };
         let enriched: Vec<Value> = paged_items
             .into_iter()
-            .map(|item| enrich_library_item_value(item, now))
+            .map(|item| {
+                let mut val = enrich_library_item_value(item, now);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                val
+            })
             .collect();
         Json(json!({
             "items": enriched,
@@ -2987,7 +3036,11 @@ async fn api_library_list(
     } else {
         let enriched: Vec<Value> = matched
             .into_iter()
-            .map(|item| enrich_library_item_value(item, now))
+            .map(|item| {
+                let mut val = enrich_library_item_value(item, now);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                val
+            })
             .collect();
         Json(json!({
             "items": enriched,
@@ -3732,6 +3785,126 @@ async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMa
     match st.control.mediaserver_status().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PlexPinCheckQuery {
+    apply: Option<bool>,
+    server_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtworkQuery {
+    exp: i64,
+    sig: String,
+}
+
+async fn api_plex_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_status().await)
+}
+
+async fn api_plex_sessions(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_sessions().await)
+}
+
+async fn api_plex_drift(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_drift().await)
+}
+
+async fn api_plex_sync(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_sync().await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+async fn api_plex_scan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    json_control_result(st.control.plex_scan(payload).await)
+}
+
+async fn api_plex_test(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_test(body).await)
+}
+
+async fn api_plex_auth_pin_create(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_auth_pin_create().await)
+}
+
+async fn api_plex_auth_pin_check(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<PlexPinCheckQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .plex_auth_pin_check(id, q.apply.unwrap_or(false), q.server_url)
+            .await,
+    )
+}
+
+async fn api_plex_artwork_signed(
+    State(st): State<WebAppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(q): Query<ArtworkQuery>,
+) -> Response {
+    match st.control.plex_artwork_signed(&item_id, q.exp, &q.sig).await {
+        Ok((bytes, ct)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (
+                    header::HeaderName::from_static("x-content-type-options"),
+                    "nosniff".to_string(),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    "private, max-age=86400".to_string(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -7234,7 +7407,7 @@ mod tests {
             Some("no-cache")
         );
         let html = String::from_utf8(
-            axum::body::to_bytes(ui.into_body(), 524_288)
+            axum::body::to_bytes(ui.into_body(), 2 * 1024 * 1024)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -8119,6 +8292,17 @@ mod tests {
             "function renderHeatMeter",
             "window.stepUiScale",
             "window.openHelpAssistant",
+            r#"data-tab="youtube""#,
+            r#"id="yt-kpis""#,
+            r#"id="yt-onboarding-card""#,
+            r#"id="yt-bulk-bar""#,
+            r#"id="yt-view-cards""#,
+            r#"id="yt-view-table""#,
+            r#"role="tab""#,
+            "function openYoutubeChannelDrawer",
+            "function openYoutubeConfirmModal",
+            "kpi:yt-selected",
+            ".yt-switch",
         ] {
             assert!(
                 html.contains(marker),
@@ -9232,5 +9416,188 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(cache2.wanted_missing.lock().unwrap().is_empty());
         assert_eq!(cache2.wanted_full_json.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn plex_routes_shadow_guard_and_signed_artwork_proxy_work() {
+        struct PlexWebMockControl {
+            locked: bool,
+        }
+        #[async_trait]
+        impl ControlPlane for PlexWebMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "p".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![CatalogItem {
+                    id: "sonarr:10".into(),
+                    kind: MediaKind::Tv,
+                    title: "Local Kids Show".into(),
+                    year: Some(2024),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: std::path::PathBuf::from("/tv/kids"),
+                    status: "available".into(),
+                    metadata_json: json!({}),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                }])
+            }
+            async fn plex_status(&self) -> Result<Value> {
+                Ok(json!({ "configured": true, "enabled": true }))
+            }
+            async fn plex_sessions(&self) -> Result<Value> {
+                Ok(json!({ "count": 0, "sessions": [] }))
+            }
+            async fn plex_drift(&self) -> Result<Value> {
+                Ok(json!({ "counts": { "missing_in_plex": 0 } }))
+            }
+            async fn plex_scan(&self, req: Value) -> Result<Value> {
+                let dry = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                if self.locked && !dry {
+                    return Err(MonarrError::Policy("mutations locked".into()));
+                }
+                Ok(json!({ "section_key": "2", "dry_run": dry }))
+            }
+            async fn plex_artwork_signed(
+                &self,
+                item_id: &str,
+                _exp: i64,
+                sig: &str,
+            ) -> Result<(Vec<u8>, String)> {
+                if sig != "good-sig" {
+                    return Err(MonarrError::Policy("invalid signature".into()));
+                }
+                Ok((
+                    format!("img-{item_id}").into_bytes(),
+                    "image/jpeg".to_string(),
+                ))
+            }
+            async fn plex_library_enrichment(&self) -> Result<Value> {
+                Ok(json!({
+                    "artwork_mode": "fallback",
+                    "items": {
+                        "sonarr:10": {
+                            "matched": true,
+                            "view_count": 2,
+                            "signed_artwork_url": "/api/v1/artwork/sonarr%3A10?exp=9999999999&sig=good-sig"
+                        }
+                    }
+                }))
+            }
+        }
+
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = Some(SecretString::new("plex-web-tok"));
+        let app = build_router(
+            WebAppState {
+                cfg,
+                control: Arc::new(PlexWebMockControl { locked: true }),
+                mcp: None,
+                events: monarr_core::EventBus::new(16),
+            },
+            None,
+        );
+
+        // 1. Authenticated GET /api/v1/plex/status & /api/v1/library enrichment
+        let st_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plex/status")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_res.status(), StatusCode::OK);
+
+        let lib_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library?kind=tv")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lib_res.status(), StatusCode::OK);
+        let lib_bytes = axum::body::to_bytes(lib_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let lib_json: Value = serde_json::from_slice(&lib_bytes).unwrap();
+        assert_eq!(
+            lib_json["items"][0]["metadata_json"]["poster_url"],
+            "/api/v1/artwork/sonarr%3A10?exp=9999999999&sig=good-sig"
+        );
+        assert_eq!(lib_json["items"][0]["plex"]["view_count"], 2);
+
+        // 2. Shadow lock returns 403 on live POST /api/v1/plex/scan
+        let scan_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plex/scan")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/tv/kids"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Artwork proxy rejects bad signature with 403 and serves valid signature with 200 (no Bearer needed)
+        let bad_art = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/sonarr:10?exp=9999999999&sig=bad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_art.status(), StatusCode::FORBIDDEN);
+
+        let good_art = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/sonarr:10?exp=9999999999&sig=good-sig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_art.status(), StatusCode::OK);
+        assert_eq!(
+            good_art.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
     }
 }

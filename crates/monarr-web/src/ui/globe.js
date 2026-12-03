@@ -1500,6 +1500,7 @@
                 break;
               case 'startDropPin': this.startDropPin(); break;
               case 'resetHomeWan': this.resetHomeToWan(); break;
+              case 'exitGlobe': if (window.leaveGlobe) window.leaveGlobe(); break;
               case 'searchHomeLocation': this.searchHomeLocation(true); break;
               case 'saveHome': {
                 const lat = document.getElementById('globe-home-lat')?.value;
@@ -1654,12 +1655,21 @@
             this.toggleProjection(); break;
           case 'p': case 'P':
             this.togglePrivacy(); break;
-          case 'Escape':
-            this.dropPinMode = false;
-            this.settingsOpen = false;
-            this.selectItem(null);
-            this._syncControls();
+          case 'Escape': {
+            const cmdPal = document.getElementById('cmd-palette');
+            if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) break;
+            const hadOverlay = Boolean(this.dropPinMode || this.settingsOpen || this.tableOpen || this.selectedKey);
+            if (hadOverlay) {
+              this.dropPinMode = false;
+              this.settingsOpen = false;
+              this.tableOpen = false;
+              this.selectItem(null);
+              this._syncControls();
+            } else if (window.leaveGlobe) {
+              window.leaveGlobe();
+            }
             break;
+          }
         }
       });
     }
