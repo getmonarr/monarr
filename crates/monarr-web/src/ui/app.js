@@ -4690,7 +4690,7 @@
   if (pillsEl) {
    pillsEl.replaceChildren(
     pill(connected ? 'Connected (TLS)' : 'Disconnected', connected ? 'ok' : 'warn'),
-    pill(listenOnly ? 'Listen-Only: ON' : 'Listen-Only: OFF', listenOnly ? 'ok' : 'warn'),
+    pill(listenOnly ? 'IRC Mode: Listen-Only' : 'IRC Grab: LIVE (Early Swarm)', listenOnly ? 'muted' : 'ok'),
     pill(ks ? 'KILL-SWITCH TRIPPED' : 'Kill-Switch Armed', ks ? 'bad' : 'ok'),
     pill(`Outbound Sent: ${outCount}`, 'info')
    );
