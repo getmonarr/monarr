@@ -1914,6 +1914,16 @@ fn build_router_with_telemetry(
         .route("/api/v1/requests/{id}/approve", post(api_request_approve))
         .route("/api/v1/requests/{id}/decline", post(api_request_decline))
         .route("/api/v1/retention/evaluate", post(api_retention_evaluate))
+        .route(
+            "/api/v1/retention/rules",
+            get(api_retention_rules_list).post(api_retention_rule_upsert),
+        )
+        .route("/api/v1/retention/rules/{id}", delete(api_retention_rule_delete))
+        .route("/api/v1/retention/queue", get(api_retention_queue_list))
+        .route(
+            "/api/v1/retention/queue/execute",
+            post(api_retention_queue_execute),
+        )
         .route("/api/v1/telemetry", get(api_telemetry_summary))
         .route("/api/v1/telemetry/events", post(api_telemetry_record))
         .route("/api/v1/notifications", get(api_notifications_list))
@@ -2114,6 +2124,11 @@ fn build_router_with_telemetry(
         .route("/api/v1/tv/refresh-metadata", post(api_tv_refresh_metadata))
         .route("/api/v1/tv/release-metrics", get(api_tv_release_metrics))
         .route("/api/v1/racer/status", get(api_racer_status))
+        .route(
+            "/api/v1/racer/filters",
+            get(api_racer_filters_list).post(api_racer_filter_upsert),
+        )
+        .route("/api/v1/racer/filters/{id}", delete(api_racer_filter_delete))
         .route("/api/v1/email/status", get(api_email_status))
         .route("/api/v1/email/config", put(api_email_config))
         .route("/api/v1/email/provision", post(api_email_provision))
@@ -4507,6 +4522,67 @@ async fn api_retention_evaluate(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RetentionQueueQuery {
+    status: Option<String>,
+}
+
+async fn api_retention_rules_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rules_list().await)
+}
+
+async fn api_retention_rule_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rule_upsert(body).await)
+}
+
+async fn api_retention_rule_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rule_delete(&id).await)
+}
+
+async fn api_retention_queue_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<RetentionQueueQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_queue_list(q.status.as_deref()).await)
+}
+
+async fn api_retention_queue_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
+    json_control_result(st.control.retention_queue_execute(dry_run).await)
+}
+
 async fn api_telemetry_summary(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -4920,6 +4996,35 @@ async fn api_racer_status(State(st): State<WebAppState>, headers: HeaderMap) -> 
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_racer_filters_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.list_racer_filters().await)
+}
+
+async fn api_racer_filter_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.upsert_racer_filter(body).await)
+}
+
+async fn api_racer_filter_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.delete_racer_filter(&id).await)
 }
 
 async fn api_tv_release_metrics(State(st): State<WebAppState>, headers: HeaderMap) -> Response {

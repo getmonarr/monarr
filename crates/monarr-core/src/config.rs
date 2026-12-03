@@ -1373,6 +1373,10 @@ pub struct RacerFilterConfig {
     pub exclude_foreign: bool,
     #[serde(default)]
     pub require_dual_audio: bool,
+    #[serde(default)]
+    pub fasttorrent_only: bool,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -225,6 +225,16 @@ pub struct RacerFilterRow {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WatchTelemetrySummaryRow {
+    pub total_events: usize,
+    pub completed_plays: usize,
+    pub unique_items_watched: usize,
+    pub top_users: Vec<(String, usize)>,
+    pub top_items: Vec<(String, String, usize)>,
+    pub recent_events: Vec<WatchTelemetryEvent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelayProfileRow {
     pub id: String,
@@ -3184,6 +3194,125 @@ impl Database {
                 out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    pub async fn watch_telemetry_summary(
+        &self,
+        recent_limit: usize,
+    ) -> Result<WatchTelemetrySummaryRow> {
+        let lim = i64::try_from(recent_limit.clamp(1, 200)).unwrap_or(50);
+        self.with_conn(move |conn| {
+            let (total_events, completed_plays, unique_items_watched): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN completed != 0 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT catalog_item_id)
+                     FROM watch_events",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut top_users = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT profile_name, COUNT(*) AS plays
+                         FROM watch_events GROUP BY profile_name
+                         ORDER BY plays DESC, profile_name ASC LIMIT 10",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    top_users.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            let mut top_items = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT w.catalog_item_id, COALESCE(c.title, w.catalog_item_id), COUNT(*) AS plays
+                         FROM watch_events w
+                         LEFT JOIN catalog_items c ON c.id = w.catalog_item_id
+                         GROUP BY w.catalog_item_id
+                         ORDER BY plays DESC LIMIT 10",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    top_items.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            let mut recent_events = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, catalog_item_id, media_file_id, profile_name,
+                                position_secs, duration_secs, completed, watched_at
+                         FROM watch_events ORDER BY watched_at DESC LIMIT ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![lim], |row| {
+                        let watched_s: String = row.get(7)?;
+                        Ok(WatchTelemetryEvent {
+                            id: row.get(0)?,
+                            catalog_item_id: row.get(1)?,
+                            media_file_id: row.get(2)?,
+                            profile_name: row.get(3)?,
+                            position_secs: row.get(4)?,
+                            duration_secs: row.get(5)?,
+                            completed: row.get::<_, i64>(6)? != 0,
+                            watched_at: DateTime::parse_from_rfc3339(&watched_s)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now()),
+                        })
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    recent_events.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            Ok(WatchTelemetrySummaryRow {
+                total_events: usize::try_from(total_events).unwrap_or(0),
+                completed_plays: usize::try_from(completed_plays).unwrap_or(0),
+                unique_items_watched: usize::try_from(unique_items_watched).unwrap_or(0),
+                top_users,
+                top_items,
+                recent_events,
+            })
+        })
+        .await
+    }
+
+    pub async fn prune_watch_events_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let cutoff_s = cutoff.to_rfc3339();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM watch_events WHERE watched_at < ?1",
+                    params![cutoff_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n)
         })
         .await
     }

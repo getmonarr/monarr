@@ -165,6 +165,21 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("retention".into()))
     }
+    async fn retention_rules_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
+    async fn retention_rule_upsert(&self, _rule: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
+    async fn retention_rule_delete(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
+    async fn retention_queue_list(&self, _status: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
+    async fn retention_queue_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("retention".into()))
+    }
     async fn record_watch_event(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("telemetry".into()))
     }
@@ -605,6 +620,15 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("email".into()))
     }
     async fn racer_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn list_racer_filters(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn upsert_racer_filter(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn delete_racer_filter(&self, _id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("racer".into()))
     }
     async fn tv_release_metrics(&self) -> Result<Value> {

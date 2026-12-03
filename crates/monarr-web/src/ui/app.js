@@ -6171,6 +6171,7 @@
  // ---- AUTOMATION & OPS ----
  const ircMonitorState = {
   data: null,
+  filters: [],
   activeChannelKey: '',
   timer: null,
  };
@@ -6308,14 +6309,109 @@
    )
   );
 
-  bodyEl.replaceChildren(guardBanner, chanTabs, term, bottomGrid);
+  function openRacerFilterModal() {
+   openAddModalCard('Add IRC Release Filter', false);
+   const body = document.getElementById('add-modal-body');
+   const nameIn = el('input', { type: 'text', placeholder: 'Filter name (e.g. BTN FastTorrent 2160p)', style: 'width:100%;' });
+   const trackerIn = el('input', { type: 'text', placeholder: 'Tracker (optional, e.g. btn or ptp)', style: 'width:100%;' });
+   const titleReIn = el('input', { type: 'text', placeholder: 'Include Title Regex (optional)', style: 'width:100%;' });
+   const catsIn = el('input', { type: 'text', placeholder: 'Categories (comma-separated, e.g. Episode,FLAC)', style: 'width:100%;' });
+   const delayIn = el('input', { type: 'number', min: '0', value: '0', placeholder: 'Delay secs', style: 'width:110px;' });
+   const flCb = el('input', { type: 'checkbox', checked: false });
+   const ftCb = el('input', { type: 'checkbox', checked: false });
+   body.replaceChildren(
+    nameIn,
+    trackerIn,
+    titleReIn,
+    catsIn,
+    el('div', { class: 'flex', style: 'gap:12px;flex-wrap:wrap;align-items:center;' },
+     el('label', { class: 'small flex', style: 'gap:5px;align-items:center;' }, flCb, el('span', { text: 'Freeleech only' })),
+     el('label', { class: 'small flex', style: 'gap:5px;align-items:center;' }, ftCb, el('span', { text: 'FastTorrent only' })),
+     el('label', { class: 'small flex', style: 'gap:5px;align-items:center;' }, el('span', { class: 'muted', text: 'Delay (s):' }), delayIn)
+    ),
+    el('div', { class: 'row', style: 'justify-content:flex-end;' },
+     el('button', {
+      type: 'button',
+      class: 'btn sm primary',
+      onclick: async () => {
+       const name = nameIn.value.trim();
+       if (!name) { toast('Filter name required', 'warn'); return; }
+       const categories = catsIn.value.split(',').map(s => s.trim()).filter(Boolean);
+       await apiJson('/api/v1/racer/filters', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         name,
+         enabled: true,
+         tracker: trackerIn.value.trim() || null,
+         title_regex: titleReIn.value.trim() || null,
+         categories,
+         freeleech_only: flCb.checked,
+         fasttorrent_only: ftCb.checked,
+         delay_secs: Math.max(0, Number(delayIn.value) || 0),
+        }),
+       });
+       window.closeAddModal();
+       toast(`Saved IRC filter "${name}"`, 'ok');
+       loadIrcMonitor();
+      },
+     }, 'Save Filter')
+    )
+   );
+   setTimeout(() => nameIn.focus(), 20);
+  }
+  const filtersList = Array.isArray(ircMonitorState.filters) ? ircMonitorState.filters : [];
+  const filtersBox = el('div', { class: 'subbox view-stack', style: 'gap:6px;margin-top:8px;' },
+   el('div', { class: 'row' },
+    el('strong', { text: `IRC Release Filters (${filtersList.length})` }),
+    el('button', { type: 'button', class: 'btn sm primary', onclick: openRacerFilterModal }, '+ Add Filter')
+   ),
+   ...(filtersList.length === 0
+    ? [el('div', { class: 'small muted', text: 'No persisted IRC filters configured yet.' })]
+    : filtersList.map(row => {
+       const f = row.filter_json || {};
+       const metaParts = [
+        f.tracker || 'all trackers',
+        f.freeleech_only ? 'FL' : null,
+        f.fasttorrent_only ? 'FastTorrent' : null,
+        Array.isArray(f.categories) && f.categories.length ? `cats: ${f.categories.join('/')}` : null,
+        f.delay_secs ? `delay ${f.delay_secs}s` : null,
+       ].filter(Boolean).join(' · ');
+       return el('div', { class: 'row', style: 'padding:5px 8px;border:1px solid var(--border);border-radius:6px;' },
+        el('div', {},
+         el('strong', { class: 'small', text: row.name || '-' }),
+         el('div', { class: 'small muted mono', text: metaParts })
+        ),
+        el('div', { class: 'flex', style: 'gap:6px;' },
+         pill(row.enabled ? 'Enabled' : 'Disabled', row.enabled ? 'ok' : 'muted'),
+         el('button', {
+          type: 'button',
+          class: 'btn sm',
+          onclick: async () => {
+           await apiJson(`/api/v1/racer/filters/${encodeURIComponent(row.id)}`, { method: 'DELETE' });
+           toast(`Deleted filter "${row.name}"`, 'ok');
+           loadIrcMonitor();
+          },
+         }, 'Delete')
+        )
+       );
+      }))
+  );
+
+  bodyEl.replaceChildren(guardBanner, chanTabs, term, bottomGrid, filtersBox);
  }
 
  async function loadIrcMonitor() {
   try {
-   ircMonitorState.data = await apiJson('/api/v1/racer/status');
+   const [statusData, filtersData] = await Promise.all([
+    apiJson('/api/v1/racer/status'),
+    apiJson('/api/v1/racer/filters').catch(() => ({ filters: [] })),
+   ]);
+   ircMonitorState.data = statusData;
+   ircMonitorState.filters = Array.isArray(filtersData?.filters) ? filtersData.filters : [];
   } catch (e) {
    ircMonitorState.data = null;
+   ircMonitorState.filters = [];
   }
   renderIrcMonitor();
  }

@@ -811,8 +811,8 @@ fn evaluate_filters_with_rule<'a>(
                 except_uploaders: f.except_uploaders.clone(),
                 exclude_foreign: f.exclude_foreign,
                 require_dual_audio: f.require_dual_audio,
-                fasttorrent_only: false,
-                categories: Vec::new(),
+                fasttorrent_only: f.fasttorrent_only,
+                categories: f.categories.clone(),
             },
         ) {
             continue;
@@ -1175,6 +1175,7 @@ type RecentAuthorizedSends = Arc<Mutex<VecDeque<(DateTime<Utc>, String, String, 
 #[derive(Clone)]
 pub struct RacerEngine {
     cfg: RacerConfig,
+    filters: Arc<std::sync::RwLock<Vec<RacerFilterConfig>>>,
     events: EventBus,
     grab_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
     invite_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
@@ -1213,8 +1214,10 @@ impl RacerEngine {
                 },
             );
         }
+        let init_filters = cfg.filters.clone();
         Self {
             cfg,
+            filters: Arc::new(std::sync::RwLock::new(init_filters)),
             events,
             grab_history: Arc::new(Mutex::new(HashMap::new())),
             invite_history: Arc::new(Mutex::new(HashMap::new())),
@@ -1234,6 +1237,19 @@ impl RacerEngine {
 
     pub fn is_kill_switched(&self) -> bool {
         self.kill_switched.load(Ordering::SeqCst)
+    }
+
+    pub fn set_filters(&self, filters: Vec<RacerFilterConfig>) {
+        if let Ok(mut guard) = self.filters.write() {
+            *guard = filters;
+        }
+    }
+
+    pub fn current_filters(&self) -> Vec<RacerFilterConfig> {
+        self.filters
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     /// Immediately trips the emergency IRC kill-switch and notifies all active IRC connections to disconnect.
@@ -1633,7 +1649,8 @@ impl RacerEngine {
             return None;
         }
 
-        if self.cfg.filters.is_empty() {
+        let active_filters = self.current_filters();
+        if active_filters.is_empty() {
             self.events.publish(MonarrEvent::ReleaseAnnounced {
                 source: "racer:catalog".to_string(),
                 tracker: announce.tracker,
@@ -1650,7 +1667,10 @@ impl RacerEngine {
             });
         }
 
-        let (matched, rule) = evaluate_filters_with_rule(&announce, &self.cfg.filters)?;
+        let (matched, rule) = {
+            let (m, r) = evaluate_filters_with_rule(&announce, &active_filters)?;
+            (m, r.clone())
+        };
 
         if let Some(cap) = rule.max_grabs_per_hour {
             let now = Utc::now();
@@ -1672,15 +1692,37 @@ impl RacerEngine {
             q.push_back(now);
         }
 
-        self.events.publish(MonarrEvent::ReleaseAnnounced {
-            source: format!("racer:{}", matched.filter_name),
-            tracker: announce.tracker,
-            title: announce.title,
-            download_url: announce.download_url,
-            size_bytes: announce.size_bytes,
-            is_freeleech: announce.is_freeleech,
-            at: Utc::now(),
-        });
+        let source = format!("racer:{}", matched.filter_name);
+        if matched.delay_secs > 0 {
+            let eng = self.clone();
+            let delay = Duration::from_secs(matched.delay_secs);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if !eng.is_kill_switched() {
+                        eng.events.publish(MonarrEvent::ReleaseAnnounced {
+                            source,
+                            tracker: announce.tracker,
+                            title: announce.title,
+                            download_url: announce.download_url,
+                            size_bytes: announce.size_bytes,
+                            is_freeleech: announce.is_freeleech,
+                            at: Utc::now(),
+                        });
+                    }
+                });
+            }
+        } else {
+            self.events.publish(MonarrEvent::ReleaseAnnounced {
+                source,
+                tracker: announce.tracker,
+                title: announce.title,
+                download_url: announce.download_url,
+                size_bytes: announce.size_bytes,
+                is_freeleech: announce.is_freeleech,
+                at: Utc::now(),
+            });
+        }
         Some(matched)
     }
 }
@@ -2467,6 +2509,8 @@ mod tests {
                 except_uploaders: Vec::new(),
                 exclude_foreign: false,
                 require_dual_audio: false,
+                fasttorrent_only: false,
+                categories: Vec::new(),
             }],
             ..Default::default()
         };
@@ -3314,5 +3358,113 @@ mod tests {
         let err = feed.parse_and_filter(rss_rotated).unwrap_err();
         assert!(matches!(err, MonarrError::Policy(_)));
         assert!(feed.is_halted().is_some());
+    }
+
+    #[tokio::test]
+    async fn racer_fasttorrent_categories_hot_reload_and_delay_secs() {
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let cfg = RacerConfig {
+            listen_only: false,
+            irc_networks: vec![],
+            filters: vec![RacerFilterConfig {
+                name: "ft-ep".into(),
+                enabled: true,
+                tracker: Some("btn".into()),
+                title_regex: None,
+                exclude_regex: None,
+                min_size_mb: None,
+                max_size_mb: None,
+                freeleech_only: false,
+                delay_secs: 1,
+                category: Some("tv".into()),
+                max_grabs_per_hour: None,
+                except_uploaders: Vec::new(),
+                exclude_foreign: false,
+                require_dual_audio: false,
+                fasttorrent_only: true,
+                categories: vec!["Episode".into()],
+            }],
+            ..Default::default()
+        };
+        let eng = RacerEngine::new(cfg, events);
+
+        let non_ft = IrcAnnounce {
+            tracker: "btn".into(),
+            title: "Show.S01E01.1080p.WEB-DL".into(),
+            download_url: "https://tracker.test/dl/1.torrent".into(),
+            size_bytes: 500 * 1024 * 1024,
+            is_freeleech: false,
+            metadata: Some(BtnAnnounceMetadata {
+                category: Some("Episode".into()),
+                fasttorrent: false,
+                ..Default::default()
+            }),
+        };
+        assert!(eng.process_announce(non_ft).is_none());
+
+        let matching = IrcAnnounce {
+            tracker: "btn".into(),
+            title: "Show.S01E02.1080p.WEB-DL".into(),
+            download_url: "https://tracker.test/dl/2.torrent".into(),
+            size_bytes: 500 * 1024 * 1024,
+            is_freeleech: false,
+            metadata: Some(BtnAnnounceMetadata {
+                category: Some("Episode".into()),
+                fasttorrent: true,
+                ..Default::default()
+            }),
+        };
+        let matched = eng.process_announce(matching).unwrap();
+        assert_eq!(matched.delay_secs, 1);
+        // Must NOT emit synchronously before 1s delay.
+        assert!(rx.try_recv().is_err());
+
+        let delayed_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("delayed announce should emit")
+            .unwrap();
+        assert!(matches!(
+            delayed_ev,
+            MonarrEvent::ReleaseAnnounced { ref source, .. } if source == "racer:ft-ep"
+        ));
+
+        // Live hot-reload changes active filters cleanly.
+        eng.set_filters(vec![RacerFilterConfig {
+            name: "season-zero".into(),
+            enabled: true,
+            tracker: Some("btn".into()),
+            title_regex: None,
+            exclude_regex: None,
+            min_size_mb: None,
+            max_size_mb: None,
+            freeleech_only: false,
+            delay_secs: 0,
+            category: None,
+            max_grabs_per_hour: None,
+            except_uploaders: Vec::new(),
+            exclude_foreign: false,
+            require_dual_audio: false,
+            fasttorrent_only: false,
+            categories: vec!["Season".into()],
+        }]);
+        let season = IrcAnnounce {
+            tracker: "btn".into(),
+            title: "Show.S02.1080p.WEB-DL".into(),
+            download_url: "https://tracker.test/dl/3.torrent".into(),
+            size_bytes: 2 * 1024 * 1024 * 1024,
+            is_freeleech: false,
+            metadata: Some(BtnAnnounceMetadata {
+                category: Some("Season".into()),
+                fasttorrent: false,
+                ..Default::default()
+            }),
+        };
+        let m2 = eng.process_announce(season).unwrap();
+        assert_eq!(m2.filter_name, "season-zero");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MonarrEvent::ReleaseAnnounced { ref source, .. } if source == "racer:season-zero"
+        ));
     }
 }

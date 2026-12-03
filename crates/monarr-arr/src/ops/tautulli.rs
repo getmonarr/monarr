@@ -1,6 +1,6 @@
 use crate::ArrEcosystemRegistry;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use monarr_core::config::TelemetryModuleConfig;
 use monarr_core::{
     ArrModuleMeta, EventBus, LifecycleCoordinator, Module, ModuleId, MonarrEvent, Result,
@@ -10,15 +10,33 @@ use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryUserStat {
+    pub profile_name: String,
+    pub plays: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryItemStat {
+    pub catalog_item_id: String,
+    pub title: String,
+    pub plays: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetrySummaryReport {
     pub total_events: usize,
     pub completed_plays: usize,
     pub unique_items_watched: usize,
+    #[serde(default)]
+    pub top_users: Vec<TelemetryUserStat>,
+    #[serde(default)]
+    pub top_items: Vec<TelemetryItemStat>,
     pub recent_events: Vec<WatchTelemetryEvent>,
 }
 
@@ -83,26 +101,33 @@ impl TelemetryEngine {
     }
 
     pub async fn summary(&self) -> Result<TelemetrySummaryReport> {
-        let items = self.db.list_catalog_items(None).await?;
-        let mut all = Vec::new();
-        let mut unique_items = 0usize;
-        for item in &items {
-            let evs = self.db.list_watch_events(&item.id).await?;
-            if !evs.is_empty() {
-                unique_items += 1;
-                all.extend(evs);
-            }
-        }
-        all.sort_by(|a, b| b.watched_at.cmp(&a.watched_at));
-        let completed_plays = all.iter().filter(|e| e.completed).count();
-        let total_events = all.len();
-        all.truncate(50);
+        let agg = self.db.watch_telemetry_summary(50).await?;
         Ok(TelemetrySummaryReport {
-            total_events,
-            completed_plays,
-            unique_items_watched: unique_items,
-            recent_events: all,
+            total_events: agg.total_events,
+            completed_plays: agg.completed_plays,
+            unique_items_watched: agg.unique_items_watched,
+            top_users: agg
+                .top_users
+                .into_iter()
+                .map(|(profile_name, plays)| TelemetryUserStat { profile_name, plays })
+                .collect(),
+            top_items: agg
+                .top_items
+                .into_iter()
+                .map(|(catalog_item_id, title, plays)| TelemetryItemStat {
+                    catalog_item_id,
+                    title,
+                    plays,
+                })
+                .collect(),
+            recent_events: agg.recent_events,
         })
+    }
+
+    pub async fn prune_expired_events(&self) -> Result<usize> {
+        let retain_days = i64::from(self.current_cfg().retain_days.max(1));
+        let cutoff = Utc::now() - ChronoDuration::days(retain_days);
+        self.db.prune_watch_events_older_than(cutoff).await
     }
 }
 
@@ -140,7 +165,17 @@ impl Module for TelemetryEngine {
             retain_days = self.current_cfg().retain_days,
             "tautulli telemetry module active"
         );
-        cancel.cancelled().await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(24 * 3600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    let _ = self.prune_expired_events().await;
+                }
+            }
+        }
         Ok(())
     }
 }
