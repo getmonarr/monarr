@@ -1253,13 +1253,22 @@ impl BtnJsonRpcClient {
     /// Read-only list of inbox headers (`getInbox`); never fetches conversation bodies (`getInboxConversation`)
     /// or sends messages (`sendInboxConversation`), and strips `Username`/`UserID` PII before returning.
     pub async fn get_inbox(&self, page: u32) -> Result<BtnInboxResult> {
-        let parsed: RawBtnInboxResult = self
+        let parsed: RawBtnInboxResult = match self
             .call_typed(
                 "getInbox",
                 vec![serde_json::json!(page.max(1))],
                 IndexerSearchIntent::BacklogHunt,
             )
-            .await?;
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(MonarrError::Indexer { ref message, .. })
+                if message.contains("BTN JSON-RPC error (0): Max Pages: 0") =>
+            {
+                return Ok(BtnInboxResult::default());
+            }
+            Err(e) => return Err(e),
+        };
         let conversations: Vec<BtnInboxConversation> = parsed
             .results
             .into_iter()
@@ -2000,6 +2009,43 @@ mod tests {
 
         let serialized = serde_json::to_string(&snap).unwrap();
         assert!(!serialized.contains("secret_staff_sender"));
+    }
+
+    #[tokio::test]
+    async fn get_inbox_treats_max_pages_zero_error_as_empty_inbox() {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                let page = body.pointer("/params/1").and_then(|v| v.as_u64()).unwrap_or(1);
+                if page == 1 {
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": 0, "message": "Max Pages: 0" }
+                    }))
+                } else {
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": 0, "message": "Unexpected inbox failure" }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+        let inbox = client.get_inbox(1).await.unwrap();
+        assert_eq!(inbox.max_pages, 0);
+        assert_eq!(inbox.unread_count, 0);
+        assert!(inbox.conversations.is_empty());
+
+        let err = client.get_inbox(2).await.unwrap_err();
+        assert!(matches!(err, MonarrError::Indexer { .. }));
     }
 
     #[tokio::test]
