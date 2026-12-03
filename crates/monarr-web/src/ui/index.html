@@ -1421,6 +1421,22 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 </div>
+<!-- PR BLAST-RADIUS APPROVE & MERGE MODAL -->
+<div id="pr-merge-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closePrMergeModal()">
+<div class="modal-card narrow" style="width:min(680px,100%);" role="dialog" aria-modal="true">
+<div class="modal-head">
+<div style="min-width:0;">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h3 id="pr-merge-title" style="margin:0;font-size:15.5px;">Review &amp; Merge PR</h3>
+<span id="pr-merge-blast-pill" class="pill warn">Medium Blast Radius</span>
+</div>
+<div id="pr-merge-sub" class="small muted" style="margin-top:2px;"></div>
+</div>
+<button class="btn sm" type="button" onclick="closePrMergeModal()">Close</button>
+</div>
+<div id="pr-merge-body" class="modal-body" style="gap:12px;"></div>
+</div>
+</div>
 <!-- 7-STEP FULL-STACK ONBOARDING WIZARD -->
 <div id="onboarding-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeOnboardingWizard()">
 <div class="modal-card onb-modal-card" role="dialog" aria-modal="true" aria-labelledby="onb-modal-title">

@@ -36,3 +36,28 @@ pub use vault::{
     SecretCatalogEntry, SecretVault, KNOWN_SECRETS,
 };
 pub use zeroize::Zeroizing;
+
+/// Normalize an arbitrary incident identifier fragment into a stable lowercase hyphenated slug
+/// shared across EventBus auto-triage and web telemetry.
+pub fn normalize_incident_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed
+    }
+}

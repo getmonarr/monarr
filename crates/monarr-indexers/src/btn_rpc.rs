@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const BTN_DEFAULT_API_URL: &str = "https://api.broadcasthe.net/";
 const BTN_DEFAULT_HOURLY_CAP: u32 = 150;
@@ -22,6 +22,7 @@ const BTN_DEFAULT_RESERVE: u32 = 30;
 const BTN_DEFAULT_TTL_SECS: u64 = 120;
 const BTN_MAX_CACHE_ENTRIES: usize = 32;
 const BTN_INTEL_CACHE_TTL_SECS: u64 = 600;
+const BTN_INTEL_ERROR_CACHE_TTL_SECS: u64 = 60;
 
 /// Environment variables checked so private-tracker HTTP clients warn when proxy env vars exist
 /// while `.no_proxy()` bypasses them.
@@ -339,6 +340,54 @@ where
     }
 
     deserializer.deserialize_any(MapOrEmptyVisitor(std::marker::PhantomData))
+}
+
+fn de_vec_or_empty<'de, D, V>(deserializer: D) -> std::result::Result<Vec<V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: DeserializeOwned,
+{
+    struct VecOrEmptyVisitor<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: DeserializeOwned> Visitor<'de> for VecOrEmptyVisitor<V> {
+        type Value = Vec<V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence, map, or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = seq.next_element::<V>()? {
+                out.push(v);
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some((_k, v)) = map.next_entry::<String, V>()? {
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(VecOrEmptyVisitor(std::marker::PhantomData))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -700,7 +749,7 @@ struct RawBtnInboxConversation {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawBtnInboxResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
     results: Vec<RawBtnInboxConversation>,
     #[serde(rename = "MaxPages", default, deserialize_with = "de_opt_u32_lenient")]
     max_pages: Option<u32>,
@@ -784,9 +833,54 @@ struct JsonRpc10Error {
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonRpc10TypedResponse<T> {
-    result: Option<T>,
+struct JsonRpc10RawResponse {
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
     error: Option<JsonRpc10Error>,
+}
+
+#[derive(Debug)]
+enum BtnRpcCallError {
+    Rpc { code: i64, message: String },
+    Other(MonarrError),
+}
+
+impl BtnRpcCallError {
+    fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::Rpc {
+                code: -32004 | -32003 | -32002 | -32001,
+                ..
+            }
+        )
+    }
+
+    fn into_monarr_error(self, indexer_id: &str) -> MonarrError {
+        match self {
+            Self::Rpc { code: -32004, message } => MonarrError::Policy(format!(
+                "BTN API IP approval required (-32004): {} — authorize this server's static egress IP in BTN User Settings before retrying (non-retryable)",
+                message
+            )),
+            Self::Rpc { code: -32002, message } => MonarrError::Indexer {
+                indexer: indexer_id.to_string(),
+                message: format!(
+                    "BTN API rate/call limit exceeded (-32002): {} — backoff until hourly quota resets",
+                    message
+                ),
+            },
+            Self::Rpc { code: 1002, message } => MonarrError::NotFound(format!(
+                "BTN resource not found (1002): {}",
+                message
+            )),
+            Self::Rpc { code, message } => MonarrError::Indexer {
+                indexer: indexer_id.to_string(),
+                message: format!("BTN JSON-RPC error ({code}): {}", message),
+            },
+            Self::Other(err) => err,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -902,19 +996,30 @@ impl BtnJsonRpcClient {
         params: Vec<serde_json::Value>,
         intent: IndexerSearchIntent,
     ) -> Result<T> {
+        self.call_typed_raw(method, params, intent)
+            .await
+            .map_err(|e| e.into_monarr_error(&self.indexer_id))
+    }
+
+    async fn call_typed_raw<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Vec<serde_json::Value>,
+        intent: IndexerSearchIntent,
+    ) -> std::result::Result<T, BtnRpcCallError> {
         if self.api_key.is_empty() {
-            return Err(MonarrError::Config(format!(
+            return Err(BtnRpcCallError::Other(MonarrError::Config(format!(
                 "BTN indexer '{}' requires a non-empty api_key",
                 self.indexer_id
-            )));
+            ))));
         }
 
-        self.budget
-            .try_acquire(intent)
-            .map_err(|msg| MonarrError::Indexer {
+        self.budget.try_acquire(intent).map_err(|msg| {
+            BtnRpcCallError::Other(MonarrError::Indexer {
                 indexer: self.indexer_id.clone(),
                 message: msg,
-            })?;
+            })
+        })?;
 
         let mut full_params = Vec::with_capacity(1 + params.len());
         full_params.push(serde_json::Value::String(
@@ -938,59 +1043,58 @@ impl BtnJsonRpcClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!(
-                    "BTN JSON-RPC request failed ({}): {e}",
-                    redact_url_secrets(&self.endpoint)
-                ),
+            .map_err(|e| {
+                BtnRpcCallError::Other(MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: format!(
+                        "BTN JSON-RPC request failed ({}): {e}",
+                        redact_url_secrets(&self.endpoint)
+                    ),
+                })
             })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
+            return Err(BtnRpcCallError::Other(MonarrError::Indexer {
                 indexer: self.indexer_id.clone(),
                 message: format!("BTN JSON-RPC HTTP {}", resp.status()),
-            });
+            }));
         }
 
-        let body_bytes = resp.bytes().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.indexer_id.clone(),
-            message: format!("failed to read BTN JSON-RPC response: {e}"),
+        let body_bytes = resp.bytes().await.map_err(|e| {
+            BtnRpcCallError::Other(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("failed to read BTN JSON-RPC response: {e}"),
+            })
         })?;
 
-        let rpc_resp: JsonRpc10TypedResponse<T> =
-            serde_json::from_slice(&body_bytes).map_err(|e| MonarrError::Indexer {
+        let rpc_resp: JsonRpc10RawResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+            BtnRpcCallError::Other(MonarrError::Indexer {
                 indexer: self.indexer_id.clone(),
                 message: format!("invalid BTN JSON-RPC {method} response: {e}"),
-            })?;
+            })
+        })?;
 
+        // Check `error` BEFORE inspecting or deserializing `result` so a falsy non-null `result`
+        // (e.g. `result: false`) can never mask a JSON-RPC error.
         if let Some(err) = rpc_resp.error {
-            return Err(match err.code {
-                -32004 => MonarrError::Policy(format!(
-                    "BTN API IP approval required (-32004): {} — authorize this server's static egress IP in BTN User Settings before retrying (non-retryable)",
-                    err.message
-                )),
-                -32002 => MonarrError::Indexer {
-                    indexer: self.indexer_id.clone(),
-                    message: format!(
-                        "BTN API rate/call limit exceeded (-32002): {} — backoff until hourly quota resets",
-                        err.message
-                    ),
-                },
-                1002 => MonarrError::NotFound(format!(
-                    "BTN resource not found (1002): {}",
-                    err.message
-                )),
-                other => MonarrError::Indexer {
-                    indexer: self.indexer_id.clone(),
-                    message: format!("BTN JSON-RPC error ({other}): {}", err.message),
-                },
+            return Err(BtnRpcCallError::Rpc {
+                code: err.code,
+                message: err.message,
             });
         }
 
-        rpc_resp.result.ok_or_else(|| MonarrError::Indexer {
-            indexer: self.indexer_id.clone(),
-            message: "BTN JSON-RPC response missing both result and error".into(),
+        let result_val = rpc_resp.result.ok_or_else(|| {
+            BtnRpcCallError::Other(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: "BTN JSON-RPC response missing both result and error".into(),
+            })
+        })?;
+
+        serde_json::from_value(result_val).map_err(|e| {
+            BtnRpcCallError::Other(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("invalid BTN JSON-RPC {method} result: {e}"),
+            })
         })
     }
 
@@ -1180,8 +1284,17 @@ impl BtnJsonRpcClient {
     }
 
     async fn fetch_post_feed(&self, method: &str) -> Result<Vec<BtnPostRecord>> {
+        self.fetch_post_feed_raw(method)
+            .await
+            .map_err(|e| e.into_monarr_error(&self.indexer_id))
+    }
+
+    async fn fetch_post_feed_raw(
+        &self,
+        method: &str,
+    ) -> std::result::Result<Vec<BtnPostRecord>, BtnRpcCallError> {
         let map: HashMap<String, RawBtnPostRecord> = self
-            .call_typed_or_empty_map(method, Vec::new(), IndexerSearchIntent::BacklogHunt)
+            .call_typed_or_empty_map_raw(method, Vec::new(), IndexerSearchIntent::BacklogHunt)
             .await?;
         let mut posts: Vec<BtnPostRecord> = map
             .into_iter()
@@ -1206,18 +1319,18 @@ impl BtnJsonRpcClient {
         Ok(posts)
     }
 
-    async fn call_typed_or_empty_map<V: DeserializeOwned>(
+    async fn call_typed_or_empty_map_raw<V: DeserializeOwned>(
         &self,
         method: &str,
         params: Vec<serde_json::Value>,
         intent: IndexerSearchIntent,
-    ) -> Result<HashMap<String, V>> {
+    ) -> std::result::Result<HashMap<String, V>, BtnRpcCallError> {
         #[derive(Deserialize)]
         #[serde(transparent)]
         struct EmptyOrMap<V: DeserializeOwned>(
             #[serde(deserialize_with = "de_map_or_empty")] HashMap<String, V>,
         );
-        let wrapped: EmptyOrMap<V> = self.call_typed(method, params, intent).await?;
+        let wrapped: EmptyOrMap<V> = self.call_typed_raw(method, params, intent).await?;
         Ok(wrapped.0)
     }
 
@@ -1233,9 +1346,9 @@ impl BtnJsonRpcClient {
         self.fetch_post_feed("getBlog").await
     }
 
-    pub async fn get_user_stats(&self) -> Result<Vec<BtnClassStat>> {
+    async fn get_user_stats_raw(&self) -> std::result::Result<Vec<BtnClassStat>, BtnRpcCallError> {
         let parsed: RawBtnUserStatsResult = self
-            .call_typed("getUserStats", Vec::new(), IndexerSearchIntent::BacklogHunt)
+            .call_typed_raw("getUserStats", Vec::new(), IndexerSearchIntent::BacklogHunt)
             .await?;
         let mut stats: Vec<BtnClassStat> = parsed
             .results
@@ -1250,11 +1363,26 @@ impl BtnJsonRpcClient {
         Ok(stats)
     }
 
+    pub async fn get_user_stats(&self) -> Result<Vec<BtnClassStat>> {
+        self.get_user_stats_raw()
+            .await
+            .map_err(|e| e.into_monarr_error(&self.indexer_id))
+    }
+
     /// Read-only list of inbox headers (`getInbox`); never fetches conversation bodies (`getInboxConversation`)
     /// or sends messages (`sendInboxConversation`), and strips `Username`/`UserID` PII before returning.
     pub async fn get_inbox(&self, page: u32) -> Result<BtnInboxResult> {
+        self.get_inbox_raw(page)
+            .await
+            .map_err(|e| e.into_monarr_error(&self.indexer_id))
+    }
+
+    async fn get_inbox_raw(
+        &self,
+        page: u32,
+    ) -> std::result::Result<BtnInboxResult, BtnRpcCallError> {
         let parsed: RawBtnInboxResult = match self
-            .call_typed(
+            .call_typed_raw(
                 "getInbox",
                 vec![serde_json::json!(page.max(1))],
                 IndexerSearchIntent::BacklogHunt,
@@ -1262,10 +1390,20 @@ impl BtnJsonRpcClient {
             .await
         {
             Ok(parsed) => parsed,
-            Err(MonarrError::Indexer { ref message, .. })
-                if message.contains("BTN JSON-RPC error (0): Max Pages: 0") =>
-            {
-                return Ok(BtnInboxResult::default());
+            Err(BtnRpcCallError::Rpc {
+                code: 0,
+                ref message,
+            }) if message.trim().eq_ignore_ascii_case("Max Pages: 0") => {
+                debug!(
+                    indexer = %self.indexer_id,
+                    page,
+                    "BTN getInbox returned Max Pages: 0 (empty inbox)"
+                );
+                return Ok(BtnInboxResult {
+                    max_pages: 0,
+                    unread_count: 0,
+                    conversations: Vec::new(),
+                });
             }
             Err(e) => return Err(e),
         };
@@ -1304,15 +1442,22 @@ impl BtnJsonRpcClient {
         })
     }
 
+    fn intel_cache_ttl(snap: &BtnIntelSnapshot) -> Duration {
+        if snap.errors.is_empty() {
+            Duration::from_secs(BTN_INTEL_CACHE_TTL_SECS)
+        } else {
+            Duration::from_secs(BTN_INTEL_ERROR_CACHE_TTL_SECS)
+        }
+    }
+
     /// Aggregate read-only BTN site feeds (`getNews`, `getTVNews`, `getBlog`, `getUserStats`, `getInbox`),
-    /// isolating individual method errors so healthy feeds still return.
-    /// Single-flight and cached for 10 minutes (`BTN_INTEL_CACHE_TTL_SECS`) so concurrent callers stay O(KB).
+    /// isolating individual method errors so healthy feeds still return while short-circuiting fatal
+    /// BTN errors (`-32001..-32004`). Single-flight and cached for 10 minutes (60s when degraded).
     pub async fn fetch_intel_snapshot(&self) -> BtnIntelSnapshot {
-        let intel_ttl = Duration::from_secs(BTN_INTEL_CACHE_TTL_SECS);
         {
             let guard = self.intel_cache.read().await;
             if let Some((cached_at, snap)) = guard.as_ref() {
-                if cached_at.elapsed() < intel_ttl {
+                if cached_at.elapsed() < Self::intel_cache_ttl(snap) {
                     return snap.clone();
                 }
             }
@@ -1321,48 +1466,83 @@ impl BtnJsonRpcClient {
         {
             let guard = self.intel_cache.read().await;
             if let Some((cached_at, snap)) = guard.as_ref() {
-                if cached_at.elapsed() < intel_ttl {
+                if cached_at.elapsed() < Self::intel_cache_ttl(snap) {
                     return snap.clone();
                 }
             }
         }
 
         let mut errors = BTreeMap::new();
-        let news = match self.get_news().await {
+        let mut fatal_msg: Option<String> = None;
+
+        let handle_err = |feed: &str,
+                          err: BtnRpcCallError,
+                          errors: &mut BTreeMap<String, String>,
+                          fatal_msg: &mut Option<String>| {
+            let is_fatal = err.is_fatal();
+            let msg = err.into_monarr_error(&self.indexer_id).to_string();
+            errors.insert(feed.to_string(), msg.clone());
+            if is_fatal && fatal_msg.is_none() {
+                *fatal_msg = Some(msg);
+            }
+        };
+
+        let news = match self.fetch_post_feed_raw("getNews").await {
             Ok(v) => v,
             Err(e) => {
-                errors.insert("news".into(), e.to_string());
+                handle_err("news", e, &mut errors, &mut fatal_msg);
                 Vec::new()
             }
         };
-        let tv_news = match self.get_tv_news().await {
-            Ok(v) => v,
-            Err(e) => {
-                errors.insert("tv_news".into(), e.to_string());
-                Vec::new()
+        let tv_news = if let Some(ref fatal) = fatal_msg {
+            errors.insert("tv_news".into(), format!("short-circuited: {fatal}"));
+            Vec::new()
+        } else {
+            match self.fetch_post_feed_raw("getTVNews").await {
+                Ok(v) => v,
+                Err(e) => {
+                    handle_err("tv_news", e, &mut errors, &mut fatal_msg);
+                    Vec::new()
+                }
             }
         };
-        let blog = match self.get_blog().await {
-            Ok(v) => v,
-            Err(e) => {
-                errors.insert("blog".into(), e.to_string());
-                Vec::new()
+        let blog = if let Some(ref fatal) = fatal_msg {
+            errors.insert("blog".into(), format!("short-circuited: {fatal}"));
+            Vec::new()
+        } else {
+            match self.fetch_post_feed_raw("getBlog").await {
+                Ok(v) => v,
+                Err(e) => {
+                    handle_err("blog", e, &mut errors, &mut fatal_msg);
+                    Vec::new()
+                }
             }
         };
-        let user_stats = match self.get_user_stats().await {
-            Ok(v) => v,
-            Err(e) => {
-                errors.insert("user_stats".into(), e.to_string());
-                Vec::new()
+        let user_stats = if let Some(ref fatal) = fatal_msg {
+            errors.insert("user_stats".into(), format!("short-circuited: {fatal}"));
+            Vec::new()
+        } else {
+            match self.get_user_stats_raw().await {
+                Ok(v) => v,
+                Err(e) => {
+                    handle_err("user_stats", e, &mut errors, &mut fatal_msg);
+                    Vec::new()
+                }
             }
         };
-        let inbox = match self.get_inbox(1).await {
-            Ok(v) => v,
-            Err(e) => {
-                errors.insert("inbox".into(), e.to_string());
-                BtnInboxResult::default()
+        let inbox = if let Some(ref fatal) = fatal_msg {
+            errors.insert("inbox".into(), format!("short-circuited: {fatal}"));
+            BtnInboxResult::default()
+        } else {
+            match self.get_inbox_raw(1).await {
+                Ok(v) => v,
+                Err(e) => {
+                    handle_err("inbox", e, &mut errors, &mut fatal_msg);
+                    BtnInboxResult::default()
+                }
             }
         };
+
         let snap = BtnIntelSnapshot {
             news,
             tv_news,
@@ -2012,22 +2192,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_inbox_treats_max_pages_zero_error_as_empty_inbox() {
+    async fn get_inbox_empty_max_pages_zero_and_rejects_other_code_zero_errors() {
         let app = Router::new().route(
             "/",
             post(move |Json(body): Json<serde_json::Value>| async move {
                 let page = body.pointer("/params/1").and_then(|v| v.as_u64()).unwrap_or(1);
-                if page == 1 {
-                    Json(serde_json::json!({
+                match page {
+                    1 => Json(serde_json::json!({
                         "id": body["id"],
                         "result": null,
                         "error": { "code": 0, "message": "Max Pages: 0" }
-                    }))
-                } else {
+                    })),
+                    2 => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": 0, "message": "Access denied" }
+                    })),
+                    3 => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": 0, "message": "ERROR 400" }
+                    })),
+                    4 => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": { "results": null, "MaxPages": 0 },
+                        "error": null
+                    })),
+                    _ => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": { "results": {}, "MaxPages": 0 },
+                        "error": null
+                    })),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+
+        let empty = client.get_inbox(1).await.unwrap();
+        assert_eq!(empty.max_pages, 0);
+        assert_eq!(empty.unread_count, 0);
+        assert!(empty.conversations.is_empty());
+
+        let err_denied = client.get_inbox(2).await.unwrap_err();
+        assert!(err_denied.to_string().contains("Access denied"));
+
+        let err_400 = client.get_inbox(3).await.unwrap_err();
+        assert!(err_400.to_string().contains("ERROR 400"));
+
+        let null_results = client.get_inbox(4).await.unwrap();
+        assert!(null_results.conversations.is_empty());
+
+        let empty_map_results = client.get_inbox(5).await.unwrap();
+        assert!(empty_map_results.conversations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn call_typed_checks_error_before_falsy_result() {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                Json(serde_json::json!({
+                    "id": body["id"],
+                    "result": false,
+                    "error": { "code": -32002, "message": "Call Limit Exceeded" }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+        let err = client.get_news().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("-32002") && msg.contains("Call Limit Exceeded"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_intel_snapshot_short_circuits_fatal_errors_and_caps_error_ttl() {
+        use std::sync::atomic::AtomicUsize;
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&call_count);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
                     Json(serde_json::json!({
                         "id": body["id"],
                         "result": null,
-                        "error": { "code": 0, "message": "Unexpected inbox failure" }
+                        "error": { "code": -32002, "message": "Call Limit Exceeded" }
                     }))
                 }
             }),
@@ -2039,13 +2303,13 @@ mod tests {
         });
 
         let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
-        let inbox = client.get_inbox(1).await.unwrap();
-        assert_eq!(inbox.max_pages, 0);
-        assert_eq!(inbox.unread_count, 0);
-        assert!(inbox.conversations.is_empty());
-
-        let err = client.get_inbox(2).await.unwrap_err();
-        assert!(matches!(err, MonarrError::Indexer { .. }));
+        let snap = client.fetch_intel_snapshot().await;
+        assert_eq!(call_count.load(Ordering::SeqCst), 1, "fatal error must short-circuit remaining calls");
+        assert_eq!(snap.errors.len(), 5);
+        assert_eq!(
+            BtnJsonRpcClient::intel_cache_ttl(&snap),
+            Duration::from_secs(BTN_INTEL_ERROR_CACHE_TTL_SECS)
+        );
     }
 
     #[tokio::test]

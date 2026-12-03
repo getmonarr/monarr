@@ -29,6 +29,8 @@ DEFAULT_DIAGNOSE_MODEL = os.environ.get("DIAGNOSE_MODEL", "gemini-4-hydrogen-med
 DEFAULT_REPAIR_MODEL = os.environ.get("REPAIR_MODEL", "gemini-4-neon-medium")
 DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 TV_GATEWAY_URL = os.environ.get("TV_GATEWAY_URL", "http://127.0.0.1:8765").rstrip("/")
+MONARR_STATUS_URL = os.environ.get("MONARR_STATUS_URL", "http://127.0.0.1:8787/api/v1/status").strip()
+PR_RECONCILE_INTERVAL_SECS = int(os.environ.get("PR_RECONCILE_INTERVAL_SECS", "90") or "90")
 HOME_DIR = os.environ.get("HOME", "/home/agent")
 CONFIG_DIR = os.environ.get("ASSISTANT_CONFIG_DIR", os.path.join(HOME_DIR, ".monarr-assistant"))
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -90,6 +92,10 @@ _INCIDENT_DONE_EVENTS = {}
 _WORKER_LOCK = threading.Lock()
 _TRIAGE_QUEUE = queue.Queue(maxsize=16)
 _WORKER_STARTED = False
+_PR_RECONCILER_LOCK = threading.Lock()
+_PR_RECONCILER_STARTED = False
+_AGY_AUTH_COOLDOWN_UNTIL = 0.0
+AGY_AUTH_COOLDOWN_SECS = 60.0
 
 _INSTALL_JOB = {
     "status": "idle",  # idle | running | succeeded | failed
@@ -144,6 +150,10 @@ def find_bin(name, env_override=None):
         if os.path.isfile(base) and os.access(base, os.X_OK):
             return base
     return shutil.which(name)
+
+
+def find_agy_bin():
+    return find_bin("agy-guard", "AGY_BIN") or find_bin("agy", "AGY_BIN")
 
 
 def redact_text(text):
@@ -304,6 +314,7 @@ def sync_repo_locked():
 def looks_like_auth_error(text):
     low = (text or "").lower()
     needles = (
+        "agy_auth_breaker_open",
         "sign in",
         "not logged in",
         "authenticate",
@@ -348,10 +359,10 @@ def probe_ollama(ollama_url):
 
 
 def detect_agy_credentials_present(cfg):
-    if cfg.get("agy_authenticated") is True:
-        return True
     gem_dir = os.path.join(HOME_DIR, ".gemini")
     for rel in (
+        "antigravity-cli/antigravity-oauth-token",
+        "antigravity/antigravity-oauth-token",
         "oauth_creds.json",
         "antigravity-cli/oauth_creds.json",
         "antigravity/oauth_creds.json",
@@ -360,6 +371,8 @@ def detect_agy_credentials_present(cfg):
         p = os.path.join(gem_dir, rel)
         if os.path.isfile(p) and os.path.getsize(p) > 2:
             return True
+    if cfg.get("agy_authenticated") is True:
+        return True
     return cfg.get("agy_authenticated")
 
 
@@ -367,7 +380,7 @@ def get_backends_snapshot():
     cfg = load_config()
     secrets = load_secrets()
 
-    agy_bin = find_bin("agy", "AGY_BIN")
+    agy_bin = find_agy_bin()
     claude_bin = find_bin("claude", "CLAUDE_BIN")
     codex_bin = find_bin("codex", "CODEX_BIN")
     ollama_reachable, ollama_models, ollama_cli = probe_ollama(cfg.get("ollama_url"))
@@ -514,9 +527,20 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
     work_dir = cwd or HOME_DIR
 
     if backend == "agy":
-        agy_bin = find_bin("agy", "AGY_BIN")
+        global _AGY_AUTH_COOLDOWN_UNTIL
+        agy_bin = find_agy_bin()
         if not agy_bin:
-            return False, "", "Antigravity CLI (`agy`) is not installed.", False, backend, model
+            return False, "", "Antigravity CLI (`agy-guard`/`agy`) is not installed.", False, backend, model
+        now = time.time()
+        if now < _AGY_AUTH_COOLDOWN_UNTIL:
+            return (
+                False,
+                "",
+                "AGY_AUTH_BREAKER_OPEN: local assistant auth cooldown active; check local agy-authd.",
+                True,
+                backend,
+                model,
+            )
         cmd = [
             agy_bin,
             "--disable-slash-commands",
@@ -533,12 +557,14 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
         rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
         combined = redact_text(f"{out}\n{err}".strip())
         if rc == 0:
+            _AGY_AUTH_COOLDOWN_UNTIL = 0.0
             if not cfg.get("agy_authenticated"):
                 cfg["agy_authenticated"] = True
                 save_config(cfg)
             return True, redact_text(out) or combined, "", False, backend, model
-        auth_req = looks_like_auth_error(combined)
+        auth_req = rc == 78 or looks_like_auth_error(combined)
         if auth_req:
+            _AGY_AUTH_COOLDOWN_UNTIL = time.time() + AGY_AUTH_COOLDOWN_SECS
             cfg["agy_authenticated"] = False
             save_config(cfg)
         return False, redact_text(out), combined or f"agy exited with {rc}", auth_req, backend, model
@@ -736,7 +762,22 @@ def handle_repair(req):
             cwd=wt_dir,
             timeout=20,
         )
+        head_sha = None
+        changed_files = []
+        if rc_c == 0:
+            rc_sha, sha_out, _ = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_dir, timeout=10)
+            if rc_sha == 0 and sha_out.strip():
+                head_sha = sha_out.strip()
+            rc_cf, cf_out, _ = run_cmd(
+                ["git", "show", "--pretty=", "--name-only", "HEAD"],
+                cwd=wt_dir,
+                timeout=10,
+            )
+            if rc_cf == 0:
+                changed_files = [ln.strip() for ln in cf_out.splitlines() if ln.strip()]
+        blast_radius = classify_blast_radius(changed_files)
         pr_url = None
+        pr_number = None
         pr_note = None
         if rc_c == 0:
             rc_gh, _, _ = run_cmd(["gh", "auth", "status"], cwd=wt_dir, timeout=10)
@@ -768,6 +809,7 @@ def handle_repair(req):
                     )
                     if rc_pr == 0 and pr_out:
                         pr_url = pr_out.splitlines()[-1].strip()
+                        pr_number = extract_pr_number(pr_url)
                     else:
                         pr_note = f"Branch `{branch}` pushed; `gh pr create` failed: {err_pr}"
                 else:
@@ -799,7 +841,12 @@ def handle_repair(req):
             "backend": backend,
             "model": model,
             "branch": branch,
+            "base_branch": "main",
+            "head_sha": head_sha,
             "changed": True,
+            "changed_files": changed_files,
+            "blast_radius": blast_radius,
+            "pr_number": pr_number,
             "pr_url": pr_url,
             "pr_note": pr_note,
             "diff_stat": stat_out,
@@ -809,14 +856,66 @@ def handle_repair(req):
             "tv_alert": tv_resp,
         }
     finally:
-        _, st_final, _ = run_cmd(["git", "status", "--short"], cwd=wt_dir, timeout=10)
-        if not st_final:
-            with _REPO_LOCK:
-                run_cmd(["git", "worktree", "remove", "--force", wt_dir], cwd=REPO_DIR, timeout=20)
+        with _REPO_LOCK:
+            run_cmd(["git", "worktree", "remove", "--force", wt_dir], cwd=REPO_DIR, timeout=20)
+            run_cmd(["git", "worktree", "prune"], cwd=REPO_DIR, timeout=15)
 
 
 def _utc_now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def extract_pr_number(pr_url):
+    if not pr_url:
+        return None
+    m = re.search(r"/pull/(\d+)(?:[/?#]|$)", str(pr_url))
+    return int(m.group(1)) if m else None
+
+
+_HIGH_BLAST_PREFIXES = (
+    "crates/monarr-bt/",
+    "crates/monarr-db/migrations",
+    "crates/monarr-guardian/",
+    "bin/monarr/src/runtime.rs",
+    "crates/monarr-clients/",
+    "crates/monarr-core/src/vault.rs",
+)
+
+_MEDIUM_BLAST_PREFIXES = (
+    "crates/monarr-indexers/",
+    "crates/monarr-web/src/",
+    "bin/monarr/src/",
+    "docker/assistant/",
+)
+
+
+def classify_blast_radius(changed_files):
+    files = [str(f).strip() for f in (changed_files or []) if str(f).strip()]
+    for path in files:
+        if any(path.startswith(p) or path == p for p in _HIGH_BLAST_PREFIXES):
+            return "high"
+    for path in files:
+        if any(path.startswith(p) or path == p for p in _MEDIUM_BLAST_PREFIXES):
+            return "medium"
+    return "low"
+
+
+def sweep_zombie_incidents_on_startup():
+    with _INCIDENTS_LOCK:
+        items = _load_incidents_locked()
+        changed = False
+        now_iso = _utc_now_iso()
+        now_epoch = time.time()
+        for item in items:
+            if item.get("status") in ("queued", "researching", "remediating"):
+                item["status"] = "failed"
+                item["error"] = "interrupted_by_restart"
+                item["updated_at"] = now_iso
+                item["updated_at_epoch"] = now_epoch
+                changed = True
+        if changed:
+            _save_incidents_locked(items)
+        return changed
 
 
 def _load_incidents_locked():
@@ -988,11 +1087,15 @@ def _incident_sync_response(inc):
     diff_stat = repair.get("diff_stat") if repair else None
     changed = bool(repair and repair.get("changed"))
 
-    if status == "remediated" and pr_url:
+    if status in ("pr_open", "verified_pass", "verified_fail", "verifying", "remediated") and (pr_url or inc.get("pr_url")):
         stage = "pr_ready"
     elif status == "remediated":
         stage = "branch_ready"
-    elif status in ("diagnosed", "needs_repo_auth", "dismissed_benign"):
+    elif status in ("pr_merged", "deployed"):
+        stage = "merged"
+    elif status in ("pr_closed", "resolved", "no_action", "dismissed_benign"):
+        stage = "diagnosed"
+    elif status in ("diagnosed", "needs_repo_auth"):
         stage = "diagnosed"
     elif status == "failed":
         stage = "failed"
@@ -1144,8 +1247,10 @@ def _process_incident_inner(incident_id):
                 "recent_events": inc.get("recent_events") or [],
             }
         )
+        pr_url_rep = rep.get("pr_url")
+        pr_num_rep = rep.get("pr_number") or extract_pr_number(pr_url_rep)
         if rep.get("ok") and rep.get("changed"):
-            next_status = "remediated"
+            next_status = "pr_open" if pr_url_rep else "remediated"
         elif rep.get("ok"):
             next_status = "diagnosed"
         else:
@@ -1155,6 +1260,14 @@ def _process_incident_inner(incident_id):
             status=next_status,
             repair_model=rep.get("model") or cfg_now.get("repair_model") or DEFAULT_REPAIR_MODEL,
             repair=rep,
+            pr_number=pr_num_rep,
+            pr_url=pr_url_rep,
+            branch=rep.get("branch"),
+            head_sha=rep.get("head_sha"),
+            base_branch=rep.get("base_branch") or "main",
+            changed_files=rep.get("changed_files") or [],
+            blast_radius=rep.get("blast_radius") or classify_blast_radius(rep.get("changed_files")),
+            verification=None,
             error=rep.get("error") if not rep.get("ok") else None,
         )
         return
@@ -1371,6 +1484,7 @@ def handle_retry_incident(req):
     if not inc_id:
         return 400, {"ok": False, "error": "incident_id is required"}
 
+    stale_pr = None
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         target = None
@@ -1378,9 +1492,36 @@ def handle_retry_incident(req):
             if item.get("id") == inc_id:
                 if item.get("status") in ("queued", "researching", "remediating"):
                     return 409, {"ok": False, "error": "Incident is already in progress"}
+                old_pr = item.get("pr_number") or extract_pr_number(
+                    item.get("pr_url") or (item.get("repair") or {}).get("pr_url")
+                )
+                if old_pr and item.get("status") in (
+                    "pr_open",
+                    "remediated",
+                    "verifying",
+                    "verified_pass",
+                    "verified_fail",
+                ):
+                    stale_pr = old_pr
+                    superseded = item.setdefault("superseded_prs", [])
+                    superseded.append(
+                        {
+                            "pr_number": old_pr,
+                            "pr_url": item.get("pr_url") or (item.get("repair") or {}).get("pr_url"),
+                            "head_sha": item.get("head_sha"),
+                            "superseded_at": _utc_now_iso(),
+                        }
+                    )
                 item["status"] = "queued"
                 item["dismissed"] = False
                 item["error"] = None
+                item["pr_number"] = None
+                item["pr_url"] = None
+                item["branch"] = None
+                item["head_sha"] = None
+                item["changed_files"] = []
+                item["blast_radius"] = None
+                item["verification"] = None
                 if "auto_repair" in req and req["auto_repair"] is not None:
                     item["auto_repair"] = bool(req["auto_repair"])
                 item["updated_at"] = _utc_now_iso()
@@ -1391,10 +1532,332 @@ def handle_retry_incident(req):
             return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
         _save_incidents_locked(items)
 
+    if stale_pr:
+        cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
+        run_cmd(
+            ["gh", "pr", "close", str(stale_pr), "--comment", f"Superseded by retry on `{inc_id}`."],
+            cwd=cwd,
+            timeout=20,
+        )
+
     if not _enqueue_incident_id(inc_id):
         _update_incident(inc_id, status="failed", error="Auto-triage queue is full.")
         return 429, {"ok": False, "error": "Auto-triage queue is full."}
     return 202, {"ok": True, "queued": True, "incident": target}
+
+
+def handle_resolve_incident(req):
+    fp = str(req.get("fingerprint") or "").strip()
+    inc_id = str(req.get("incident_id") or req.get("id") or "").strip()
+    reason = str(req.get("resolution_reason") or "Recovered automatically").strip()[:300]
+    force = bool(req.get("force"))
+    if not fp and not inc_id:
+        return 400, {"ok": False, "error": "fingerprint or incident_id is required"}
+
+    protected_statuses = {"pr_merged", "deployed", "pr_closed", "dismissed", "resolved"}
+    if not force:
+        protected_statuses |= {"pr_open", "verifying", "verified_pass", "verified_fail"}
+
+    now_iso = _utc_now_iso()
+    now_epoch = time.time()
+    resolved_count = 0
+    with _INCIDENTS_LOCK:
+        items = _load_incidents_locked()
+        for item in items:
+            if inc_id and item.get("id") != inc_id:
+                continue
+            if fp and item.get("fingerprint") != fp:
+                continue
+            if item.get("status") in protected_statuses:
+                continue
+            item["status"] = "resolved"
+            item["resolution_reason"] = reason
+            item["resolved_at"] = now_iso
+            item["updated_at"] = now_iso
+            item["updated_at_epoch"] = now_epoch
+            resolved_count += 1
+        if resolved_count > 0:
+            _save_incidents_locked(items)
+    return 200, {"ok": True, "resolved_count": resolved_count}
+
+
+def handle_incident_verification(inc_id, req):
+    ver_status = str(req.get("status") or "").strip().lower()
+    head_sha = str(req.get("head_sha") or "").strip()
+    if ver_status not in ("running", "pass", "fail"):
+        return 400, {"ok": False, "error": "status must be running, pass, or fail"}
+    if not head_sha:
+        return 400, {"ok": False, "error": "head_sha is required"}
+
+    with _INCIDENTS_LOCK:
+        items = _load_incidents_locked()
+        target = None
+        for item in items:
+            if item.get("id") == inc_id:
+                target = item
+                break
+        if target is None:
+            return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
+        cur_sha = (target.get("head_sha") or (target.get("repair") or {}).get("head_sha") or "").strip()
+        if cur_sha and cur_sha != head_sha:
+            return 409, {
+                "ok": False,
+                "error": f"head_sha mismatch: incident is at {cur_sha}, got {head_sha}",
+            }
+        if not cur_sha:
+            target["head_sha"] = head_sha
+
+        now_iso = _utc_now_iso()
+        tests_run = req.get("tests_run") if isinstance(req.get("tests_run"), list) else []
+        verification = {
+            "status": ver_status,
+            "head_sha": head_sha,
+            "runner": str(req.get("runner") or "mac-verifier").strip()[:64],
+            "passed": ver_status == "pass",
+            "summary": str(req.get("summary") or "").strip()[:1200],
+            "tests_run": [str(t)[:200] for t in tests_run[:20]],
+            "log_excerpt": redact_text(str(req.get("log_excerpt") or ""))[:4000],
+            "verified_at": now_iso,
+        }
+        target["verification"] = verification
+        if ver_status == "running":
+            target["status"] = "verifying"
+        elif ver_status == "pass":
+            target["status"] = "verified_pass"
+        else:
+            target["status"] = "verified_fail"
+        target["updated_at"] = now_iso
+        target["updated_at_epoch"] = time.time()
+        _save_incidents_locked(items)
+        out_inc = dict(target)
+
+    return 200, {"ok": True, "incident": out_inc}
+
+
+def handle_incident_merge(inc_id, req):
+    expected_sha = str(req.get("head_sha") or "").strip()
+    confirm_phrase = str(req.get("confirm_phrase") or "").strip()
+    if not expected_sha:
+        return 400, {"ok": False, "error": "head_sha is required"}
+
+    inc = _get_incident_copy(inc_id)
+    if not inc:
+        return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
+
+    pr_num = inc.get("pr_number") or extract_pr_number(
+        inc.get("pr_url") or (inc.get("repair") or {}).get("pr_url")
+    )
+    if not pr_num:
+        return 409, {"ok": False, "error": "Incident has no associated GitHub PR"}
+
+    ver = inc.get("verification") if isinstance(inc.get("verification"), dict) else {}
+    if ver.get("status") != "pass" or ver.get("head_sha") != expected_sha:
+        return 412, {
+            "ok": False,
+            "error": "PR is not verified_pass for the requested head_sha (fail-closed)",
+        }
+
+    blast = inc.get("blast_radius") or classify_blast_radius(inc.get("changed_files"))
+    if blast == "high" and confirm_phrase != f"merge #{pr_num}":
+        return 400, {
+            "ok": False,
+            "error": f"High blast-radius PR requires confirm_phrase='merge #{pr_num}'",
+        }
+
+    cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
+    rc_v, v_out, v_err = run_cmd(
+        ["gh", "pr", "view", str(pr_num), "--json", "state,headRefOid,mergeable"],
+        cwd=cwd,
+        timeout=20,
+    )
+    if rc_v != 0:
+        return 502, {"ok": False, "error": f"Failed querying GitHub PR #{pr_num}: {v_err or v_out}"}
+    try:
+        pr_info = json.loads(v_out or "{}")
+    except Exception as exc:
+        return 502, {"ok": False, "error": f"Invalid gh pr view JSON: {exc}"}
+
+    live_state = str(pr_info.get("state") or "").upper()
+    live_sha = str(pr_info.get("headRefOid") or "").strip()
+    if live_state != "OPEN":
+        return 412, {"ok": False, "error": f"PR #{pr_num} state is {live_state}, expected OPEN"}
+    if live_sha != expected_sha:
+        return 412, {
+            "ok": False,
+            "error": f"PR #{pr_num} head SHA drifted to {live_sha} (expected {expected_sha})",
+        }
+
+    rc_m, m_out, m_err = run_cmd(
+        [
+            "gh",
+            "pr",
+            "merge",
+            str(pr_num),
+            "--squash",
+            "--match-head-commit",
+            expected_sha,
+            "--delete-branch",
+        ],
+        cwd=cwd,
+        timeout=45,
+    )
+    if rc_m != 0:
+        return 409, {"ok": False, "error": f"gh pr merge failed: {m_err or m_out}"}
+
+    merge_commit_sha = None
+    rc_mc, mc_out, _ = run_cmd(
+        ["gh", "pr", "view", str(pr_num), "--json", "mergeCommit,mergedAt"],
+        cwd=cwd,
+        timeout=15,
+    )
+    merged_at = _utc_now_iso()
+    if rc_mc == 0 and mc_out:
+        try:
+            mc_data = json.loads(mc_out)
+            merge_commit_sha = (mc_data.get("mergeCommit") or {}).get("oid")
+            if mc_data.get("mergedAt"):
+                merged_at = mc_data["mergedAt"]
+        except Exception:
+            pass
+
+    updated = _update_incident(
+        inc_id,
+        status="pr_merged",
+        merged_at=merged_at,
+        merge_commit_sha=merge_commit_sha,
+    )
+    return 200, {
+        "ok": True,
+        "merged": True,
+        "deployed": False,
+        "pr_number": pr_num,
+        "merge_commit_sha": merge_commit_sha,
+        "incident": updated,
+    }
+
+
+def _sha_is_deployed(merge_sha, running_sha):
+    if not merge_sha or not running_sha or running_sha == "unknown":
+        return False
+    ms = merge_sha.strip().lower()
+    rs = running_sha.strip().lower()
+    if ms.startswith(rs) or rs.startswith(ms):
+        return True
+    if os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        rc, _, _ = run_cmd(
+            ["git", "merge-base", "--is-ancestor", merge_sha, running_sha],
+            cwd=REPO_DIR,
+            timeout=10,
+        )
+        return rc == 0
+    return False
+
+
+def reconcile_prs_once():
+    with _INCIDENTS_LOCK:
+        items = _load_incidents_locked()
+        candidates = [
+            dict(it)
+            for it in items
+            if (it.get("pr_number") or extract_pr_number(it.get("pr_url") or (it.get("repair") or {}).get("pr_url")))
+            and it.get("status")
+            in ("pr_open", "remediated", "verifying", "verified_pass", "verified_fail", "pr_merged")
+        ]
+    if not candidates:
+        return 0
+
+    running_sha = ""
+    if any(c.get("status") == "pr_merged" for c in candidates):
+        st_code, st_body = get_json(MONARR_STATUS_URL, timeout=3.0)
+        if st_code == 200 and isinstance(st_body, dict):
+            running_sha = str(st_body.get("git_sha") or "").strip()
+
+    cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
+    updates = {}
+    for cand in candidates:
+        inc_id = cand.get("id")
+        pr_num = cand.get("pr_number") or extract_pr_number(
+            cand.get("pr_url") or (cand.get("repair") or {}).get("pr_url")
+        )
+        rc, out, _ = run_cmd(
+            ["gh", "pr", "view", str(pr_num), "--json", "state,headRefOid,mergeCommit,mergedAt,files"],
+            cwd=cwd,
+            timeout=20,
+        )
+        if rc != 0 or not out:
+            continue
+        try:
+            info = json.loads(out)
+        except Exception:
+            continue
+        live_state = str(info.get("state") or "").upper()
+        live_sha = str(info.get("headRefOid") or "").strip()
+        files = [
+            str(f.get("path")).strip()
+            for f in (info.get("files") or [])
+            if isinstance(f, dict) and f.get("path")
+        ]
+        patch = {}
+        if files:
+            patch["changed_files"] = files
+            patch["blast_radius"] = classify_blast_radius(files)
+        if live_sha and cand.get("head_sha") != live_sha:
+            patch["head_sha"] = live_sha
+            ver = cand.get("verification")
+            if isinstance(ver, dict) and ver.get("head_sha") != live_sha:
+                patch["verification"] = None
+                if cand.get("status") in ("verifying", "verified_pass", "verified_fail"):
+                    patch["status"] = "pr_open"
+        if live_state == "MERGED":
+            mc_sha = (info.get("mergeCommit") or {}).get("oid") or cand.get("merge_commit_sha")
+            patch["merge_commit_sha"] = mc_sha
+            if info.get("mergedAt"):
+                patch["merged_at"] = info["mergedAt"]
+            if _sha_is_deployed(mc_sha, running_sha):
+                patch["status"] = "deployed"
+                patch["deployed_at"] = cand.get("deployed_at") or _utc_now_iso()
+            else:
+                patch["status"] = "pr_merged"
+        elif live_state == "CLOSED":
+            patch["status"] = "pr_closed"
+        if patch:
+            updates[inc_id] = patch
+
+    if not updates:
+        return 0
+    now_iso = _utc_now_iso()
+    now_epoch = time.time()
+    applied = 0
+    with _INCIDENTS_LOCK:
+        items = _load_incidents_locked()
+        for item in items:
+            patch = updates.get(item.get("id"))
+            if patch:
+                item.update(patch)
+                item["updated_at"] = now_iso
+                item["updated_at_epoch"] = now_epoch
+                applied += 1
+        if applied > 0:
+            _save_incidents_locked(items)
+    return applied
+
+
+def _pr_reconciler_loop():
+    while True:
+        time.sleep(max(PR_RECONCILE_INTERVAL_SECS, 15))
+        try:
+            reconcile_prs_once()
+        except Exception:
+            pass
+
+
+def ensure_pr_reconciler():
+    global _PR_RECONCILER_STARTED
+    with _PR_RECONCILER_LOCK:
+        if not _PR_RECONCILER_STARTED:
+            t = threading.Thread(target=_pr_reconciler_loop, name="monarr-pr-reconciler", daemon=True)
+            t.start()
+            _PR_RECONCILER_STARTED = True
 
 
 def handle_summarize_irc(req):
@@ -2178,6 +2641,20 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = handle_retry_incident(body)
             self._send_json(code, payload)
             return
+        if path == "/v1/incidents/resolve":
+            code, payload = handle_resolve_incident(body)
+            self._send_json(code, payload)
+            return
+        m_ver = re.fullmatch(r"/v1/incidents/([A-Za-z0-9_-]{1,96})/verification", path)
+        if m_ver:
+            code, payload = handle_incident_verification(m_ver.group(1), body)
+            self._send_json(code, payload)
+            return
+        m_merge = re.fullmatch(r"/v1/incidents/([A-Za-z0-9_-]{1,96})/merge", path)
+        if m_merge:
+            code, payload = handle_incident_merge(m_merge.group(1), body)
+            self._send_json(code, payload)
+            return
         if path == "/v1/summarize-irc":
             self._send_json(200, handle_summarize_irc(body))
             return
@@ -2186,7 +2663,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    sweep_zombie_incidents_on_startup()
     ensure_triage_worker()
+    ensure_pr_reconciler()
     host, _, port_str = BIND_ADDR.rpartition(":")
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port_str or "8788")), Handler)
     server.serve_forever()

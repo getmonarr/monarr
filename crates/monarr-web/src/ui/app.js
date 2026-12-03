@@ -1109,7 +1109,7 @@
     upBox.replaceChildren(...calItems.map(c => renderCalendarRow(c)));
    }
    document.getElementById('overview-runtime-meta').textContent =
-    `v${status.version} · SQLite ${String(status.db_journal_mode || 'unknown').toUpperCase()} · ${status.running_modules}/${status.compiled_modules} active`;
+    `v${status.version}${status.git_sha && status.git_sha !== 'unknown' ? ` (${String(status.git_sha).slice(0, 8)})` : ''} · SQLite ${String(status.db_journal_mode || 'unknown').toUpperCase()} · ${status.running_modules}/${status.compiled_modules} active`;
    updateWsStatusUi();
    renderActiveStack();
    renderOverviewEvents();
@@ -1199,25 +1199,17 @@
   const failed = mods.filter(m => m.state === 'failed');
   const running = mods.filter(m => m.state === 'running');
   const disabledCount = mods.filter(m => m.state !== 'running' && m.state !== 'failed').length;
+  const autoOn = Boolean(state.overview.autoTriageEnabled ?? state.overview.autoRemediate ?? true);
   const nodes = [];
   nodes.push(el('button', {
    type: 'button',
    id: 'active-stack-auto-agy-btn',
-   class: `stack-chip ${state.overview.autoRemediate ? '' : 'muted'}`,
-   title: 'Toggle autonomous AGY first-principles planning & remediation on captured site errors',
-   onclick: async () => {
-    const next = !state.overview.autoRemediate;
-    const res = await apiJson('/api/v1/web/errors/config', {
-     method: 'POST',
-     headers: { 'Content-Type': 'application/json' },
-     body: JSON.stringify({ auto_remediate_enabled: next }),
-    });
-    state.overview.autoRemediate = Boolean(res.auto_remediate_enabled);
-    renderActiveStack();
-   },
+   class: `stack-chip ${autoOn ? '' : 'muted'}`,
+   title: 'Toggle autonomous AGY Auto-Triage & planning across EventBus and site errors',
+   onclick: () => window.toggleAutoTriage(),
   },
-   el('span', { class: `dot ${state.overview.autoRemediate ? 'ok' : ''}` }),
-   el('span', { text: `Auto-AGY: ${state.overview.autoRemediate ? 'ON' : 'OFF'}` })
+   el('span', { class: `dot ${autoOn ? 'ok' : ''}` }),
+   el('span', { text: `Auto-AGY: ${autoOn ? 'ON' : 'OFF'}` })
   ));
   for (const errItem of activeErrs) {
    const stageLabel = errItem.remediation_stage === 'researching_and_planning'
@@ -1270,12 +1262,138 @@
   if (!pillEl) return;
   const on = Boolean(state.overview.autoTriageEnabled);
   const activeN = (state.overview.incidents || []).filter(i =>
-   ['queued', 'researching', 'remediating'].includes(i.status)
+   ['queued', 'researching', 'remediating', 'verifying'].includes(i.status)
   ).length;
   pillEl.className = `pill ${activeN > 0 ? 'info' : (on ? 'ok' : 'muted')}`;
   pillEl.textContent = activeN > 0
    ? `AGY Investigating (${activeN})`
    : (on ? 'AGY Auto-Triage: ON' : 'AGY Auto-Triage: OFF');
+ }
+ function closePrMergeModal() {
+  const m = document.getElementById('pr-merge-modal');
+  if (m) m.classList.add('hidden');
+ }
+ window.closePrMergeModal = closePrMergeModal;
+ function openPrMergeModal(inc) {
+  const modal = document.getElementById('pr-merge-modal');
+  const body = document.getElementById('pr-merge-body');
+  const titleEl = document.getElementById('pr-merge-title');
+  const subEl = document.getElementById('pr-merge-sub');
+  const blastEl = document.getElementById('pr-merge-blast-pill');
+  if (!modal || !body) return;
+
+  const prNum = inc.pr_number || '';
+  const prUrl = inc.pr_url || inc.repair?.pr_url || '';
+  const headSha = inc.head_sha || inc.repair?.head_sha || '';
+  const blast = String(inc.blast_radius || 'medium').toLowerCase();
+  const ver = inc.verification || {};
+  const changedFiles = Array.isArray(inc.changed_files) ? inc.changed_files : [];
+  const allowUiMerge = Boolean(state.overview.allowUiMerge);
+
+  titleEl.textContent = `Review & Merge PR #${prNum}`;
+  subEl.textContent = `${inc.title || 'Assistant Fix'} · HEAD ${headSha ? headSha.slice(0, 12) : 'unknown'}`;
+  blastEl.className = `pill ${blast === 'high' ? 'bad' : (blast === 'medium' ? 'warn' : 'muted')}`;
+  blastEl.textContent = `${blast.toUpperCase()} Blast Radius`;
+
+  const errBox = el('div', { class: 'small hidden', style: 'color:var(--bad-fg);padding:8px;border:1px solid var(--bad);border-radius:4px;' });
+  const submitBtn = el('button', {
+   type: 'button',
+   class: 'btn primary',
+   text: 'Confirm Squash Merge to main',
+  });
+
+  let ackBox = null;
+  let phraseInput = null;
+  const updateConfirmEnabled = () => {
+   if (!allowUiMerge) {
+    submitBtn.disabled = true;
+    return;
+   }
+   if (blast === 'high') {
+    submitBtn.disabled = (phraseInput?.value?.trim() || '') !== `merge #${prNum}`;
+   } else if (blast === 'medium') {
+    submitBtn.disabled = !Boolean(ackBox?.checked);
+   } else {
+    submitBtn.disabled = false;
+   }
+  };
+
+  submitBtn.onclick = async () => {
+   errBox.classList.add('hidden');
+   submitBtn.disabled = true;
+   submitBtn.textContent = 'Merging...';
+   try {
+    const res = await apiJson(`/api/v1/assistant/incidents/${encodeURIComponent(inc.id)}/merge`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({
+      head_sha: headSha,
+      confirm_phrase: phraseInput ? phraseInput.value.trim() : '',
+     }),
+    });
+    if (!res || res.ok === false) {
+     throw new Error(res?.error || 'Merge failed');
+    }
+    toast(`PR #${prNum} squash-merged to main (not deployed to NAS).`, 'ok');
+    closePrMergeModal();
+    refreshAssistantIncidents();
+   } catch (err) {
+    errBox.textContent = String(err?.message || err || 'Merge rejected');
+    errBox.classList.remove('hidden');
+    submitBtn.textContent = 'Confirm Squash Merge to main';
+    updateConfirmEnabled();
+   }
+  };
+
+  const gateNodes = [];
+  if (!allowUiMerge) {
+   gateNodes.push(el('div', { class: 'small', style: 'color:var(--warn-fg);', text: 'UI merge is disabled on this server (set web.assistant_allow_ui_merge = true in monarr.toml to allow fail-closed UI merges).' }));
+  } else if (blast === 'high') {
+   phraseInput = el('input', {
+    type: 'text',
+    placeholder: `Type "merge #${prNum}" to confirm`,
+    oninput: updateConfirmEnabled,
+   });
+   gateNodes.push(
+    el('div', { class: 'view-stack', style: 'gap:6px;' },
+     el('label', { class: 'small soft', text: `High blast-radius confirmation: type merge #${prNum}` }),
+     phraseInput
+    )
+   );
+  } else if (blast === 'medium') {
+   ackBox = el('input', { type: 'checkbox', onchange: updateConfirmEnabled });
+   gateNodes.push(
+    el('label', { class: 'flex small', style: 'gap:8px;cursor:pointer;' },
+     ackBox,
+     el('span', { text: `I reviewed the diff & Mac verifier results for PR #${prNum} at ${headSha.slice(0, 12)}` })
+    )
+   );
+  }
+  updateConfirmEnabled();
+
+  body.replaceChildren(
+   el('div', { class: 'merge-warn-box small', text: 'Scope: Merges PR to main only (--squash --match-head-commit --delete-branch) — does NOT deploy to NAS.' }),
+   el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+    el('div', { class: 'small' }, el('strong', { text: 'Mac Verifier: ' }), el('span', { text: ver.summary || 'Passed' })),
+    Array.isArray(ver.tests_run) && ver.tests_run.length > 0
+     ? el('div', { class: 'small muted', text: 'Checks: ' + ver.tests_run.join(' · ') })
+     : null,
+    prUrl ? el('a', { class: 'small', href: prUrl, target: '_blank', rel: 'noopener noreferrer', text: prUrl }) : null
+   ),
+   changedFiles.length > 0
+    ? el('div', { class: 'view-stack', style: 'gap:4px;' },
+       el('div', { class: 'small soft', text: `Changed Files (${changedFiles.length}):` }),
+       el('pre', { class: 'code-out', text: changedFiles.join('\n') })
+      )
+    : null,
+   ...gateNodes,
+   errBox,
+   el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;' },
+    el('button', { type: 'button', class: 'btn sm', text: 'Cancel', onclick: closePrMergeModal }),
+    submitBtn
+   )
+  );
+  modal.classList.remove('hidden');
  }
  function renderOverviewIncidents() {
   const box = document.getElementById('overview-incidents');
@@ -1292,15 +1410,28 @@
     case 'queued': return { label: 'Queued', tone: 'info', cls: 'status-active' };
     case 'researching': return { label: 'Researching…', tone: 'info', cls: 'status-active' };
     case 'remediating': return { label: 'Remediating…', tone: 'info', cls: 'status-active' };
+    case 'pr_open': return { label: 'PR Open', tone: 'info', cls: 'status-remediated' };
+    case 'verifying': return { label: 'Verifying…', tone: 'info', cls: 'status-active' };
+    case 'verified_pass': return { label: 'Verified ✓', tone: 'ok', cls: 'status-remediated' };
+    case 'verified_fail': return { label: 'Verify Failed', tone: 'bad', cls: 'status-failed' };
+    case 'pr_merged': return { label: 'PR Merged', tone: 'ok', cls: 'status-remediated' };
+    case 'deployed': return { label: 'Deployed ✓', tone: 'ok', cls: 'status-deployed' };
+    case 'pr_closed': return { label: 'PR Closed', tone: 'muted', cls: 'status-closed' };
+    case 'resolved': return { label: 'Resolved ✓', tone: 'ok', cls: 'status-deployed' };
     case 'remediated': return {
-     label: inc?.repair?.pr_url ? 'PR Ready' : 'Fix Branched',
+     label: (inc?.pr_url || inc?.repair?.pr_url) ? 'PR Open' : 'Fix Branched',
      tone: 'ok',
      cls: 'status-remediated',
     };
     case 'needs_repo_auth': return { label: 'GH Auth Needed', tone: 'warn', cls: 'status-warn' };
     case 'diagnosed': return { label: 'Diagnosed', tone: 'info', cls: 'status-warn' };
-    case 'dismissed_benign': return { label: 'Benign', tone: 'muted', cls: '' };
-    case 'failed': return { label: 'Failed', tone: 'bad', cls: 'status-failed' };
+    case 'dismissed_benign':
+    case 'no_action': return { label: 'Benign', tone: 'muted', cls: '' };
+    case 'failed': return {
+     label: inc?.error === 'interrupted_by_restart' ? 'Interrupted' : 'Failed',
+     tone: inc?.error === 'interrupted_by_restart' ? 'warn' : 'bad',
+     cls: inc?.error === 'interrupted_by_restart' ? 'status-warn' : 'status-failed',
+    };
     default: return { label: humanizeSlug(st || 'unknown'), tone: 'muted', cls: '' };
    }
   };
@@ -1308,7 +1439,12 @@
    const sm = statusMeta(inc.status, inc);
    const verdict = inc.verdict || {};
    const rep = inc.repair || {};
-   const validPr = typeof rep.pr_url === 'string' && rep.pr_url.startsWith('https://');
+   const prUrl = inc.pr_url || rep.pr_url;
+   const prNum = inc.pr_number || rep.pr_number;
+   const branch = inc.branch || rep.branch;
+   const validPr = typeof prUrl === 'string' && prUrl.startsWith('https://');
+   const ver = inc.verification || null;
+   const blast = inc.blast_radius ? String(inc.blast_radius).toLowerCase() : null;
    const bodyNodes = [];
    if (verdict.root_cause) {
     bodyNodes.push(el('div', {}, el('strong', { text: 'Root Cause: ' }), el('span', { text: verdict.root_cause })));
@@ -1317,6 +1453,12 @@
    }
    if (verdict.proposed_fix) {
     bodyNodes.push(el('div', {}, el('strong', { text: 'Fix: ' }), el('span', { text: verdict.proposed_fix })));
+   }
+   if (ver && ver.summary) {
+    bodyNodes.push(el('div', { class: `small ${ver.status === 'pass' ? '' : 'muted'}`, text: `Verifier (${ver.runner || 'mac'}): ${ver.summary}` }));
+   }
+   if (inc.resolution_reason) {
+    bodyNodes.push(el('div', { class: 'small muted', text: `Resolution: ${inc.resolution_reason}` }));
    }
    if (inc.sync_warning) {
     bodyNodes.push(el('div', { class: 'small', style: 'color:var(--warn-fg);', text: inc.sync_warning }));
@@ -1341,18 +1483,28 @@
     });
     diffDetails = { pre, diffBtn };
    }
-   const isBusy = ['queued', 'researching', 'remediating'].includes(inc.status);
+   const isBusy = ['queued', 'researching', 'remediating', 'verifying'].includes(inc.status);
+   const canReviewMerge = inc.status === 'verified_pass' && Boolean(prNum);
+   const allowUiMerge = Boolean(state.overview.allowUiMerge);
    return el('div', { class: `incident-card ${sm.cls}` },
     el('div', { class: 'incident-head' },
      el('div', { class: 'incident-title-row' },
       pill(sm.label, sm.tone),
+      blast ? pill(`Blast: ${blast.toUpperCase()}`, blast === 'high' ? 'bad' : (blast === 'medium' ? 'warn' : 'muted')) : null,
       inc.severity ? pill(String(inc.severity).toUpperCase(), inc.severity === 'critical' ? 'bad' : (inc.severity === 'warning' ? 'warn' : 'muted')) : null,
       el('strong', { style: 'font-size:12.6px;', text: inc.title || inc.event_type || 'Incident' }),
       (inc.occurrences || 1) > 1 ? pill(`×${inc.occurrences}`, 'info') : null,
-      rep.branch ? pill(rep.branch, 'muted') : null
+      branch ? pill(branch, 'muted') : null
      ),
      el('div', { class: 'incident-actions' },
-      validPr ? el('a', { class: 'btn sm primary', href: rep.pr_url, target: '_blank', rel: 'noopener noreferrer', text: 'Open GitHub PR' }) : null,
+      validPr ? el('a', { class: 'btn sm', href: prUrl, target: '_blank', rel: 'noopener noreferrer', text: prNum ? `PR #${prNum}` : 'Open GitHub PR' }) : null,
+      canReviewMerge ? el('button', {
+       type: 'button',
+       class: `btn sm ${allowUiMerge ? 'primary' : ''}`,
+       disabled: !allowUiMerge,
+       title: allowUiMerge ? 'Review verified diff & squash-merge PR to main' : 'Disabled in config (web.assistant_allow_ui_merge = false)',
+       onclick: () => openPrMergeModal(inc),
+      }, 'Review & Merge PR') : null,
       diffDetails ? diffDetails.diffBtn : null,
       !isBusy ? el('button', { type: 'button', class: 'btn sm', text: 'Retry', onclick: () => retryAssistantIncident(inc.id) }) : null,
       el('button', { type: 'button', class: 'btn sm', text: 'Dismiss', onclick: () => dismissAssistantIncident(inc.id) })
@@ -1368,10 +1520,13 @@
    const d = await apiJson('/api/v1/assistant/incidents');
    if (!d || d.ok === false) return;
    state.overview.incidents = Array.isArray(d.incidents) ? d.incidents : [];
+   state.overview.allowUiMerge = Boolean(d.allow_ui_merge);
    if (typeof d.auto_triage_enabled === 'boolean') {
     state.overview.autoTriageEnabled = d.auto_triage_enabled;
+    state.overview.autoRemediate = d.auto_triage_enabled;
    }
    updateAutoTriagePill();
+   renderActiveStack();
    renderOverviewIncidents();
    const activeCount = Number(d.active_count || 0);
    if (activeCount > 0) {
@@ -1395,12 +1550,20 @@
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ auto_triage_enabled: next }),
    });
+   await apiJson('/api/v1/web/errors/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_remediate_enabled: next }),
+   }).catch(() => null);
    if (typeof res?.auto_triage_enabled === 'boolean') {
     state.overview.autoTriageEnabled = res.auto_triage_enabled;
+    state.overview.autoRemediate = res.auto_triage_enabled;
    } else {
     state.overview.autoTriageEnabled = next;
+    state.overview.autoRemediate = next;
    }
    updateAutoTriagePill();
+   renderActiveStack();
    toast(`AGY Auto-Triage ${state.overview.autoTriageEnabled ? 'enabled' : 'paused'}`, 'ok');
   } catch (_) {}
  };
@@ -10184,6 +10347,7 @@
    window.closeDrawer();
    window.closeHorizonDrawer();
    window.closeHelpAssistant();
+   window.closePrMergeModal();
    window.closeAddModal();
    window.closeOnboardingWizard();
    return;
@@ -10194,6 +10358,7 @@
    const modalOpen = !document.getElementById('detail-drawer').classList.contains('hidden')
     || !document.getElementById('horizon-drawer').classList.contains('hidden')
     || !document.getElementById('help-assistant-modal').classList.contains('hidden')
+    || !document.getElementById('pr-merge-modal')?.classList.contains('hidden')
     || !document.getElementById('interactive-search-modal').classList.contains('hidden')
     || !document.getElementById('add-modal').classList.contains('hidden')
     || !document.getElementById('onboarding-modal').classList.contains('hidden');

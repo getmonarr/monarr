@@ -132,7 +132,8 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             assistant_server._process_incident(id1)
         mock_rep.assert_called_once()
         inc1 = assistant_server._get_incident_copy(id1)
-        self.assertEqual(inc1["status"], "remediated")
+        self.assertEqual(inc1["status"], "pr_open")
+        self.assertEqual(inc1["pr_number"], 99)
         self.assertEqual(inc1["repair"]["pr_url"], "https://github.com/getmonarr/monarr/pull/99")
 
         # 2. code_fix + safe_to_auto_repair + ok_sync=False -> needs_repo_auth
@@ -252,6 +253,186 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", cmds[1])
         self.assertIn("--dangerously-skip-permissions", cmds[2])
         self.assertIn("accept-edits", cmds[2])
+
+    def test_detect_agy_oauth_token_and_auth_cooldown_on_78(self):
+        fake_home = os.path.join(self.cfg_dir, "home")
+        tok_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
+        os.makedirs(tok_dir, exist_ok=True)
+        with open(os.path.join(tok_dir, "antigravity-oauth-token"), "w", encoding="utf-8") as fh:
+            fh.write('{"token":{"access_token":"x","refresh_token":"y","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"a@b.com"}')
+
+        with patch.object(assistant_server, "HOME_DIR", fake_home):
+            self.assertTrue(assistant_server.detect_agy_credentials_present({}))
+
+        calls = []
+
+        def fail_78(cmd, cwd=None, timeout=90):
+            calls.append(cmd)
+            return 78, "", "AGY_AUTH_BREAKER_OPEN"
+
+        with patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+             patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy-guard"), \
+             patch.object(assistant_server, "run_cmd", side_effect=fail_78):
+            ok1, _, _, auth1, _, _ = assistant_server.run_backend_prompt("diag", mode="diagnose")
+            ok2, _, err2, auth2, _, _ = assistant_server.run_backend_prompt("diag", mode="diagnose")
+
+        self.assertFalse(ok1)
+        self.assertTrue(auth1)
+        self.assertFalse(ok2)
+        self.assertTrue(auth2)
+        self.assertIn("AGY_AUTH_BREAKER_OPEN", err2)
+        self.assertEqual(len(calls), 1)
+
+    def test_startup_zombie_sweep_and_blast_radius(self):
+        with assistant_server._INCIDENTS_LOCK:
+            assistant_server._save_incidents_locked(
+                [
+                    {"id": "inc-z1", "status": "researching", "error": None},
+                    {"id": "inc-z2", "status": "remediating", "error": None},
+                    {"id": "inc-ok", "status": "pr_open", "error": None},
+                ]
+            )
+        changed = assistant_server.sweep_zombie_incidents_on_startup()
+        self.assertTrue(changed)
+        z1 = assistant_server._get_incident_copy("inc-z1")
+        z2 = assistant_server._get_incident_copy("inc-z2")
+        ok = assistant_server._get_incident_copy("inc-ok")
+        self.assertEqual(z1["status"], "failed")
+        self.assertEqual(z1["error"], "interrupted_by_restart")
+        self.assertEqual(z2["status"], "failed")
+        self.assertEqual(ok["status"], "pr_open")
+
+        self.assertEqual(assistant_server.classify_blast_radius(["README.md"]), "low")
+        self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-indexers/src/btn_rpc.rs"]), "medium")
+        self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-bt/src/swarm.rs"]), "high")
+
+    def test_verification_sha_check_and_fail_closed_merge(self):
+        _, p1 = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": "bt:stall",
+                "severity": "warning",
+                "event_type": "monarr-web",
+                "title": "Slow control",
+                "async_mode": True,
+            }
+        )
+        inc_id = p1["incident"]["id"]
+        assistant_server._update_incident(
+            inc_id,
+            status="pr_open",
+            pr_number=42,
+            pr_url="https://github.com/getmonarr/monarr/pull/42",
+            head_sha="sha-111",
+            changed_files=["crates/monarr-bt/src/swarm.rs"],
+            blast_radius="high",
+        )
+
+        # Unverified merge must fail closed with 412
+        c_unv, _ = assistant_server.handle_incident_merge(inc_id, {"head_sha": "sha-111"})
+        self.assertEqual(c_unv, 412)
+
+        # SHA mismatch on verification returns 409
+        c_bad_sha, _ = assistant_server.handle_incident_verification(
+            inc_id, {"head_sha": "sha-other", "status": "pass"}
+        )
+        self.assertEqual(c_bad_sha, 409)
+
+        # Pass verification for sha-111
+        c_ok_ver, ver_body = assistant_server.handle_incident_verification(
+            inc_id,
+            {
+                "head_sha": "sha-111",
+                "status": "pass",
+                "runner": "mac-verifier",
+                "summary": "cargo test -p monarr-bt passed",
+                "tests_run": ["cargo test -p monarr-bt"],
+            },
+        )
+        self.assertEqual(c_ok_ver, 200)
+        self.assertEqual(ver_body["incident"]["status"], "verified_pass")
+
+        # High blast-radius requires exact confirm_phrase
+        c_phrase, _ = assistant_server.handle_incident_merge(inc_id, {"head_sha": "sha-111"})
+        self.assertEqual(c_phrase, 400)
+
+        # Live PR SHA drift returns 412
+        with patch.object(
+            assistant_server,
+            "run_cmd",
+            return_value=(0, '{"state":"OPEN","headRefOid":"sha-222","mergeable":"MERGEABLE"}', ""),
+        ):
+            c_drift, _ = assistant_server.handle_incident_merge(
+                inc_id, {"head_sha": "sha-111", "confirm_phrase": "merge #42"}
+            )
+            self.assertEqual(c_drift, 412)
+
+        # Verified + matching SHA + phrase succeeds via --squash --match-head-commit --delete-branch
+        cmds = []
+
+        def fake_gh(cmd, cwd=None, timeout=45):
+            cmds.append(cmd)
+            if cmd[:3] == ["gh", "pr", "view"] and "state,headRefOid,mergeable" in cmd:
+                return 0, '{"state":"OPEN","headRefOid":"sha-111","mergeable":"MERGEABLE"}', ""
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return 0, "Merged", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, '{"mergeCommit":{"oid":"merge-999"},"mergedAt":"2026-12-03T23:10:00Z"}', ""
+            return 0, "", ""
+
+        with patch.object(assistant_server, "run_cmd", side_effect=fake_gh):
+            c_merged, body_merged = assistant_server.handle_incident_merge(
+                inc_id, {"head_sha": "sha-111", "confirm_phrase": "merge #42"}
+            )
+        self.assertEqual(c_merged, 200)
+        self.assertTrue(body_merged["merged"])
+        self.assertFalse(body_merged["deployed"])
+        self.assertEqual(body_merged["incident"]["status"], "pr_merged")
+        self.assertEqual(body_merged["merge_commit_sha"], "merge-999")
+        merge_cmd = next(c for c in cmds if c[:3] == ["gh", "pr", "merge"])
+        self.assertIn("--squash", merge_cmd)
+        self.assertIn("--match-head-commit", merge_cmd)
+        self.assertIn("sha-111", merge_cmd)
+        self.assertIn("--delete-branch", merge_cmd)
+
+    def test_recovery_resolve_and_retry_supersedes_open_pr(self):
+        _, p1 = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": "indexer_down:btn-rpc",
+                "severity": "warning",
+                "event_type": "indexer_health_changed",
+                "title": "Indexer btn-rpc down",
+                "async_mode": True,
+            }
+        )
+        inc_id = p1["incident"]["id"]
+        assistant_server._update_incident(inc_id, status="diagnosed")
+        c_res, res_body = assistant_server.handle_resolve_incident(
+            {"fingerprint": "indexer_down:btn-rpc", "resolution_reason": "Indexer recovered"}
+        )
+        self.assertEqual(c_res, 200)
+        self.assertEqual(res_body["resolved_count"], 1)
+        self.assertEqual(assistant_server._get_incident_copy(inc_id)["status"], "resolved")
+
+        # Retry on pr_open supersedes and closes stale PR before queueing
+        assistant_server._update_incident(
+            inc_id,
+            status="pr_open",
+            pr_number=77,
+            pr_url="https://github.com/getmonarr/monarr/pull/77",
+            head_sha="sha-old",
+        )
+        closed_cmds = []
+
+        def fake_close(cmd, cwd=None, timeout=20):
+            closed_cmds.append(cmd)
+            return 0, "Closed", ""
+
+        with patch.object(assistant_server, "run_cmd", side_effect=fake_close):
+            c_ret, ret_body = assistant_server.handle_retry_incident({"incident_id": inc_id})
+        self.assertEqual(c_ret, 202)
+        self.assertTrue(any(c[:4] == ["gh", "pr", "close", "77"] for c in closed_cmds))
+        self.assertEqual(len(ret_body["incident"]["superseded_prs"]), 1)
+        self.assertIsNone(ret_body["incident"]["pr_number"])
 
 
 if __name__ == "__main__":

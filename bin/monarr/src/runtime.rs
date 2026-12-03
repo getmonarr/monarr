@@ -2053,6 +2053,8 @@ impl ControlPlane for MonarrRuntime {
         let mut status = json!({
             "instance_name": instance_name,
             "version": env!("CARGO_PKG_VERSION"),
+            "git_sha": env!("MONARR_GIT_SHA"),
+            "build_utc": env!("MONARR_BUILD_UTC"),
             "compiled_modules": compiled_count,
             "running_modules": running_count,
             "db_journal_mode": journal,

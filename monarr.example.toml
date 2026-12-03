@@ -65,6 +65,7 @@ assistant_auto_triage = true
 assistant_auto_repair = true
 assistant_triage_cooldown_secs = 1800
 assistant_triage_max_per_hour = 6
+assistant_allow_ui_merge = false
 
 [mcp]
 enable_stdio = true

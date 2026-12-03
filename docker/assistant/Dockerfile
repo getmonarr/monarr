@@ -33,8 +33,9 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && /home/agent/.local/bin/agy --version
 
 USER root
+COPY agy-guard /usr/local/bin/agy-guard
 RUN cp /home/agent/.local/bin/agy /usr/local/bin/agy \
-    && chmod 755 /usr/local/bin/agy \
+    && chmod 755 /usr/local/bin/agy /usr/local/bin/agy-guard \
     && rm -rf /home/agent/.local/bin/agy \
     && mkdir -p /home/agent/.local/bin /home/agent/.monarr-assistant /home/agent/repo /home/agent/worktrees \
     && chown -R agent:agent /home/agent
@@ -42,6 +43,7 @@ RUN cp /home/agent/.local/bin/agy /usr/local/bin/agy \
 USER agent
 ENV PATH="/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ENV npm_config_prefix="/home/agent/.local"
+ENV AGY_BIN="/usr/local/bin/agy-guard"
 COPY --chown=agent:agent assistant_server.py /app/assistant_server.py
 
 WORKDIR /home/agent
