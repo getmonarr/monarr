@@ -1622,11 +1622,15 @@ dependencies = [
  "hex",
  "monarr-core",
  "quick-xml",
+ "rustls",
  "serde",
  "sha2",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
