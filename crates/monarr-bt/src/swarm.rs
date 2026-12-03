@@ -389,7 +389,7 @@ impl TorrentRuntimeEntry {
             last_hillclimb_at: Mutex::new(None),
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
-            piece_buf_pool: Arc::new(PieceBufferPool::new(64)),
+            piece_buf_pool: Arc::new(PieceBufferPool::new(96)),
             epoch: Instant::now(),
             next_peer_key: AtomicU64::new(1),
         }

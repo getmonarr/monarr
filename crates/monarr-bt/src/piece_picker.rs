@@ -626,11 +626,10 @@ impl PiecePicker {
         // pieces never block completion.
         if out.len() < max_count && !any_unopened && !self.in_flight.is_empty() {
             let wide_tail = self.in_flight.len() > endgame_thresh;
-            if wide_tail && peer_rate_bps > 0 && peer_rate_bps < 512 * 1024 {
+            if wide_tail && peer_rate_bps > 0 && peer_rate_bps < 2 * 1024 * 1024 {
                 return out;
             }
-            let slow_peer =
-                self.in_flight.len() > 4 && peer_rate_bps > 0 && peer_rate_bps < 256 * 1024;
+            let medium_tail = !wide_tail && self.in_flight.len() > 4;
             let min_age = if self.piece_sizes.len() <= 2 {
                 Duration::ZERO
             } else if wide_tail {
@@ -648,7 +647,7 @@ impl PiecePicker {
                     .min(if self.in_flight.len() <= 4 {
                         tail_budget
                     } else {
-                        2
+                        1
                     });
             let mut candidates: Vec<(Instant, u32, usize)> = Vec::new();
             for (&piece_idx, piece) in &self.in_flight {
@@ -663,15 +662,20 @@ impl PiecePicker {
                         .min()
                         .unwrap_or(now);
                     let age = now.saturating_duration_since(oldest_ts);
-                    if slow_peer && age < Duration::from_millis(1200) {
+                    if medium_tail
+                        && peer_rate_bps > 0
+                        && peer_rate_bps < 1024 * 1024
+                        && age < Duration::from_millis(2500)
+                    {
                         continue;
                     }
                     let max_fanout = if wide_tail {
                         2
-                    } else if self.in_flight.len() <= 4 && age >= Duration::from_secs(3) {
+                    } else if self.in_flight.len() <= 4 && age >= Duration::from_millis(2200) {
                         max_fanout_dial
-                    } else if (self.in_flight.len() <= 4 && age >= Duration::from_millis(1500))
-                        || age >= Duration::from_secs(4)
+                    } else if !wide_tail
+                        && self.in_flight.len() > 4
+                        && age >= Duration::from_secs(4)
                     {
                         max_fanout_dial.min(3)
                     } else {
@@ -1024,10 +1028,10 @@ mod tests {
     #[test]
     fn endgame_waits_for_bounded_tail_and_caps_duplicates_per_pump() {
         let now = Instant::now();
-        let later_600 = now + Duration::from_millis(600);
-        let later_900 = now + Duration::from_millis(900);
+        let later_1600 = now + Duration::from_millis(1600);
+        let later_2000 = now + Duration::from_millis(2000);
 
-        // > 20 in-flight pieces (all opened): endgame must not fire even after 900ms.
+        // > 12 in-flight pieces (all opened): wide-tail age gate (2800ms) blocks duplicates at +2000ms.
         let large_map = dummy_map(25, 16_384, 25 * 16_384);
         let mut large_picker = PiecePicker::new(Bitfield::new(25), &large_map);
         let mut large_bf = Bitfield::new(25);
@@ -1039,13 +1043,13 @@ mod tests {
         assert_eq!(large_picker.next_requests(1, &large_bf, 25, now).len(), 25);
         assert_eq!(
             large_picker
-                .next_requests_with_rate(2, &large_bf, 16, later_900, 2 * 1024 * 1024)
+                .next_requests_with_rate(2, &large_bf, 16, later_2000, 2 * 1024 * 1024)
                 .len(),
             0
         );
 
-        // <= 20 (and > 4) in-flight pieces: age gate blocks now, skips slow peer at +600ms,
-        // and emits at most 2 duplicates onto fast peer at +600ms.
+        // <= 12 (and > 4) in-flight pieces: age gate blocks now, skips < 1 MiB/s peer before 2500ms,
+        // and emits at most 1 duplicate onto >= 1 MiB/s peer at +1600ms.
         let tail_map = dummy_map(10, 16_384, 10 * 16_384);
         let mut tail_picker = PiecePicker::new(Bitfield::new(10), &tail_map);
         let mut tail_bf = Bitfield::new(10);
@@ -1063,15 +1067,15 @@ mod tests {
         );
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_600, 64 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 64 * 1024)
                 .len(),
             0
         );
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_600, 2 * 1024 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 2 * 1024 * 1024)
                 .len(),
-            2
+            1
         );
     }
 
@@ -1113,19 +1117,19 @@ mod tests {
                 .len(),
             0
         );
-        // At +1500ms, in_flight.len() <= 4 allows max_fanout=3 -> peer 3 gets both blocks.
+        // At +2200ms, in_flight.len() <= 4 allows max_fanout=3 -> peer 3 gets both blocks.
         assert_eq!(
             picker
-                .next_requests(3, &bf, 2, now + Duration::from_millis(1500))
+                .next_requests(3, &bf, 2, now + Duration::from_millis(2200))
                 .len(),
             2
         );
-        // At +3500ms, age >= 3s allows max_fanout=4 -> peer 4 rescues both blocks too.
+        // Default endgame_max_fanout is 3, so peer 4 does not add a 4th copy.
         assert_eq!(
             picker
                 .next_requests(4, &bf, 2, now + Duration::from_millis(3500))
                 .len(),
-            2
+            0
         );
     }
 
@@ -1195,17 +1199,17 @@ mod tests {
         picker.on_peer_bitfield(&bf);
         assert_eq!(picker.next_requests(1, &bf, 6, now).len(), 6);
 
-        // Decayed peer (32 KiB/s) at +600ms is gated out (< 1200ms).
+        // Decayed peer (32 KiB/s) at +1600ms is gated out (< 2500ms slow-peer medium-tail gate).
         assert_eq!(
             picker
-                .next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(600), 32 * 1024)
+                .next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(1600), 32 * 1024)
                 .len(),
             0
         );
-        // Once straggler block reaches >= 1500ms, even a decayed-rate peer rescues it cleanly.
+        // Once straggler block reaches >= 2500ms, even a decayed-rate peer rescues 1 block cleanly.
         let rescue =
-            picker.next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(1500), 32 * 1024);
-        assert_eq!(rescue.len(), 2);
+            picker.next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(2600), 32 * 1024);
+        assert_eq!(rescue.len(), 1);
     }
 
     #[test]
@@ -1265,23 +1269,23 @@ mod tests {
         assert_eq!(picker.next_requests(1, &bf, 20, now).len(), 20);
         assert!(picker.is_endgame_tail());
 
-        // Before 1200ms wide-tail gate, fast peer gets 0 duplicates when >12 pieces are in flight.
+        // Before 2800ms wide-tail gate, fast peer gets 0 duplicates when >12 pieces are in flight.
         assert_eq!(
             picker
                 .next_requests_with_rate(
                     2,
                     &bf,
                     8,
-                    now + Duration::from_millis(900),
+                    now + Duration::from_millis(2000),
                     2 * 1024 * 1024
                 )
                 .len(),
             0
         );
-        // Past 1200ms wide-tail gate, fast peer rescues 2 straggler blocks; slow <512 KiB/s peer does not.
+        // Past 2800ms wide-tail gate, fast (>= 2 MiB/s) peer rescues 1 straggler block; <2 MiB/s peer does not.
         assert_eq!(
             picker
-                .next_requests_with_rate(3, &bf, 8, now + Duration::from_millis(1300), 256 * 1024)
+                .next_requests_with_rate(3, &bf, 8, now + Duration::from_millis(2900), 1024 * 1024)
                 .len(),
             0
         );
@@ -1289,9 +1293,9 @@ mod tests {
             2,
             &bf,
             8,
-            now + Duration::from_millis(1300),
+            now + Duration::from_millis(2900),
             2 * 1024 * 1024,
         );
-        assert_eq!(rescue.len(), 2);
+        assert_eq!(rescue.len(), 1);
     }
 }
