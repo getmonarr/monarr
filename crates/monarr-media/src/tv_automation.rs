@@ -1445,7 +1445,7 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
-    async fn refresh_single_tv_show_tvmaze(&self, item: &CatalogItem) -> Result<usize> {
+    pub(crate) async fn refresh_single_tv_show_tvmaze(&self, item: &CatalogItem) -> Result<usize> {
         let ext_ids = self
             .db
             .list_external_ids(&item.id)
@@ -1551,10 +1551,38 @@ impl MediaManager {
                 item.title
             )));
         };
+        let mut resolved_overview: Option<String> = None;
+        let mut resolved_network: Option<String> = None;
+        if let Some(ref poster_url) = resolved_poster_url {
+            let _ = self
+                .db
+                .upsert_catalog_artwork(
+                    &monarr_db::CatalogArtworkRow {
+                        catalog_item_id: item.id.clone(),
+                        kind: "poster".to_string(),
+                        season_number: -1,
+                        source: "tvmaze".to_string(),
+                        source_ref: poster_url.clone(),
+                        cache_key: Some(format!("{}:poster:-1:tvmaze", item.id)),
+                        pinned: false,
+                        width: None,
+                        height: None,
+                        etag: None,
+                        updated_at: Utc::now(),
+                    },
+                    true,
+                )
+                .await;
+        }
         if resolved_poster_url.is_none()
-            && item
+            || item
                 .metadata_json
-                .get("poster_url")
+                .get("overview")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            || item
+                .metadata_json
+                .get("network")
                 .and_then(Value::as_str)
                 .is_none_or(|s| s.trim().is_empty())
         {
@@ -1562,26 +1590,94 @@ impl MediaManager {
                 .tvmaze_get_json(&format!("https://api.tvmaze.com/shows/{maze_id}"))
                 .await
             {
-                resolved_poster_url = show_val
-                    .pointer("/image/original")
-                    .or_else(|| show_val.pointer("/image/medium"))
+                if resolved_poster_url.is_none() {
+                    resolved_poster_url = show_val
+                        .pointer("/image/original")
+                        .or_else(|| show_val.pointer("/image/medium"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                        .map(ToOwned::to_owned);
+                }
+                resolved_overview = show_val
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(crate::metadata::strip_html_tags)
+                    .filter(|s| !s.is_empty());
+                resolved_network = show_val
+                    .pointer("/network/name")
+                    .or_else(|| show_val.pointer("/webChannel/name"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| s.starts_with("https://"))
+                    .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
             }
         }
         if let Some(ref poster_url) = resolved_poster_url {
-            if item
-                .metadata_json
-                .get("poster_url")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                let mut updated = item.clone();
-                if let Some(obj) = updated.metadata_json.as_object_mut() {
-                    obj.insert("poster_url".to_string(), json!(poster_url));
+            let _ = self
+                .db
+                .upsert_catalog_artwork(
+                    &monarr_db::CatalogArtworkRow {
+                        catalog_item_id: item.id.clone(),
+                        kind: "poster".to_string(),
+                        season_number: -1,
+                        source: "tvmaze".to_string(),
+                        source_ref: poster_url.clone(),
+                        cache_key: Some(format!("{}:poster:-1:tvmaze", item.id)),
+                        pinned: false,
+                        width: None,
+                        height: None,
+                        etag: None,
+                        updated_at: Utc::now(),
+                    },
+                    true,
+                )
+                .await;
+        }
+        {
+            let mut updated = self
+                .db
+                .get_catalog_item(&item.id)
+                .await?
+                .unwrap_or_else(|| item.clone());
+            let mut changed = false;
+            if let Some(obj) = updated.metadata_json.as_object_mut() {
+                if !obj.contains_key("tvmaze_id") {
+                    obj.insert("tvmaze_id".to_string(), json!(maze_id));
+                    changed = true;
                 }
+                if let Some(ref poster_url) = resolved_poster_url {
+                    if obj
+                        .get("poster_url")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("poster_url".to_string(), json!(poster_url));
+                        changed = true;
+                    }
+                }
+                if let Some(ref ov) = resolved_overview {
+                    if obj
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("overview".to_string(), json!(ov));
+                        changed = true;
+                    }
+                }
+                if let Some(ref net) = resolved_network {
+                    if obj
+                        .get("network")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("network".to_string(), json!(net));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
                 updated.updated_at = Utc::now();
                 let _ = self.db.upsert_catalog_item(&updated).await;
             }

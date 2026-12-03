@@ -80,11 +80,11 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </span>
 </button>
 <div class="nav-sep" role="separator"></div>
-<button class="nav-item" data-tab="tv" title="TV (Sonarr)" onclick="showTab('tv', this)">
+<button class="nav-item" data-tab="tv" title="TV Series" onclick="showTab('tv', this)">
 <span class="nav-item-main"><span data-ico="tv"></span><span>Series</span></span>
 <span class="nav-badge blue hidden" id="nav-badge-tv">0</span>
 </button>
-<button class="nav-item" data-tab="movies" title="Movies (Radarr)" onclick="showTab('movies', this)">
+<button class="nav-item" data-tab="movies" title="Movies" onclick="showTab('movies', this)">
 <span class="nav-item-main"><span data-ico="movie"></span><span>Movies</span></span>
 <span class="nav-badge hidden" id="nav-badge-movies">0</span>
 </button>
@@ -251,6 +251,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddLibraryModal('tv')"><span data-ico="plus"></span><span>Add Series</span></button>
 <button class="tb-btn" type="button" onclick="discoverLibraryFromUi()"><span data-ico="folder"></span><span>Discover FS</span></button>
+<button class="tb-btn" type="button" onclick="refreshMissingMetadataFromUi('tv')"><span data-ico="sync"></span><span>Refresh Artwork</span></button>
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
 </div>
 <div class="tb-group">
@@ -267,7 +268,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 </div>
 <div class="arr-page-body">
-<div class="row"><span class="small muted" id="tv-summary">TV (Sonarr) catalog</span></div>
+<div class="row"><span class="small muted" id="tv-summary">TV Series catalog</span><span class="small muted" id="tv-meta-coverage"></span></div>
 <div id="tv-container"></div>
 <div id="tv-pager" class="pager"></div>
 </div>
@@ -277,6 +278,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-toolbar">
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddLibraryModal('movie')"><span data-ico="plus"></span><span>Add Movie</span></button>
+<button class="tb-btn" type="button" onclick="refreshMissingMetadataFromUi('movie')"><span data-ico="sync"></span><span>Refresh Artwork</span></button>
 <div class="tb-sep"></div>
 <div class="segmented">
 <button class="seg-btn active" id="mv-sub-movies" type="button" onclick="setMoviesSub('movies')">Movies</button>
@@ -303,7 +305,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 </div>
 <div class="arr-page-body">
-<div class="row"><span class="small muted" id="movies-summary">Movies (Radarr) catalog</span></div>
+<div class="row"><span class="small muted" id="movies-summary">Movies catalog</span><span class="small muted" id="movies-meta-coverage"></span></div>
 <div id="movies-container"></div>
 <div id="movies-pager" class="pager"></div>
 </div>
@@ -1007,8 +1009,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="arr-toolbar">
 <div class="tb-group">
 <div class="segmented">
-<button class="seg-btn active" id="rules-kind-tv" type="button" onclick="setRulesKind('tv')">TV (Sonarr)</button>
-<button class="seg-btn" id="rules-kind-movie" type="button" onclick="setRulesKind('movie')">Movies (Radarr)</button>
+<button class="seg-btn active" id="rules-kind-tv" type="button" onclick="setRulesKind('tv')">TV Series</button>
+<button class="seg-btn" id="rules-kind-movie" type="button" onclick="setRulesKind('movie')">Movies</button>
 </div>
 <div class="tb-sep"></div>
 <button class="tb-btn" type="button" onclick="saveNamingConfig()"><span data-ico="save"></span><span>Save Naming</span></button>

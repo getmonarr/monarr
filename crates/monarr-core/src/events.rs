@@ -127,6 +127,13 @@ pub enum MonarrEvent {
         dry_run: bool,
         at: DateTime<Utc>,
     },
+    MetadataBackfillUpdated {
+        processed: usize,
+        updated: usize,
+        remaining: usize,
+        failed: usize,
+        at: DateTime<Utc>,
+    },
     PolicyBundleSynced {
         bundle_id: String,
         dry_run: bool,

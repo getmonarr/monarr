@@ -1077,8 +1077,8 @@
     ? `${fmtBytes(inodeStats.unique_bytes)} unique · ${Number(inodeStats.shared_hardlink_files || 0).toLocaleString()} hardlinked (${fmtBytes(inodeStats.saved_bytes)} saved)`
     : 'No disk roots scanned yet';
    const kpis = [
-    { label: 'TV Series (Sonarr)', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
-    { label: 'Movies (Radarr)', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
+    { label: 'TV Series', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
+    { label: 'Movies', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
     { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
     { label: 'Missing (Released)', val: Number(missingCount).toLocaleString(), sub: `${Number(cutoffCount).toLocaleString()} cutoff upgrades · ${Number(unreleasedCount).toLocaleString()} unreleased`, tab: 'wanted' },
     { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
@@ -2117,7 +2117,8 @@
    if (state.tv.monitored === 'true') items = items.filter(i => i.monitored);
    if (state.tv.monitored === 'false') items = items.filter(i => !i.monitored);
    state.tv.total = d.total ?? items.length;
-   document.getElementById('tv-summary').textContent = `TV Series (Sonarr) · ${state.tv.total} tracked`;
+   document.getElementById('tv-summary').textContent = `TV Series · ${state.tv.total} tracked`;
+   loadMetadataCoverageBadge('tv');
    if (items.length === 0) {
     box.replaceChildren(el('div', { class: 'empty-state', text: 'No TV series match current filter.' }));
    } else if (state.tv.view === 'grid') {
@@ -2202,7 +2203,7 @@
      !q || (c.title || '').toLowerCase().includes(q)
     );
     const slice = filtered.slice(state.movies.offset, state.movies.offset + state.movies.limit);
-    document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${filtered.length} TMDb collections`;
+    document.getElementById('movies-summary').textContent = `Movies · ${filtered.length} TMDb collections`;
     if (slice.length === 0) {
      box.replaceChildren(el('div', { class: 'empty-state', text: 'No collections match filter.' }));
     } else {
@@ -2236,7 +2237,8 @@
    const d = await apiJson(url);
    const items = d.items || [];
    state.movies.total = d.total ?? items.length;
-   document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${state.movies.total} tracked films`;
+   document.getElementById('movies-summary').textContent = `Movies · ${state.movies.total} tracked films`;
+   loadMetadataCoverageBadge('movie');
    if (items.length === 0) {
     box.replaceChildren(el('div', { class: 'empty-state', text: 'No movies match current filter.' }));
    } else if (state.movies.view === 'grid') {
@@ -2521,23 +2523,31 @@
    );
    const seasons = data.seasons || [];
    const heroPoster = buildPosterMedia(item.title || itemId, item.year, sm.network, item.monitored, sm.poster_url, item.title || itemId, 'arr-hero-poster');
-   const hero = el('div', { class: 'arr-hero', style: `background:${bannerGradient(item.title || itemId)};` },
+   const heroFanart = safePosterUrl(sm.fanart_url || item.metadata_json?.fanart_url);
+   const hero = el('div', { class: 'arr-hero' + (heroFanart ? ' has-fanart' : ''), style: `background:${bannerGradient(item.title || itemId)};` },
     heroPoster,
     el('div', { style: 'flex:1;min-width:0;' },
-     el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;' },
+     el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;flex-wrap:wrap;' },
       el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
       solidPill(sm.series_status || 'continuing', String(sm.series_status || '').toLowerCase() === 'ended' ? 'ok' : 'info')
      ),
-     el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;' },
+     el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap;' },
       sm.network ? solidPill(sm.network, 'muted') : null,
       solidPill(item.quality_profile || 'default', 'muted'),
       solidPill(`${st.episode_file_count ?? 0}/${st.episode_count ?? 0} Episodes`, (st.episode_file_count ?? 0) >= (st.episode_count ?? 0) ? 'ok' : 'bad'),
       solidPill(fmtBytes(st.total_size_bytes), 'muted'),
       ...(data.tags || []).map(t => solidPill('#' + t, 'violet'))
      ),
-     sm.overview ? el('p', { class: 'arr-hero-overview', text: sm.overview }) : null
+     sm.overview ? el('p', { class: 'arr-hero-overview', text: sm.overview }) : null,
+     el('div', { class: 'flex', style: 'gap:6px;margin-top:8px;flex-wrap:wrap;' },
+      el('button', { class: 'btn sm', onclick: () => window.openArtworkPickerModal(itemId, item.title || itemId) }, 'Change Artwork'),
+      el('button', { class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''), onclick: () => window.refreshSingleMetadataFromUi(itemId) }, 'Refresh Metadata')
+     )
     )
    );
+   if (heroFanart) {
+    hero.style.backgroundImage = `linear-gradient(90deg, rgba(11,15,24,0.92) 0%, rgba(11,15,24,0.72) 55%, rgba(11,15,24,0.88) 100%), url(${JSON.stringify(heroFanart)})`;
+   }
    body.replaceChildren(
     hero,
     el('div', { class: 'subbox row', style: 'flex-wrap:wrap;' },
@@ -2651,23 +2661,31 @@
    { key: 'physical', label: 'Physical', date: mm.physical_release, reached: Boolean(mm.physical_release && new Date(mm.physical_release) <= new Date()) },
   ];
   const movieHeroPoster = buildPosterMedia(item.title || itemId, item.year, mm.studio, item.monitored, mm.poster_url, item.title || itemId, 'arr-hero-poster');
-  const movieHero = el('div', { class: 'arr-hero', style: `background:${bannerGradient(item.title || itemId)};` },
+  const movieHeroFanart = safePosterUrl(mm.fanart_url || item.metadata_json?.fanart_url);
+  const movieHero = el('div', { class: 'arr-hero' + (movieHeroFanart ? ' has-fanart' : ''), style: `background:${bannerGradient(item.title || itemId)};` },
    movieHeroPoster,
    el('div', { style: 'flex:1;min-width:0;' },
-    el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;' },
+    el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;flex-wrap:wrap;' },
      el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
      solidPill(data.available_now ? 'Availability Met' : 'Waiting Window', data.available_now ? 'ok' : 'warn')
     ),
-    el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;' },
+    el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap;' },
      mm.studio ? solidPill(mm.studio, 'muted') : null,
      solidPill(item.quality_profile || 'default', 'muted'),
      solidPill('MinAvail: ' + (mm.minimum_availability || 'released'), 'info'),
      mm.collection_title ? solidPill(mm.collection_title, 'violet') : null,
      ...(data.tags || []).map(t => solidPill('#' + t, 'muted'))
     ),
-    mm.overview ? el('p', { class: 'arr-hero-overview', text: mm.overview }) : null
+    mm.overview ? el('p', { class: 'arr-hero-overview', text: mm.overview }) : null,
+    el('div', { class: 'flex', style: 'gap:6px;margin-top:8px;flex-wrap:wrap;' },
+     el('button', { class: 'btn sm', onclick: () => window.openArtworkPickerModal(itemId, item.title || itemId) }, 'Change Artwork'),
+     el('button', { class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''), onclick: () => window.refreshSingleMetadataFromUi(itemId) }, 'Refresh Metadata')
+    )
    )
   );
+  if (movieHeroFanart) {
+   movieHero.style.backgroundImage = `linear-gradient(90deg, rgba(11,15,24,0.92) 0%, rgba(11,15,24,0.72) 55%, rgba(11,15,24,0.88) 100%), url(${JSON.stringify(movieHeroFanart)})`;
+  }
   body.replaceChildren(
    movieHero,
    el('div', { class: 'avail-stepper' }, ...stages.map(st =>
@@ -6952,36 +6970,263 @@
   );
   document.getElementById('add-modal').classList.remove('hidden');
  };
+ async function loadMetadataCoverageBadge(kind) {
+  const elId = kind === 'movie' ? 'movies-meta-coverage' : 'tv-meta-coverage';
+  const node = document.getElementById(elId);
+  if (!node) return;
+  try {
+   const st = await apiJson('/api/v1/metadata/status');
+   const cov = st.coverage || {};
+   const total = cov.total_items || 0;
+   const postersOk = Math.max(0, total - (cov.missing_poster || 0));
+   const fanartOk = Math.max(0, total - (cov.missing_fanart || 0));
+   const keyTag = st.tmdb_configured ? 'TMDB ready' : 'TMDB key unset';
+   node.textContent = total > 0
+    ? `Posters ${postersOk}/${total} · Fanart ${fanartOk}/${total} · ${keyTag}`
+    : keyTag;
+  } catch (_) {}
+ }
+ window.refreshMissingMetadataFromUi = async (kind) => {
+  try {
+   toast('Refreshing missing metadata & artwork...', 'info');
+   const rep = await apiJson('/api/v1/metadata/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, missing_only: true, limit: 50 }),
+   });
+   toast(`Metadata refresh: ${rep.updated ?? 0} updated (${rep.processed ?? 0} checked)`, 'ok');
+   loadMetadataCoverageBadge(kind);
+   if (kind === 'movie') loadMovies(); else loadTv();
+  } catch (_) {}
+ };
+ window.refreshSingleMetadataFromUi = async (itemId) => {
+  try {
+   const rep = await apiJson('/api/v1/metadata/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item_id: itemId, force: true }),
+   });
+   toast(`Refreshed ${rep.title || itemId}${rep.provider_used ? ' via ' + rep.provider_used : ''}`, rep.error ? 'warn' : 'ok');
+   loadDrawerData();
+   window.refreshActiveTab();
+  } catch (_) {}
+ };
+ window.openArtworkPickerModal = async (itemId, title) => {
+  document.getElementById('add-modal-title').textContent = `Artwork Picker · ${title || itemId}`;
+  const body = document.getElementById('add-modal-body');
+  let activeKind = 'poster';
+  const tabsWrap = el('div', { class: 'flex', style: 'gap:8px;justify-content:space-between;flex-wrap:wrap;' });
+  const btnPoster = el('button', { class: 'btn sm primary', type: 'button', onclick: () => { activeKind = 'poster'; renderPicker(); } }, 'Poster');
+  const btnFanart = el('button', { class: 'btn sm', type: 'button', onclick: () => { activeKind = 'fanart'; renderPicker(); } }, 'Fanart / Backdrop');
+  const resetBtn = el('button', {
+   class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+   type: 'button',
+   onclick: async () => {
+    await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ kind: activeKind, unpin: true }),
+    });
+    toast(`Reverted ${activeKind} to automatic selection`, 'ok');
+    renderPicker();
+    loadDrawerData();
+    window.refreshActiveTab();
+   },
+  }, 'Reset to Auto');
+  tabsWrap.replaceChildren(el('div', { class: 'flex', style: 'gap:6px;' }, btnPoster, btnFanart), resetBtn);
+  const grid = el('div', { class: 'artwork-picker-grid' }, el('div', { class: 'small muted', text: 'Loading candidates...' }));
+  body.replaceChildren(tabsWrap, grid);
+  document.getElementById('add-modal').classList.remove('hidden');
+
+  async function renderPicker() {
+   btnPoster.className = activeKind === 'poster' ? 'btn sm primary' : 'btn sm';
+   btnFanart.className = activeKind === 'fanart' ? 'btn sm primary' : 'btn sm';
+   grid.className = 'artwork-picker-grid' + (activeKind === 'fanart' ? ' fanart-mode' : '');
+   grid.replaceChildren(el('div', { class: 'small muted', text: 'Loading candidates...' }));
+   try {
+    const res = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/candidates?kind=${encodeURIComponent(activeKind)}`);
+    const cands = res.candidates || [];
+    if (cands.length === 0) {
+     grid.replaceChildren(el('div', { class: 'small muted', text: 'No artwork candidates found for this item yet. Try configuring media.tmdb_api_key or refreshing metadata.' }));
+     return;
+    }
+    grid.replaceChildren(...cands.map(c => {
+     const safe = safePosterUrl(c.preview_url);
+     return el('div', { class: 'artwork-choice' + (c.pinned ? ' pinned' : '') },
+      safe ? el('img', { src: safe, alt: c.source || activeKind, loading: 'lazy' }) : el('div', { class: 'small muted', text: 'Preview unavailable' }),
+      el('div', { class: 'row', style: 'gap:4px;align-items:center;' },
+       pill(String(c.source || 'auto').toUpperCase(), c.pinned ? 'ok' : 'info'),
+       c.pinned ? pill('Pinned', 'ok') : (c.width && c.height ? el('span', { class: 'mono small muted', text: `${c.width}x${c.height}` }) : null)
+      ),
+      el('button', {
+       class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+       type: 'button',
+       onclick: async () => {
+        await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ kind: activeKind, source: c.source, source_ref: c.source_ref }),
+        });
+        toast(`Pinned ${activeKind} from ${c.source}`, 'ok');
+        renderPicker();
+        loadDrawerData();
+        window.refreshActiveTab();
+       },
+      }, c.pinned ? 'Pinned' : 'Pin Artwork')
+     );
+    }));
+   } catch (_) {
+    grid.replaceChildren(el('div', { class: 'small muted', text: 'Failed to load artwork candidates.' }));
+   }
+  }
+  renderPicker();
+ };
  window.openAddLibraryModal = (kind) => {
   document.getElementById('add-modal-title').textContent = kind === 'tv' ? 'Add TV Series' : 'Add Movie';
-  const title = el('input', { type: 'text', placeholder: 'Title...', style: 'width:100%;' });
-  const yr = el('input', { type: 'text', placeholder: 'Year (optional)', style: 'width:100%;' });
-  const ext = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', style: 'width:100%;' });
-  document.getElementById('add-modal-body').replaceChildren(
-   title, yr, ext,
-   el('div', { class: 'row', style: 'justify-content:flex-end;' },
-    el('button', {
-     class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
-     onclick: async () => {
-      await apiJson('/api/v1/library', {
-       method: 'POST',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({
-        kind,
-        title: title.value.trim(),
-        year: yr.value ? Number(yr.value) : null,
-        external_id: ext.value.trim() || null,
-        monitored: true,
-       }),
-      });
-      window.closeAddModal();
-      toast('Added to library', 'ok');
-      if (kind === 'tv') loadTv(); else loadMovies();
+  const body = document.getElementById('add-modal-body');
+  const qInput = el('input', { type: 'text', placeholder: kind === 'tv' ? 'Search TMDB / TVMaze series...' : 'Search TMDB movies...', style: 'width:100%;' });
+  const hintBox = el('div', { class: 'small muted hidden' });
+  const resultsBox = el('div', { class: 'lookup-results' }, el('div', { class: 'small muted', text: 'Type at least 2 characters to search...' }));
+  const confirmPanel = el('div', { class: 'subbox view-stack hidden', style: 'gap:8px;margin-top:8px;' });
+  const profileInp = el('input', { type: 'text', placeholder: 'Quality profile (default)', value: 'default', style: 'flex:1;' });
+  const monitoredChk = el('input', { type: 'checkbox', checked: true });
+  let selectedCandidate = null;
+  let searchTimer = null;
+
+  function selectCandidate(c) {
+   selectedCandidate = c;
+   confirmPanel.classList.remove('hidden');
+   const addBtn = el('button', {
+    class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+    type: 'button',
+    onclick: async () => {
+     await apiJson('/api/v1/library', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+       kind,
+       title: c.title,
+       year: c.year ?? null,
+       tmdb_id: c.tmdb_id ?? null,
+       tvdb_id: c.tvdb_id ?? null,
+       tvmaze_id: c.tvmaze_id ?? null,
+       imdb_id: c.imdb_id ?? null,
+       poster_url: c.poster_url ?? null,
+       fanart_url: c.fanart_url ?? null,
+       overview: c.overview ?? null,
+       quality_profile: profileInp.value.trim() || 'default',
+       monitored: monitoredChk.checked,
+      }),
+     });
+     window.closeAddModal();
+     toast(`Added ${c.title} & hydrated metadata`, 'ok');
+     if (kind === 'tv') loadTv(); else loadMovies();
+    },
+   }, c.in_library ? 'Already in Library' : 'Add & Hydrate');
+   if (c.in_library) addBtn.disabled = true;
+   confirmPanel.replaceChildren(
+    el('div', { class: 'row' },
+     el('strong', { text: `${c.title}${c.year ? ' (' + c.year + ')' : ''}` }),
+     pill(String(c.provider || '').toUpperCase(), 'info')
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+     profileInp,
+     el('label', { class: 'flex small', style: 'gap:4px;' }, monitoredChk, 'Monitored'),
+     addBtn
+    )
+   );
+  }
+
+  async function runLookup(q) {
+   if (q.trim().length < 2) {
+    resultsBox.replaceChildren(el('div', { class: 'small muted', text: 'Type at least 2 characters to search...' }));
+    return;
+   }
+   resultsBox.replaceChildren(el('div', { class: 'small muted', text: 'Searching...' }));
+   try {
+    const res = await apiJson(`/api/v1/metadata/lookup?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q.trim())}`);
+    if (res.note) {
+     hintBox.classList.remove('hidden');
+     hintBox.replaceChildren(
+      el('span', { text: res.note + ' ' }),
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       onclick: () => { window.closeAddModal(); window.showTab('config'); },
+      }, 'Open Secrets Vault')
+     );
+    } else {
+     hintBox.classList.add('hidden');
+    }
+    const cands = res.candidates || [];
+    if (cands.length === 0) {
+     resultsBox.replaceChildren(el('div', { class: 'small muted', text: 'No matches found.' }));
+     return;
+    }
+    resultsBox.replaceChildren(...cands.map(c => {
+     const safe = safePosterUrl(c.poster_url);
+     return el('button', {
+      type: 'button',
+      class: 'lookup-card' + (selectedCandidate === c ? ' selected' : ''),
+      onclick: () => { selectCandidate(c); },
      },
-    }, 'Add Item')
+      safe ? el('img', { class: 'lookup-thumb', src: safe, alt: c.title || '' }) : el('div', { class: 'lookup-thumb' }),
+      el('div', { class: 'lookup-meta' },
+       el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+        el('strong', { text: c.title || '' }),
+        c.year ? el('span', { class: 'small muted', text: `(${c.year})` }) : null,
+        c.network_or_studio ? pill(c.network_or_studio, 'muted') : null,
+        c.in_library ? pill('In Library', 'ok') : pill(String(c.provider || '').toUpperCase(), 'info')
+       ),
+       c.overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: c.overview }) : null
+      )
+     );
+    }));
+   } catch (_) {
+    resultsBox.replaceChildren(el('div', { class: 'small muted', text: 'Lookup failed — use manual entry below.' }));
+   }
+  }
+
+  qInput.addEventListener('input', () => {
+   clearTimeout(searchTimer);
+   searchTimer = setTimeout(() => runLookup(qInput.value), 250);
+  });
+
+  const mTitle = el('input', { type: 'text', placeholder: 'Title...', style: 'width:100%;' });
+  const mYr = el('input', { type: 'text', placeholder: 'Year (optional)', style: 'width:100%;' });
+  const mExt = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', style: 'width:100%;' });
+  const manualDetails = el('details', { style: 'margin-top:8px;' },
+   el('summary', { class: 'small muted', text: 'Manual Entry (offline / direct ID)' }),
+   el('div', { class: 'view-stack', style: 'gap:6px;margin-top:6px;' },
+    mTitle, mYr, mExt,
+    el('div', { class: 'row', style: 'justify-content:flex-end;' },
+     el('button', {
+      class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+      type: 'button',
+      onclick: async () => {
+       await apiJson('/api/v1/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         kind,
+         title: mTitle.value.trim(),
+         year: mYr.value ? Number(mYr.value) : null,
+         external_id: mExt.value.trim() || null,
+         monitored: true,
+        }),
+       });
+       window.closeAddModal();
+       toast('Added to library', 'ok');
+       if (kind === 'tv') loadTv(); else loadMovies();
+      },
+     }, 'Add Manually')
+    )
    )
   );
+
+  body.replaceChildren(qInput, hintBox, resultsBox, confirmPanel, manualDetails);
   document.getElementById('add-modal').classList.remove('hidden');
+  setTimeout(() => qInput.focus(), 20);
  };
  window.discoverLibraryFromUi = async () => {
   try {
@@ -7065,12 +7310,12 @@
    tips: 'Click the ? button on any yellow/red event row to diagnose that exact warning or error with AGY.',
   },
   'kpi:tv': {
-   what: 'Total TV Series tracked in Monarr SQLite catalog synchronized from Sonarr and local filesystem discovery.',
+   what: 'Total TV Series tracked in Monarr SQLite catalog hydrated via native TVMaze/TMDB metadata, Plex, and local disk discovery.',
    why: 'Click the KPI card to open the TV Series wall.',
-   tips: 'Use Discover FS on the Series tab if disk files are missing from the catalog.',
+   tips: 'Use Discover FS on the Series tab if disk files are missing, or Refresh Artwork to backfill posters.',
   },
   'kpi:movies': {
-   what: 'Total Movies tracked in Monarr SQLite catalog synchronized from Radarr and TMDb availability metadata.',
+   what: 'Total Movies tracked in Monarr SQLite catalog hydrated via native TMDB metadata, Plex, and local disk discovery.',
    why: 'Click the KPI card to browse posters, monitored status, and collections.',
    tips: 'Missing cutoff or unreleased movies also appear under Wanted and Calendar.',
   },

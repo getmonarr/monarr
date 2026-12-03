@@ -1,3 +1,7 @@
+pub mod artwork;
+
+pub use artwork::ArtworkStore;
+
 use chrono::{DateTime, Utc};
 use monarr_core::{DeletePolicy, ImportMode, InodeRecord, InodeStats, MonarrError, Result};
 use monarr_db::Database;

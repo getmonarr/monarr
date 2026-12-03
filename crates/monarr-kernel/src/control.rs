@@ -652,4 +652,41 @@ pub trait ControlPlane: Send + Sync {
     async fn plex_library_enrichment(&self) -> Result<Value> {
         Ok(serde_json::json!({ "artwork_mode": "off", "items": {} }))
     }
+
+    // -------------------------------------------------------------------------
+    // Native Monarr Metadata & Unified Artwork
+    // -------------------------------------------------------------------------
+
+    async fn metadata_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn metadata_lookup(&self, _kind: &str, _query: &str, _year: Option<i32>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn metadata_refresh(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_candidates(&self, _item_id: &str, _kind: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_pin(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_signed(
+        &self,
+        item_id: &str,
+        kind: &str,
+        season: i32,
+        _source: Option<&str>,
+        exp: i64,
+        sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        if kind.eq_ignore_ascii_case("poster") && season < 0 {
+            return self.plex_artwork_signed(item_id, exp, sig).await;
+        }
+        Err(MonarrError::ModuleUnavailable("artwork".into()))
+    }
+    async fn library_artwork_enrichment(&self) -> Result<Value> {
+        self.plex_library_enrichment().await
+    }
 }

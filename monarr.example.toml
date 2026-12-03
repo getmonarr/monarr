@@ -152,6 +152,12 @@ book_root = "./monarr-data/media/books"
 subtitle_languages = ["en"]
 rss_sync_interval_secs = 900
 auto_import_on_complete = true
+# Native metadata & unified same-origin artwork cache (recommended: set TMDB key via Web UI Vault `media.tmdb_api_key`):
+artwork_cache_max_mb = 64
+artwork_sidecar_read = true
+artwork_sidecar_write = false
+metadata_backfill_enabled = true
+metadata_refresh_interval_secs = 86400
 
 # Optional read-only shadow ingestion from existing local *arr instances:
 # [[arr_sync]]

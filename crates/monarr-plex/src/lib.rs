@@ -7,7 +7,7 @@ pub mod scanner;
 pub mod sessions;
 pub mod sync;
 
-pub use artwork::ArtworkCache;
+pub use artwork::{ArtworkCache, PlexArtworkExt};
 pub use auth::{PlexAuthClient, PlexDiscoveredServer, PlexPin, PlexPinCheckResult};
 pub use client::{PlexClient, PlexIdentity, PlexSection, PlexSessionSummary};
 pub use drift::{audit_drift, PlexDriftReport};
@@ -66,6 +66,22 @@ impl PlexEngine {
         artwork_hmac_secret: Vec<u8>,
     ) -> Result<Self> {
         let eff = full_cfg.effective_plex_config();
+        let cache_dir = full_cfg.general.data_dir.join("cache").join("artwork");
+        let artwork = Arc::new(ArtworkCache::new(
+            cache_dir,
+            eff.artwork_cache_max_mb,
+            &artwork_hmac_secret,
+        )?);
+        Self::new_with_artwork(full_cfg, db, events, artwork).await
+    }
+
+    pub async fn new_with_artwork(
+        full_cfg: &MonarrConfig,
+        db: Database,
+        events: EventBus,
+        artwork: Arc<ArtworkCache>,
+    ) -> Result<Self> {
+        let eff = full_cfg.effective_plex_config();
         let client_id = if let Some(ref cid) = eff.client_identifier {
             if !cid.trim().is_empty() {
                 cid.clone()
@@ -77,13 +93,6 @@ impl PlexEngine {
             db.get_or_init_kv_string("plex.client_identifier", || Uuid::new_v4().to_string())
                 .await?
         };
-
-        let cache_dir = full_cfg.general.data_dir.join("cache").join("artwork");
-        let artwork = Arc::new(ArtworkCache::new(
-            cache_dir,
-            eff.artwork_cache_max_mb,
-            &artwork_hmac_secret,
-        )?);
         let coalescer = ScanCoalescer::new(eff.scan_debounce_secs);
 
         Ok(Self {
@@ -320,22 +329,44 @@ impl PlexEngine {
     }
 
     pub async fn get_signed_artwork_bytes(&self, item_id: &str) -> Result<(Vec<u8>, String)> {
+        self.get_signed_artwork_bytes_for(item_id, "poster").await
+    }
+
+    pub async fn get_signed_artwork_bytes_for(
+        &self,
+        item_id: &str,
+        kind: &str,
+    ) -> Result<(Vec<u8>, String)> {
         let client = self.build_client()?;
         let Some(plex_item) = self.db.get_plex_item_for_catalog(item_id).await? else {
             return Err(MonarrError::NotFound(format!(
                 "no Plex artwork linked for '{item_id}'"
             )));
         };
-        let Some(thumb) = plex_item.thumb_path.as_deref().filter(|s| !s.is_empty()) else {
+        let is_fanart = kind.trim().eq_ignore_ascii_case("fanart");
+        let raw_path = if is_fanart {
+            plex_item.art_path.as_deref()
+        } else {
+            plex_item.thumb_path.as_deref()
+        }
+        .filter(|s| !s.is_empty());
+        let Some(art_or_thumb) = raw_path else {
             return Err(MonarrError::NotFound(format!(
-                "Plex item '{}' has no thumb path",
-                plex_item.rating_key
+                "Plex item '{}' has no {} path",
+                plex_item.rating_key,
+                if is_fanart { "art" } else { "thumb" }
             )));
         };
-        let cache_key = format!("plex:{}:{}", plex_item.rating_key, thumb);
-        self.artwork
-            .get_or_fetch_plex_thumb(&client, &cache_key, thumb)
-            .await
+        let cache_key = format!("plex:{}:{}:{art_or_thumb}", plex_item.rating_key, kind);
+        if is_fanart {
+            self.artwork
+                .get_or_fetch_plex_art(&client, &cache_key, art_or_thumb)
+                .await
+        } else {
+            self.artwork
+                .get_or_fetch_plex_thumb(&client, &cache_key, art_or_thumb)
+                .await
+        }
     }
 }
 

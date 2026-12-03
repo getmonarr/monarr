@@ -856,6 +856,24 @@ pub struct MediaConfig {
     /// Hot-window TV RSS polling interval in seconds (default 10m).
     #[serde(default = "default_rss_hot_interval_secs")]
     pub rss_hot_interval_secs: u64,
+    /// Bounded on-disk LRU cache size in MiB for all locally cached posters & fanart.
+    #[serde(default = "default_artwork_cache_max_mb")]
+    pub artwork_cache_max_mb: u64,
+    /// Read existing `poster.jpg`/`fanart.jpg` sidecar files from local media folders when present.
+    #[serde(default = "default_true")]
+    pub artwork_sidecar_read: bool,
+    /// Opt-in: write cached `poster.jpg`/`fanart.jpg` sidecar files into local media folders.
+    #[serde(default)]
+    pub artwork_sidecar_write: bool,
+    /// Enable low-priority background metadata/artwork backfill for catalog items.
+    #[serde(default = "default_true")]
+    pub metadata_backfill_enabled: bool,
+    /// Minimum age in seconds between periodic full metadata refreshes per item (default 24h).
+    #[serde(default = "default_metadata_refresh_interval_secs")]
+    pub metadata_refresh_interval_secs: u64,
+    /// Optional TMDB API v3 base URL override (defaults to `https://api.themoviedb.org/3`).
+    #[serde(default)]
+    pub tmdb_base_url: Option<String>,
 }
 
 fn default_rss_quiet_interval_secs() -> u64 {
@@ -863,6 +881,12 @@ fn default_rss_quiet_interval_secs() -> u64 {
 }
 fn default_rss_hot_interval_secs() -> u64 {
     600
+}
+fn default_artwork_cache_max_mb() -> u64 {
+    64
+}
+fn default_metadata_refresh_interval_secs() -> u64 {
+    86400
 }
 
 impl MediaConfig {
@@ -903,6 +927,12 @@ impl Default for MediaConfig {
             adaptive_rss_windows: true,
             rss_quiet_interval_secs: 2700,
             rss_hot_interval_secs: 600,
+            artwork_cache_max_mb: 64,
+            artwork_sidecar_read: true,
+            artwork_sidecar_write: false,
+            metadata_backfill_enabled: true,
+            metadata_refresh_interval_secs: 86400,
+            tmdb_base_url: None,
         }
     }
 }

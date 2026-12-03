@@ -231,16 +231,16 @@ impl WebReadCache {
         self.library_full_json
             .get_or_fetch(|| async {
                 let items = self.get_library_all(st).await?;
-                let plex_enrich = st
+                let art_enrich = st
                     .control
-                    .plex_library_enrichment()
+                    .library_artwork_enrichment()
                     .await
                     .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
                     let mut val = enrich_library_item_value(item, now);
-                    apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                    apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
                     enriched.push(val);
                 }
                 let raw = serde_json::to_vec(&LibraryPayload {
@@ -583,37 +583,75 @@ fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::U
     val
 }
 
-fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, plex_enrich: &Value) {
-    let mode = plex_enrich
+fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &Value) {
+    let mode = art_enrich
         .get("artwork_mode")
         .and_then(Value::as_str)
         .unwrap_or("fallback");
-    let Some(px) = plex_enrich.get("items").and_then(|m| m.get(item_id)) else {
+    let Some(entry) = art_enrich.get("items").and_then(|m| m.get(item_id)) else {
         return;
     };
     let Some(obj) = val.as_object_mut() else {
         return;
     };
-    obj.insert("plex".to_string(), px.clone());
-    if mode.eq_ignore_ascii_case("off") {
-        return;
+
+    if let Some(px) = entry.get("plex") {
+        obj.insert("plex".to_string(), px.clone());
+    } else if entry.get("matched").is_some() {
+        obj.insert("plex".to_string(), entry.clone());
     }
-    let Some(signed_url) = px
-        .get("signed_artwork_url")
+
+    if let Some(signed_poster) = entry
+        .get("signed_poster_url")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let has_native_poster = obj
-        .get("metadata_json")
-        .and_then(|m| m.get("poster_url"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if mode.eq_ignore_ascii_case("prefer_plex") || !has_native_poster {
+    {
         if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
-            meta.insert("poster_url".to_string(), json!(signed_url));
+            meta.insert("poster_url".to_string(), json!(signed_poster));
         }
+    } else if !mode.eq_ignore_ascii_case("off") {
+        if let Some(signed_legacy) = entry
+            .get("signed_artwork_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let has_native_poster = obj
+                .get("metadata_json")
+                .and_then(|m| m.get("poster_url"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if mode.eq_ignore_ascii_case("prefer_plex") || !has_native_poster {
+                if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+                    meta.insert("poster_url".to_string(), json!(signed_legacy));
+                }
+            }
+        }
+    }
+
+    if let Some(signed_fanart) = entry
+        .get("signed_fanart_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+            meta.insert("fanart_url".to_string(), json!(signed_fanart));
+        }
+    }
+
+    if entry.get("poster_source").is_some()
+        || entry.get("fanart_source").is_some()
+        || entry.get("poster_pinned").is_some()
+        || entry.get("fanart_pinned").is_some()
+    {
+        obj.insert(
+            "artwork".to_string(),
+            json!({
+                "poster_source": entry.get("poster_source").cloned().unwrap_or(Value::Null),
+                "fanart_source": entry.get("fanart_source").cloned().unwrap_or(Value::Null),
+                "poster_pinned": entry.get("poster_pinned").and_then(Value::as_bool).unwrap_or(false),
+                "fanart_pinned": entry.get("fanart_pinned").and_then(Value::as_bool).unwrap_or(false),
+            }),
+        );
     }
 }
 
@@ -1959,6 +1997,14 @@ fn build_router_with_telemetry(
             get(api_plex_auth_pin_check),
         )
         .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
+        .route("/api/v1/metadata/status", get(api_metadata_status))
+        .route("/api/v1/metadata/lookup", get(api_metadata_lookup))
+        .route("/api/v1/metadata/refresh", post(api_metadata_refresh))
+        .route(
+            "/api/v1/library/{id}/artwork/candidates",
+            get(api_artwork_candidates),
+        )
+        .route("/api/v1/library/{id}/artwork/pin", post(api_artwork_pin))
         .route("/api/v1/horizon/status", get(api_horizon_status))
         .route("/api/v1/horizon/recent", get(api_horizon_recent))
         .route("/api/v1/horizon/premieres", get(api_horizon_premieres))
@@ -3006,9 +3052,9 @@ async fn api_library_list(
         .collect();
 
     let total = matched.len();
-    let plex_enrich = st
+    let art_enrich = st
         .control
-        .plex_library_enrichment()
+        .library_artwork_enrichment()
         .await
         .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
     if has_paging {
@@ -3022,7 +3068,7 @@ async fn api_library_list(
             .into_iter()
             .map(|item| {
                 let mut val = enrich_library_item_value(item, now);
-                apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
                 val
             })
             .collect();
@@ -3038,7 +3084,7 @@ async fn api_library_list(
             .into_iter()
             .map(|item| {
                 let mut val = enrich_library_item_value(item, now);
-                apply_plex_enrichment_to_value(&mut val, &item.id, &plex_enrich);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
                 val
             })
             .collect();
@@ -3796,8 +3842,23 @@ struct PlexPinCheckQuery {
 
 #[derive(Debug, Deserialize)]
 struct ArtworkQuery {
+    kind: Option<String>,
+    season: Option<i32>,
+    source: Option<String>,
     exp: i64,
     sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataLookupQuery {
+    kind: Option<String>,
+    q: String,
+    year: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtworkCandidatesQuery {
+    kind: Option<String>,
 }
 
 async fn api_plex_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -3887,7 +3948,13 @@ async fn api_plex_artwork_signed(
     AxumPath(item_id): AxumPath<String>,
     Query(q): Query<ArtworkQuery>,
 ) -> Response {
-    match st.control.plex_artwork_signed(&item_id, q.exp, &q.sig).await {
+    let kind = q.kind.as_deref().unwrap_or("poster");
+    let season = q.season.unwrap_or(-1);
+    match st
+        .control
+        .artwork_signed(&item_id, kind, season, q.source.as_deref(), q.exp, &q.sig)
+        .await
+    {
         Ok((bytes, ct)) => (
             StatusCode::OK,
             [
@@ -3906,6 +3973,75 @@ async fn api_plex_artwork_signed(
             .into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_metadata_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.metadata_status().await)
+}
+
+async fn api_metadata_lookup(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<MetadataLookupQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = q.kind.as_deref().unwrap_or("tv");
+    json_control_result(st.control.metadata_lookup(kind, &q.q, q.year).await)
+}
+
+async fn api_metadata_refresh(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let res = st.control.metadata_refresh(payload).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+async fn api_artwork_candidates(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ArtworkCandidatesQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = q.kind.as_deref().unwrap_or("poster");
+    json_control_result(st.control.artwork_candidates(&id, kind).await)
+}
+
+async fn api_artwork_pin(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.artwork_pin(&id, body).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_ecosystem(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -7421,8 +7557,8 @@ mod tests {
             r#"data-tab="tv""#,
             r#"data-tab="movies""#,
             r#"data-tab="wanted""#,
-            "TV (Sonarr)",
-            "Movies (Radarr)",
+            "TV Series",
+            "Movies",
             "interactive-search-modal",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
@@ -9599,5 +9735,169 @@ mod tests {
             good_art.headers().get("x-content-type-options").unwrap(),
             "nosniff"
         );
+    }
+
+    #[tokio::test]
+    async fn native_metadata_routes_and_artwork_pin_work() {
+        struct MetaWebMockControl;
+        #[async_trait]
+        impl ControlPlane for MetaWebMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn metadata_status(&self) -> Result<Value> {
+                Ok(json!({
+                    "tmdb_configured": true,
+                    "coverage": { "total_items": 10, "missing_poster": 1, "missing_fanart": 2 }
+                }))
+            }
+            async fn metadata_lookup(&self, kind: &str, query: &str, _year: Option<i32>) -> Result<Value> {
+                Ok(json!({
+                    "kind": kind,
+                    "query": query,
+                    "tmdb_configured": true,
+                    "candidates": [{ "title": "Arrival", "year": 2016, "tmdb_id": 329865 }]
+                }))
+            }
+            async fn metadata_refresh(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "processed": 2, "updated": 2, "req": req }))
+            }
+            async fn artwork_candidates(&self, item_id: &str, kind: &str) -> Result<Value> {
+                Ok(json!({
+                    "item_id": item_id,
+                    "kind": kind,
+                    "candidates": [{ "source": "tmdb", "kind": kind, "source_ref": "https://image.tmdb.org/t/p/w1280/a.jpg" }]
+                }))
+            }
+            async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
+                Ok(json!({ "status": "pinned", "item_id": item_id, "kind": req["kind"] }))
+            }
+            async fn artwork_signed(
+                &self,
+                item_id: &str,
+                kind: &str,
+                _season: i32,
+                _source: Option<&str>,
+                _exp: i64,
+                sig: &str,
+            ) -> Result<(Vec<u8>, String)> {
+                if item_id == "mov:1" && kind == "fanart" && sig == "fanart-sig" {
+                    return Ok((vec![0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg".to_string()));
+                }
+                Err(MonarrError::Policy("bad sig".into()))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(monarr_core::SecretString::new("meta-tok")),
+                    ..WebConfig::default()
+                },
+                control: Arc::new(MetaWebMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let st = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metadata/status")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st.status(), StatusCode::OK);
+
+        let lk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metadata/lookup?kind=movie&q=Arrival")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lk.status(), StatusCode::OK);
+
+        let rf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/metadata/refresh")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rf.status(), StatusCode::OK);
+
+        let cand = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library/mov:1/artwork/candidates?kind=fanart")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cand.status(), StatusCode::OK);
+
+        let pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/mov:1/artwork/pin")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"fanart","source":"tmdb","source_ref":"https://image.tmdb.org/t/p/w1280/a.jpg"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pin.status(), StatusCode::OK);
+
+        let fan = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/mov:1?kind=fanart&exp=9999999999&sig=fanart-sig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fan.status(), StatusCode::OK);
     }
 }

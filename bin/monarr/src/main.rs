@@ -111,6 +111,11 @@ enum Commands {
         #[command(subcommand)]
         action: PlexCommands,
     },
+    /// Native Monarr metadata & unified artwork tools (status, lookup, backfill refresh)
+    Metadata {
+        #[command(subcommand)]
+        action: MetadataCommands,
+    },
     /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs native_bt)
     BtRoute {
         /// Tracker domain pattern to route (e.g. passthepopcorn.me)
@@ -268,6 +273,33 @@ enum PlexCommands {
         section: Option<String>,
         #[arg(long)]
         apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetadataCommands {
+    /// Print native metadata coverage stats, TMDB key state, and cache configuration as JSON
+    Status,
+    /// Search native TMDB/TVMaze providers for movies or TV series
+    Lookup {
+        #[arg(long, default_value = "tv")]
+        kind: String,
+        query: String,
+        #[arg(long)]
+        year: Option<i32>,
+    },
+    /// Hydrate missing metadata and artwork (defaults to missing-only batch)
+    Refresh {
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
 }
 
@@ -868,6 +900,34 @@ async fn async_main() -> Result<()> {
                         "path": path,
                         "section_key": section,
                         "dry_run": !apply,
+                    }))
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Metadata { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                MetadataCommands::Status => rt.metadata_status().await?,
+                MetadataCommands::Lookup { kind, query, year } => {
+                    rt.metadata_lookup(&kind, &query, year).await?
+                }
+                MetadataCommands::Refresh {
+                    item_id,
+                    kind,
+                    all,
+                    force,
+                    limit,
+                } => {
+                    rt.metadata_refresh(serde_json::json!({
+                        "item_id": item_id,
+                        "kind": kind,
+                        "missing_only": !all,
+                        "force": force,
+                        "limit": limit,
                     }))
                     .await?
                 }

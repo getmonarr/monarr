@@ -138,6 +138,12 @@ pub struct SonarrSeriesMeta {
     #[serde(default)]
     pub overview: Option<String>,
     #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub fanart_url: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
     pub monitor_new_items: NewItemMonitorType,
 }
 

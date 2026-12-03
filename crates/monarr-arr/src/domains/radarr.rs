@@ -89,6 +89,12 @@ pub struct RadarrMovieMeta {
     #[serde(default)]
     pub overview: Option<String>,
     #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub fanart_url: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
     pub collection_tmdb_id: Option<u64>,
     #[serde(default)]
     pub collection_title: Option<String>,

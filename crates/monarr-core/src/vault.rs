@@ -59,6 +59,20 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         verifies_live: false,
     },
     KnownSecretSpec {
+        key: "media.tmdb_api_key",
+        label: "TMDB v3 API Key",
+        description: "Powers native Movie & TV metadata, release dates, collections, posters, and fanart.",
+        setup_hint: "Create a free personal API Key in your TMDB account settings (Settings -> API).",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "media.tvdb_api_key",
+        label: "TheTVDB v4 API Key",
+        description: "Optional TVDB metadata key used by Horizon release verification.",
+        setup_hint: "Create a project API key on thetvdb.com if desired.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
         key: "irc.nickserv_password",
         label: "BTN IRC NickServ Password",
         description: "Identifies the listen-only `#BTN-Announce` observer nick on IRC.",

@@ -1,8 +1,11 @@
 pub mod import_arr;
+pub mod metadata;
 #[cfg(feature = "tv")]
 pub mod release_metrics;
 pub mod sonarr_radarr;
 pub mod tv_automation;
+
+pub use metadata::{AddItemMetadataHints, MetadataBatchReport, MetadataRefreshItemReport};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -113,6 +116,11 @@ pub struct MediaManager {
     boot_discovered: Arc<AtomicBool>,
     event_loop_started: Arc<AtomicBool>,
     plex_handled_externally: Arc<AtomicBool>,
+    pub(crate) tmdb_api_key: Arc<std::sync::RwLock<Option<monarr_core::SecretString>>>,
+    pub(crate) tmdb_limiter: Arc<metadata::rate_limit::ProviderRateLimiter>,
+    pub(crate) tvmaze_limiter: Arc<metadata::rate_limit::ProviderRateLimiter>,
+    pub(crate) artwork_store: Arc<std::sync::RwLock<Option<Arc<monarr_storage::ArtworkStore>>>>,
+    pub(crate) stream_deferral_flag: Arc<std::sync::RwLock<Option<Arc<AtomicBool>>>>,
     pub(crate) irc_announce_seen: Arc<std::sync::Mutex<HashMap<String, DateTime<Utc>>>>,
     db: Database,
     storage: StorageEngine,
@@ -170,6 +178,7 @@ impl MediaManager {
                     .build()
                     .unwrap_or_default()
             });
+        let tmdb_init = cfg.tmdb_api_key.clone();
         Self {
             cfg,
             import_mode,
@@ -178,6 +187,17 @@ impl MediaManager {
             boot_discovered: Arc::new(AtomicBool::new(false)),
             event_loop_started: Arc::new(AtomicBool::new(false)),
             plex_handled_externally: Arc::new(AtomicBool::new(false)),
+            tmdb_api_key: Arc::new(std::sync::RwLock::new(tmdb_init)),
+            tmdb_limiter: Arc::new(metadata::rate_limit::ProviderRateLimiter::new(
+                30,
+                Duration::from_secs(10),
+            )),
+            tvmaze_limiter: Arc::new(metadata::rate_limit::ProviderRateLimiter::new(
+                15,
+                Duration::from_secs(10),
+            )),
+            artwork_store: Arc::new(std::sync::RwLock::new(None)),
+            stream_deferral_flag: Arc::new(std::sync::RwLock::new(None)),
             irc_announce_seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             db,
             storage,
@@ -2321,6 +2341,26 @@ macro_rules! define_media_module {
                                         warn!(error = %err, "periodic TV metadata refresh failed");
                                     }
                                 }
+                            }
+                        }
+                    });
+                }
+                if self.manager.cfg.metadata_backfill_enabled {
+                    let mgr_bf = Arc::clone(&self.manager);
+                    let cancel_bf = cancel.clone();
+                    let bf_secs = mgr_bf.cfg.metadata_refresh_interval_secs.clamp(900, 86_400);
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel_bf.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                        }
+                        loop {
+                            let _ = mgr_bf
+                                .refresh_library_metadata(None, true, false, 25, true)
+                                .await;
+                            tokio::select! {
+                                _ = cancel_bf.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(bf_secs)) => {}
                             }
                         }
                     });

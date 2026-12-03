@@ -104,7 +104,9 @@ use monarr_mcp::McpServer;
     feature = "media-books",
     feature = "media-subtitles"
 ))]
-use monarr_media::{AddCatalogRequest, DiscoverLibraryRequest, MediaManager};
+use monarr_media::{
+    AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager,
+};
 #[cfg(feature = "mediaserver")]
 use monarr_mediaserver::MediaServerEngine;
 #[cfg(feature = "plex")]
@@ -132,6 +134,7 @@ pub struct MonarrRuntime {
     pub db: Database,
     pub vault: SecretVault,
     pub storage: StorageEngine,
+    pub artwork_store: Arc<monarr_storage::ArtworkStore>,
     pub registry: ModuleRegistry,
     pub globe: Arc<crate::globe::GlobeService>,
     pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
@@ -261,6 +264,22 @@ impl MonarrRuntime {
                 }
             }
         }
+        if cfg.media.tmdb_api_key.is_none() {
+            if let Ok(Some(blob)) = db.get_vault_secret_blob("media.tmdb_api_key").await {
+                if let Ok(secret) = vault.open("media.tmdb_api_key", &blob.ciphertext, &blob.nonce)
+                {
+                    cfg.media.tmdb_api_key = Some(secret);
+                }
+            }
+        }
+        if cfg.media.tvdb_api_key.is_none() {
+            if let Ok(Some(blob)) = db.get_vault_secret_blob("media.tvdb_api_key").await {
+                if let Ok(secret) = vault.open("media.tvdb_api_key", &blob.ciphertext, &blob.nonce)
+                {
+                    cfg.media.tvdb_api_key = Some(secret);
+                }
+            }
+        }
         if let Ok(Some(val)) = db.get_kv("clients:tracker_routes").await {
             if let Ok(routes) = serde_json::from_value::<
                 std::collections::BTreeMap<String, monarr_core::TransferBackendKind>,
@@ -322,8 +341,30 @@ impl MonarrRuntime {
         let bridge_cancel = cancel.clone();
         let globe_cancel = cancel.clone();
         let triage_cancel = cancel.clone();
+        #[cfg(all(
+            feature = "plex",
+            any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )
+        ))]
+        let defer_cancel = cancel.clone();
         let email_events = events.clone();
         let triage_events = events.clone();
+        #[cfg(all(
+            feature = "plex",
+            any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )
+        ))]
+        let defer_events = events.clone();
         let globe = crate::globe::GlobeService::init(&cfg);
         if cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none() {
             let globe_wan = globe.clone();
@@ -409,6 +450,22 @@ impl MonarrRuntime {
                 .await;
         }
 
+        let hmac_hex = db
+            .get_or_init_kv_string("artwork.hmac_secret", || {
+                format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+            })
+            .await
+            .unwrap_or_else(|_| "monarr-ephemeral-artwork-hmac-key".to_string());
+        let art_max_mb = cfg
+            .media
+            .artwork_cache_max_mb
+            .max(cfg.plex.artwork_cache_max_mb);
+        let artwork_store = Arc::new(monarr_storage::ArtworkStore::new(
+            cfg.general.data_dir.join("cache").join("artwork"),
+            art_max_mb,
+            hmac_hex.as_bytes(),
+        )?);
+
         #[cfg(any(
             feature = "media-tv",
             feature = "media-movies",
@@ -416,17 +473,21 @@ impl MonarrRuntime {
             feature = "media-books",
             feature = "media-subtitles"
         ))]
-        let media = Arc::new(MediaManager::with_discovery(
-            cfg.media.clone(),
-            cfg.storage.import_mode,
-            cfg.media.discovery_roots.clone(),
-            cfg.arr_sync.clone(),
-            db.clone(),
-            storage.clone(),
-            indexers.clone(),
-            transfers.clone(),
-            events.clone(),
-        ));
+        let media = {
+            let m = Arc::new(MediaManager::with_discovery(
+                cfg.media.clone(),
+                cfg.storage.import_mode,
+                cfg.media.discovery_roots.clone(),
+                cfg.arr_sync.clone(),
+                db.clone(),
+                storage.clone(),
+                indexers.clone(),
+                transfers.clone(),
+                events.clone(),
+            ));
+            m.set_artwork_store(Arc::clone(&artwork_store));
+            m
+        };
 
         #[cfg(feature = "media-tv")]
         registry
@@ -537,15 +598,9 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "plex")]
-        let plex = {
-            let hmac_hex = db
-                .get_or_init_kv_string("artwork.hmac_secret", || {
-                    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
-                })
-                .await
-                .unwrap_or_else(|_| "monarr-ephemeral-artwork-hmac-key".to_string());
-            PlexEngine::new(&cfg, db.clone(), events.clone(), hmac_hex.into_bytes()).await?
-        };
+        let plex =
+            PlexEngine::new_with_artwork(&cfg, db.clone(), events.clone(), Arc::clone(&artwork_store))
+                .await?;
         #[cfg(feature = "plex")]
         registry
             .register(
@@ -745,6 +800,7 @@ impl MonarrRuntime {
             db,
             vault,
             storage,
+            artwork_store,
             registry: registry.clone(),
             globe,
             irc_bridge_telemetry,
@@ -1273,6 +1329,43 @@ impl MonarrRuntime {
             });
         }
 
+        #[cfg(all(
+            feature = "plex",
+            any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )
+        ))]
+        {
+            let stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            runtime.media.set_stream_deferral_flag(Arc::clone(&stream_flag));
+            let mut rx = defer_events.subscribe();
+            let d_cfg = Arc::clone(&runtime.config);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = defer_cancel.cancelled() => break,
+                        Ok(ev) = rx.recv() => {
+                            if let monarr_core::MonarrEvent::PlexSessionUpdated { active_count, .. } = ev {
+                                let defer_enabled = d_cfg
+                                    .read()
+                                    .await
+                                    .effective_plex_config()
+                                    .defer_maintenance_during_streams;
+                                stream_flag.store(
+                                    defer_enabled && active_count > 0,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         match runtime.wire_btn_secret().await {
             Ok(true) => {
                 tracing::info!(
@@ -1770,6 +1863,16 @@ impl ControlPlane for MonarrRuntime {
         let (redacted, plex_snapshot_opt) = {
             let mut cfg = self.config.write().await;
             cfg.apply_json_patch(&patch)?;
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            if patch.get("media").is_some() {
+                self.media.set_tmdb_api_key(cfg.media.tmdb_api_key.clone());
+            }
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
             let plex_rt = if patch.get("plex").is_some() {
@@ -2145,14 +2248,15 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn add_library_item(&self, req: Value) -> Result<CatalogItem> {
-        let parsed: AddCatalogRequest = serde_json::from_value(req)
+        let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
+        let hints: AddItemMetadataHints = serde_json::from_value(req).unwrap_or_default();
         if parsed.kind == MediaKind::Tv {
             self.ensure_tv_mutations_allowed("add_library_item").await?;
         } else {
             self.ensure_mutations_allowed("add_library_item").await?;
         }
-        self.media.add_item(parsed).await
+        self.media.add_item_with_hints(parsed, hints).await
     }
 
     #[cfg(any(
@@ -3315,7 +3419,13 @@ impl ControlPlane for MonarrRuntime {
         {
             return Err(MonarrError::ModuleUnavailable("media-tv".into()));
         }
-        self.media.series_detail(item_id).await
+        let mut detail = self.media.series_detail(item_id).await?;
+        if let Ok(enrich) = self.library_artwork_enrichment().await {
+            if let Some(entry) = enrich.get("items").and_then(|m| m.get(item_id)) {
+                apply_detail_artwork(&mut detail, "series_meta", entry);
+            }
+        }
+        Ok(detail)
     }
 
     #[cfg(feature = "media-tv")]
@@ -3369,7 +3479,13 @@ impl ControlPlane for MonarrRuntime {
         {
             return Err(MonarrError::ModuleUnavailable("media-movies".into()));
         }
-        self.media.movie_detail(item_id).await
+        let mut detail = self.media.movie_detail(item_id).await?;
+        if let Ok(enrich) = self.library_artwork_enrichment().await {
+            if let Some(entry) = enrich.get("items").and_then(|m| m.get(item_id)) {
+                apply_detail_artwork(&mut detail, "movie_meta", entry);
+            }
+        }
+        Ok(detail)
     }
 
     #[cfg(feature = "media-movies")]
@@ -4887,6 +5003,24 @@ impl ControlPlane for MonarrRuntime {
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
             true
+        } else if key == "media.tmdb_api_key" {
+            let secret = monarr_core::SecretString::new(raw_value.to_string());
+            let mut cfg = self.config.write().await;
+            cfg.media.tmdb_api_key = Some(secret.clone());
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            self.media.set_tmdb_api_key(Some(secret));
+            true
+        } else if key == "media.tvdb_api_key" {
+            let secret = monarr_core::SecretString::new(raw_value.to_string());
+            let mut cfg = self.config.write().await;
+            cfg.media.tvdb_api_key = Some(secret);
+            true
         } else {
             false
         };
@@ -4902,6 +5036,30 @@ impl ControlPlane for MonarrRuntime {
             #[cfg(not(feature = "indexers"))]
             {
                 Some(json!({ "ok": false, "error": "indexers feature disabled in build" }))
+            }
+        } else if verify && key == "media.tmdb_api_key" {
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            {
+                match self.media.verify_tmdb_api_key().await {
+                    Ok(msg) => Some(json!({ "ok": true, "message": msg })),
+                    Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
+                }
+            }
+            #[cfg(not(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )))]
+            {
+                Some(json!({ "ok": false, "error": "media features disabled in build" }))
             }
         } else {
             None
@@ -4927,6 +5085,20 @@ impl ControlPlane for MonarrRuntime {
             cfg.plex.token = None;
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
+        } else if key == "media.tmdb_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.media.tmdb_api_key = None;
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            self.media.set_tmdb_api_key(None);
+        } else if key == "media.tvdb_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.media.tvdb_api_key = None;
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -5510,6 +5682,318 @@ impl ControlPlane for MonarrRuntime {
             "items": Value::Object(map),
         }))
     }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn metadata_status(&self) -> Result<Value> {
+        self.media.metadata_status().await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn metadata_lookup(&self, kind: &str, query: &str, year: Option<i32>) -> Result<Value> {
+        let mk = match kind.trim().to_ascii_lowercase().as_str() {
+            "movie" | "movies" => MediaKind::Movie,
+            _ => MediaKind::Tv,
+        };
+        self.media.metadata_lookup(mk, query, year).await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn metadata_refresh(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("metadata_refresh").await?;
+        if let Some(item_id) = req
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let force = req.get("force").and_then(Value::as_bool).unwrap_or(true);
+            let rep = self.media.refresh_item_metadata(item_id, force).await?;
+            return serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()));
+        }
+        let kind = req
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "tv" | "series" => Some(MediaKind::Tv),
+                "movie" | "movies" => Some(MediaKind::Movie),
+                _ => None,
+            });
+        let missing_only = req
+            .get("missing_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let limit = req
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 250) as usize;
+        let rep = self
+            .media
+            .refresh_library_metadata(kind, missing_only, force, limit, false)
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn artwork_candidates(&self, item_id: &str, kind: &str) -> Result<Value> {
+        self.media.artwork_candidates(item_id, kind).await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("artwork_pin").await?;
+        let kind = req
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("poster");
+        let season = req
+            .get("season")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32)
+            .unwrap_or(-1);
+        let unpin = req.get("unpin").and_then(Value::as_bool).unwrap_or(false);
+        let source = req
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("custom");
+        let source_ref = req
+            .get("source_ref")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.media
+            .artwork_pin(item_id, kind, source, source_ref, season, unpin)
+            .await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn artwork_signed(
+        &self,
+        item_id: &str,
+        kind: &str,
+        season: i32,
+        source: Option<&str>,
+        exp: i64,
+        sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        if !self
+            .artwork_store
+            .verify_sig_full(item_id, kind, season, source, exp, sig)
+        {
+            return Err(MonarrError::Policy(
+                "invalid or expired artwork signature".into(),
+            ));
+        }
+        let artwork_mode = self.config.read().await.effective_plex_config().artwork_mode;
+        let prefer_plex = artwork_mode.eq_ignore_ascii_case("prefer_plex");
+        let allow_plex = !artwork_mode.eq_ignore_ascii_case("off") || source == Some("plex");
+        let kind_owned = kind.to_string();
+        let item_owned = item_id.to_string();
+        self.media
+            .fetch_unified_artwork_bytes(
+                item_id,
+                kind,
+                season,
+                source,
+                prefer_plex,
+                move || {
+                    let kind_s = kind_owned.clone();
+                    let item_s = item_owned.clone();
+                    async move {
+                        if !allow_plex {
+                            return Err(MonarrError::NotFound("Plex artwork disabled".into()));
+                        }
+                        #[cfg(feature = "plex")]
+                        {
+                            self.plex.get_signed_artwork_bytes_for(&item_s, &kind_s).await
+                        }
+                        #[cfg(not(feature = "plex"))]
+                        {
+                            let _ = (kind_s, item_s);
+                            Err(MonarrError::ModuleUnavailable("plex".into()))
+                        }
+                    }
+                },
+            )
+            .await
+    }
+
+    async fn library_artwork_enrichment(&self) -> Result<Value> {
+        let plex_cfg = self.config.read().await.effective_plex_config();
+        let plex_mode = plex_cfg.artwork_mode.to_ascii_lowercase();
+        let catalog_items = self.db.list_catalog_items(None).await.unwrap_or_default();
+        let artwork_rows = self.db.list_all_catalog_artwork().await.unwrap_or_default();
+        let plex_items = self.db.list_plex_items(None).await.unwrap_or_default();
+
+        let mut art_map: std::collections::HashMap<(String, String), monarr_db::CatalogArtworkRow> =
+            std::collections::HashMap::new();
+        for a in artwork_rows {
+            if a.season_number < 0 {
+                art_map.insert((a.catalog_item_id.clone(), a.kind.clone()), a);
+            }
+        }
+        let mut plex_map: std::collections::HashMap<String, monarr_db::plex::PlexItemRow> =
+            std::collections::HashMap::new();
+        for p in plex_items {
+            if matches!(p.item_type.as_str(), "show" | "movie") {
+                if let Some(ref cid) = p.catalog_item_id {
+                    plex_map.insert(cid.clone(), p);
+                }
+            }
+        }
+
+        let mut items_out = serde_json::Map::new();
+        for it in catalog_items {
+            let cid = it.id;
+            let px_opt = plex_map.get(&cid);
+
+            let resolve_slot = |kind: &str, meta_key: &str| -> (Option<String>, Option<String>, bool) {
+                let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
+                let px_has = px_opt.is_some_and(|p| {
+                    if kind == "fanart" {
+                        p.art_path.as_deref().is_some_and(|s| !s.is_empty())
+                    } else {
+                        p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
+                    }
+                });
+                let meta_has = it
+                    .metadata_json
+                    .get(meta_key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+
+                if let Some(row) = row_opt {
+                    if row.pinned {
+                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                        return (Some(signed), Some(row.source.clone()), true);
+                    }
+                    if plex_mode == "prefer_plex" && px_has {
+                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                        return (Some(signed), Some("plex".to_string()), false);
+                    }
+                    if row.source == "plex" && plex_mode == "off" && !meta_has {
+                        return (None, None, false);
+                    }
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some(row.source.clone()), false);
+                }
+                if plex_mode == "prefer_plex" && px_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("plex".to_string()), false);
+                }
+                if meta_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("native".to_string()), false);
+                }
+                if plex_mode != "off" && px_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("plex".to_string()), false);
+                }
+                (None, None, false)
+            };
+
+            let (signed_poster, poster_src, poster_pinned) = resolve_slot("poster", "poster_url");
+            let (signed_fanart, fanart_src, fanart_pinned) = resolve_slot("fanart", "fanart_url");
+
+            let plex_json = px_opt.map(|p| {
+                let signed_px_poster = p
+                    .thumb_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|_| self.artwork_store.sign_url(&cid));
+                json!({
+                    "matched": true,
+                    "rating_key": p.rating_key,
+                    "section_key": p.section_key,
+                    "match_confidence": p.match_confidence,
+                    "view_count": p.view_count,
+                    "last_viewed_at": p.last_viewed_at,
+                    "signed_artwork_url": signed_px_poster,
+                })
+            });
+
+            if signed_poster.is_some() || signed_fanart.is_some() || plex_json.is_some() {
+                let mut entry = json!({
+                    "signed_poster_url": signed_poster,
+                    "signed_fanart_url": signed_fanart,
+                    "poster_source": poster_src,
+                    "fanart_source": fanart_src,
+                    "poster_pinned": poster_pinned,
+                    "fanart_pinned": fanart_pinned,
+                    "signed_artwork_url": signed_poster,
+                });
+                if let (Some(obj), Some(px)) = (entry.as_object_mut(), plex_json) {
+                    obj.insert("plex".to_string(), px);
+                }
+                items_out.insert(cid, entry);
+            }
+        }
+
+        Ok(json!({
+            "artwork_mode": plex_cfg.artwork_mode,
+            "items": Value::Object(items_out),
+        }))
+    }
+}
+
+fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: &Value) {
+    let Some(meta_obj) = detail.get_mut(meta_field).and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(p) = entry.get("signed_poster_url").and_then(Value::as_str) {
+        meta_obj.insert("poster_url".to_string(), json!(p));
+    }
+    if let Some(f) = entry.get("signed_fanart_url").and_then(Value::as_str) {
+        meta_obj.insert("fanart_url".to_string(), json!(f));
+    }
+    if let Some(s) = entry.get("poster_source").and_then(Value::as_str) {
+        meta_obj.insert("poster_source".to_string(), json!(s));
+    }
+    if let Some(s) = entry.get("fanart_source").and_then(Value::as_str) {
+        meta_obj.insert("fanart_source".to_string(), json!(s));
+    }
+    if let Some(b) = entry.get("poster_pinned").and_then(Value::as_bool) {
+        meta_obj.insert("poster_pinned".to_string(), json!(b));
+    }
+    if let Some(b) = entry.get("fanart_pinned").and_then(Value::as_bool) {
+        meta_obj.insert("fanart_pinned".to_string(), json!(b));
+    }
 }
 
 impl MonarrRuntime {
@@ -5681,6 +6165,8 @@ async fn resolve_config_vault_placeholders(
         resolve_opt_secret_placeholder(db, vault, &mut tr.password).await;
     }
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.plex_token).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.media.tmdb_api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.media.tvdb_api_key).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.plex.token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.web.auth_token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
