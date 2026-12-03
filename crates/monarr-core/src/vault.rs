@@ -31,6 +31,13 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         verifies_live: true,
     },
     KnownSecretSpec {
+        key: "btn.passkey",
+        label: "BTN Tracker Passkey",
+        description: "Private tracker announce/download passkey for BTN (kept strictly isolated from the JSON-RPC API key).",
+        setup_hint: "Found in BTN `.torrent` announce URLs or User Settings; never pasted into chat.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
         key: "qbit.password",
         label: "qBittorrent WebUI Password",
         description: "Password for the external whitelisted qBittorrent instance.",

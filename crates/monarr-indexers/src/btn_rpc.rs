@@ -498,6 +498,130 @@ pub fn validate_sha1_infohash(raw: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawBtnPostRecord {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, deserialize_with = "de_opt_i64_lenient")]
+    time: Option<i64>,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnPostRecord {
+    pub id: String,
+    pub title: String,
+    pub excerpt: String,
+    pub time_unix: Option<i64>,
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnClassStat {
+    pub class: String,
+    pub count: u64,
+    pub as_of_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawBtnUserStatsResult {
+    #[serde(default, deserialize_with = "de_map_or_empty")]
+    results: HashMap<String, Vec<Vec<serde_json::Value>>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawBtnInboxConversation {
+    #[serde(rename = "ID", default, deserialize_with = "de_u64_lenient")]
+    id: u64,
+    #[serde(default)]
+    subject: String,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    unread: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    sticky: Option<u32>,
+    #[serde(rename = "UserID", default)]
+    user_id: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_opt_i64_lenient")]
+    date: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawBtnInboxResult {
+    #[serde(default)]
+    results: Vec<RawBtnInboxConversation>,
+    #[serde(rename = "MaxPages", default, deserialize_with = "de_opt_u32_lenient")]
+    max_pages: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnInboxConversation {
+    pub id: u64,
+    pub subject: String,
+    pub unread: bool,
+    pub sticky: bool,
+    pub is_system_notice: bool,
+    pub date_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BtnInboxResult {
+    pub max_pages: u32,
+    pub unread_count: usize,
+    pub conversations: Vec<BtnInboxConversation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnIntelSnapshot {
+    pub news: Vec<BtnPostRecord>,
+    pub tv_news: Vec<BtnPostRecord>,
+    pub blog: Vec<BtnPostRecord>,
+    pub user_stats: Vec<BtnClassStat>,
+    pub inbox: BtnInboxResult,
+    pub errors: BTreeMap<String, String>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+fn sanitize_btn_prose(raw: &str, max_chars: usize) -> String {
+    let mut plain = String::with_capacity(raw.len().min(max_chars + 64));
+    let mut in_bb = false;
+    let mut in_html = false;
+    for ch in raw.chars() {
+        match ch {
+            '[' if !in_html => in_bb = true,
+            ']' if in_bb => in_bb = false,
+            '<' if !in_bb => in_html = true,
+            '>' if in_html => in_html = false,
+            _ if !in_bb && !in_html => plain.push(ch),
+            _ => {}
+        }
+    }
+    let scrubbed: String = plain
+        .split_whitespace()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.contains("authkey=")
+                || lower.contains("torrent_pass=")
+                || lower.contains("passkey=")
+            {
+                "[REDACTED_TOKEN]".to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = scrubbed.chars().take(max_chars).collect();
+    if scrubbed.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 #[derive(Debug, Serialize)]
 struct JsonRpc10Request<'a> {
     method: &'a str,
@@ -873,6 +997,188 @@ impl BtnJsonRpcClient {
                 .then_with(|| a.release_name.cmp(&b.release_name))
         });
         Ok(out)
+    }
+
+    async fn fetch_post_feed(&self, method: &str) -> Result<Vec<BtnPostRecord>> {
+        let raw = self
+            .call_raw(method, Vec::new(), IndexerSearchIntent::BacklogHunt)
+            .await?;
+        let map: HashMap<String, RawBtnPostRecord> = match raw {
+            serde_json::Value::Null => HashMap::new(),
+            serde_json::Value::Array(arr) if arr.is_empty() => HashMap::new(),
+            other => serde_json::from_value(other).map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("failed to decode BTN {method} payload: {e}"),
+            })?,
+        };
+        let mut posts: Vec<BtnPostRecord> = map
+            .into_iter()
+            .map(|(id, p)| BtnPostRecord {
+                id,
+                title: sanitize_btn_prose(&p.title, 180),
+                excerpt: sanitize_btn_prose(&p.body, 280),
+                time_unix: p.time,
+                author: p
+                    .author
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty()),
+            })
+            .collect();
+        posts.sort_by(|a, b| {
+            b.time_unix.cmp(&a.time_unix).then_with(|| {
+                b.id.parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&a.id.parse::<u64>().unwrap_or(0))
+            })
+        });
+        Ok(posts)
+    }
+
+    pub async fn get_news(&self) -> Result<Vec<BtnPostRecord>> {
+        self.fetch_post_feed("getNews").await
+    }
+
+    pub async fn get_tv_news(&self) -> Result<Vec<BtnPostRecord>> {
+        self.fetch_post_feed("getTVNews").await
+    }
+
+    pub async fn get_blog(&self) -> Result<Vec<BtnPostRecord>> {
+        self.fetch_post_feed("getBlog").await
+    }
+
+    pub async fn get_user_stats(&self) -> Result<Vec<BtnClassStat>> {
+        let raw = self
+            .call_raw("getUserStats", Vec::new(), IndexerSearchIntent::BacklogHunt)
+            .await?;
+        let parsed: RawBtnUserStatsResult =
+            serde_json::from_value(raw).map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("failed to decode BTN getUserStats payload: {e}"),
+            })?;
+        let mut stats: Vec<BtnClassStat> = parsed
+            .results
+            .into_iter()
+            .filter_map(|(class, series)| {
+                let latest = series
+                    .into_iter()
+                    .filter_map(|pair| {
+                        let ts = pair
+                            .first()
+                            .and_then(parse_value_u64)
+                            .and_then(|u| i64::try_from(u).ok());
+                        let cnt = pair.get(1).and_then(parse_value_u64)?;
+                        Some((ts, cnt))
+                    })
+                    .max_by_key(|(ts, _)| *ts);
+                latest.map(|(as_of_ms, count)| BtnClassStat {
+                    class,
+                    count,
+                    as_of_ms,
+                })
+            })
+            .collect();
+        stats.sort_by(|a, b| a.class.cmp(&b.class));
+        Ok(stats)
+    }
+
+    /// Read-only list of inbox headers (`getInbox`); never fetches conversation bodies (`getInboxConversation`)
+    /// or sends messages (`sendInboxConversation`), and strips `Username`/`UserID` PII before returning.
+    pub async fn get_inbox(&self, page: u32) -> Result<BtnInboxResult> {
+        let raw = self
+            .call_raw(
+                "getInbox",
+                vec![serde_json::json!(page.max(1))],
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await?;
+        let parsed: RawBtnInboxResult =
+            serde_json::from_value(raw).map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("failed to decode BTN getInbox payload: {e}"),
+            })?;
+        let conversations: Vec<BtnInboxConversation> = parsed
+            .results
+            .into_iter()
+            .map(|c| {
+                let subject = sanitize_btn_prose(&c.subject, 200);
+                let uid_empty = match &c.user_id {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::String(s)) => s.trim().is_empty() || s.trim() == "0",
+                    Some(serde_json::Value::Number(n)) => n.as_u64() == Some(0),
+                    _ => false,
+                };
+                let subj_l = subject.to_ascii_lowercase();
+                let is_system_notice = uid_empty
+                    || subj_l.contains("notice")
+                    || subj_l.contains("warning")
+                    || subj_l.contains("ip ")
+                    || subj_l.contains("h&r");
+                BtnInboxConversation {
+                    id: c.id,
+                    subject,
+                    unread: c.unread.unwrap_or(0) > 0,
+                    sticky: c.sticky.unwrap_or(0) > 0,
+                    is_system_notice,
+                    date_unix: c.date,
+                }
+            })
+            .collect();
+        let unread_count = conversations.iter().filter(|c| c.unread).count();
+        Ok(BtnInboxResult {
+            max_pages: parsed.max_pages.unwrap_or(1),
+            unread_count,
+            conversations,
+        })
+    }
+
+    /// Aggregate read-only BTN site feeds (`getNews`, `getTVNews`, `getBlog`, `getUserStats`, `getInbox`),
+    /// isolating individual method errors so healthy feeds still return.
+    pub async fn fetch_intel_snapshot(&self) -> BtnIntelSnapshot {
+        let mut errors = BTreeMap::new();
+        let news = match self.get_news().await {
+            Ok(v) => v,
+            Err(e) => {
+                errors.insert("news".into(), e.to_string());
+                Vec::new()
+            }
+        };
+        let tv_news = match self.get_tv_news().await {
+            Ok(v) => v,
+            Err(e) => {
+                errors.insert("tv_news".into(), e.to_string());
+                Vec::new()
+            }
+        };
+        let blog = match self.get_blog().await {
+            Ok(v) => v,
+            Err(e) => {
+                errors.insert("blog".into(), e.to_string());
+                Vec::new()
+            }
+        };
+        let user_stats = match self.get_user_stats().await {
+            Ok(v) => v,
+            Err(e) => {
+                errors.insert("user_stats".into(), e.to_string());
+                Vec::new()
+            }
+        };
+        let inbox = match self.get_inbox(1).await {
+            Ok(v) => v,
+            Err(e) => {
+                errors.insert("inbox".into(), e.to_string());
+                BtnInboxResult::default()
+            }
+        };
+        BtnIntelSnapshot {
+            news,
+            tv_news,
+            blog,
+            user_stats,
+            inbox,
+            errors,
+            fetched_at: Utc::now(),
+        }
     }
 
     fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
@@ -1413,6 +1719,104 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), before + 2);
         assert_eq!(matched.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn intel_snapshot_parses_news_tvnews_blog_stats_and_redacted_inbox() {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "getNews" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "50": {
+                                "Title": "Tracker Maintenance",
+                                "Body": "[b]Notice[/b]: rebooting https://example.test/dl?authkey=secret_ak <br>done.",
+                                "Time": 1737000500,
+                                "Author": "Staff"
+                            }
+                        },
+                        "error": null
+                    })),
+                    "getTVNews" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "12": {
+                                "Title": "Season Renewals",
+                                "Body": "Renewed for S03",
+                                "Time": 1737000100,
+                                "Author": null
+                            }
+                        },
+                        "error": null
+                    })),
+                    "getBlog" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": [],
+                        "error": null
+                    })),
+                    "getUserStats" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "results": {
+                                "Master": [[1700000000000i64, 1200], [1700086400000i64, 1250]],
+                                "Member": [[1700086400000i64, 5000]]
+                            }
+                        },
+                        "error": null
+                    })),
+                    "getInbox" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "results": [
+                                {
+                                    "ID": "901",
+                                    "Subject": "Notice: New API IP Approved",
+                                    "Unread": "1",
+                                    "Sticky": "0",
+                                    "UserID": null,
+                                    "Username": "secret_staff_sender",
+                                    "Date": "1737000900"
+                                }
+                            ],
+                            "MaxPages": 2
+                        },
+                        "error": null
+                    })),
+                    _ => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": -32601, "message": "Method not found" }
+                    })),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+        let snap = client.fetch_intel_snapshot().await;
+        assert!(snap.errors.is_empty(), "errors: {:?}", snap.errors);
+        assert_eq!(snap.news.len(), 1);
+        assert!(snap.news[0].excerpt.contains("[REDACTED_TOKEN]"));
+        assert!(!snap.news[0].excerpt.contains("secret_ak"));
+        assert!(!snap.news[0].excerpt.contains("[b]"));
+        assert_eq!(snap.tv_news.len(), 1);
+        assert!(snap.blog.is_empty());
+        assert_eq!(snap.user_stats.len(), 2);
+        assert_eq!(snap.user_stats[0].class, "Master");
+        assert_eq!(snap.user_stats[0].count, 1250);
+        assert_eq!(snap.inbox.max_pages, 2);
+        assert_eq!(snap.inbox.unread_count, 1);
+        assert!(snap.inbox.conversations[0].is_system_notice);
+
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("secret_staff_sender"));
     }
 
     #[tokio::test]

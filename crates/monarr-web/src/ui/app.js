@@ -5169,7 +5169,107 @@
    renderBtnAccount(rep, true);
    toast(`BTN synced (${rep.synced_snatches ?? 0} snatches)`, 'ok');
   } catch (_) {}
-  if (btn) { btn.disabled = false; btn.textContent = 'Sync Now'; }
+  if (btn) { btn.disabled = false; btn.textContent = 'Sync Account Now'; }
+ };
+ window.syncHorizonBtnNow = async () => {
+  const btn = document.getElementById('btn-horizon-sync-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing BTN...'; }
+  try {
+   const rep = await apiJson('/api/v1/horizon/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sources: ['btn'] }),
+   });
+   const src = (rep.sources || []).find((s) => s.source === 'btn');
+   toast(`Horizon BTN sync: ${src ? src.status : 'done'} (${src ? src.items : 0} series)`, src && src.status === 'error' ? 'warn' : 'ok');
+  } catch (_) {}
+  if (btn) { btn.disabled = false; btn.textContent = 'Sync Horizon BTN (3b)'; }
+ };
+ window.loadBtnIntelNow = async () => {
+  const btn = document.getElementById('btn-intel-btn');
+  const box = document.getElementById('btn-intel-body');
+  const pillEl = document.getElementById('btn-intel-pill');
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading...'; }
+  try {
+   const d = await apiJson('/api/v1/guardian/btn-intel');
+   const unread = d.inbox ? (d.inbox.unread_count || 0) : 0;
+   if (pillEl) {
+    pillEl.className = 'pill ' + (unread > 0 ? 'warn' : 'ok');
+    pillEl.textContent = unread > 0 ? `${unread} Unread Notice(s)` : 'Inbox Clear (Read-Only)';
+   }
+   const nodes = [];
+   if (d.user_stats && d.user_stats.length) {
+    nodes.push(el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;margin-bottom:8px;' },
+     ...d.user_stats.slice(0, 8).map((st) => pill(`${st.class}: ${Number(st.count || 0).toLocaleString()}`, 'info'))
+    ));
+   }
+   if (d.inbox && d.inbox.conversations && d.inbox.conversations.length) {
+    nodes.push(el('div', { class: 'subbox', style: 'margin-bottom:8px;' },
+     el('strong', { text: `Inbox Headers (${unread} unread, read-only):` }),
+     ...d.inbox.conversations.slice(0, 5).map((c) => el('div', { class: 'small', style: 'margin-top:2px;' },
+      c.unread ? pill('Unread', 'warn') : pill('Read', 'ok'),
+      el('span', { style: 'margin-left:6px;', text: c.subject || '(no subject)' })
+     ))
+    ));
+   }
+   for (const [label, list] of [['News', d.news], ['TV News', d.tv_news], ['Blog', d.blog]]) {
+    if (list && list.length) {
+     nodes.push(el('div', { class: 'subbox', style: 'margin-bottom:6px;' },
+      el('strong', { text: `${label}:` }),
+      ...list.slice(0, 3).map((p) => el('div', { class: 'small', style: 'margin-top:3px;' },
+       el('strong', { text: p.title || 'Untitled' }),
+       el('span', { class: 'muted', text: p.excerpt ? ` — ${p.excerpt}` : '' })
+      ))
+     ));
+    }
+   }
+   if (box) box.replaceChildren(...(nodes.length ? nodes : [el('div', { class: 'small muted', text: 'No BTN intel posts returned.' })]));
+  } catch (e) {
+   if (box) box.textContent = 'BTN Intel unavailable until btn.api_key is configured.';
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'Load / Refresh Intel'; }
+ };
+ window.scanBtnCrossSeedHashes = async () => {
+  const btn = document.getElementById('btn-xseed-scan-btn');
+  const box = document.getElementById('btn-xseed-results');
+  const pillEl = document.getElementById('btn-xseed-pill');
+  const tracker = (document.getElementById('btn-xseed-tracker')?.value || '').trim();
+  const rawHashes = (document.getElementById('btn-xseed-hashes')?.value || '').trim();
+  const hashes = rawHashes ? rawHashes.split(/[\s,]+/).filter(Boolean) : [];
+  if (btn) { btn.disabled = true; btn.textContent = 'Scanning...'; }
+  try {
+   const rep = await apiJson('/api/v1/crossseed/btn-hashes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes, tracker: tracker || null, limit: 50 }),
+   });
+   if (pillEl) {
+    pillEl.className = 'pill ' + ((rep.collision_blocked || 0) > 0 ? 'warn' : 'ok');
+    pillEl.textContent = `${rep.matched_on_btn || 0} Match(es) / ${rep.queried_hashes || 0} Queried`;
+   }
+   const hits = rep.hits || [];
+   const summary = el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;margin-bottom:8px;' },
+    pill(`Queried: ${rep.queried_hashes || 0}`, 'info'),
+    pill(`Safe Candidates: ${rep.safe_candidates || 0}`, 'ok'),
+    pill(`Already Snatched: ${rep.already_snatched || 0}`, 'info'),
+    pill(`Collisions Blocked: ${rep.collision_blocked || 0}`, (rep.collision_blocked || 0) > 0 ? 'bad' : 'ok')
+   );
+   const rows = hits.slice(0, 25).map((h) => {
+    const tone = h.disposition === 'safe_cross_seed_candidate' ? 'ok' : (h.disposition === 'infohash_collision_requires_separate_client' ? 'bad' : 'info');
+    return el('div', { class: 'subbox', style: 'margin-bottom:4px;' },
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      pill(h.disposition, tone),
+      el('strong', { text: h.release_name || h.series || h.info_hash }),
+      el('span', { class: 'small mono muted', text: h.info_hash })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:2px;', text: h.note || '' })
+    );
+   });
+   if (box) box.replaceChildren(summary, ...(rows.length ? rows : [el('div', { class: 'small muted', text: 'No matching BTN infohashes found for this batch.' })]));
+  } catch (_) {
+   if (box) box.textContent = 'Pre-2023 BTN scan unavailable until btn.api_key is configured.';
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'Scan Transfers'; }
  };
  function renderVaultSecrets(data) {
   const box = document.getElementById('vault-secrets-list');

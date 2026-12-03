@@ -135,6 +135,8 @@ pub struct MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     pub indexers: IndexerHub,
+    #[cfg(feature = "indexers")]
+    pub btn_rpc: Arc<RwLock<Option<Arc<monarr_indexers::btn_rpc::BtnJsonRpcClient>>>>,
     #[cfg(any(
         feature = "bt-native",
         feature = "bt-external",
@@ -630,6 +632,8 @@ impl MonarrRuntime {
             irc_bridge_telemetry,
             #[cfg(feature = "indexers")]
             indexers,
+            #[cfg(feature = "indexers")]
+            btn_rpc: Arc::new(RwLock::new(None)),
             #[cfg(any(
                 feature = "bt-native",
                 feature = "bt-external",
@@ -1125,7 +1129,10 @@ impl MonarrRuntime {
     pub async fn wire_btn_secret(&self) -> Result<bool> {
         let clear_downstream = || async {
             #[cfg(feature = "indexers")]
-            let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
+            {
+                let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
+                *self.btn_rpc.write().await = None;
+            }
             #[cfg(feature = "guardian")]
             self.guardian.set_btn_rpc_client(None).await;
             #[cfg(feature = "horizon")]
@@ -1169,22 +1176,20 @@ impl MonarrRuntime {
                 egress_group: None,
             };
             self.indexers.upsert_runtime_indexer(btn_cfg.clone()).await;
-            #[cfg(any(feature = "guardian", feature = "horizon", feature = "crossseed"))]
-            {
-                let client = Arc::new(monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(
-                    &btn_cfg,
-                )?);
-                #[cfg(feature = "guardian")]
-                self.guardian
-                    .set_btn_rpc_client(Some(Arc::clone(&client)))
-                    .await;
-                #[cfg(feature = "horizon")]
-                self.horizon
-                    .set_btn_rpc_client(Some(Arc::clone(&client)))
-                    .await;
-                #[cfg(feature = "crossseed")]
-                self.crossseed.set_btn_rpc_client(Some(client)).await;
-            }
+            let client = Arc::new(monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(
+                &btn_cfg,
+            )?);
+            *self.btn_rpc.write().await = Some(Arc::clone(&client));
+            #[cfg(feature = "guardian")]
+            self.guardian
+                .set_btn_rpc_client(Some(Arc::clone(&client)))
+                .await;
+            #[cfg(feature = "horizon")]
+            self.horizon
+                .set_btn_rpc_client(Some(Arc::clone(&client)))
+                .await;
+            #[cfg(feature = "crossseed")]
+            self.crossseed.set_btn_rpc_client(Some(client)).await;
         }
         Ok(true)
     }
@@ -2329,6 +2334,39 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "crossseed")]
+    async fn crossseed_btn_hashes(&self, req: Value) -> Result<Value> {
+        let hashes: Vec<String> = req
+            .get("hashes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rep = if !hashes.is_empty() {
+            self.crossseed.lookup_btn_hashes(&hashes).await?
+        } else {
+            let tracker = req
+                .get("tracker")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = req
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            self.crossseed
+                .scan_local_transfers_against_btn(tracker, limit)
+                .await?
+        };
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
     #[cfg(feature = "guardian")]
     async fn guardian_audit(&self) -> Result<Value> {
         let rep = self.guardian.audit().await?;
@@ -2354,6 +2392,26 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "guardian")]
     async fn guardian_btn_account(&self) -> Result<Value> {
         let configured = self.guardian.has_btn_rpc_client().await;
+        let horizon_btn_configured = {
+            #[cfg(feature = "horizon")]
+            {
+                self.horizon.has_btn_rpc_client().await
+            }
+            #[cfg(not(feature = "horizon"))]
+            {
+                false
+            }
+        };
+        let crossseed_btn_configured = {
+            #[cfg(feature = "crossseed")]
+            {
+                self.crossseed.has_btn_rpc_client().await
+            }
+            #[cfg(not(feature = "crossseed"))]
+            {
+                false
+            }
+        };
         let account = self.guardian.get_btn_account_state().await?;
         let recent_snatches_count = self
             .db
@@ -2364,9 +2422,27 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({
             "tracker_domain": "broadcasthe.net",
             "configured": configured,
+            "horizon_btn_configured": horizon_btn_configured,
+            "crossseed_btn_configured": crossseed_btn_configured,
             "account": account,
             "recent_snatches_count": recent_snatches_count,
         }))
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn guardian_btn_intel(&self) -> Result<Value> {
+        let client = self
+            .btn_rpc
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| {
+                MonarrError::Config(
+                    "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
+                )
+            })?;
+        let snap = client.fetch_intel_snapshot().await;
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "mediaserver")]

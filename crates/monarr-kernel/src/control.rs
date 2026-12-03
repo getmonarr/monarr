@@ -561,4 +561,10 @@ pub trait ControlPlane: Send + Sync {
     async fn guardian_btn_account(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("guardian".into()))
     }
+    async fn guardian_btn_intel(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
 }

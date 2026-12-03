@@ -621,6 +621,11 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             get(api_guardian_btn_account),
         )
         .route("/api/v1/guardian/btn-sync", post(api_guardian_btn_sync))
+        .route("/api/v1/guardian/btn-intel", get(api_guardian_btn_intel))
+        .route(
+            "/api/v1/crossseed/btn-hashes",
+            post(api_crossseed_btn_hashes),
+        )
         .route("/api/v1/secrets", get(api_secrets_list))
         .route(
             "/api/v1/secrets/{key}",
@@ -2098,6 +2103,28 @@ async fn api_guardian_btn_sync(State(st): State<WebAppState>, headers: HeaderMap
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.guardian_btn_sync().await)
+}
+
+async fn api_guardian_btn_intel(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.guardian_btn_intel().await)
+}
+
+async fn api_crossseed_btn_hashes(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.crossseed_btn_hashes(payload).await)
 }
 
 async fn api_secrets_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -3994,6 +4021,31 @@ mod tests {
                 })
                 .collect();
             Ok(json!({ "secrets": entries, "write_only": true }))
+        }
+        async fn guardian_btn_intel(&self) -> Result<Value> {
+            Ok(json!({
+                "news": [{ "id": "1", "title": "BTN OK", "excerpt": "Clean", "time_unix": 1737000000 }],
+                "tv_news": [],
+                "blog": [],
+                "user_stats": [{ "class": "Master", "count": 500 }],
+                "inbox": { "max_pages": 1, "unread_count": 0, "conversations": [] },
+                "errors": {}
+            }))
+        }
+        async fn crossseed_btn_hashes(&self, req: Value) -> Result<Value> {
+            let count = req
+                .get("hashes")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(json!({
+                "queried_hashes": count,
+                "matched_on_btn": 0,
+                "safe_candidates": 0,
+                "already_snatched": 0,
+                "collision_blocked": 0,
+                "hits": []
+            }))
         }
         async fn secrets_set(&self, key: &str, req: Value) -> Result<Value> {
             let k = monarr_core::validate_secret_key(key)?;
@@ -6858,6 +6910,7 @@ mod tests {
         assert_eq!(list_resp.status(), StatusCode::OK);
 
         let btn_acct = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/guardian/btn-account")
@@ -6868,5 +6921,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(btn_acct.status(), StatusCode::OK);
+
+        let btn_intel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/guardian/btn-intel")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(btn_intel.status(), StatusCode::OK);
+
+        let xseed_hashes = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/crossseed/btn-hashes")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"hashes":["1111111111111111111111111111111111111111"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xseed_hashes.status(), StatusCode::OK);
     }
 }

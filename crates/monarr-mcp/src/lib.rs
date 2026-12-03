@@ -265,6 +265,23 @@ impl McpServer {
                 }
             },
             {
+                "name": "monarr_btn_intel",
+                "description": "Read-only BTN site intelligence snapshot (News, TV News, Blog headlines, class stats, and unread Inbox notice headers with PII stripped).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_crossseed_btn_hashes",
+                "description": "Read-only pre-2023 BTN infohash cross-seed scanner: checks provided hashes or local non-BTN transfers against BTN getTorrents({\"hash\": [...]}) and classifies Safe Candidates, Already Snatched, and Same-Client Collisions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "hashes": { "type": "array", "items": { "type": "string" }, "description": "Optional list of 40-char SHA-1 hex infohashes" },
+                        "tracker": { "type": "string", "description": "Optional tracker domain substring filter when scanning local transfers" },
+                        "limit": { "type": "integer", "description": "Maximum local transfers to scan (default 50, max 250)" }
+                    }
+                }
+            },
+            {
                 "name": "monarr_arr_discover",
                 "description": "Probe the local *arr and media stack on loopback ports, match configured arr_sync sources, and report recommended Monarr modules.",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -1631,6 +1648,14 @@ impl McpServer {
             }
             "monarr_mediaserver_status" => self.control.mediaserver_status().await,
             "monarr_secrets_status" => self.control.secrets_list().await,
+            "monarr_btn_intel" => {
+                let res = self.control.guardian_btn_intel().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_crossseed_btn_hashes" => {
+                let res = self.control.crossseed_btn_hashes(args).await?;
+                Ok(self.fence_payload(res))
+            }
             "monarr_secret_request" => {
                 let raw_key = args
                     .get("key")
@@ -2366,6 +2391,31 @@ mod tests {
                 "write_only": true
             }))
         }
+        async fn guardian_btn_intel(&self) -> Result<Value> {
+            Ok(json!({
+                "news": [{ "id": "1", "title": "System OK\u{202E}", "excerpt": "Running normally" }],
+                "tv_news": [],
+                "blog": [],
+                "user_stats": [{ "class": "Master", "count": 420 }],
+                "inbox": { "max_pages": 1, "unread_count": 1, "conversations": [{ "id": 1, "subject": "Notice: API", "unread": true, "is_system_notice": true }] },
+                "errors": {}
+            }))
+        }
+        async fn crossseed_btn_hashes(&self, req: Value) -> Result<Value> {
+            let count = req
+                .get("hashes")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(json!({
+                "queried_hashes": count,
+                "matched_on_btn": 0,
+                "safe_candidates": 0,
+                "already_snatched": 0,
+                "collision_blocked": 0,
+                "hits": []
+            }))
+        }
         async fn email_test(&self) -> Result<Value> {
             Ok(json!({ "ok": true, "protocol": "imap" }))
         }
@@ -2999,5 +3049,39 @@ mod tests {
         let req_txt = req["result"]["content"][0]["text"].as_str().unwrap();
         assert!(req_txt.contains("monarr secrets set btn.api_key --verify"));
         assert!(req_txt.contains("/#config"));
+
+        let intel = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": { "name": "monarr_btn_intel", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(intel["result"]["isError"], false);
+        assert!(intel["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("System OK"));
+
+        let xseed = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_crossseed_btn_hashes",
+                    "arguments": { "hashes": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(xseed["result"]["isError"], false);
+        assert_eq!(xseed["result"]["structuredContent"]["queried_hashes"], 1);
+        assert_eq!(
+            intel["result"]["structuredContent"]["untrusted_external_data"],
+            true
+        );
     }
 }

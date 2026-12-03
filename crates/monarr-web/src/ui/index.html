@@ -833,9 +833,36 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <h2>BTN Account &amp; H&amp;R Live Sync</h2>
 <span class="pill info" id="btn-sync-pill">Checking...</span>
 </div>
-<button id="btn-sync-now-btn" class="btn sm primary" type="button" onclick="syncBtnAccountNow()">Sync Now</button>
+<div class="flex" style="gap:6px;flex-wrap:wrap;">
+<button id="btn-horizon-sync-btn" class="btn sm" type="button" onclick="syncHorizonBtnNow()">Sync Horizon BTN (3b)</button>
+<button id="btn-sync-now-btn" class="btn sm primary" type="button" onclick="syncBtnAccountNow()">Sync Account Now</button>
+</div>
 </div>
 <div id="btn-account-summary" class="small muted">Loading BTN account state...</div>
+</div>
+<div class="card" style="margin-bottom:16px;">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>BTN Intel Feed (News, TV News, Blog, Unread Inbox &amp; Stats)</h2>
+<span class="pill info" id="btn-intel-pill">Read-Only</span>
+</div>
+<button id="btn-intel-btn" class="btn sm" type="button" onclick="loadBtnIntelNow()">Load / Refresh Intel</button>
+</div>
+<div id="btn-intel-body" class="small muted">Click &quot;Load / Refresh Intel&quot; to fetch BTN announcements, TV news, blog, unread notice headers, and class stats within the 150/hr quota.</div>
+</div>
+<div class="card" style="margin-bottom:16px;">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>Pre-2023 BTN Infohash Cross-Seed Scanner (3c)</h2>
+<span class="pill info" id="btn-xseed-pill">Ready</span>
+</div>
+<button id="btn-xseed-scan-btn" class="btn sm primary" type="button" onclick="scanBtnCrossSeedHashes()">Scan Transfers</button>
+</div>
+<div class="flex" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
+<input id="btn-xseed-tracker" type="text" placeholder="Optional tracker filter (e.g. passthepopcorn.me)" style="flex:1;min-width:180px;" />
+<input id="btn-xseed-hashes" type="text" placeholder="Optional 40-char SHA-1 hashes (comma/space separated)" style="flex:2;min-width:220px;" />
+</div>
+<div id="btn-xseed-results" class="small muted">Queries up to 25 hashes per RPC call and flags Safe Candidates, Already Snatched, and Same-Client Collisions.</div>
 </div>
 <div class="card">
 <div class="card-head"><h2>Active Configuration (Secrets Redacted)</h2></div>
