@@ -3865,8 +3865,26 @@ impl ControlPlane for MonarrRuntime {
                 bindings.extend(found);
             }
         }
-        let rep = CleanuperrEngine::default().evaluate(&transfers, &bindings, dry_run);
-        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+        let engine = CleanuperrEngine::default();
+        let rep = engine.evaluate(&transfers, &bindings, dry_run);
+        let allowed_categories = {
+            let cfg = self.config.read().await;
+            cfg.clients
+                .qbittorrent
+                .as_ref()
+                .map(|q| q.allowed_write_categories.clone())
+                .unwrap_or_default()
+        };
+        let execution_plan = engine.build_execution_plan(&rep, &allowed_categories);
+        let mut val = serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "execution_plan".to_string(),
+                serde_json::to_value(execution_plan)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?,
+            );
+        }
+        Ok(val)
     }
 
     #[cfg(feature = "media-subtitles")]
@@ -3897,6 +3915,51 @@ impl ControlPlane for MonarrRuntime {
         }
         let rep = self.tdarr.plan_library_transcodes(dry_run).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "transcode")]
+    async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
+        let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
+        if dry_run == Some(false) {
+            self.ensure_mutations_allowed("execute_transcode_job").await?;
+        }
+        let job: monarr_core::TranscodeJob = if req.get("source_path").is_some() {
+            serde_json::from_value(req)
+                .map_err(|e| MonarrError::Parse(format!("invalid transcode job payload: {e}")))?
+        } else if let Some(job_id) = req.get("job_id").and_then(|v| v.as_str()) {
+            let rows = self.db.list_postprocess_jobs(None).await?;
+            let row = rows
+                .into_iter()
+                .find(|r| r.id == job_id && r.job_kind == "transcode")
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("transcode job '{job_id}' not found"))
+                })?;
+            let mf_id = row.media_file_id.clone().ok_or_else(|| {
+                MonarrError::Parse(format!("transcode job '{job_id}' missing media_file_id"))
+            })?;
+            let mf = self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("media file '{mf_id}' not found"))
+            })?;
+            monarr_core::TranscodeJob {
+                id: row.id,
+                media_file_id: mf.id,
+                source_path: mf.path,
+                target_codec: self.config.read().await.arr.transcode.target_codec.clone(),
+                copy_on_write_required: row
+                    .detail_json
+                    .get("copy_on_write_required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                dry_run: dry_run.unwrap_or(row.dry_run),
+                status: row.status,
+            }
+        } else {
+            return Err(MonarrError::Parse(
+                "execute_transcode_job requires either full TranscodeJob or 'job_id'".to_string(),
+            ));
+        };
+        let outcome = self.tdarr.execute_transcode_job(&job, None, dry_run).await?;
+        serde_json::to_value(outcome).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "integrity")]
@@ -3931,10 +3994,92 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "integrity")]
+    async fn run_integrity_check_detailed(
+        &self,
+        limit: Option<usize>,
+        time_budget_ms: Option<u64>,
+        use_ffprobe: bool,
+        include_sha256: bool,
+    ) -> Result<Value> {
+        #[cfg(feature = "plex")]
+        if let Some(reason) = self.plex.should_defer_maintenance() {
+            return Ok(json!({
+                "deferred": true,
+                "reason": reason,
+                "scanned": 0,
+                "total_library_files": 0,
+                "healthy": 0,
+                "corrupt": 0,
+                "results": [],
+            }));
+        }
+        let eff_limit = limit.unwrap_or(25).clamp(1, 500);
+        let eff_budget = time_budget_ms.unwrap_or(5_000).clamp(250, 15_000);
+        let ffprobe = if use_ffprobe {
+            Some(std::path::Path::new("ffprobe"))
+        } else {
+            None
+        };
+        let rep = self
+            .checkrr
+            .scan_detailed(Some(eff_limit), Some(eff_budget), ffprobe, include_sha256)
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
     #[cfg(feature = "collections")]
     async fn evaluate_collections(&self) -> Result<Value> {
         let cols = self.kometa.evaluate_collections(None).await?;
         serde_json::to_value(cols).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "collections")]
+    async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
+        let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
+        let effective_dry_run = {
+            let cfg = self.config.read().await;
+            dry_run.unwrap_or(cfg.arr.collections.dry_run)
+        };
+        if !effective_dry_run {
+            self.ensure_mutations_allowed("sync_collections_to_plex").await?;
+        }
+        let (plex_url, plex_token, section_id) = {
+            let cfg = self.config.read().await;
+            let (plex_url, plex_token) = cfg
+                .plex
+                .url
+                .as_deref()
+                .zip(cfg.plex.token.as_ref())
+                .map(|(u, t)| (u.trim().to_string(), t.expose_secret().trim().to_string()))
+                .filter(|(u, t)| !u.is_empty() && !t.is_empty())
+                .or_else(|| {
+                    cfg.media
+                        .plex_refresh_url
+                        .as_deref()
+                        .zip(cfg.media.plex_token.as_ref())
+                        .map(|(u, t)| (u.trim().to_string(), t.expose_secret().trim().to_string()))
+                })
+                .filter(|(u, t)| !u.is_empty() && !t.is_empty())
+                .ok_or_else(|| {
+                    MonarrError::Config("Plex URL and token must be configured to sync collections".into())
+                })?;
+            let section_id = req
+                .get("section_id")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| cfg.media.resolved_plex_movie_section_ids().into_iter().next())
+                .or_else(|| cfg.media.resolved_plex_tv_section_ids().into_iter().next())
+                .ok_or_else(|| {
+                    MonarrError::Config("No Plex section_id provided or configured in [media]".into())
+                })?;
+            (plex_url, plex_token, section_id)
+        };
+        let rep = self
+            .kometa
+            .sync_collections_to_plex(&plex_url, &plex_token, section_id, Some(effective_dry_run))
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "policy-sync")]
@@ -4216,6 +4361,30 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "invites")]
+    async fn redeem_invite_with_user(
+        &self,
+        code: &str,
+        username: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<Value> {
+        self.ensure_mutations_allowed("redeem_invite_with_user")
+            .await?;
+        match (
+            username.map(str::trim).filter(|s| !s.is_empty()),
+            email.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(u), Some(e)) => {
+                let res = self.wizarr.redeem_invite_for_user(code, u, e).await?;
+                serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+            _ => {
+                let inv = self.wizarr.redeem_invite(code).await?;
+                serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string()))
+            }
+        }
+    }
+
     #[cfg(feature = "live-tv")]
     async fn list_live_channels(&self) -> Result<Value> {
         let list = self.dispatcharr.list_channels().await?;
@@ -4229,6 +4398,40 @@ impl ControlPlane for MonarrRuntime {
             .map_err(|e| MonarrError::Parse(format!("invalid channel payload: {e}")))?;
         let list = self.dispatcharr.upsert_channel(ch).await?;
         serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("livetv_import_m3u").await?;
+        let parsed = LiveTvEngine::parse_m3u_playlist(m3u);
+        let imported_count = parsed.len();
+        let existing = self.dispatcharr.list_channels().await?;
+        let mut next_number = existing.iter().map(|c| c.number).max().unwrap_or(0) + 1;
+        let mut channels = existing;
+        for (idx, entry) in parsed.into_iter().enumerate() {
+            let number = entry.tvg_chno.unwrap_or_else(|| {
+                let n = next_number;
+                next_number += 1;
+                n
+            });
+            let id = entry
+                .tvg_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("m3u-ch-{}-{}", number, idx + 1));
+            let spec = monarr_core::LiveChannelSpec {
+                id,
+                number,
+                name: entry.display_name,
+                source_url: entry.stream_url,
+                epg_id: entry.tvg_id,
+            };
+            channels = self.dispatcharr.upsert_channel(spec).await?;
+        }
+        Ok(json!({
+            "imported_count": imported_count,
+            "channels": channels,
+        }))
     }
 
     #[cfg(feature = "live-tv")]

@@ -1926,8 +1926,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/hygiene/evaluate", post(api_hygiene_evaluate))
         .route("/api/v1/subtitles/scan", post(api_subtitles_scan))
         .route("/api/v1/transcode/plan", post(api_transcode_plan))
+        .route("/api/v1/transcode/execute", post(api_transcode_execute))
         .route("/api/v1/integrity/scan", post(api_integrity_scan))
         .route("/api/v1/collections", get(api_collections))
+        .route("/api/v1/collections/sync-plex", post(api_collections_sync_plex))
         .route("/api/v1/policy/bundles", get(api_policy_bundles))
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
@@ -1955,6 +1957,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/invites/redeem", post(api_invites_redeem))
         .route("/api/v1/livetv/channels", get(api_livetv_channels))
         .route("/api/v1/livetv/channels", post(api_livetv_channel_upsert))
+        .route("/api/v1/livetv/import-m3u", post(api_livetv_import_m3u))
         .route("/api/v1/livetv/playlist.m3u", get(api_livetv_m3u))
         .route("/api/v1/livetv/epg.xml", get(api_livetv_xmltv))
         .route("/api/v1/arr/discover", get(api_arr_discover))
@@ -4487,6 +4490,20 @@ async fn api_transcode_plan(
     }
 }
 
+async fn api_transcode_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.execute_transcode_job(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_integrity_scan(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -4504,11 +4521,28 @@ async fn api_integrity_scan(
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
     let time_budget_ms = payload.get("time_budget_ms").and_then(|v| v.as_u64());
-    match st
-        .control
-        .run_integrity_check_with_options(limit, time_budget_ms)
-        .await
-    {
+    let detailed = payload
+        .get("detailed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let res = if detailed {
+        let use_ffprobe = payload
+            .get("use_ffprobe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let include_sha256 = payload
+            .get("include_sha256")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        st.control
+            .run_integrity_check_detailed(limit, time_budget_ms, use_ffprobe, include_sha256)
+            .await
+    } else {
+        st.control
+            .run_integrity_check_with_options(limit, time_budget_ms)
+            .await
+    };
+    match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -4519,6 +4553,24 @@ async fn api_collections(State(st): State<WebAppState>, headers: HeaderMap) -> R
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.evaluate_collections().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_collections_sync_plex(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.sync_collections_to_plex(payload).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -4793,7 +4845,30 @@ async fn api_invites_redeem(
     let Some(code) = body.get("code").and_then(|v| v.as_str()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
     };
-    match st.control.redeem_invite(code).await {
+    let username = body.get("username").and_then(|v| v.as_str());
+    let email = body.get("email").and_then(|v| v.as_str());
+    match st
+        .control
+        .redeem_invite_with_user(code, username, email)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_import_m3u(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(m3u) = body.get("m3u").and_then(|v| v.as_str()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing 'm3u'");
+    };
+    match st.control.livetv_import_m3u(m3u).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -8001,6 +8076,118 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(r.status(), expected_status, "failed on {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn postops_and_ops_execution_endpoints_enforce_auth_and_delegate() {
+        struct ExecControl;
+        #[async_trait]
+        impl ControlPlane for ExecControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+            }
+            async fn run_integrity_check_detailed(
+                &self,
+                limit: Option<usize>,
+                _time_budget_ms: Option<u64>,
+                use_ffprobe: bool,
+                include_sha256: bool,
+            ) -> Result<Value> {
+                Ok(json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }))
+            }
+            async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+            }
+            async fn redeem_invite_with_user(
+                &self,
+                code: &str,
+                username: Option<&str>,
+                email: Option<&str>,
+            ) -> Result<Value> {
+                Ok(json!({ "code": code, "username": username, "email": email }))
+            }
+            async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+                Ok(json!({ "imported_count": 1, "bytes": m3u.len() }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(monarr_core::SecretString::new("exec-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ExecControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transcode/execute")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"dry_run":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (uri, payload, expected_key) in [
+            ("/api/v1/transcode/execute", r##"{"dry_run":true}"##, "executed"),
+            ("/api/v1/integrity/scan", r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##, "detailed"),
+            ("/api/v1/collections/sync-plex", r##"{"dry_run":true}"##, "synced"),
+            ("/api/v1/invites/redeem", r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##, "username"),
+            ("/api/v1/livetv/import-m3u", r##"{"m3u":"#EXTM3U\n"}"##, "imported_count"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer exec-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed POST on {uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(v.get(expected_key).is_some(), "missing {expected_key} on {uri}: {v}");
         }
     }
 

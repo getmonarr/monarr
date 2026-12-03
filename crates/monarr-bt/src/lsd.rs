@@ -389,6 +389,111 @@ impl LsdPeerTransport {
     }
 }
 
+/// Spawn a public-only BEP-14 LSD announcer/receiver loop guarded by `strict_private_mode`
+/// and per-torrent `policy.is_private` + `policy.lsd_enabled`.
+pub fn spawn_lsd_loop(
+    cancel: tokio_util::sync::CancellationToken,
+    strict_private_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entries: std::sync::Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<String, std::sync::Arc<crate::swarm::TorrentRuntimeEntry>>,
+        >,
+    >,
+    listen_port: u16,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() || listen_port == 0 {
+        return Ok(());
+    }
+
+    tokio::spawn(async move {
+        let std_sock = match std::net::UdpSocket::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            LSD_PORT,
+        ))
+        .or_else(|_| {
+            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        }) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if std_sock.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(sock) = UdpSocket::from_std(std_sock) else {
+            return;
+        };
+        let _ = sock.join_multicast_v4(LSD_MULTICAST_V4, Ipv4Addr::UNSPECIFIED);
+        let _ = sock.set_multicast_ttl_v4(1);
+        let _ = sock.set_multicast_loop_v4(false);
+
+        let mut transport = LsdPeerTransport::new(false);
+        let mut announce_tick = tokio::time::interval(tokio::time::Duration::from_secs(300));
+        loop {
+            if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = announce_tick.tick() => {
+                    if strict_private_mode.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let targets: Vec<([u8; 20], bool)> = {
+                        let guard = entries.read().await;
+                        guard
+                            .values()
+                            .filter(|e| {
+                                !e.policy.is_private
+                                    && e.policy.lsd_enabled
+                                    && !e.metainfo.is_private
+                            })
+                            .take(MAX_LSD_INFOHASHES_PER_PACKET)
+                            .map(|e| (e.metainfo.info_hash_v1, false))
+                            .collect()
+                    };
+                    if !targets.is_empty() {
+                        if let Ok(pkt) = encode_lsd_announce_multi(
+                            listen_port,
+                            &targets,
+                            transport.cookie(),
+                        ) {
+                            let _ = sock.send_to(&pkt, transport.target()).await;
+                        }
+                    }
+                }
+                res = transport.recv_announcement(&sock) => {
+                    if strict_private_mode.load(Ordering::SeqCst) {
+                        transport.tracker.set_strict_private_mode(true);
+                        break;
+                    }
+                    if let Ok(Some((from, ann))) = res {
+                        let peer_addr = SocketAddr::new(from.ip(), ann.port);
+                        let guard = entries.read().await;
+                        for raw_hash in &ann.info_hashes {
+                            let hex_hash = hex::encode(raw_hash);
+                            if let Some(entry) = guard.get(&hex_hash) {
+                                if !entry.policy.is_private
+                                    && entry.policy.lsd_enabled
+                                    && !entry.metainfo.is_private
+                                {
+                                    entry.merge_peer_candidates_with_priority(
+                                        &[peer_addr],
+                                        listen_port,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

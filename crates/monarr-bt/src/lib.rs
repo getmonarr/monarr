@@ -811,6 +811,9 @@ impl NativeBtEngine {
             0,
             pre_verified,
         ));
+        if let Some(raw) = raw_torrent.as_deref() {
+            entry.set_raw_info_from_torrent_bytes(raw);
+        }
 
         {
             let mut guard = self.entries.write().await;
