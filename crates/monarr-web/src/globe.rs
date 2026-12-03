@@ -1,6 +1,6 @@
 use crate::{
-    check_auth, check_ws_query_token, err_status, json_err, WebAppState, WebTelemetryState,
-    WsActiveGuard, WsKind,
+    bytes_json_response, check_auth, check_ws_query_token, err_status, json_err, WebAppState,
+    WebReadCache, WebTelemetryState, WsActiveGuard, WsKind,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
@@ -82,14 +82,15 @@ pub(crate) async fn api_globe_status(
 
 pub(crate) async fn api_globe_snapshot(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<GlobeSnapshotQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.globe_snapshot(q.hash.as_deref()).await {
-        Ok(v) => Json(v).into_response(),
+    match cache.get_globe_snapshot_json(&st, q.hash.as_deref()).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -166,6 +167,7 @@ pub(crate) async fn ws_globe(
     >,
     State(st): State<WebAppState>,
     Extension(tel): Extension<Arc<WebTelemetryState>>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(params): Query<GlobeSnapshotQuery>,
 ) -> Response {
@@ -177,7 +179,9 @@ pub(crate) async fn ws_globe(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| handle_globe_ws(socket, st, initial_hash, tel)),
+        Ok(ws) => {
+            ws.on_upgrade(move |socket| handle_globe_ws(socket, st, initial_hash, tel, cache))
+        }
         Err(rejection) => {
             tel.record_ws_error();
             rejection.into_response()
@@ -194,6 +198,7 @@ async fn handle_globe_ws(
     st: WebAppState,
     mut active_hash: Option<String>,
     tel: Arc<WebTelemetryState>,
+    cache: Arc<WebReadCache>,
 ) {
     let _ws_guard = WsActiveGuard::new(tel, WsKind::Globe);
     let mut tick_ms = 500u64;
@@ -211,9 +216,12 @@ async fn handle_globe_ws(
     loop {
         if send_full_snapshot {
             send_full_snapshot = false;
-            match st.control.globe_snapshot(active_hash.as_deref()).await {
+            match cache
+                .get_globe_snapshot_val(&st, active_hash.as_deref())
+                .await
+            {
                 Ok(val) => {
-                    if let Ok(snap) = serde_json::from_value::<GlobeSnapshot>(val.clone()) {
+                    if let Ok(snap) = serde_json::from_value::<GlobeSnapshot>((*val).clone()) {
                         prev_peers.clear();
                         for p in &snap.peers {
                             prev_peers.insert(peer_composite_key(p), p.clone());
@@ -221,7 +229,7 @@ async fn handle_globe_ws(
                     }
                     let msg = json!({
                         "type": "snapshot",
-                        "data": val,
+                        "data": &*val,
                     });
                     if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                         break;
@@ -245,10 +253,10 @@ async fn handle_globe_ws(
 
         tokio::select! {
             _ = interval.tick() => {
-                let Ok(val) = st.control.globe_snapshot(active_hash.as_deref()).await else {
+                let Ok(val) = cache.get_globe_snapshot_val(&st, active_hash.as_deref()).await else {
                     continue;
                 };
-                let Ok(snap) = serde_json::from_value::<GlobeSnapshot>(val) else {
+                let Ok(snap) = serde_json::from_value::<GlobeSnapshot>((*val).clone()) else {
                     continue;
                 };
                 let mut cur_keys = HashSet::with_capacity(snap.peers.len());
@@ -305,9 +313,13 @@ async fn handle_globe_ws(
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        // Advance socket once so tokio-tungstenite flushes its queued Close reply frame.
+                        let _ = tokio::time::timeout(Duration::from_millis(200), socket.recv()).await;
+                        break;
+                    }
+                    None | Some(Err(_)) => break,
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
                 }
             }
         }

@@ -116,6 +116,9 @@ pub(crate) struct WebReadCache {
     wanted_cutoff: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
     wanted_unreleased: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
     wanted_full_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
+    calendar_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
+    globe_snapshots: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
+    globe_snapshot_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
     guardian_audit_json: SingleFlightCache<Bytes>,
 }
 
@@ -130,6 +133,9 @@ impl WebReadCache {
             wanted_cutoff: Mutex::new(HashMap::new()),
             wanted_unreleased: Mutex::new(HashMap::new()),
             wanted_full_json: Mutex::new(HashMap::new()),
+            calendar_json: Mutex::new(HashMap::new()),
+            globe_snapshots: Mutex::new(HashMap::new()),
+            globe_snapshot_json: Mutex::new(HashMap::new()),
             guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
         }
     }
@@ -272,6 +278,94 @@ impl WebReadCache {
             .await
     }
 
+    pub(crate) async fn get_calendar_json(
+        &self,
+        st: &WebAppState,
+        start: Option<&str>,
+        end: Option<&str>,
+        include_unmonitored: bool,
+        horizon_overlay: Option<&str>,
+    ) -> Result<Arc<Bytes>> {
+        let key = format!(
+            "{}|{}|{}|{}",
+            start.unwrap_or(""),
+            end.unwrap_or(""),
+            include_unmonitored,
+            horizon_overlay.unwrap_or("")
+        );
+        let slot = Self::slot_for_key(&self.calendar_json, &key, Duration::from_secs(5));
+        slot.get_or_fetch(|| async {
+            let val = match st
+                .control
+                .calendar_events(start, end, include_unmonitored, horizon_overlay)
+                .await
+            {
+                Ok(val) => val,
+                Err(MonarrError::ModuleUnavailable(_)) => {
+                    let items = self.get_library_all(st).await?;
+                    let mut entries: Vec<(String, Value)> = items
+                        .iter()
+                        .map(|item| {
+                            let release_date = item
+                                .metadata_json
+                                .get("release_date")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                                .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
+                                .unwrap_or_else(|| {
+                                    item.updated_at.format("%Y-%m-%d").to_string()
+                                });
+                            let row = json!({
+                                "id": item.id,
+                                "kind": item.kind,
+                                "title": item.title,
+                                "year": item.year,
+                                "monitored": item.monitored,
+                                "status": item.status,
+                                "release_date": release_date,
+                                "quality_profile": item.quality_profile,
+                            });
+                            (release_date, row)
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let out: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
+                    json!({ "count": out.len(), "items": out })
+                }
+                Err(e) => return Err(e),
+            };
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            Ok(Bytes::from(raw))
+        })
+        .await
+    }
+
+    pub(crate) async fn get_globe_snapshot_val(
+        &self,
+        st: &WebAppState,
+        hash: Option<&str>,
+    ) -> Result<Arc<Value>> {
+        let key = hash.unwrap_or("__all__");
+        let slot = Self::slot_for_key(&self.globe_snapshots, key, Duration::from_millis(750));
+        slot.get_or_fetch(|| st.control.globe_snapshot(hash)).await
+    }
+
+    pub(crate) async fn get_globe_snapshot_json(
+        &self,
+        st: &WebAppState,
+        hash: Option<&str>,
+    ) -> Result<Arc<Bytes>> {
+        let key = hash.unwrap_or("__all__");
+        let slot = Self::slot_for_key(&self.globe_snapshot_json, key, Duration::from_millis(750));
+        slot.get_or_fetch(|| async {
+            let val = self.get_globe_snapshot_val(st, hash).await?;
+            let raw =
+                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            Ok(Bytes::from(raw))
+        })
+        .await
+    }
+
     pub(crate) async fn invalidate_transfers(&self) {
         self.transfers.invalidate().await;
         self.transfers_full_json.invalidate().await;
@@ -284,6 +378,7 @@ impl WebReadCache {
         Self::invalidate_map(&self.wanted_cutoff).await;
         Self::invalidate_map(&self.wanted_unreleased).await;
         Self::invalidate_map(&self.wanted_full_json).await;
+        Self::invalidate_map(&self.calendar_json).await;
     }
 
     pub(crate) async fn invalidate_guardian_and_transfers(&self) {
@@ -316,7 +411,7 @@ fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::U
     val
 }
 
-fn bytes_json_response(bytes: Bytes) -> Response {
+pub(crate) fn bytes_json_response(bytes: Bytes) -> Response {
     (
         StatusCode::OK,
         [(
@@ -2803,15 +2898,16 @@ fn parse_optional_media_kind(
 
 async fn api_calendar(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<CalendarParams>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st
-        .control
-        .calendar_events(
+    match cache
+        .get_calendar_json(
+            &st,
             q.start.as_deref(),
             q.end.as_deref(),
             q.include_unmonitored.unwrap_or(false),
@@ -2819,41 +2915,9 @@ async fn api_calendar(
         )
         .await
     {
-        Ok(val) => return Json(val).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => {}
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
-
-    let items = match st.control.list_library(None).await {
-        Ok(v) => v,
-        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
-    };
-    let mut entries: Vec<(String, Value)> = items
-        .into_iter()
-        .map(|item| {
-            let release_date = item
-                .metadata_json
-                .get("release_date")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-                .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
-            let row = json!({
-                "id": item.id,
-                "kind": item.kind,
-                "title": item.title,
-                "year": item.year,
-                "monitored": item.monitored,
-                "status": item.status,
-                "release_date": release_date,
-                "quality_profile": item.quality_profile,
-            });
-            (release_date, row)
-        })
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let out: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
-    Json(json!({ "count": out.len(), "items": out })).into_response()
 }
 
 async fn api_scoring_explain(Query(p): Query<ExplainParams>) -> impl IntoResponse {
@@ -5137,7 +5201,12 @@ async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetr
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
             incoming = socket.recv() => match incoming {
-                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(Message::Close(_))) => {
+                    // Advance socket once so tokio-tungstenite flushes its queued Close reply frame.
+                    let _ = tokio::time::timeout(Duration::from_millis(200), socket.recv()).await;
+                    break;
+                }
+                None | Some(Err(_)) => break,
                 Some(Ok(Message::Ping(payload))) => {
                     if socket.send(Message::Pong(payload)).await.is_err() {
                         break;
@@ -8803,6 +8872,21 @@ mod tests {
         let client = reqwest::Client::new();
         let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
         assert_eq!(before["websocket"]["ws_events_active"], 1);
+
+        // Send masked RFC 6455 Close(1000) frame and verify clean Close echo (0x88) before TCP shutdown
+        tcp.write_all(&[0x88, 0x82, 0x00, 0x00, 0x00, 0x00, 0x03, 0xe8])
+            .await
+            .unwrap();
+        let mut close_buf = [0u8; 64];
+        let close_n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut close_buf))
+            .await
+            .expect("server should echo Close frame")
+            .unwrap();
+        assert!(
+            close_n >= 2 && (close_buf[0] & 0x0f) == 0x08,
+            "expected WS Close frame (0x88), got close_n={close_n}, bytes={:?}",
+            &close_buf[..close_n]
+        );
 
         let _ = tcp.shutdown().await;
         drop(tcp);
