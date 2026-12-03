@@ -377,8 +377,8 @@ impl BtTuningController {
         };
         let mut patch = BTreeMap::new();
 
-        // Priority 1: Guard duplicate wire waste during endgame/steady-state.
-        if sample.wire_overhead_pct > 0.20 {
+        // Priority 1: Guard duplicate wire waste during endgame only (steady-state has unverified in-flight pieces).
+        if sample.regime == "endgame" && sample.wire_overhead_pct > 0.20 {
             if let (Some(&wide_cur), Some(wide_spec)) = (
                 current.get("endgame_wide_age_gate_ms"),
                 spec_by_key("endgame_wide_age_gate_ms"),
@@ -436,7 +436,8 @@ impl BtTuningController {
                 current.get("max_in_flight_pieces_cap"),
                 spec_by_key("max_in_flight_pieces_cap"),
             ) {
-                let next = cap_cur.saturating_add(32).min(cap_spec.hard_max);
+                let ceiling = cap_spec.hard_max.min(448);
+                let next = cap_cur.saturating_add(32).min(ceiling);
                 if next != cap_cur {
                     patch.insert("max_in_flight_pieces_cap".to_string(), next);
                     return Some((
@@ -534,12 +535,15 @@ impl BtTuningController {
         let cor_d = cur
             .total_corrupt_pieces
             .saturating_sub(prev_c.total_corrupt_pieces);
+        let corrupt_bytes_d = cur
+            .total_corrupt_bytes
+            .saturating_sub(prev_c.total_corrupt_bytes);
         let per_d = cur.protocol_errors.saturating_sub(prev_c.protocol_errors);
 
-        let wire_overhead_pct = if ver_d > 0 && wire_d >= ver_d {
-            ((wire_d - ver_d) as f64 / ver_d as f64) * 100.0
-        } else if wire_d > 0 && dup_d > 0 {
-            (dup_d as f64 / wire_d as f64) * 100.0
+        let wasted_d = dup_d.saturating_add(corrupt_bytes_d);
+        let denom = wire_d.max(ver_d);
+        let wire_overhead_pct = if denom > 0 && wasted_d > 0 {
+            (wasted_d as f64 / denom as f64) * 100.0
         } else {
             0.0
         };
@@ -862,7 +866,7 @@ mod tests {
         let last = arr.last().unwrap();
         assert_eq!(last["regime"], "steady_state");
         assert_eq!(last["goodput_bps"], 20_000_000);
-        assert_eq!(last["wire_overhead_pct"], 1.0);
+        assert_eq!(last["wire_overhead_pct"], 0.495);
         let hints = last["bottleneck_hints"].as_array().unwrap();
         assert!(hints.iter().any(|h| h == "in_flight_cap_saturated"));
         assert!(hints.iter().any(|h| h == "owner_quota_saturated"));
@@ -885,14 +889,14 @@ mod tests {
         let s0 = dummy_snap(dials.epoch(), 0.92, 100_000_000, 100_000_000, 0);
         ctrl.tick(&s0, t0);
 
-        // High wire overhead -> widen endgame_wide_age_gate_ms and endgame_age_gate_ms.
+        // High wire overhead in endgame -> widen endgame_wide_age_gate_ms and endgame_age_gate_ms.
         let s1 = dummy_snap(dials.epoch(), 0.96, 150_000_000, 150_500_000, 500_000);
         let d1 = ctrl
             .tick(&s1, t0 + Duration::from_secs(5))
-            .expect("should widen gates on 1.0% overhead");
+            .expect("should widen gates on 0.99% overhead");
         assert_eq!(d1.source, "deterministic");
-        assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 3000);
-        assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1650);
+        assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 2400);
+        assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1150);
 
         // Cooldown respected, then disk write pressure triggers max_in_flight_pieces_cap backoff.
         let mut s2 = dummy_snap(dials.epoch(), 0.97, 200_000_000, 200_050_000, 500_000);
@@ -900,8 +904,8 @@ mod tests {
         let d2 = ctrl
             .tick(&s2, t0 + Duration::from_secs(16))
             .expect("should step down in_flight cap on disk pressure");
-        assert_eq!(d2.patch.get("max_in_flight_pieces_cap"), Some(&448));
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 448);
+        assert_eq!(d2.patch.get("max_in_flight_pieces_cap"), Some(&352));
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
     }
 
     #[test]
@@ -917,7 +921,7 @@ mod tests {
 
         // 1. > 5% goodput regression after 30s warmup triggers automatic rollback.
         let mut patch = BTreeMap::new();
-        patch.insert("max_in_flight_pieces_cap".to_string(), 352);
+        patch.insert("max_in_flight_pieces_cap".to_string(), 320);
         ctrl.start_canary_patch_at(
             patch.clone(),
             Some(120),
@@ -925,14 +929,14 @@ mod tests {
             t0 + Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 320);
 
         let s2 = dummy_snap(dials.epoch(), 0.50, 180_000_000, 180_080_000, 0); // dt=30s -> 2.67 MB/s (< 95% of 20 MB/s)
         let rb = ctrl
             .tick(&s2, t0 + Duration::from_secs(35))
             .expect("5% regression after 30s must auto-rollback");
         assert_eq!(rb.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 2. Corrupt piece tripwire triggers immediate rollback even before 30s.
         ctrl.start_canary_patch_at(
@@ -948,7 +952,7 @@ mod tests {
             .tick(&s3, t0 + Duration::from_secs(40))
             .expect("corrupt piece must trigger immediate rollback");
         assert_eq!(rb2.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 3. TTL expiry reverts if not explicitly committed.
         ctrl.start_canary_patch_at(
@@ -963,7 +967,7 @@ mod tests {
             .tick(&s4, t0 + Duration::from_secs(60))
             .expect("expired TTL must revert canary");
         assert_eq!(rb3.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 4. Manual commit promotes canary permanently.
         ctrl.start_canary_patch_at(
@@ -975,6 +979,28 @@ mod tests {
         .unwrap();
         let res = ctrl.commit_canary().unwrap();
         assert!(res["canary"].is_null());
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 320);
+    }
+
+    #[test]
+    fn in_flight_ramp_up_with_zero_duplicates_reports_zero_overhead_and_does_not_mutate_dials() {
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+
+        let s0 = dummy_snap(dials.epoch(), 0.10, 0, 0, 0);
+        assert!(ctrl.tick(&s0, t0).is_none());
+
+        // 80 MiB wire_rx received while only 50 MiB verified (30 MiB buffered in in_flight) with 0 duplicates.
+        let s1 = dummy_snap(dials.epoch(), 0.20, 50_000_000, 80_000_000, 0);
+        let d = ctrl.tick(&s1, t0 + Duration::from_secs(5));
+        assert!(
+            d.is_none(),
+            "zero duplicate bytes must not trigger overhead dial mutation"
+        );
+        assert_eq!(dials.epoch(), 1);
+        let win = ctrl.windows_snapshot();
+        let last = win["windows"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["wire_overhead_pct"], 0.0);
     }
 }
