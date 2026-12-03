@@ -7,7 +7,7 @@ use crate::pex::{
 use crate::piece_picker::{BlockOutcome, PiecePicker};
 use crate::policy::SwarmPolicy;
 use crate::resume::{save_compact_state, CompactTorrentState};
-use crate::storage_io::{Bitfield, DiskIoEngine, PieceMap};
+use crate::storage_io::{Bitfield, DiskIoEngine, PieceBufferPool, PieceMap};
 use crate::telemetry::BtTelemetryCounters;
 use crate::tracker::{announce, redact_error_urls, AnnounceEvent, AnnounceParams, TrackerSession};
 use crate::wire::{decode_peer_client, Handshake, PeerMessage, BLOCK_SIZE};
@@ -274,6 +274,7 @@ pub(crate) struct PeerHotState {
     in_flight_blocks: Arc<AtomicU32>,
     connect_rtt_ms: Option<u32>,
     peer_choking: bool,
+    choked_since: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -331,6 +332,7 @@ pub struct TorrentRuntimeEntry {
     pub last_hillclimb_at: Mutex<Option<Instant>>,
     pub last_dead_sweep_at: Mutex<Option<Instant>>,
     pub dial_notify: Arc<Notify>,
+    pub piece_buf_pool: Arc<PieceBufferPool>,
     pub epoch: Instant,
     next_peer_key: AtomicU64,
 }
@@ -387,6 +389,7 @@ impl TorrentRuntimeEntry {
             last_hillclimb_at: Mutex::new(None),
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
+            piece_buf_pool: Arc::new(PieceBufferPool::new(64)),
             epoch: Instant::now(),
             next_peer_key: AtomicU64::new(1),
         }
@@ -1053,7 +1056,11 @@ impl SwarmCoordinator {
 
     pub async fn start_swarm(&self, entry: Arc<TorrentRuntimeEntry>) {
         if let Ok(mut pk) = entry.picker.lock() {
-            pk.set_runtime_hooks(Arc::clone(&self.dials), Arc::clone(&self.telemetry));
+            pk.set_runtime_hooks(
+                Arc::clone(&self.dials),
+                Arc::clone(&self.telemetry),
+                Arc::clone(&entry.piece_buf_pool),
+            );
         }
         let token = {
             let Ok(mut g) = entry.swarm_cancel.lock() else {
@@ -1753,6 +1760,7 @@ impl SwarmCoordinator {
             in_flight_blocks: Arc::new(AtomicU32::new(0)),
             connect_rtt_ms,
             peer_choking: true,
+            choked_since: None,
         };
         let handle = PeerHandle {
             key: peer_key,
@@ -1903,6 +1911,18 @@ impl SwarmCoordinator {
                     }
                 }
                 _ = pump_tick.tick() => {
+                    if hot.peer_choking
+                        && !in_flight_map.is_empty()
+                        && hot
+                            .choked_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+                    {
+                        if let Ok(mut pk) = entry.picker.lock() {
+                            pk.on_peer_choked(peer_key);
+                        }
+                        in_flight_map.clear();
+                        hot.in_flight_blocks.store(0, Ordering::Relaxed);
+                    }
                     let now = Instant::now();
                     let before_len = in_flight_map.len();
                     let in_endgame = entry
@@ -2208,6 +2228,7 @@ impl SwarmCoordinator {
             }
             PeerMessage::Choke => {
                 hot.peer_choking = true;
+                hot.choked_since = Some(Instant::now());
                 if let Ok(mut peers) = entry.peers.lock() {
                     if let Some(p) = peers.get_mut(&peer_key) {
                         p.peer_choking = true;
@@ -2225,6 +2246,7 @@ impl SwarmCoordinator {
             }
             PeerMessage::Unchoke => {
                 hot.peer_choking = false;
+                hot.choked_since = None;
                 hot.last_block_rx_ms
                     .store(entry.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 if let Ok(mut peers) = entry.peers.lock() {
@@ -2361,6 +2383,7 @@ impl SwarmCoordinator {
                 block,
             } => {
                 let len = block.len();
+                hot.choked_since = None;
                 in_flight_map.remove(&(index, begin));
                 hot.in_flight_blocks
                     .store(in_flight_map.len() as u32, Ordering::Relaxed);
@@ -2423,11 +2446,12 @@ impl SwarmCoordinator {
                                     let _permit = permit;
                                     let res = coord
                                         .disk
-                                        .write_verified_piece(
+                                        .write_verified_piece_pooled(
                                             ent.metainfo.info_hash_v1,
                                             Arc::clone(&ent.piece_map),
                                             p_idx,
                                             data,
+                                            Some(Arc::clone(&ent.piece_buf_pool)),
                                         )
                                         .await;
                                     drop(_permit);
@@ -2749,6 +2773,7 @@ impl SwarmCoordinator {
         entry
             .downloaded_bytes
             .store(entry.metainfo.total_size, Ordering::Relaxed);
+        entry.piece_buf_pool.clear();
 
         let _ = self
             .announce_event(entry, AnnounceEvent::Completed, true)

@@ -445,6 +445,65 @@ fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()
     }
 }
 
+/// Reusable bounded pool of full-piece byte buffers to avoid `musl` `>= 128 KiB`
+/// `mmap`/`munmap` page-fault and TLB-shootdown churn on every completed piece.
+#[derive(Debug)]
+pub struct PieceBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_pooled: usize,
+}
+
+impl Default for PieceBufferPool {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl PieceBufferPool {
+    pub fn new(max_pooled: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_pooled.min(64))),
+            max_pooled,
+        }
+    }
+
+    pub fn acquire(&self, len: usize) -> Vec<u8> {
+        if len > 0 {
+            if let Ok(mut g) = self.buffers.lock() {
+                if let Some(pos) = g.iter().rposition(|b| b.len() == len) {
+                    return g.swap_remove(pos);
+                }
+            }
+        }
+        vec![0u8; len]
+    }
+
+    pub fn release(&self, buf: Vec<u8>) {
+        if buf.is_empty() || self.max_pooled == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.buffers.lock() {
+            if g.len() < self.max_pooled {
+                g.push(buf);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.buffers.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffers.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone)]
 pub struct DiskIoEngine {
     cache: Arc<Mutex<BlockCache>>,
@@ -626,10 +685,22 @@ impl DiskIoEngine {
 
     pub async fn write_verified_piece(
         &self,
+        info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.write_verified_piece_pooled(info_hash, map, piece, data, None)
+            .await
+    }
+
+    pub async fn write_verified_piece_pooled(
+        &self,
         _info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
+        buf_pool: Option<Arc<PieceBufferPool>>,
     ) -> Result<()> {
         let expected_len = map
             .piece_size(piece)
@@ -657,23 +728,29 @@ impl DiskIoEngine {
         let pool = Arc::clone(&self.pool);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
-            if Sha1::digest(&data).as_slice() != expected_hash {
-                return Err(MonarrError::Transfer {
-                    backend: "native_bt".into(),
-                    message: format!("SHA-1 mismatch on piece {piece}"),
-                });
-            }
+            let res = (|| -> Result<()> {
+                if Sha1::digest(&data).as_slice() != expected_hash {
+                    return Err(MonarrError::Transfer {
+                        backend: "native_bt".into(),
+                        message: format!("SHA-1 mismatch on piece {piece}"),
+                    });
+                }
 
-            let global_offset = (piece as u64) * map.piece_length;
-            let slices = map.map_range(global_offset, data.len())?;
+                let global_offset = (piece as u64) * map.piece_length;
+                let slices = map.map_range(global_offset, data.len())?;
 
-            let mut pos = 0usize;
-            for slice in slices {
-                let file = pool.get_or_open(&slice.path, true)?;
-                write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
-                pos += slice.len;
+                let mut pos = 0usize;
+                for slice in slices {
+                    let file = pool.get_or_open(&slice.path, true)?;
+                    write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                    pos += slice.len;
+                }
+                Ok(())
+            })();
+            if let Some(bp) = buf_pool {
+                bp.release(data);
             }
-            Ok(())
+            res
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("disk write join error: {e}")))?
@@ -899,5 +976,34 @@ mod tests {
             .await
             .unwrap();
         assert!(counters.file_pool_hits.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn piece_buffer_pool_recycles_and_caps_buffers() {
+        let pool = PieceBufferPool::new(2);
+        let b1 = pool.acquire(262_144);
+        let p1 = b1.as_ptr();
+        let b2 = pool.acquire(262_144);
+        let b3 = pool.acquire(262_144);
+        assert_eq!(b1.len(), 262_144);
+
+        pool.release(b1);
+        pool.release(b2);
+        pool.release(b3);
+        assert_eq!(pool.len(), 2, "pool must respect max_pooled cap");
+
+        // Size mismatch skips wrong-size pooled buffers and keeps them intact.
+        let other = pool.acquire(65_536);
+        assert_eq!(other.len(), 65_536);
+        assert_eq!(pool.len(), 2);
+
+        let reused_a = pool.acquire(262_144);
+        let reused_b = pool.acquire(262_144);
+        assert!(reused_a.as_ptr() == p1 || reused_b.as_ptr() == p1);
+        assert!(pool.is_empty());
+
+        pool.release(reused_a);
+        pool.clear();
+        assert!(pool.is_empty());
     }
 }

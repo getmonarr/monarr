@@ -381,7 +381,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "max_in_flight_pieces_cap",
         subsystem: "picker",
         unit: "pieces",
-        default: 384,
+        default: 320,
         hard_min: 64,
         hard_max: 512,
         regime: "steady_state",
@@ -545,6 +545,18 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         paired_sensors: &["total_duplicate_block_bytes"],
         description: "Local peer request map expiry during endgame tail.",
     },
+    DialSpec {
+        key: "endgame_wide_age_gate_ms",
+        subsystem: "picker",
+        unit: "ms",
+        default: 1200,
+        hard_min: 300,
+        hard_max: 5000,
+        regime: "endgame",
+        tier: "advanced",
+        paired_sensors: &["total_duplicate_block_bytes"],
+        description: "Minimum request age before duplicating stragglers when > endgame_piece_threshold remain.",
+    },
     // --- Storage & Disk I/O ---
     DialSpec {
         key: "write_queue_max_mib",
@@ -639,6 +651,7 @@ pub struct BtTuningDials {
     pub endgame_max_fanout: AtomicU64,
     pub endgame_budget_tail: AtomicU64,
     pub endgame_in_flight_expiry_ms: AtomicU64,
+    pub endgame_wide_age_gate_ms: AtomicU64,
 
     // Storage
     pub write_queue_max_mib: AtomicU64,
@@ -687,7 +700,7 @@ impl BtTuningDials {
             msg_burst_drain_limit: AtomicU64::new(16),
             pump_tick_ms: AtomicU64::new(250),
             rate_meter_mid_window_ms: AtomicU64::new(500),
-            max_in_flight_pieces_cap: AtomicU64::new(384),
+            max_in_flight_pieces_cap: AtomicU64::new(320),
             in_flight_mem_budget_mib: AtomicU64::new(128),
             owner_quota_fast_8m: AtomicU64::new(36),
             owner_quota_med_3m: AtomicU64::new(24),
@@ -701,6 +714,7 @@ impl BtTuningDials {
             endgame_max_fanout: AtomicU64::new(4),
             endgame_budget_tail: AtomicU64::new(4),
             endgame_in_flight_expiry_ms: AtomicU64::new(5000),
+            endgame_wide_age_gate_ms: AtomicU64::new(1200),
             write_queue_max_mib: AtomicU64::new(48),
             write_workers_target: AtomicU64::new(6),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
@@ -766,6 +780,7 @@ impl BtTuningDials {
             "endgame_max_fanout" => &self.endgame_max_fanout,
             "endgame_budget_tail" => &self.endgame_budget_tail,
             "endgame_in_flight_expiry_ms" => &self.endgame_in_flight_expiry_ms,
+            "endgame_wide_age_gate_ms" => &self.endgame_wide_age_gate_ms,
             "write_queue_max_mib" => &self.write_queue_max_mib,
             "write_workers_target" => &self.write_workers_target,
             "disk_backpressure_threshold_mib" => &self.disk_backpressure_threshold_mib,
@@ -938,7 +953,8 @@ mod tests {
         assert_eq!(snap.get("dht_upload_rate_limit_bps"), Some(&8000));
         assert_eq!(snap.get("peer_turnover_interval_secs"), Some(&300));
         assert_eq!(snap.get("max_peers_per_torrent"), Some(&50));
-        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&384));
+        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&320));
+        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&1200));
         assert_eq!(snap.get("default_peer_reqq"), Some(&320));
         assert_eq!(snap.get("max_pipeline_depth"), Some(&1024));
     }
