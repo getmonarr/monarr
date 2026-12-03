@@ -5681,7 +5681,6 @@ fn assistant_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(180))
             .build()
             .expect("assistant proxy http client")
     })
@@ -5791,7 +5790,7 @@ async fn api_assistant_repair(
         obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
     }
     let url = format!("{}/v1/repair", resolved_assistant_url(&st.cfg));
-    let (status, payload) = proxy_json_post(url, body, 175).await;
+    let (status, payload) = proxy_json_post(url, body, 330).await;
     (status, Json(payload)).into_response()
 }
 
