@@ -142,7 +142,7 @@ def verify_incident(repo_dir, monarr_url, api_key, inc):
         logs = []
         all_ok = True
         env_patch = os.environ.copy()
-        env_patch["NO_PROXY"] = "127.0.0.1,localhost,192.168.1.100"
+        env_patch["NO_PROXY"] = "127.0.0.1,localhost"
 
         for label, cmd in checks:
             tests_run.append(label)
@@ -215,7 +215,7 @@ def poll_once(repo_dir, monarr_url, api_key):
 
 def main():
     parser = argparse.ArgumentParser(description="Pull-based Mac verifier for Monarr Assistant PRs")
-    parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://192.168.1.100:8787"))
+    parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--api-key", default=os.environ.get("MONARR_API_KEY", ""))
     parser.add_argument("--repo-dir", default=os.environ.get("MONARR_REPO_DIR", os.getcwd()))
     parser.add_argument("--lock-file", default="/tmp/monarr_pr_verifier.lock")

@@ -6301,6 +6301,7 @@ mod tests {
         library: RwLock<Vec<monarr_core::CatalogItem>>,
         vault_hints: RwLock<HashMap<String, String>>,
         hidden_slots: RwLock<Vec<String>>,
+        shown_slots: RwLock<Vec<String>>,
         native_indexers: RwLock<Vec<Value>>,
         arr_commands: RwLock<Vec<Value>>,
         arr_cmd_seq: AtomicU64,
@@ -6314,6 +6315,7 @@ mod tests {
                 library: RwLock::new(Vec::new()),
                 vault_hints: RwLock::new(HashMap::new()),
                 hidden_slots: RwLock::new(Vec::new()),
+                shown_slots: RwLock::new(Vec::new()),
                 native_indexers: RwLock::new(Vec::new()),
                 arr_commands: RwLock::new(Vec::new()),
                 arr_cmd_seq: AtomicU64::new(1),
@@ -6627,6 +6629,7 @@ mod tests {
         async fn secrets_list(&self) -> Result<Value> {
             let hints = self.vault_hints.read().await;
             let hidden = self.hidden_slots.read().await.clone();
+            let shown = self.shown_slots.read().await.clone();
             let entries: Vec<Value> = monarr_core::KNOWN_SECRETS
                 .iter()
                 .map(|s| {
@@ -6640,7 +6643,7 @@ mod tests {
                     })
                 })
                 .collect();
-            Ok(json!({ "secrets": entries, "hidden_slots": hidden, "write_only": true }))
+            Ok(json!({ "secrets": entries, "hidden_slots": hidden, "shown_slots": shown, "write_only": true }))
         }
         async fn guardian_btn_intel(&self) -> Result<Value> {
             Ok(json!({
@@ -6703,6 +6706,7 @@ mod tests {
         }
         async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
             let mut guard = self.hidden_slots.write().await;
+            let mut shown_guard = self.shown_slots.write().await;
             if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
                 let mut next = Vec::new();
                 for v in arr {
@@ -6710,18 +6714,37 @@ mod tests {
                         next.push(monarr_core::validate_secret_key(s)?);
                     }
                 }
+                if let Some(s_arr) = req.get("shown").and_then(Value::as_array) {
+                    let mut next_shown = Vec::new();
+                    for v in s_arr {
+                        if let Some(s) = v.as_str() {
+                            next_shown.push(monarr_core::validate_secret_key(s)?);
+                        }
+                    }
+                    *shown_guard = next_shown;
+                } else {
+                    for id in guard.iter() {
+                        if !next.contains(id) {
+                            shown_guard.push(id.clone());
+                        }
+                    }
+                }
+                shown_guard.retain(|x| !next.contains(x));
                 *guard = next;
             } else if let Some(action) = req.get("action").and_then(Value::as_str) {
                 match action {
                     "hide" => {
                         if let Some(id) = req.get("id").and_then(Value::as_str) {
-                            guard.push(monarr_core::validate_secret_key(id)?);
+                            let target = monarr_core::validate_secret_key(id)?;
+                            guard.push(target.clone());
+                            shown_guard.retain(|x| x != &target);
                         }
                     }
                     "show" => {
                         if let Some(id) = req.get("id").and_then(Value::as_str) {
                             let target = monarr_core::validate_secret_key(id)?;
                             guard.retain(|x| x != &target);
+                            shown_guard.push(target);
                         }
                     }
                     "reset" => guard.clear(),
@@ -6732,7 +6755,9 @@ mod tests {
             }
             guard.sort();
             guard.dedup();
-            Ok(json!({ "ok": true, "hidden_slots": guard.clone() }))
+            shown_guard.sort();
+            shown_guard.dedup();
+            Ok(json!({ "ok": true, "hidden_slots": guard.clone(), "shown_slots": shown_guard.clone() }))
         }
         async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
             let extracted = if let Some(b64) = req.get("torrent_base64").and_then(|v| v.as_str()) {
@@ -7072,6 +7097,7 @@ mod tests {
                 "vault": {
                     "secrets": secrets_arr,
                     "hidden_slots": secrets_val.get("hidden_slots").cloned().unwrap_or_else(|| json!([])),
+                    "shown_slots": secrets_val.get("shown_slots").cloned().unwrap_or_else(|| json!([])),
                     "configured_count": configured_count,
                     "write_only": true,
                 },

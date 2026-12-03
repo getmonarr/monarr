@@ -5805,6 +5805,10 @@ impl ControlPlane for MonarrRuntime {
             .get("hidden_slots")
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let shown_slots = secrets_val
+            .get("shown_slots")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         let total_known = KNOWN_SECRETS.len();
         let core_secret_keys = [
             "btn.api_key",
@@ -5948,6 +5952,7 @@ impl ControlPlane for MonarrRuntime {
                 "missing_core": missing_core,
                 "secrets": secrets_arr,
                 "hidden_slots": hidden_slots,
+                "shown_slots": shown_slots,
             },
             "metadata": {
                 "ready": metadata_ready,
@@ -6441,9 +6446,11 @@ impl ControlPlane for MonarrRuntime {
             }
         };
         let hidden_slots = self.load_hidden_vault_slots().await;
+        let shown_slots = self.load_shown_vault_slots().await;
         Ok(json!({
             "secrets": entries,
             "hidden_slots": hidden_slots,
+            "shown_slots": shown_slots,
             "encryption": "aes-256-gcm",
             "write_only": true,
             "btn_rpc_wired": btn_wired,
@@ -6629,6 +6636,8 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
+        let mut shown = self.load_shown_vault_slots().await;
+        let prev_hidden = self.load_hidden_vault_slots().await;
         let mut hidden: Vec<String> = if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
@@ -6637,15 +6646,34 @@ impl ControlPlane for MonarrRuntime {
                 })?;
                 out.push(validate_secret_key(raw)?);
             }
+            if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
+                let mut explicit_shown = Vec::with_capacity(shown_arr.len());
+                for item in shown_arr {
+                    let raw = item.as_str().ok_or_else(|| {
+                        MonarrError::Parse("shown entries must be strings".into())
+                    })?;
+                    explicit_shown.push(validate_secret_key(raw)?);
+                }
+                shown = explicit_shown;
+            } else {
+                for id in &prev_hidden {
+                    if !out.contains(id) {
+                        shown.push(id.clone());
+                    }
+                }
+            }
+            shown.retain(|id| !out.contains(id));
             out
         } else if let Some(action) = req.get("action").and_then(Value::as_str) {
-            let mut current = self.load_hidden_vault_slots().await;
+            let mut current = prev_hidden;
             match action {
                 "hide" => {
                     let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
                         MonarrError::Parse("missing `id` for action=hide".into())
                     })?;
-                    current.push(validate_secret_key(raw)?);
+                    let target = validate_secret_key(raw)?;
+                    current.push(target.clone());
+                    shown.retain(|item| item != &target);
                 }
                 "show" => {
                     let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
@@ -6653,9 +6681,20 @@ impl ControlPlane for MonarrRuntime {
                     })?;
                     let target = validate_secret_key(raw)?;
                     current.retain(|item| item != &target);
+                    shown.push(target);
                 }
                 "reset" => {
                     current.clear();
+                    if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
+                        let mut explicit_shown = Vec::with_capacity(shown_arr.len());
+                        for item in shown_arr {
+                            let raw = item.as_str().ok_or_else(|| {
+                                MonarrError::Parse("shown entries must be strings".into())
+                            })?;
+                            explicit_shown.push(validate_secret_key(raw)?);
+                        }
+                        shown = explicit_shown;
+                    }
                 }
                 other => {
                     return Err(MonarrError::Parse(format!(
@@ -6672,12 +6711,18 @@ impl ControlPlane for MonarrRuntime {
 
         hidden.sort();
         hidden.dedup();
+        shown.sort();
+        shown.dedup();
         self.db
             .set_kv(VAULT_HIDDEN_SLOTS_KV_KEY, &json!(hidden))
+            .await?;
+        self.db
+            .set_kv(VAULT_SHOWN_SLOTS_KV_KEY, &json!(shown))
             .await?;
         Ok(json!({
             "ok": true,
             "hidden_slots": hidden,
+            "shown_slots": shown,
         }))
     }
 
@@ -7576,10 +7621,11 @@ fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: &Value) {
 }
 
 const VAULT_HIDDEN_SLOTS_KV_KEY: &str = "vault:hidden_slots";
+const VAULT_SHOWN_SLOTS_KV_KEY: &str = "vault:shown_slots";
 
 impl MonarrRuntime {
-    async fn load_hidden_vault_slots(&self) -> Vec<String> {
-        let Ok(Some(Value::Array(items))) = self.db.get_kv(VAULT_HIDDEN_SLOTS_KV_KEY).await else {
+    async fn load_vault_slot_list(&self, kv_key: &str) -> Vec<String> {
+        let Ok(Some(Value::Array(items))) = self.db.get_kv(kv_key).await else {
             return Vec::new();
         };
         let mut out: Vec<String> = items
@@ -7590,6 +7636,14 @@ impl MonarrRuntime {
         out.sort();
         out.dedup();
         out
+    }
+
+    async fn load_hidden_vault_slots(&self) -> Vec<String> {
+        self.load_vault_slot_list(VAULT_HIDDEN_SLOTS_KV_KEY).await
+    }
+
+    async fn load_shown_vault_slots(&self) -> Vec<String> {
+        self.load_vault_slot_list(VAULT_SHOWN_SLOTS_KV_KEY).await
     }
 
     async fn verify_vault_secret_live(&self, key: &str) -> Result<Value> {
@@ -8886,6 +8940,7 @@ mod tests {
 
         let initial = rt.secrets_list().await.expect("initial secrets_list");
         assert_eq!(initial["hidden_slots"], json!([]));
+        assert_eq!(initial["shown_slots"], json!([]));
 
         let h1 = rt
             .secrets_visibility_set(json!({ "action": "hide", "id": "hdbits" }))
@@ -8893,6 +8948,7 @@ mod tests {
             .expect("hide hdbits");
         assert_eq!(h1["ok"], true);
         assert_eq!(h1["hidden_slots"], json!(["hdbits"]));
+        assert_eq!(h1["shown_slots"], json!([]));
 
         let h2 = rt
             .secrets_visibility_set(json!({ "action": "hide", "id": "bhd" }))
@@ -8910,6 +8966,14 @@ mod tests {
             .await
             .expect("show hdbits");
         assert_eq!(s1["hidden_slots"], json!(["bhd"]));
+        assert_eq!(s1["shown_slots"], json!(["hdbits"]));
+
+        let h3 = rt
+            .secrets_visibility_set(json!({ "action": "hide", "id": "hdbits" }))
+            .await
+            .expect("re-hide hdbits");
+        assert_eq!(h3["hidden_slots"], json!(["bhd", "hdbits"]));
+        assert_eq!(h3["shown_slots"], json!([]));
 
         let reset = rt
             .secrets_visibility_set(json!({ "action": "reset" }))
