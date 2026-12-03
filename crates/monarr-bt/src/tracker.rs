@@ -1,11 +1,22 @@
 use crate::bencode::{decode, BencodeValue};
+use chrono::{DateTime, Utc};
 use monarr_core::{redact_url_secrets, MonarrError, Result};
-use percent_encoding::{percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::Rng;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+
+/// RFC-3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`) left unencoded in tracker query strings
+/// so Peer-IDs like `-MN0100-...` match Gazelle/Ocelot regex expectations literally.
+const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnounceEvent {
@@ -46,6 +57,299 @@ pub struct AnnounceParams {
     pub left: u64,
     pub event: AnnounceEvent,
     pub numwant: u32,
+    pub key: Option<String>,
+}
+
+pub fn generate_session_key() -> String {
+    let val: u32 = rand::thread_rng().gen();
+    format!("{val:08X}")
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedAnnounce {
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub event: AnnounceEvent,
+    pub numwant: u32,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnounceTelemetryRecord {
+    pub at: DateTime<Utc>,
+    pub tracker_host: String,
+    pub event: String,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub numwant: u32,
+    pub key: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub peers_returned: usize,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub interval: Option<u64>,
+    pub min_interval: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackerSession {
+    pub session_key: String,
+    pub session_started: bool,
+    pub completed_sent: bool,
+    pub completed_fire_count: u32,
+    pub pending_started: bool,
+    pub pending_completed: bool,
+    pub session_uploaded: u64,
+    pub session_downloaded: u64,
+    pub interval_secs: u64,
+    pub min_interval_secs: u64,
+    pub consecutive_failures: u32,
+    pub last_announce_at: Option<Instant>,
+    pub next_announce_at: Option<Instant>,
+    pub tier_index: usize,
+    pub recent_announces: VecDeque<AnnounceTelemetryRecord>,
+}
+
+impl TrackerSession {
+    pub fn new(completed_sent: bool) -> Self {
+        Self {
+            session_key: generate_session_key(),
+            session_started: false,
+            completed_sent,
+            completed_fire_count: u32::from(completed_sent),
+            pending_started: false,
+            pending_completed: false,
+            session_uploaded: 0,
+            session_downloaded: 0,
+            interval_secs: 1800,
+            min_interval_secs: 60,
+            consecutive_failures: 0,
+            last_announce_at: None,
+            next_announce_at: None,
+            tier_index: 0,
+            recent_announces: VecDeque::with_capacity(20),
+        }
+    }
+
+    pub fn record_downloaded(&mut self, delta: u64) {
+        self.session_downloaded = self.session_downloaded.saturating_add(delta);
+    }
+
+    pub fn record_uploaded(&mut self, delta: u64) {
+        self.session_uploaded = self.session_uploaded.saturating_add(delta);
+    }
+
+    /// Pure read-only announce planning: never mutates `session_started`, `completed_sent`,
+    /// or session counters before the network announce actually succeeds.
+    pub fn plan_announce(
+        &self,
+        event: AnnounceEvent,
+        left: u64,
+        is_seeding: bool,
+        now: Instant,
+        force_ignore_min_interval: bool,
+    ) -> Option<PreparedAnnounce> {
+        match event {
+            AnnounceEvent::Completed => {
+                if self.completed_sent || !self.session_started {
+                    return None;
+                }
+            }
+            AnnounceEvent::None => {
+                if !force_ignore_min_interval {
+                    if let Some(last) = self.last_announce_at {
+                        if now.saturating_duration_since(last).as_secs() < self.min_interval_secs {
+                            return None;
+                        }
+                    }
+                }
+            }
+            AnnounceEvent::Started | AnnounceEvent::Stopped => {}
+        }
+
+        let numwant = match event {
+            AnnounceEvent::Stopped => 0,
+            AnnounceEvent::Started | AnnounceEvent::Completed | AnnounceEvent::None => {
+                if is_seeding {
+                    0
+                } else {
+                    50
+                }
+            }
+        };
+
+        Some(PreparedAnnounce {
+            uploaded: self.session_uploaded,
+            downloaded: self.session_downloaded,
+            left,
+            event,
+            numwant,
+            key: self.session_key.clone(),
+        })
+    }
+
+    fn push_telemetry(&mut self, rec: AnnounceTelemetryRecord) {
+        while self.recent_announces.len() >= 20 {
+            self.recent_announces.pop_front();
+        }
+        self.recent_announces.push_back(rec);
+    }
+
+    pub fn commit_announce_success(
+        &mut self,
+        announce_url: &str,
+        prepared: &PreparedAnnounce,
+        resp: &AnnounceResponse,
+        latency_ms: u64,
+        now: Instant,
+    ) {
+        let interval = resp.interval.clamp(60, 7200);
+        self.interval_secs = interval;
+        if let Some(min_i) = resp.min_interval {
+            self.min_interval_secs = min_i.clamp(1, interval);
+        }
+        self.consecutive_failures = 0;
+        self.last_announce_at = Some(now);
+
+        match prepared.event {
+            AnnounceEvent::Started => {
+                self.session_started = true;
+                self.pending_started = false;
+                self.next_announce_at = Some(now + Duration::from_secs(interval));
+            }
+            AnnounceEvent::Completed => {
+                self.completed_sent = true;
+                self.completed_fire_count = self.completed_fire_count.saturating_add(1);
+                self.pending_completed = false;
+                if self.session_started {
+                    self.next_announce_at = Some(now + Duration::from_secs(interval));
+                }
+            }
+            AnnounceEvent::Stopped => {
+                self.session_started = false;
+                self.pending_started = false;
+                self.pending_completed = false;
+                self.session_uploaded = 0;
+                self.session_downloaded = 0;
+                self.next_announce_at = None;
+            }
+            AnnounceEvent::None => {
+                if self.session_started {
+                    self.next_announce_at = Some(now + Duration::from_secs(interval));
+                }
+            }
+        }
+
+        let host = url::Url::parse(announce_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| "unknown".to_string());
+        self.push_telemetry(AnnounceTelemetryRecord {
+            at: Utc::now(),
+            tracker_host: host,
+            event: prepared.event.as_str().unwrap_or("periodic").to_string(),
+            uploaded: prepared.uploaded,
+            downloaded: prepared.downloaded,
+            left: prepared.left,
+            numwant: prepared.numwant,
+            key: prepared.key.clone(),
+            ok: true,
+            latency_ms,
+            peers_returned: resp.peers.len(),
+            seeders: resp.complete,
+            leechers: resp.incomplete,
+            interval: Some(resp.interval),
+            min_interval: resp.min_interval,
+            error: resp.warning_message.clone(),
+        });
+    }
+
+    pub fn commit_announce_failure(
+        &mut self,
+        announce_url: &str,
+        prepared: &PreparedAnnounce,
+        err: &str,
+        latency_ms: u64,
+        now: Instant,
+    ) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_announce_at = Some(now);
+        match prepared.event {
+            AnnounceEvent::Started => {
+                self.pending_started = true;
+            }
+            AnnounceEvent::Completed => {
+                self.pending_completed = true;
+            }
+            AnnounceEvent::Stopped => {
+                self.session_started = false;
+                self.pending_started = false;
+                self.pending_completed = false;
+                self.session_uploaded = 0;
+                self.session_downloaded = 0;
+                self.next_announce_at = None;
+            }
+            AnnounceEvent::None => {}
+        }
+
+        if prepared.event != AnnounceEvent::Stopped {
+            let base_backoff = match self.consecutive_failures {
+                1 => 30,
+                2 => 60,
+                3 => 120,
+                _ => 300,
+            };
+            let backoff_secs = if prepared.event == AnnounceEvent::None {
+                base_backoff.max(self.min_interval_secs)
+            } else {
+                base_backoff
+            };
+            self.next_announce_at = Some(now + Duration::from_secs(backoff_secs));
+        }
+
+        let host = url::Url::parse(announce_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| "unknown".to_string());
+        self.push_telemetry(AnnounceTelemetryRecord {
+            at: Utc::now(),
+            tracker_host: host,
+            event: prepared.event.as_str().unwrap_or("periodic").to_string(),
+            uploaded: prepared.uploaded,
+            downloaded: prepared.downloaded,
+            left: prepared.left,
+            numwant: prepared.numwant,
+            key: prepared.key.clone(),
+            ok: false,
+            latency_ms,
+            peers_returned: 0,
+            seeders: None,
+            leechers: None,
+            interval: None,
+            min_interval: None,
+            error: Some(redact_error_urls(err)),
+        });
+    }
+
+    pub fn next_due_event(&self, now: Instant) -> Option<AnnounceEvent> {
+        let next = self.next_announce_at?;
+        if now < next {
+            return None;
+        }
+        if self.pending_started && !self.session_started {
+            Some(AnnounceEvent::Started)
+        } else if self.pending_completed && self.session_started && !self.completed_sent {
+            Some(AnnounceEvent::Completed)
+        } else if self.session_started {
+            Some(AnnounceEvent::None)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +389,8 @@ async fn announce_http(
     params: &AnnounceParams,
     timeout: Duration,
 ) -> Result<AnnounceResponse> {
-    let encoded_hash = percent_encode(&params.info_hash, NON_ALPHANUMERIC).to_string();
-    let encoded_peer = percent_encode(&params.peer_id, NON_ALPHANUMERIC).to_string();
+    let encoded_hash = percent_encode(&params.info_hash, RFC3986_UNRESERVED).to_string();
+    let encoded_peer = percent_encode(&params.peer_id, RFC3986_UNRESERVED).to_string();
 
     let sep = if params.announce_url.contains('?') {
         "&"
@@ -94,9 +398,13 @@ async fn announce_http(
         "?"
     };
     let mut url = format!(
-        "{}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
+        "{}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&compact=1&no_peer_id=1&numwant={}",
         params.announce_url, params.port, params.uploaded, params.downloaded, params.left, params.numwant
     );
+    if let Some(ref key) = params.key {
+        url.push_str("&key=");
+        url.push_str(key);
+    }
     if let Some(ev) = params.event.as_str() {
         url.push_str("&event=");
         url.push_str(ev);
@@ -263,7 +571,11 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
     let conn_id = u64::from_be_bytes(resp_buf[8..16].try_into().unwrap_or([0; 8]));
 
     let tx_id2: u32 = rand::thread_rng().gen();
-    let key: u32 = rand::thread_rng().gen();
+    let key: u32 = params
+        .key
+        .as_deref()
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or_else(|| rand::thread_rng().gen());
     let mut ann_req = [0u8; 98];
     ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
     ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
@@ -321,4 +633,71 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
         peers,
         warning_message: None,
     })
+}
+
+/// Redact secrets inside any embedded `http://`, `https://`, or `udp://` URLs
+/// while preserving surrounding error diagnostics (HTTP status, timeout reason, etc.).
+pub fn redact_error_urls(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = ["http://", "https://", "udp://"]
+            .iter()
+            .filter_map(|scheme| lower.find(scheme))
+            .min();
+        let Some(start) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        out.push_str(&redact_url_secrets(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_error_urls_preserves_prose_and_scrubs_passkeys() {
+        let msg = "tracker announce failed (https://landof.tv/0123456789abcdef0123456789abcdef/announce?passkey=secret99&key=k1): connection timed out";
+        let clean = redact_error_urls(msg);
+        assert!(clean.starts_with("tracker announce failed (https://landof.tv/"));
+        assert!(clean.ends_with(": connection timed out"));
+        assert!(!clean.contains("0123456789abcdef"));
+        assert!(!clean.contains("secret99"));
+        assert!(!clean.contains("k1"));
+        assert!(clean.contains("REDACTED"));
+    }
+
+    #[test]
+    fn failed_periodic_announce_respects_min_interval_before_retry() {
+        let mut session = TrackerSession::new(false);
+        session.session_started = true;
+        session.min_interval_secs = 90;
+        let now = Instant::now();
+        let planned = session
+            .plan_announce(AnnounceEvent::None, 4096, false, now, true)
+            .unwrap();
+        session.commit_announce_failure(
+            "https://tracker.example/announce",
+            &planned,
+            "http 503",
+            5,
+            now,
+        );
+        assert_eq!(session.next_due_event(now + Duration::from_secs(40)), None);
+        let due_at = now + Duration::from_secs(91);
+        assert_eq!(session.next_due_event(due_at), Some(AnnounceEvent::None));
+        assert!(session
+            .plan_announce(AnnounceEvent::None, 4096, false, due_at, false)
+            .is_some());
+    }
 }

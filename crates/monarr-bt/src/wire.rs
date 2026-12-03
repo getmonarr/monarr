@@ -14,16 +14,37 @@ pub struct Handshake {
 
 impl Handshake {
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20], enable_extensions: bool) -> Self {
+        Self::new_with_caps(info_hash, peer_id, enable_extensions, false)
+    }
+
+    pub fn new_with_caps(
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        enable_extensions: bool,
+        enable_fast: bool,
+    ) -> Self {
         let mut reserved = [0u8; 8];
         if enable_extensions {
-            // BEP-10 extension protocol bit (note: never advertise PEX on private torrents).
+            // BEP-10 extension protocol bit (note: never advertise on private torrents).
             reserved[5] |= 0x10;
+        }
+        if enable_fast {
+            // BEP-6 Fast Extension bit.
+            reserved[7] |= 0x04;
         }
         Self {
             reserved,
             info_hash,
             peer_id,
         }
+    }
+
+    pub fn supports_extensions(&self) -> bool {
+        (self.reserved[5] & 0x10) != 0
+    }
+
+    pub fn supports_fast(&self) -> bool {
+        (self.reserved[7] & 0x04) != 0
     }
 
     pub fn encode(&self) -> [u8; 68] {
@@ -82,10 +103,24 @@ pub enum PeerMessage {
         begin: u32,
         length: u32,
     },
+    Port(u16),
+    SuggestPiece(u32),
+    HaveAll,
+    HaveNone,
+    RejectRequest {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
+    AllowedFast(u32),
+    Extended {
+        ext_id: u8,
+        payload: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
-    pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
+    pub async fn write_no_flush<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
         match self {
             Self::KeepAlive => writer.write_all(&0u32.to_be_bytes()).await?,
             Self::Choke => writer.write_all(&[0, 0, 0, 1, 0]).await?,
@@ -143,7 +178,54 @@ impl PeerMessage {
                 buf[13..17].copy_from_slice(&length.to_be_bytes());
                 writer.write_all(&buf).await?;
             }
+            Self::Port(port) => {
+                let mut buf = [0u8; 7];
+                buf[0..4].copy_from_slice(&3u32.to_be_bytes());
+                buf[4] = 9;
+                buf[5..7].copy_from_slice(&port.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
+            Self::SuggestPiece(idx) => {
+                let mut buf = [0u8; 9];
+                buf[0..4].copy_from_slice(&5u32.to_be_bytes());
+                buf[4] = 13;
+                buf[5..9].copy_from_slice(&idx.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
+            Self::HaveAll => writer.write_all(&[0, 0, 0, 1, 14]).await?,
+            Self::HaveNone => writer.write_all(&[0, 0, 0, 1, 15]).await?,
+            Self::RejectRequest {
+                index,
+                begin,
+                length,
+            } => {
+                let mut buf = [0u8; 17];
+                buf[0..4].copy_from_slice(&13u32.to_be_bytes());
+                buf[4] = 16;
+                buf[5..9].copy_from_slice(&index.to_be_bytes());
+                buf[9..13].copy_from_slice(&begin.to_be_bytes());
+                buf[13..17].copy_from_slice(&length.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
+            Self::AllowedFast(idx) => {
+                let mut buf = [0u8; 9];
+                buf[0..4].copy_from_slice(&5u32.to_be_bytes());
+                buf[4] = 17;
+                buf[5..9].copy_from_slice(&idx.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
+            Self::Extended { ext_id, payload } => {
+                let len = (2 + payload.len()) as u32;
+                writer.write_all(&len.to_be_bytes()).await?;
+                writer.write_all(&[20, *ext_id]).await?;
+                writer.write_all(payload).await?;
+            }
         }
+        Ok(())
+    }
+
+    pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
+        self.write_no_flush(writer).await?;
         writer.flush().await?;
         Ok(())
     }
@@ -188,11 +270,51 @@ impl PeerMessage {
                 begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
                 length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
             }),
+            9 if body.len() == 2 => Ok(Self::Port(u16::from_be_bytes(
+                body.try_into().unwrap_or([0; 2]),
+            ))),
+            13 if body.len() == 4 => Ok(Self::SuggestPiece(u32::from_be_bytes(
+                body.try_into().unwrap_or([0; 4]),
+            ))),
+            14 if body.is_empty() => Ok(Self::HaveAll),
+            15 if body.is_empty() => Ok(Self::HaveNone),
+            16 if body.len() == 12 => Ok(Self::RejectRequest {
+                index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
+                begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
+                length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
+            }),
+            17 if body.len() == 4 => Ok(Self::AllowedFast(u32::from_be_bytes(
+                body.try_into().unwrap_or([0; 4]),
+            ))),
+            20 if !body.is_empty() => Ok(Self::Extended {
+                ext_id: body[0],
+                payload: body[1..].to_vec(),
+            }),
             other => Err(MonarrError::Parse(format!(
                 "unsupported/malformed peer message id {other}"
             ))),
         }
     }
+}
+
+pub fn decode_peer_client(peer_id: &[u8; 20]) -> String {
+    if peer_id[0] == b'-' && peer_id[7] == b'-' {
+        let code = &peer_id[1..3];
+        let ver = std::str::from_utf8(&peer_id[3..7]).unwrap_or("????");
+        let name = match code {
+            b"MN" => "Monarr",
+            b"qB" => "qBittorrent",
+            b"TR" => "Transmission",
+            b"DE" => "Deluge",
+            b"lt" | b"LT" => "libtorrent",
+            b"UT" => "uTorrent",
+            b"AZ" => "Azureus/Vuze",
+            b"RT" => "rTorrent",
+            _ => std::str::from_utf8(code).unwrap_or("Unknown"),
+        };
+        return format!("{name} {ver}");
+    }
+    String::from_utf8_lossy(&peer_id[..8]).to_string()
 }
 
 pub fn verify_piece_sha1(data: &[u8], expected: &[u8; 20]) -> bool {

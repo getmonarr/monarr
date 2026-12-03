@@ -1,0 +1,292 @@
+use crate::storage_io::DiskCacheStats;
+use crate::tracker::AnnounceTelemetryRecord;
+use chrono::{DateTime, Utc};
+use monarr_core::{Result, TransferState};
+use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const TELEMETRY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct BtTelemetryCounters {
+    pub total_verified_downloaded_bytes: AtomicU64,
+    pub total_flushed_uploaded_bytes: AtomicU64,
+    pub total_wire_rx_bytes: AtomicU64,
+    pub total_wire_tx_bytes: AtomicU64,
+    pub total_duplicate_block_bytes: AtomicU64,
+    pub total_corrupt_pieces: AtomicU64,
+    pub total_corrupt_bytes: AtomicU64,
+    pub total_pieces_verified: AtomicU64,
+    pub total_pieces_served: AtomicU64,
+    pub total_disk_read_errors: AtomicU64,
+    pub total_disk_write_errors: AtomicU64,
+
+    pub inbound_connections_accepted: AtomicU64,
+    pub inbound_connections_rejected_banned: AtomicU64,
+    pub inbound_connections_rejected_unknown: AtomicU64,
+    pub outbound_dials_attempted: AtomicU64,
+    pub outbound_dials_succeeded: AtomicU64,
+    pub outbound_dials_failed: AtomicU64,
+    pub handshake_failures: AtomicU64,
+    pub protocol_errors: AtomicU64,
+    pub corrupt_auto_bans: AtomicU64,
+
+    pub announces_total: AtomicU64,
+    pub announces_ok: AtomicU64,
+    pub announces_failed: AtomicU64,
+    pub announces_suppressed_min_interval: AtomicU64,
+    pub announces_retried_backoff: AtomicU64,
+    pub events_started_sent: AtomicU64,
+    pub events_completed_sent: AtomicU64,
+    pub events_stopped_sent: AtomicU64,
+    pub events_periodic_sent: AtomicU64,
+    pub bep27_private_guards_enforced: AtomicU64,
+    pub bep10_private_drops: AtomicU64,
+    pub strict_whitelist_blocks: AtomicU64,
+    pub infohash_collision_blocks: AtomicU64,
+}
+
+impl BtTelemetryCounters {
+    pub fn snapshot(&self) -> BtGlobalCountersSnapshot {
+        BtGlobalCountersSnapshot {
+            total_verified_downloaded_bytes: self
+                .total_verified_downloaded_bytes
+                .load(Ordering::Relaxed),
+            total_flushed_uploaded_bytes: self.total_flushed_uploaded_bytes.load(Ordering::Relaxed),
+            total_wire_rx_bytes: self.total_wire_rx_bytes.load(Ordering::Relaxed),
+            total_wire_tx_bytes: self.total_wire_tx_bytes.load(Ordering::Relaxed),
+            total_duplicate_block_bytes: self.total_duplicate_block_bytes.load(Ordering::Relaxed),
+            total_corrupt_pieces: self.total_corrupt_pieces.load(Ordering::Relaxed),
+            total_corrupt_bytes: self.total_corrupt_bytes.load(Ordering::Relaxed),
+            total_pieces_verified: self.total_pieces_verified.load(Ordering::Relaxed),
+            total_pieces_served: self.total_pieces_served.load(Ordering::Relaxed),
+            total_disk_read_errors: self.total_disk_read_errors.load(Ordering::Relaxed),
+            total_disk_write_errors: self.total_disk_write_errors.load(Ordering::Relaxed),
+            inbound_connections_accepted: self.inbound_connections_accepted.load(Ordering::Relaxed),
+            inbound_connections_rejected_banned: self
+                .inbound_connections_rejected_banned
+                .load(Ordering::Relaxed),
+            inbound_connections_rejected_unknown: self
+                .inbound_connections_rejected_unknown
+                .load(Ordering::Relaxed),
+            outbound_dials_attempted: self.outbound_dials_attempted.load(Ordering::Relaxed),
+            outbound_dials_succeeded: self.outbound_dials_succeeded.load(Ordering::Relaxed),
+            outbound_dials_failed: self.outbound_dials_failed.load(Ordering::Relaxed),
+            handshake_failures: self.handshake_failures.load(Ordering::Relaxed),
+            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
+            corrupt_auto_bans: self.corrupt_auto_bans.load(Ordering::Relaxed),
+            announces_total: self.announces_total.load(Ordering::Relaxed),
+            announces_ok: self.announces_ok.load(Ordering::Relaxed),
+            announces_failed: self.announces_failed.load(Ordering::Relaxed),
+            announces_suppressed_min_interval: self
+                .announces_suppressed_min_interval
+                .load(Ordering::Relaxed),
+            announces_retried_backoff: self.announces_retried_backoff.load(Ordering::Relaxed),
+            events_started_sent: self.events_started_sent.load(Ordering::Relaxed),
+            events_completed_sent: self.events_completed_sent.load(Ordering::Relaxed),
+            events_stopped_sent: self.events_stopped_sent.load(Ordering::Relaxed),
+            events_periodic_sent: self.events_periodic_sent.load(Ordering::Relaxed),
+            bep27_private_guards_enforced: self
+                .bep27_private_guards_enforced
+                .load(Ordering::Relaxed),
+            bep10_private_drops: self.bep10_private_drops.load(Ordering::Relaxed),
+            strict_whitelist_blocks: self.strict_whitelist_blocks.load(Ordering::Relaxed),
+            infohash_collision_blocks: self.infohash_collision_blocks.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtGlobalCountersSnapshot {
+    pub total_verified_downloaded_bytes: u64,
+    pub total_flushed_uploaded_bytes: u64,
+    pub total_wire_rx_bytes: u64,
+    pub total_wire_tx_bytes: u64,
+    pub total_duplicate_block_bytes: u64,
+    pub total_corrupt_pieces: u64,
+    pub total_corrupt_bytes: u64,
+    pub total_pieces_verified: u64,
+    pub total_pieces_served: u64,
+    pub total_disk_read_errors: u64,
+    pub total_disk_write_errors: u64,
+    pub inbound_connections_accepted: u64,
+    pub inbound_connections_rejected_banned: u64,
+    pub inbound_connections_rejected_unknown: u64,
+    pub outbound_dials_attempted: u64,
+    pub outbound_dials_succeeded: u64,
+    pub outbound_dials_failed: u64,
+    pub handshake_failures: u64,
+    pub protocol_errors: u64,
+    pub corrupt_auto_bans: u64,
+    pub announces_total: u64,
+    pub announces_ok: u64,
+    pub announces_failed: u64,
+    pub announces_suppressed_min_interval: u64,
+    pub announces_retried_backoff: u64,
+    pub events_started_sent: u64,
+    pub events_completed_sent: u64,
+    pub events_stopped_sent: u64,
+    pub events_periodic_sent: u64,
+    pub bep27_private_guards_enforced: u64,
+    pub bep10_private_drops: u64,
+    pub strict_whitelist_blocks: u64,
+    pub infohash_collision_blocks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtComplianceAuditReport {
+    pub honest_immutable_identity: bool,
+    pub strict_whitelist_interlock_active: bool,
+    pub zero_bep27_leaks: bool,
+    pub downloaded_matches_verified_only: bool,
+    pub completed_fired_at_most_once: bool,
+    pub min_interval_respected: bool,
+    pub persistent_session_key_verified: bool,
+    pub file_permissions_0600: bool,
+    pub overall_compliant: bool,
+    pub violations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtTorrentTelemetry {
+    pub info_hash: String,
+    pub name: String,
+    pub state: TransferState,
+    pub is_private: bool,
+    pub dht_enabled: bool,
+    pub pex_enabled: bool,
+    pub lsd_enabled: bool,
+    pub tracker_domain: Option<String>,
+    pub total_bytes: u64,
+    pub verified_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub session_downloaded: u64,
+    pub session_uploaded: u64,
+    pub download_rate_bps: u64,
+    pub upload_rate_bps: u64,
+    pub progress: f64,
+    pub seed_time_secs: u64,
+    pub pieces_verified: usize,
+    pub total_pieces: usize,
+    pub in_flight_pieces: usize,
+    pub duplicate_blocks: u64,
+    pub duplicate_block_bytes: u64,
+    pub request_timeouts: u64,
+    pub endgame_cancels: u64,
+    pub connected_peers: usize,
+    pub candidate_peers: usize,
+    pub session_key: String,
+    pub session_started: bool,
+    pub completed_sent: bool,
+    pub completed_fire_count: u32,
+    pub interval_secs: u64,
+    pub min_interval_secs: u64,
+    pub consecutive_failures: u32,
+    pub recent_announces: Vec<AnnounceTelemetryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtEngineTelemetry {
+    pub captured_at: DateTime<Utc>,
+    pub uptime_secs: u64,
+    pub peer_id_prefix: String,
+    pub user_agent: String,
+    pub listen_port: u16,
+    pub listener_running: bool,
+    pub active_torrents: usize,
+    pub connected_peers_total: usize,
+    pub banned_ips_count: usize,
+    pub process_rss_bytes: Option<u64>,
+    pub disk_cache: DiskCacheStats,
+    pub counters: BtGlobalCountersSnapshot,
+    pub compliance_audit: BtComplianceAuditReport,
+    pub torrents: Vec<BtTorrentTelemetry>,
+}
+
+pub fn read_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let rss_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+            return Some(rss_pages.saturating_mul(4096));
+        }
+    }
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kb = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+pub fn check_resume_file_permissions(resume_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for sub in ["state", "torrents"] {
+            let dir = resume_dir.join(sub);
+            if !dir.exists() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&dir) {
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    return false;
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Ok(m) = entry.metadata() {
+                        if m.is_file() && (m.permissions().mode() & 0o177) != 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = resume_dir;
+        true
+    }
+}
+
+pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -> Result<()> {
+    std::fs::create_dir_all(resume_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(resume_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let path = resume_dir.join("telemetry.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= TELEMETRY_MAX_BYTES {
+            let rotated = resume_dir.join("telemetry.jsonl.1");
+            let _ = std::fs::rename(&path, rotated);
+        }
+    }
+
+    let line = serde_json::to_string(snapshot)
+        .map_err(|e| monarr_core::MonarrError::Internal(e.to_string()))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(f, "{line}")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}

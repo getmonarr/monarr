@@ -3,12 +3,12 @@ use monarr_core::config::BtNativeConfig;
 use monarr_core::{MonarrError, Result};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
-/// Forbidden third-party client prefixes to enforce honest client reporting
-/// (spoofing foreign clients is a permaban offense on private trackers).
-const FORBIDDEN_SPOOF_PREFIXES: &[&str] = &[
-    "-qB", "-UT", "-TR", "-DE", "-LT", "-AZ", "-RT", "-BT", "-lt",
-];
+/// Strict-whitelist private trackers that must never be contacted by `monarr-bt`
+/// unless explicitly listed in `approved_private_trackers` after verified staff approval.
+pub const STRICT_WHITELIST_TRACKER_DOMAINS: &[&str] =
+    &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmPolicy {
@@ -21,10 +21,12 @@ pub struct SwarmPolicy {
 
 impl SwarmPolicy {
     /// Derive swarm capabilities honoring BEP-27 (`private=1`).
-    /// Under the safe default (`allow_private_override = false`), private torrents
-    /// strictly force DHT, PEX, LSD, and fallback trackers OFF.
+    /// Private torrents unconditionally force DHT, PEX, LSD, and fallback trackers OFF.
     pub fn derive(meta: &TorrentMetainfo, cfg: &BtNativeConfig) -> Self {
-        if meta.is_private && !cfg.allow_private_override {
+        if meta.is_private {
+            if cfg.allow_private_override {
+                warn!("ignoring deprecated allow_private_override=true; BEP-27 private=1 isolation is mandatory");
+            }
             Self {
                 is_private: true,
                 dht_enabled: false,
@@ -34,36 +36,93 @@ impl SwarmPolicy {
             }
         } else {
             Self {
-                is_private: meta.is_private,
+                is_private: false,
                 dht_enabled: cfg.enable_dht_public,
                 pex_enabled: cfg.enable_pex_public,
                 lsd_enabled: cfg.enable_lsd_public,
-                allow_fallback_trackers: !meta.is_private,
+                allow_fallback_trackers: true,
             }
         }
     }
 }
 
-/// Generate a valid 20-byte honest Monarr Peer-ID, rejecting known spoofed client prefixes.
-pub fn generate_honest_peer_id(prefix: &str) -> Result<[u8; 20]> {
-    for bad in FORBIDDEN_SPOOF_PREFIXES {
-        if prefix.starts_with(bad) {
-            return Err(MonarrError::Policy(format!(
-                "refusing spoofed BitTorrent Peer-ID prefix '{prefix}'; use an honest Monarr prefix (e.g. '-MN0100-')"
-            )));
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let d = domain.trim().to_ascii_lowercase();
+    !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
+}
+
+/// Fail-closed interlock preventing unapproved `native_bt` announces to strict-whitelist private trackers.
+pub fn check_strict_whitelist_interlock(
+    meta: &TorrentMetainfo,
+    approved_private_trackers: &[String],
+) -> Result<()> {
+    for raw_url in meta.all_announce_urls() {
+        let Ok(parsed) = url::Url::parse(&raw_url) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        for restricted in STRICT_WHITELIST_TRACKER_DOMAINS {
+            if host_matches_domain(host, restricted) {
+                let approved = approved_private_trackers
+                    .iter()
+                    .any(|a| host_matches_domain(host, a) || host_matches_domain(a, restricted));
+                if !approved {
+                    return Err(MonarrError::Policy(format!(
+                        "native_bt strict-whitelist interlock blocked unapproved tracker domain '{host}'; route via bt-external until staff whitelisting is granted"
+                    )));
+                }
+            }
         }
     }
-    let prefix_bytes = prefix.as_bytes();
-    if prefix_bytes.len() > 12 {
-        return Err(MonarrError::Config(
-            "peer_id_prefix must be at most 12 bytes".into(),
-        ));
+    Ok(())
+}
+
+/// Validate strict immutable `Monarr/X.Y.Z` HTTP User-Agent format.
+pub fn validate_honest_user_agent(ua: &str) -> Result<()> {
+    let rest = ua.strip_prefix("Monarr/").ok_or_else(|| {
+        MonarrError::Policy(format!(
+            "refusing non-Monarr User-Agent '{ua}'; expected 'Monarr/<major>.<minor>.<patch>'"
+        ))
+    })?;
+    let mut parts = rest.split('.');
+    let valid = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    if !valid {
+        return Err(MonarrError::Policy(format!(
+            "refusing malformed User-Agent '{ua}'; expected 'Monarr/<major>.<minor>.<patch>'"
+        )));
+    }
+    Ok(())
+}
+
+/// Generate a valid 20-byte honest Monarr Peer-ID strictly enforcing `-MN[0-9]{4}-`.
+pub fn generate_honest_peer_id(prefix: &str) -> Result<[u8; 20]> {
+    let bytes = prefix.as_bytes();
+    let valid_prefix = bytes.len() == 8
+        && bytes.starts_with(b"-MN")
+        && bytes[3..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-';
+    if !valid_prefix {
+        return Err(MonarrError::Policy(format!(
+            "refusing invalid BitTorrent Peer-ID prefix '{prefix}'; strictly require '-MNxxxx-' (e.g. '-MN0100-')"
+        )));
     }
     let mut id = [0u8; 20];
-    id[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+    id[..bytes.len()].copy_from_slice(bytes);
     let mut rng = rand::thread_rng();
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    for slot in &mut id[prefix_bytes.len()..] {
+    for slot in &mut id[bytes.len()..] {
         let idx = rng.gen_range(0..ALPHABET.len());
         *slot = ALPHABET[idx];
     }
@@ -122,7 +181,55 @@ mod tests {
     fn rejects_spoofed_client_peer_id_prefixes() {
         assert!(generate_honest_peer_id("-qB4650-").is_err());
         assert!(generate_honest_peer_id("-TR4000-").is_err());
+        assert!(generate_honest_peer_id("-MNabcd-").is_err());
+        assert!(generate_honest_peer_id("-MN010-").is_err());
         let id = generate_honest_peer_id("-MN0100-").unwrap();
         assert!(id.starts_with(b"-MN0100-"));
+    }
+
+    #[test]
+    fn validates_honest_user_agent_format() {
+        assert!(validate_honest_user_agent("Monarr/0.1.0").is_ok());
+        assert!(validate_honest_user_agent("Monarr/12.34.56").is_ok());
+        assert!(validate_honest_user_agent("qBittorrent/4.6.5").is_err());
+        assert!(validate_honest_user_agent("Monarr/0.1").is_err());
+        assert!(validate_honest_user_agent("Monarr/0.1.0-alpha").is_err());
+    }
+
+    #[test]
+    fn bep27_private_torrent_ignores_override() {
+        let meta = sample_torrent(1);
+        let cfg = BtNativeConfig {
+            enable_dht_public: true,
+            enable_pex_public: true,
+            enable_lsd_public: true,
+            allow_private_override: true,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive(&meta, &cfg);
+        assert!(policy.is_private);
+        assert!(!policy.dht_enabled);
+        assert!(!policy.pex_enabled);
+        assert!(!policy.lsd_enabled);
+        assert!(!policy.allow_fallback_trackers);
+    }
+
+    #[test]
+    fn strict_whitelist_interlock_blocks_btn_and_ptp_unless_approved() {
+        let mut meta = sample_torrent(1);
+        meta.announce = Some("https://landof.tv/abc123/announce".to_string());
+        meta.announce_list = vec![vec!["https://landof.tv/abc123/announce".to_string()]];
+        assert!(check_strict_whitelist_interlock(&meta, &[]).is_err());
+        assert!(check_strict_whitelist_interlock(&meta, &["broadcasthe.net".to_string()]).is_err());
+        assert!(check_strict_whitelist_interlock(&meta, &["landof.tv".to_string()]).is_ok());
+
+        meta.announce = Some("https://please.passthepopcorn.me/xyz/announce".to_string());
+        meta.announce_list = vec![vec![
+            "https://please.passthepopcorn.me/xyz/announce".to_string()
+        ]];
+        assert!(check_strict_whitelist_interlock(&meta, &[]).is_err());
+        assert!(
+            check_strict_whitelist_interlock(&meta, &["passthepopcorn.me".to_string()]).is_ok()
+        );
     }
 }

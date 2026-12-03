@@ -1,57 +1,63 @@
 pub mod bencode;
 pub mod metainfo;
+pub mod piece_picker;
 pub mod policy;
+pub mod resume;
+pub mod storage_io;
+pub mod swarm;
+pub mod telemetry;
 pub mod tracker;
 pub mod wire;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use metainfo::TorrentMetainfo;
 use monarr_core::config::BtNativeConfig;
 use monarr_core::{
-    AddTransferRequest, DeletePolicy, EventBus, Module, ModuleId, MonarrError, MonarrEvent, Result,
-    TransferAction, TransferBackend, TransferBackendKind, TransferFile, TransferInfo,
-    TransferSource, TransferState,
+    AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits,
+    MigratedSeedStats, Module, ModuleId, MonarrError, MonarrEvent, Result, TransferAction,
+    TransferBackend, TransferBackendKind, TransferDetailView, TransferFile, TransferInfo,
+    TransferSource, TransferState, TransferTrackerInfo, TransferTuningPatch,
 };
 use monarr_db::Database;
 use monarr_storage::StorageEngine;
-use policy::{generate_honest_peer_id, SwarmPolicy};
+use policy::{
+    check_strict_whitelist_interlock, generate_honest_peer_id, validate_honest_user_agent,
+    SwarmPolicy,
+};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use resume::{delete_compact_state, load_all_states, save_compact_state, save_torrent_bytes};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use storage_io::{Bitfield, DiskIoEngine, PieceMap};
+use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
+use telemetry::{
+    append_telemetry_jsonl, check_resume_file_permissions, read_process_rss_bytes,
+    BtComplianceAuditReport, BtEngineTelemetry, BtTelemetryCounters, BtTorrentTelemetry,
+};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use tracker::{announce, AnnounceEvent, AnnounceParams};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedTorrent {
-    metainfo: TorrentMetainfo,
-    policy: SwarmPolicy,
-    save_path: PathBuf,
-    category: Option<String>,
-    tags: Vec<String>,
-    state: TransferState,
-    downloaded_bytes: u64,
-    uploaded_bytes: u64,
-    seed_time_secs: u64,
-    tracker_status: Option<String>,
-    added_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
-}
+use tracker::AnnounceEvent;
 
 #[derive(Clone)]
 pub struct NativeBtEngine {
     cfg: BtNativeConfig,
     peer_id: [u8; 20],
-    http: Client,
+    started_at: Instant,
     db: Database,
     storage: StorageEngine,
     events: EventBus,
-    torrents: Arc<RwLock<BTreeMap<String, PersistedTorrent>>>,
+    disk: DiskIoEngine,
+    entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
+    telemetry: Arc<BtTelemetryCounters>,
+    coordinator: SwarmCoordinator,
+    global_dl_limit: Arc<BandwidthLimiter>,
+    global_ul_limit: Arc<BandwidthLimiter>,
+    alt_speed_enabled: Arc<AtomicBool>,
 }
 
 impl NativeBtEngine {
@@ -61,6 +67,7 @@ impl NativeBtEngine {
         storage: StorageEngine,
         events: EventBus,
     ) -> Result<Self> {
+        validate_honest_user_agent(&cfg.user_agent)?;
         let peer_id = generate_honest_peer_id(&cfg.peer_id_prefix)?;
         let http = Client::builder()
             .user_agent(cfg.user_agent.clone())
@@ -68,14 +75,39 @@ impl NativeBtEngine {
             .build()
             .map_err(|e| MonarrError::Network(e.to_string()))?;
 
+        let disk = DiskIoEngine::default();
+        let entries = Arc::new(RwLock::new(HashMap::new()));
+        let telemetry = Arc::new(BtTelemetryCounters::default());
+        let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
+        let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
+        let alt_speed_enabled = Arc::new(AtomicBool::new(false));
+        let coordinator = SwarmCoordinator::new(
+            cfg.clone(),
+            peer_id,
+            http,
+            disk.clone(),
+            events.clone(),
+            Arc::clone(&entries),
+            Arc::clone(&telemetry),
+            Arc::clone(&global_dl_limit),
+            Arc::clone(&global_ul_limit),
+            Arc::clone(&alt_speed_enabled),
+        );
+
         let engine = Self {
             cfg,
             peer_id,
-            http,
+            started_at: Instant::now(),
             db,
             storage,
             events,
-            torrents: Arc::new(RwLock::new(BTreeMap::new())),
+            disk,
+            entries,
+            telemetry,
+            coordinator,
+            global_dl_limit,
+            global_ul_limit,
+            alt_speed_enabled,
         };
         engine.load_resume_state_sync()?;
         Ok(engine)
@@ -85,64 +117,98 @@ impl NativeBtEngine {
         self.peer_id
     }
 
-    fn listen_port(&self) -> u16 {
-        self.cfg
-            .listen_addr
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(6881)
+    pub fn listen_port(&self) -> u16 {
+        self.coordinator.effective_listen_port()
     }
 
-    fn resume_file_path(&self) -> PathBuf {
-        self.cfg.resume_dir.join("resume_state.json")
+    pub async fn start_listener(&self, cancel: CancellationToken) -> Result<SocketAddr> {
+        self.coordinator.start_listener(cancel).await
     }
 
     fn load_resume_state_sync(&self) -> Result<()> {
-        let path = self.resume_file_path();
-        if !path.exists() {
+        let loaded = load_all_states(&self.cfg.resume_dir)?;
+        if loaded.is_empty() {
             return Ok(());
         }
-        let raw = std::fs::read_to_string(&path)?;
-        let loaded: BTreeMap<String, PersistedTorrent> = serde_json::from_str(&raw)
-            .map_err(|e| MonarrError::Parse(format!("corrupt bt resume state: {e}")))?;
-        if let Ok(mut guard) = self.torrents.try_write() {
-            *guard = loaded;
+        if let Ok(mut guard) = self.entries.try_write() {
+            for (meta, st) in loaded {
+                if let Err(e) =
+                    check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
+                {
+                    self.telemetry
+                        .strict_whitelist_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        info_hash = %meta.info_hash_v1_hex,
+                        error = %e,
+                        "skipping persisted torrent blocked by strict-whitelist interlock"
+                    );
+                    continue;
+                }
+                let policy = SwarmPolicy::derive(&meta, &self.cfg);
+                if policy.is_private {
+                    self.telemetry
+                        .bep27_private_guards_enforced
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let bf = if st.verified_bitfield_hex.is_empty() {
+                    if st.state == TransferState::Seeding
+                        || (meta.total_size > 0 && st.downloaded_bytes >= meta.total_size)
+                    {
+                        Bitfield::full(meta.pieces_v1.len())
+                    } else {
+                        Bitfield::new(meta.pieces_v1.len())
+                    }
+                } else {
+                    Bitfield::from_hex(&st.verified_bitfield_hex, meta.pieces_v1.len())
+                        .unwrap_or_else(|_| Bitfield::new(meta.pieces_v1.len()))
+                };
+                let hash = meta.info_hash_v1_hex.clone();
+                let entry = Arc::new(TorrentRuntimeEntry::new(
+                    meta,
+                    policy,
+                    st.save_path,
+                    st.category,
+                    st.tags,
+                    st.state,
+                    bf,
+                    st.downloaded_bytes,
+                    st.uploaded_bytes,
+                    st.seed_time_secs,
+                    st.tracker_status,
+                    st.added_at,
+                    st.completed_at,
+                    st.download_limit_bps,
+                    st.upload_limit_bps,
+                    st.completed_sent,
+                ));
+                guard.insert(hash, entry);
+            }
         }
         Ok(())
     }
 
-    async fn save_resume_state(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.cfg.resume_dir)?;
-        let snapshot = self.torrents.read().await.clone();
-        let data = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|e| MonarrError::Internal(e.to_string()))?;
-        let target = self.resume_file_path();
-        let tmp = target.with_extension("json.tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &target)?;
-        Ok(())
-    }
-
-    fn to_transfer_info(pt: &PersistedTorrent) -> TransferInfo {
-        let total = pt.metainfo.total_size;
+    fn to_transfer_info(entry: &TorrentRuntimeEntry) -> TransferInfo {
+        let total = entry.metainfo.total_size;
+        let downloaded_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
+        let uploaded_bytes = entry.uploaded_bytes.load(Ordering::Relaxed);
         let progress = if total == 0 {
             0.0
         } else {
-            (pt.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0)
+            (downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0)
         };
-        let ratio = if pt.downloaded_bytes == 0 {
-            if pt.uploaded_bytes > 0 {
+        let ratio = if downloaded_bytes == 0 {
+            if uploaded_bytes > 0 {
                 1.0
             } else {
                 0.0
             }
         } else {
-            pt.uploaded_bytes as f64 / pt.downloaded_bytes as f64
+            uploaded_bytes as f64 / downloaded_bytes as f64
         };
-        let files = pt
+        let files = entry
             .metainfo
-            .resolved_file_paths(&pt.save_path)
+            .resolved_file_paths(&entry.save_path)
             .into_iter()
             .map(|(path, size_bytes)| TransferFile {
                 path,
@@ -152,117 +218,464 @@ impl NativeBtEngine {
             .collect();
 
         TransferInfo {
-            id: pt.metainfo.info_hash_v1_hex.clone(),
-            info_hash: pt.metainfo.info_hash_v1_hex.clone(),
-            name: pt.metainfo.name.clone(),
+            id: entry.metainfo.info_hash_v1_hex.clone(),
+            info_hash: entry.metainfo.info_hash_v1_hex.clone(),
+            name: entry.metainfo.name.clone(),
             backend: TransferBackendKind::NativeBt,
-            state: pt.state,
-            is_private: pt.metainfo.is_private,
-            tracker_domain: pt.metainfo.tracker_domain(),
-            tracker_status: pt.tracker_status.clone(),
-            category: pt.category.clone(),
-            tags: pt.tags.clone(),
-            save_path: pt.save_path.clone(),
+            state: entry.current_state(),
+            is_private: entry.metainfo.is_private,
+            tracker_domain: entry.metainfo.tracker_domain(),
+            tracker_status: entry.tracker_status.lock().ok().and_then(|g| g.clone()),
+            category: entry.category.lock().ok().and_then(|g| g.clone()),
+            tags: entry.tags.lock().map(|g| g.clone()).unwrap_or_default(),
+            save_path: entry.save_path.clone(),
             total_bytes: total,
-            downloaded_bytes: pt.downloaded_bytes,
-            uploaded_bytes: pt.uploaded_bytes,
-            download_rate_bps: 0,
-            upload_rate_bps: 0,
+            downloaded_bytes,
+            uploaded_bytes,
+            download_rate_bps: entry.dl_meter.rate_bps(),
+            upload_rate_bps: entry.ul_meter.rate_bps(),
             progress,
             ratio,
-            seed_time_secs: pt.seed_time_secs,
-            added_at: pt.added_at,
-            completed_at: pt.completed_at,
+            seed_time_secs: entry.seed_time_secs.load(Ordering::Relaxed),
+            added_at: entry.added_at,
+            completed_at: entry.completed_at.lock().ok().and_then(|g| *g),
             files,
         }
     }
 
     pub async fn swarm_policy(&self, info_hash: &str) -> Option<SwarmPolicy> {
-        self.torrents
+        self.entries
             .read()
             .await
             .get(&info_hash.to_ascii_lowercase())
-            .map(|t| t.policy)
+            .map(|e| e.policy)
     }
 
-    async fn announce_one(
-        &self,
-        pt: &PersistedTorrent,
-        event: AnnounceEvent,
-        timeout: Duration,
-    ) -> Option<String> {
-        let url = pt.metainfo.all_announce_urls().into_iter().next()?;
-        let left = pt.metainfo.total_size.saturating_sub(pt.downloaded_bytes);
-        let params = AnnounceParams {
-            announce_url: url,
-            info_hash: pt.metainfo.info_hash_v1,
-            peer_id: self.peer_id,
-            port: self.listen_port(),
-            uploaded: pt.uploaded_bytes,
-            downloaded: pt.downloaded_bytes,
-            left,
-            event,
-            numwant: if event == AnnounceEvent::Stopped {
-                0
+    /// Capture a live telemetry snapshot and run runtime BTN/BEP-27 compliance checks.
+    pub async fn telemetry_snapshot(&self) -> BtEngineTelemetry {
+        let entries: Vec<Arc<TorrentRuntimeEntry>> =
+            self.entries.read().await.values().cloned().collect();
+
+        let honest_immutable_identity = validate_honest_user_agent(&self.cfg.user_agent).is_ok()
+            && self.peer_id.len() == 20
+            && self.peer_id.starts_with(b"-MN")
+            && self.peer_id[3..7].iter().all(u8::is_ascii_digit)
+            && self.peer_id[7] == b'-';
+
+        let mut strict_whitelist_interlock_active = true;
+        let mut zero_bep27_leaks = true;
+        let mut downloaded_matches_verified_only = true;
+        let mut completed_fired_at_most_once = true;
+        let mut min_interval_respected = true;
+        let mut persistent_session_key_verified = true;
+        let file_permissions_0600 = check_resume_file_permissions(&self.cfg.resume_dir);
+        let mut violations = Vec::new();
+
+        if !honest_immutable_identity {
+            violations.push(format!(
+                "identity violates immutable -MNxxxx- / Monarr/X.Y.Z rule (ua='{}', prefix='{}')",
+                self.cfg.user_agent, self.cfg.peer_id_prefix
+            ));
+        }
+        if !file_permissions_0600 {
+            violations.push(
+                "resume state/torrent files or directories have permissions looser than 0600/0700"
+                    .to_string(),
+            );
+        }
+
+        let mut connected_peers_total = 0usize;
+        let mut torrents = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let total_bytes = entry.metainfo.total_size;
+            let total_pieces = entry.metainfo.pieces_v1.len();
+            let downloaded_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
+            let uploaded_bytes = entry.uploaded_bytes.load(Ordering::Relaxed);
+
+            let (
+                verified_bytes,
+                pieces_verified,
+                in_flight_pieces,
+                duplicate_blocks,
+                duplicate_block_bytes,
+                request_timeouts,
+                endgame_cancels,
+            ) = if let Ok(pk) = entry.picker.lock() {
+                (
+                    pk.verified_bytes(),
+                    pk.have().count_ones(),
+                    pk.in_flight_count(),
+                    pk.duplicate_blocks,
+                    pk.duplicate_block_bytes,
+                    pk.request_timeouts,
+                    pk.endgame_cancels,
+                )
             } else {
-                50
+                (0, 0, 0, 0, 0, 0, 0)
+            };
+
+            let connected_peers = entry.peers.lock().map(|g| g.len()).unwrap_or(0);
+            connected_peers_total = connected_peers_total.saturating_add(connected_peers);
+            let candidate_peers = entry.peer_candidates.lock().map(|g| g.len()).unwrap_or(0);
+
+            let (
+                session_key,
+                session_started,
+                completed_sent,
+                completed_fire_count,
+                session_downloaded,
+                session_uploaded,
+                interval_secs,
+                min_interval_secs,
+                consecutive_failures,
+                recent_announces,
+            ) = if let Ok(tr) = entry.tracker.lock() {
+                (
+                    tr.session_key.clone(),
+                    tr.session_started,
+                    tr.completed_sent,
+                    tr.completed_fire_count,
+                    tr.session_downloaded,
+                    tr.session_uploaded,
+                    tr.interval_secs,
+                    tr.min_interval_secs,
+                    tr.consecutive_failures,
+                    tr.recent_announces.iter().cloned().collect::<Vec<_>>(),
+                )
+            } else {
+                (String::new(), false, false, 0, 0, 0, 0, 0, 0, Vec::new())
+            };
+
+            if check_strict_whitelist_interlock(
+                &entry.metainfo,
+                &self.cfg.approved_private_trackers,
+            )
+            .is_err()
+            {
+                strict_whitelist_interlock_active = false;
+                violations.push(format!(
+                    "torrent {} violates strict-whitelist interlock",
+                    entry.metainfo.info_hash_v1_hex
+                ));
+            }
+            if entry.metainfo.is_private
+                && (!entry.policy.is_private
+                    || entry.policy.dht_enabled
+                    || entry.policy.pex_enabled
+                    || entry.policy.lsd_enabled
+                    || entry.policy.allow_fallback_trackers)
+            {
+                zero_bep27_leaks = false;
+                violations.push(format!(
+                    "torrent {} leaked BEP-27 private=1 capability",
+                    entry.metainfo.info_hash_v1_hex
+                ));
+            }
+            if (total_bytes > 0
+                && verified_bytes < total_bytes
+                && downloaded_bytes != verified_bytes)
+                || session_downloaded > verified_bytes
+            {
+                downloaded_matches_verified_only = false;
+                violations.push(format!(
+                    "torrent {} downloaded mismatch: downloaded={} verified={} session_downloaded={}",
+                    entry.metainfo.info_hash_v1_hex,
+                    downloaded_bytes,
+                    verified_bytes,
+                    session_downloaded
+                ));
+            }
+            if completed_fire_count > 1 {
+                completed_fired_at_most_once = false;
+                violations.push(format!(
+                    "torrent {} fired completed {} times",
+                    entry.metainfo.info_hash_v1_hex, completed_fire_count
+                ));
+            }
+            if session_key.len() != 8 || recent_announces.iter().any(|a| a.key != session_key) {
+                persistent_session_key_verified = false;
+                violations.push(format!(
+                    "torrent {} changed or missing persistent session key",
+                    entry.metainfo.info_hash_v1_hex
+                ));
+            }
+
+            let periodic_ok: Vec<_> = recent_announces
+                .iter()
+                .filter(|a| {
+                    a.ok && (a.event == "periodic" || a.event == "none" || a.event.is_empty())
+                })
+                .collect();
+            for win in periodic_ok.windows(2) {
+                if let Some(min_iv) = win[0].min_interval {
+                    let delta = (win[1].at - win[0].at).num_seconds();
+                    if delta + 1 < min_iv as i64 {
+                        min_interval_respected = false;
+                        violations.push(format!(
+                            "torrent {} announced after {}s (< min_interval {}s)",
+                            entry.metainfo.info_hash_v1_hex, delta, min_iv
+                        ));
+                    }
+                }
+            }
+
+            let progress = if total_bytes == 0 {
+                0.0
+            } else {
+                (verified_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+            };
+
+            torrents.push(BtTorrentTelemetry {
+                info_hash: entry.metainfo.info_hash_v1_hex.clone(),
+                name: entry.metainfo.name.clone(),
+                state: entry.current_state(),
+                is_private: entry.metainfo.is_private,
+                dht_enabled: entry.policy.dht_enabled,
+                pex_enabled: entry.policy.pex_enabled,
+                lsd_enabled: entry.policy.lsd_enabled,
+                tracker_domain: entry.metainfo.tracker_domain(),
+                total_bytes,
+                verified_bytes,
+                downloaded_bytes,
+                uploaded_bytes,
+                session_downloaded,
+                session_uploaded,
+                download_rate_bps: entry.dl_meter.rate_bps(),
+                upload_rate_bps: entry.ul_meter.rate_bps(),
+                progress,
+                seed_time_secs: entry.seed_time_secs.load(Ordering::Relaxed),
+                pieces_verified,
+                total_pieces,
+                in_flight_pieces,
+                duplicate_blocks,
+                duplicate_block_bytes,
+                request_timeouts,
+                endgame_cancels,
+                connected_peers,
+                candidate_peers,
+                session_key,
+                session_started,
+                completed_sent,
+                completed_fire_count,
+                interval_secs,
+                min_interval_secs,
+                consecutive_failures,
+                recent_announces,
+            });
+        }
+
+        let banned_ips_count = self
+            .coordinator
+            .banned_ips
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+
+        BtEngineTelemetry {
+            captured_at: Utc::now(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            peer_id_prefix: String::from_utf8_lossy(&self.peer_id[..8]).into_owned(),
+            user_agent: self.cfg.user_agent.clone(),
+            listen_port: self.listen_port(),
+            listener_running: self.coordinator.listener_running.load(Ordering::Relaxed),
+            active_torrents: torrents.len(),
+            connected_peers_total,
+            banned_ips_count,
+            process_rss_bytes: read_process_rss_bytes(),
+            disk_cache: self.disk.cache_stats(),
+            counters: self.telemetry.snapshot(),
+            compliance_audit: BtComplianceAuditReport {
+                honest_immutable_identity,
+                strict_whitelist_interlock_active,
+                zero_bep27_leaks,
+                downloaded_matches_verified_only,
+                completed_fired_at_most_once,
+                min_interval_respected,
+                persistent_session_key_verified,
+                file_permissions_0600,
+                overall_compliant: violations.is_empty(),
+                violations,
             },
-        };
-        match announce(&self.http, &params, timeout).await {
-            Ok(resp) => Some(format!(
-                "ok (peers={}, seeders={}, interval={}s)",
-                resp.peers.len(),
-                resp.complete.unwrap_or(0),
-                resp.interval
-            )),
-            Err(e) => Some(format!("error: {e}")),
+            torrents,
         }
     }
 
     /// Gracefully flush `event=stopped` announces to trackers for all active torrents on shutdown.
     pub async fn flush_stopped_announces(&self) {
-        let timeout = Duration::from_secs(self.cfg.shutdown_announce_timeout_secs.max(1));
-        let active: Vec<PersistedTorrent> = {
-            let guard = self.torrents.read().await;
+        let active: Vec<Arc<TorrentRuntimeEntry>> = {
+            let guard = self.entries.read().await;
             guard
                 .values()
-                .filter(|t| {
+                .filter(|e| {
                     matches!(
-                        t.state,
+                        e.current_state(),
                         TransferState::Downloading | TransferState::Seeding | TransferState::Queued
                     )
                 })
                 .cloned()
                 .collect()
         };
-        for pt in active {
-            let status = self
-                .announce_one(&pt, AnnounceEvent::Stopped, timeout)
-                .await;
+        for entry in active {
+            self.coordinator.stop_swarm(&entry, true).await;
+            let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
             info!(
-                info_hash = %pt.metainfo.info_hash_v1_hex,
+                info_hash = %entry.metainfo.info_hash_v1_hex,
                 status = ?status,
                 "flushed shutdown stopped announce"
             );
-        }
-        if let Err(e) = self.save_resume_state().await {
-            warn!(error = %e, "failed to save bt resume state on shutdown");
+            if let Err(e) = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state()) {
+                warn!(error = %e, "failed to save compact bt resume state on shutdown");
+            }
         }
     }
 
-    fn verify_existing_data(meta: &TorrentMetainfo, save_path: &Path) -> bool {
-        let paths: Vec<PathBuf> = meta
-            .resolved_file_paths(save_path)
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        if !paths.iter().all(|p| p.exists()) {
-            return false;
+    async fn add_transfer_inner(
+        &self,
+        req: AddTransferRequest,
+        seed_stats: Option<MigratedSeedStats>,
+    ) -> Result<TransferInfo> {
+        let mut raw_torrent: Option<Vec<u8>> = None;
+        let meta = match req.source {
+            TransferSource::TorrentBytes(raw) => {
+                let parsed = TorrentMetainfo::from_bytes(&raw)?;
+                raw_torrent = Some(raw);
+                parsed
+            }
+            TransferSource::Magnet(uri) => parse_magnet_stub(&uri)?,
+            TransferSource::NzbBytes(_) => {
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: "NZB source cannot be added to native BitTorrent backend".into(),
+                });
+            }
+        };
+
+        if let Err(e) = check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
+        {
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(e);
         }
-        match meta.verify_pieces_against_paths(&paths) {
-            Ok((verified, total)) => total > 0 && verified == total,
-            Err(_) => false,
+        let hash = meta.info_hash_v1_hex.clone();
+        if self.entries.read().await.contains_key(&hash) {
+            self.telemetry
+                .infohash_collision_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(MonarrError::Policy(format!(
+                "refusing duplicate active info_hash '{hash}'"
+            )));
         }
+
+        let policy = SwarmPolicy::derive(&meta, &self.cfg);
+        if policy.is_private {
+            self.telemetry
+                .bep27_private_guards_enforced
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let save_path = req
+            .save_path
+            .unwrap_or_else(|| self.cfg.download_dir.clone());
+        std::fs::create_dir_all(&save_path)?;
+
+        let piece_map = Arc::new(PieceMap::from_metainfo(&meta, &save_path));
+        let all_files_exist = meta
+            .resolved_file_paths(&save_path)
+            .iter()
+            .all(|(p, _)| p.exists());
+
+        let bitfield = if req.skip_hash_check && all_files_exist {
+            Bitfield::full(meta.pieces_v1.len())
+        } else if meta.pieces_v1.is_empty() {
+            Bitfield::new(0)
+        } else {
+            self.disk.verify_bitfield(Arc::clone(&piece_map)).await?
+        };
+        let pre_verified =
+            meta.total_size > 0 && bitfield.is_complete() && !meta.pieces_v1.is_empty();
+        let verified_bytes = piece_map.verified_bytes(&bitfield);
+
+        let state = if req.paused {
+            TransferState::Paused
+        } else if pre_verified {
+            TransferState::Seeding
+        } else {
+            TransferState::Downloading
+        };
+
+        let (downloaded_bytes, uploaded_bytes, seed_time_secs, added_at, completed_at) =
+            if let Some(stats) = seed_stats.filter(|_| pre_verified || req.skip_hash_check) {
+                (
+                    meta.total_size.max(stats.downloaded_bytes),
+                    stats.uploaded_bytes,
+                    stats.seed_time_secs,
+                    stats.added_at,
+                    stats.completed_at.or(Some(Utc::now())),
+                )
+            } else {
+                (
+                    if pre_verified {
+                        meta.total_size
+                    } else {
+                        verified_bytes
+                    },
+                    0,
+                    0,
+                    Utc::now(),
+                    if pre_verified { Some(Utc::now()) } else { None },
+                )
+            };
+        if let Some(raw) = raw_torrent.as_deref() {
+            save_torrent_bytes(&self.cfg.resume_dir, &hash, raw)?;
+        }
+
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            save_path,
+            req.category,
+            req.tags,
+            state,
+            bitfield,
+            downloaded_bytes,
+            uploaded_bytes,
+            seed_time_secs,
+            None,
+            added_at,
+            completed_at,
+            0,
+            0,
+            pre_verified,
+        ));
+
+        {
+            let mut guard = self.entries.write().await;
+            if guard.contains_key(&hash) {
+                self.telemetry
+                    .infohash_collision_blocks
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(MonarrError::Policy(format!(
+                    "refusing duplicate active info_hash '{hash}'"
+                )));
+            }
+            guard.insert(hash.clone(), Arc::clone(&entry));
+        }
+
+        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        if !req.paused {
+            self.coordinator.start_swarm(Arc::clone(&entry)).await;
+            let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+        }
+        let info = Self::to_transfer_info(&entry);
+        let _ = self.db.upsert_transfer(&info).await;
+        self.events.publish(MonarrEvent::TransferAdded {
+            info_hash: hash,
+            name: info.name.clone(),
+            backend: TransferBackendKind::NativeBt,
+            at: Utc::now(),
+        });
+        Ok(info)
     }
 }
 
@@ -277,95 +690,237 @@ impl TransferBackend for NativeBtEngine {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        let guard = self.torrents.read().await;
-        Ok(guard.values().map(Self::to_transfer_info).collect())
+        let guard = self.entries.read().await;
+        Ok(guard.values().map(|e| Self::to_transfer_info(e)).collect())
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
-        let guard = self.torrents.read().await;
+        let guard = self.entries.read().await;
         Ok(guard
             .get(&info_hash.to_ascii_lowercase())
-            .map(Self::to_transfer_info))
+            .map(|e| Self::to_transfer_info(e)))
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        let meta = match req.source {
-            TransferSource::TorrentBytes(raw) => TorrentMetainfo::from_bytes(&raw)?,
-            TransferSource::Magnet(uri) => parse_magnet_stub(&uri)?,
-            TransferSource::NzbBytes(_) => {
-                return Err(MonarrError::Transfer {
-                    backend: "native_bt".into(),
-                    message: "NZB source cannot be added to native BitTorrent backend".into(),
-                });
+        self.add_transfer_inner(req, None).await
+    }
+
+    async fn import_migrated_transfer(
+        &self,
+        req: AddTransferRequest,
+        seed_stats: Option<MigratedSeedStats>,
+    ) -> Result<TransferInfo> {
+        self.add_transfer_inner(req, seed_stats).await
+    }
+
+    async fn export_torrent(&self, info_hash: &str) -> Result<Vec<u8>> {
+        let key = info_hash.to_ascii_lowercase();
+        let path = resume::torrent_file_path(&self.cfg.resume_dir, &key);
+        if !path.exists() {
+            return Err(MonarrError::NotFound(format!(
+                "raw .torrent bytes not stored for native transfer '{info_hash}'"
+            )));
+        }
+        let raw = std::fs::read(&path)?;
+        TorrentMetainfo::from_bytes(&raw)?;
+        Ok(raw)
+    }
+
+    async fn inspect_transfer(&self, info_hash: &str) -> Result<TransferDetailView> {
+        let key = info_hash.to_ascii_lowercase();
+        let entry = {
+            let guard = self.entries.read().await;
+            guard
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?
+        };
+        let info = Self::to_transfer_info(&entry);
+        let status_str = entry
+            .tracker_status
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "pending".to_string());
+        let trackers = entry
+            .metainfo
+            .all_announce_urls()
+            .into_iter()
+            .enumerate()
+            .map(|(tier, url)| TransferTrackerInfo {
+                url: monarr_core::redact_url_secrets(&url),
+                tier: Some(tier as i64),
+                status: if status_str.starts_with("ok") {
+                    "working".to_string()
+                } else if status_str.starts_with("error") {
+                    "error".to_string()
+                } else {
+                    "unknown".to_string()
+                },
+                num_peers: None,
+                num_seeds: None,
+                num_leeches: None,
+                msg: status_str.clone(),
+            })
+            .collect();
+        Ok(TransferDetailView {
+            info,
+            trackers,
+            peers: entry.peer_infos(),
+            download_limit_bps: entry.dl_limit.limit_bps() as i64,
+            upload_limit_bps: entry.ul_limit.limit_bps() as i64,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            force_start: false,
+            sequential_download: false,
+            first_last_piece_prio: false,
+            super_seeding: false,
+            auto_tmm: false,
+        })
+    }
+
+    async fn tune_transfer(&self, info_hash: &str, patch: &TransferTuningPatch) -> Result<()> {
+        let key = info_hash.to_ascii_lowercase();
+        let entry = {
+            let guard = self.entries.read().await;
+            guard
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?
+        };
+        if let Some(ref cat) = patch.category {
+            if let Ok(mut g) = entry.category.lock() {
+                let trimmed = cat.trim();
+                *g = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
-        };
-
-        let policy = SwarmPolicy::derive(&meta, &self.cfg);
-        let save_path = req
-            .save_path
-            .unwrap_or_else(|| self.cfg.download_dir.clone());
-        std::fs::create_dir_all(&save_path)?;
-
-        let pre_verified = if req.skip_hash_check {
-            meta.resolved_file_paths(&save_path)
-                .iter()
-                .all(|(p, _)| p.exists())
-        } else {
-            Self::verify_existing_data(&meta, &save_path)
-        };
-
-        let state = if req.paused {
-            TransferState::Paused
-        } else if pre_verified {
-            TransferState::Seeding
-        } else {
-            TransferState::Downloading
-        };
-
-        let downloaded_bytes = if pre_verified { meta.total_size } else { 0 };
-        let completed_at = if pre_verified { Some(Utc::now()) } else { None };
-        let hash = meta.info_hash_v1_hex.clone();
-
-        let mut pt = PersistedTorrent {
-            metainfo: meta,
-            policy,
-            save_path,
-            category: req.category,
-            tags: req.tags,
-            state,
-            downloaded_bytes,
-            uploaded_bytes: 0,
-            seed_time_secs: 0,
-            tracker_status: None,
-            added_at: Utc::now(),
-            completed_at,
-        };
-
-        if !req.paused {
-            let status = self
-                .announce_one(
-                    &pt,
-                    AnnounceEvent::Started,
-                    Duration::from_secs(self.cfg.announce_timeout_secs.max(3)),
-                )
-                .await;
-            pt.tracker_status = status;
         }
-
-        let info = Self::to_transfer_info(&pt);
-        {
-            let mut guard = self.torrents.write().await;
-            guard.insert(hash.clone(), pt);
+        if !patch.add_tags.is_empty() || !patch.remove_tags.is_empty() {
+            if let Ok(mut g) = entry.tags.lock() {
+                for tag in &patch.add_tags {
+                    let trimmed = tag.trim();
+                    if !trimmed.is_empty() && !g.iter().any(|t| t == trimmed) {
+                        g.push(trimmed.to_string());
+                    }
+                }
+                if !patch.remove_tags.is_empty() {
+                    g.retain(|t| !patch.remove_tags.iter().any(|r| r == t));
+                }
+            }
         }
-        self.save_resume_state().await?;
-        let _ = self.db.upsert_transfer(&info).await;
-        self.events.publish(MonarrEvent::TransferAdded {
-            info_hash: hash,
-            name: info.name.clone(),
+        if let Some(dl) = patch.download_limit_bps {
+            entry.dl_limit.set_limit_bps(dl.max(0) as u64);
+        }
+        if let Some(ul) = patch.upload_limit_bps {
+            entry.ul_limit.set_limit_bps(ul.max(0) as u64);
+        }
+        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        let _ = self
+            .db
+            .upsert_transfer(&Self::to_transfer_info(&entry))
+            .await;
+        Ok(())
+    }
+
+    async fn ban_peers(&self, peers: &[String]) -> Result<()> {
+        let mut parsed = Vec::new();
+        for p in peers {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+                parsed.push(sa.ip());
+            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                parsed.push(ip);
+            } else if let Some((host, _)) = trimmed.rsplit_once(':') {
+                if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse::<IpAddr>() {
+                    parsed.push(ip);
+                }
+            }
+        }
+        for ip in &parsed {
+            self.coordinator.ban_ip(*ip);
+        }
+        let guard = self.entries.read().await;
+        for entry in guard.values() {
+            if let Ok(pguard) = entry.peers.lock() {
+                for ph in pguard.values() {
+                    if parsed.contains(&ph.addr.ip()) {
+                        ph.cancel.cancel();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_global_limits(&self) -> Result<GlobalSpeedLimits> {
+        let guard = self.entries.read().await;
+        let mut dl_rate = 0u64;
+        let mut ul_rate = 0u64;
+        for e in guard.values() {
+            dl_rate = dl_rate.saturating_add(e.dl_meter.rate_bps());
+            ul_rate = ul_rate.saturating_add(e.ul_meter.rate_bps());
+        }
+        Ok(GlobalSpeedLimits {
+            download_limit_bps: self.global_dl_limit.limit_bps(),
+            upload_limit_bps: self.global_ul_limit.limit_bps(),
+            alt_speed_enabled: self.alt_speed_enabled.load(Ordering::Relaxed),
+            current_dl_rate_bps: dl_rate,
+            current_ul_rate_bps: ul_rate,
+        })
+    }
+
+    async fn set_global_limits(
+        &self,
+        dl_bps: Option<u64>,
+        ul_bps: Option<u64>,
+        toggle_alt: Option<bool>,
+    ) -> Result<GlobalSpeedLimits> {
+        if let Some(dl) = dl_bps {
+            self.global_dl_limit.set_limit_bps(dl);
+        }
+        if let Some(ul) = ul_bps {
+            self.global_ul_limit.set_limit_bps(ul);
+        }
+        if let Some(alt) = toggle_alt {
+            self.alt_speed_enabled.store(alt, Ordering::Relaxed);
+        }
+        self.get_global_limits().await
+    }
+
+    async fn reannounce_transfer(&self, info_hash: &str) -> Result<()> {
+        let key = info_hash.to_ascii_lowercase();
+        let entry = {
+            let guard = self.entries.read().await;
+            guard
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?
+        };
+        let _ = self
+            .coordinator
+            .announce_event(&entry, AnnounceEvent::None, false)
+            .await;
+        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        Ok(())
+    }
+
+    async fn client_version(&self) -> Option<ClientVersionInfo> {
+        Some(ClientVersionInfo {
             backend: TransferBackendKind::NativeBt,
-            at: Utc::now(),
-        });
-        Ok(info)
+            client_name: "Monarr Native BT".to_string(),
+            app_version: self.cfg.user_agent.clone(),
+            api_version: None,
+            engine_version: Some(format!("peer_id {}", self.cfg.peer_id_prefix)),
+            read_only: false,
+            reachable: true,
+            error: None,
+        })
     }
 
     async fn control_transfer(
@@ -377,85 +932,112 @@ impl TransferBackend for NativeBtEngine {
         let key = info_hash.to_ascii_lowercase();
         match action {
             TransferAction::Pause => {
-                let pt_opt = {
-                    let mut guard = self.torrents.write().await;
-                    if let Some(t) = guard.get_mut(&key) {
-                        t.state = TransferState::Paused;
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
+                let entry = {
+                    let guard = self.entries.read().await;
+                    guard.get(&key).cloned().ok_or_else(|| {
+                        MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
+                    })?
                 };
-                if let Some(pt) = pt_opt {
-                    let _ = self
-                        .announce_one(&pt, AnnounceEvent::Stopped, Duration::from_secs(5))
-                        .await;
-                    self.save_resume_state().await?;
-                    let _ = self.db.upsert_transfer(&Self::to_transfer_info(&pt)).await;
-                } else {
-                    return Err(MonarrError::NotFound(format!(
-                        "torrent '{info_hash}' not found"
-                    )));
+                if let Ok(mut st) = entry.state.lock() {
+                    *st = TransferState::Paused;
                 }
+                self.coordinator.stop_swarm(&entry, true).await;
+                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+                let _ = self
+                    .db
+                    .upsert_transfer(&Self::to_transfer_info(&entry))
+                    .await;
             }
             TransferAction::Resume => {
-                let pt_opt = {
-                    let mut guard = self.torrents.write().await;
-                    if let Some(t) = guard.get_mut(&key) {
-                        t.state = if t.downloaded_bytes >= t.metainfo.total_size
-                            && t.metainfo.total_size > 0
-                        {
-                            TransferState::Seeding
-                        } else {
-                            TransferState::Downloading
-                        };
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
+                let entry = {
+                    let guard = self.entries.read().await;
+                    guard.get(&key).cloned().ok_or_else(|| {
+                        MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
+                    })?
                 };
-                if let Some(pt) = pt_opt {
-                    let status = self
-                        .announce_one(&pt, AnnounceEvent::Started, Duration::from_secs(5))
-                        .await;
-                    if let Some(t) = self.torrents.write().await.get_mut(&key) {
-                        t.tracker_status = status;
-                    }
-                    self.save_resume_state().await?;
-                } else {
-                    return Err(MonarrError::NotFound(format!(
-                        "torrent '{info_hash}' not found"
-                    )));
+                let is_complete = entry
+                    .picker
+                    .lock()
+                    .map(|p| p.is_complete())
+                    .unwrap_or(false)
+                    || (entry.metainfo.total_size > 0
+                        && entry.downloaded_bytes.load(Ordering::Relaxed)
+                            >= entry.metainfo.total_size);
+                if let Ok(mut st) = entry.state.lock() {
+                    *st = if is_complete {
+                        TransferState::Seeding
+                    } else {
+                        TransferState::Downloading
+                    };
                 }
+                self.coordinator.start_swarm(Arc::clone(&entry)).await;
+                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
             }
             TransferAction::Recheck => {
-                let mut guard = self.torrents.write().await;
-                let t = guard.get_mut(&key).ok_or_else(|| {
-                    MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
-                })?;
-                if Self::verify_existing_data(&t.metainfo, &t.save_path) {
-                    t.downloaded_bytes = t.metainfo.total_size;
-                    t.state = TransferState::Seeding;
-                    t.completed_at = Some(Utc::now());
-                } else {
-                    t.downloaded_bytes = 0;
-                    t.state = TransferState::Downloading;
+                let entry = {
+                    let guard = self.entries.read().await;
+                    guard.get(&key).cloned().ok_or_else(|| {
+                        MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
+                    })?
+                };
+                let was_active = matches!(
+                    entry.current_state(),
+                    TransferState::Downloading | TransferState::Seeding | TransferState::Queued
+                );
+                if was_active {
+                    self.coordinator.stop_swarm(&entry, false).await;
                 }
-                let info = Self::to_transfer_info(t);
-                drop(guard);
-                self.save_resume_state().await?;
-                let _ = self.db.upsert_transfer(&info).await;
+                if let Ok(mut st) = entry.state.lock() {
+                    *st = TransferState::Checking;
+                }
+                let bf = self
+                    .disk
+                    .verify_bitfield(Arc::clone(&entry.piece_map))
+                    .await?;
+                let verified_bytes = entry.piece_map.verified_bytes(&bf);
+                let complete = entry.metainfo.total_size > 0 && bf.is_complete();
+                if let Ok(mut pk) = entry.picker.lock() {
+                    *pk = piece_picker::PiecePicker::new(bf, &entry.piece_map);
+                }
+                entry
+                    .downloaded_bytes
+                    .store(verified_bytes, Ordering::Relaxed);
+                if complete {
+                    if let Ok(mut c) = entry.completed_at.lock() {
+                        if c.is_none() {
+                            *c = Some(Utc::now());
+                        }
+                    }
+                    if let Ok(mut tr) = entry.tracker.lock() {
+                        tr.completed_sent = true;
+                    }
+                }
+                if let Ok(mut st) = entry.state.lock() {
+                    *st = if !was_active {
+                        TransferState::Paused
+                    } else if complete {
+                        TransferState::Seeding
+                    } else {
+                        TransferState::Downloading
+                    };
+                }
+                if was_active {
+                    self.coordinator.start_swarm(Arc::clone(&entry)).await;
+                }
+                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+                let _ = self
+                    .db
+                    .upsert_transfer(&Self::to_transfer_info(&entry))
+                    .await;
             }
             TransferAction::Remove => {
                 let removed = {
-                    let mut guard = self.torrents.write().await;
+                    let mut guard = self.entries.write().await;
                     guard.remove(&key)
                 }
                 .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?;
 
-                let _ = self
-                    .announce_one(&removed, AnnounceEvent::Stopped, Duration::from_secs(5))
-                    .await;
+                self.coordinator.stop_swarm(&removed, true).await;
 
                 if delete_policy != DeletePolicy::TorrentOnly {
                     for (path, _) in removed.metainfo.resolved_file_paths(&removed.save_path) {
@@ -465,7 +1047,7 @@ impl TransferBackend for NativeBtEngine {
                             .await;
                     }
                 }
-                self.save_resume_state().await?;
+                delete_compact_state(&self.cfg.resume_dir, &key);
             }
         }
         Ok(())
@@ -487,26 +1069,62 @@ impl Module for NativeBtEngine {
     }
 
     fn description(&self) -> &'static str {
-        "Pure-Rust BitTorrent engine with BEP-27 private-flag isolation, HTTP/UDP announces, and crash-safe resume state"
+        "Pure-Rust BitTorrent engine with BEP-27 private-flag isolation, pipelined multi-file swarms, HTTP/UDP announces, and compact fastresume"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        if !self.coordinator.listener_running.load(Ordering::Relaxed) {
+            if let Err(e) = self.coordinator.start_listener(cancel.clone()).await {
+                warn!(addr = %self.cfg.listen_addr, error = %e, "native_bt TCP listener bind failed (continuing outbound-only)");
+            }
+        }
+
+        // Resume persisted active torrents cleanly.
+        let to_resume: Vec<Arc<TorrentRuntimeEntry>> = {
+            let guard = self.entries.read().await;
+            guard
+                .values()
+                .filter(|e| {
+                    let active = matches!(
+                        e.current_state(),
+                        TransferState::Downloading | TransferState::Seeding | TransferState::Queued
+                    );
+                    let not_started = e.swarm_cancel.lock().map(|g| g.is_none()).unwrap_or(false);
+                    active && not_started
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in to_resume {
+            self.coordinator.start_swarm(entry).await;
+        }
+
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        let mut telemetry_ticker = tokio::time::interval(Duration::from_secs(
+            self.cfg.telemetry_interval_secs.max(10),
+        ));
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     self.flush_stopped_announces().await;
+                    let final_snap = self.telemetry_snapshot().await;
+                    let _ = append_telemetry_jsonl(&self.cfg.resume_dir, &final_snap);
                     break;
                 }
                 _ = ticker.tick() => {
-                    let mut guard = self.torrents.write().await;
-                    for pt in guard.values_mut() {
-                        if pt.state == TransferState::Seeding {
-                            pt.seed_time_secs = pt.seed_time_secs.saturating_add(60);
+                    let entries: Vec<Arc<TorrentRuntimeEntry>> = self.entries.read().await.values().cloned().collect();
+                    for entry in entries {
+                        if entry.current_state() == TransferState::Seeding {
+                            entry.seed_time_secs.fetch_add(60, Ordering::Relaxed);
                         }
+                        let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
                     }
-                    drop(guard);
-                    let _ = self.save_resume_state().await;
+                }
+                _ = telemetry_ticker.tick() => {
+                    let snap = self.telemetry_snapshot().await;
+                    if let Err(e) = append_telemetry_jsonl(&self.cfg.resume_dir, &snap) {
+                        warn!(error = %e, "failed to append native_bt telemetry snapshot");
+                    }
                 }
             }
         }
@@ -574,7 +1192,7 @@ mod tests {
     use crate::wire::{fetch_verified_piece, Handshake, PeerMessage};
     use axum::{extract::Query, routing::get, Router};
     use sha1::{Digest, Sha1};
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Mutex;
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
