@@ -6472,7 +6472,16 @@
          toast(`Declined request: ${r.title}`, 'warn');
          loadOpsTab();
         },
-       }, 'Decline') : null
+       }, 'Decline') : null,
+       (r.status === 'pending' || r.status === 'declined') ? el('button', {
+        type: 'button',
+        class: 'btn sm',
+        onclick: async () => {
+         await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
+         toast(`Cancelled request: ${r.title}`, 'ok');
+         loadOpsTab();
+        },
+       }, 'Cancel') : null
       )
      );
     })

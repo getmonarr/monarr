@@ -1910,6 +1910,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
         .route("/api/v1/requests", post(api_requests_submit))
+        .route("/api/v1/requests/{id}", delete(api_request_delete))
         .route("/api/v1/requests/{id}/approve", post(api_request_approve))
         .route("/api/v1/requests/{id}/decline", post(api_request_decline))
         .route("/api/v1/retention/evaluate", post(api_retention_evaluate))
@@ -4464,6 +4465,20 @@ async fn api_request_decline(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.decline_request(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_request_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.delete_request(&id).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

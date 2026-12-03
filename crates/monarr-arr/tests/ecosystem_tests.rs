@@ -7,7 +7,7 @@ use monarr_arr::lifecycle::cleanuperr::{CleanuperrEngine, HygieneVerdict};
 use monarr_arr::ops::dispatcharr::LiveTvEngine;
 use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::NotificationsEngine;
-use monarr_arr::ops::seerr::{RequestsEngine, SubmitRequestInput};
+use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
 use monarr_arr::ops::tautulli::TelemetryEngine;
 use monarr_arr::ops::wizarr::InvitesEngine;
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
@@ -486,4 +486,230 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
     // Registry JSON sanity.
     let json = ArrEcosystemRegistry::ecosystem_json(&[]);
     assert_eq!(json["total_modules"], monarr_core::ModuleId::ALL.len());
+}
+
+struct StubProvisioner {
+    db: Database,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl RequestCatalogProvisioner for StubProvisioner {
+    async fn provision_request(
+        &self,
+        req: &monarr_core::MediaRequestRecord,
+    ) -> monarr_core::Result<String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let item = CatalogItem {
+            id: format!("prov:{}", req.id),
+            kind: req.kind,
+            title: req.title.clone(),
+            year: Some(2016),
+            external_id: req.external_id.clone(),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/movies"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        self.db.upsert_catalog_item(&item).await?;
+        Ok(item.id)
+    }
+}
+
+#[tokio::test]
+async fn seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("seerr_test.db")).unwrap();
+    let events = EventBus::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let eng = RequestsEngine::new(
+        RequestsModuleConfig {
+            auto_approve_default: false,
+            default_weekly_quota: 1,
+        },
+        db.clone(),
+        events,
+    )
+    .with_provisioner(std::sync::Arc::new(StubProvisioner {
+        db: db.clone(),
+        calls: calls.clone(),
+    }));
+
+    let r1 = eng
+        .submit_request(SubmitRequestInput {
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            external_id: Some("tmdb:329865".into()),
+            requested_by: "alice".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.status, "pending");
+
+    // Duplicate rejection against active pending request
+    let dup = eng
+        .submit_request(SubmitRequestInput {
+            kind: MediaKind::Movie,
+            title: "arrival".into(),
+            external_id: Some("tmdb:329865".into()),
+            requested_by: "bob".into(),
+        })
+        .await;
+    assert!(matches!(dup, Err(monarr_core::MonarrError::Policy(_))));
+
+    // Quota exhaustion for alice (limit = 1)
+    let over_quota = eng
+        .submit_request(SubmitRequestInput {
+            kind: MediaKind::Movie,
+            title: "Interstellar".into(),
+            external_id: Some("tmdb:157336".into()),
+            requested_by: "alice".into(),
+        })
+        .await;
+    assert!(matches!(over_quota, Err(monarr_core::MonarrError::Policy(_))));
+
+    // Hot-reload quota increase unblocks alice cleanly
+    eng.update_config(RequestsModuleConfig {
+        auto_approve_default: false,
+        default_weekly_quota: 5,
+    });
+    let r2 = eng
+        .submit_request(SubmitRequestInput {
+            kind: MediaKind::Movie,
+            title: "Interstellar".into(),
+            external_id: Some("tmdb:157336".into()),
+            requested_by: "alice".into(),
+        })
+        .await
+        .unwrap();
+
+    // Approve r1 -> invokes RequestCatalogProvisioner
+    let approved = eng.approve_request(&r1.id).await.unwrap();
+    assert_eq!(approved.status, "approved");
+    assert_eq!(approved.catalog_item_id.as_deref(), Some(format!("prov:{}", r1.id).as_str()));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Delete r2
+    assert!(eng.delete_request(&r2.id).await.unwrap());
+    assert!(db.get_media_request(&r2.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let has_etag = req.to_ascii_lowercase().contains("if-none-match: \"v1-trash\"");
+            let resp = if has_etag {
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1-trash\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                let body = serde_json::json!({
+                    "revision": "2026.12.99",
+                    "sha": "abc123",
+                    "custom_formats": [{
+                        "name": "DV Boost",
+                        "score": 500,
+                        "includeCustomFormatWhenRenaming": true,
+                        "specifications": [{
+                            "name": "DV",
+                            "implementation": "ReleaseTitleSpecification",
+                            "fields": { "value": "DV" }
+                        }]
+                    }]
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1-trash\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("recyclarr_test.db")).unwrap();
+    let events = EventBus::default();
+    let no_proxy_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let policy = PolicySyncEngine::new(
+        PolicySyncModuleConfig::default(),
+        db.clone(),
+        events,
+    )
+    .with_upstream_base_url(format!("http://{addr}"))
+    .with_http_client(no_proxy_client.clone());
+
+    // 1. Dry-run fetches 200 OK, stores ETag, computes diff, leaves custom_formats/quality_profiles empty.
+    let dry = policy
+        .sync_bundle("trash-uhd-remux", Some(true))
+        .await
+        .unwrap();
+    assert!(!dry.applied);
+    assert_eq!(dry.target_revision, "2026.12.99");
+    let diff = dry.diff.as_ref().unwrap();
+    assert!(diff.added_custom_formats.iter().any(|n| n == "DV Boost"));
+    assert_eq!(diff.upstream_etag.as_deref(), Some("\"v1-trash\""));
+    assert!(db.list_custom_formats(Some(MediaKind::Movie)).await.unwrap().is_empty());
+    assert!(db
+        .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2. Second check sends If-None-Match -> 304 Not Modified, and dry_run=false writes CFs + QualityProfile.
+    let live = policy
+        .sync_bundle("trash-uhd-remux", Some(false))
+        .await
+        .unwrap();
+    assert!(live.applied);
+    assert!(live.diff.as_ref().unwrap().not_modified);
+    let state = db.get_policy_sync_state("trash-uhd-remux").await.unwrap().unwrap();
+    assert!(state.last_applied_at.is_some());
+    assert_eq!(state.etag.as_deref(), Some("\"v1-trash\""));
+    assert!(!db.list_custom_formats(Some(MediaKind::Movie)).await.unwrap().is_empty());
+    assert!(db
+        .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
+        .await
+        .unwrap()
+        .is_some());
+
+    // 3. Fresh DB hitting 200 OK directly writes upstream "DV Boost" CF + "uhd-remux" profile.
+    let db2 = Database::open(&dir.path().join("recyclarr_fresh.db")).unwrap();
+    let policy2 = PolicySyncEngine::new(
+        PolicySyncModuleConfig::default(),
+        db2.clone(),
+        EventBus::default(),
+    )
+    .with_upstream_base_url(format!("http://{addr}"))
+    .with_http_client(no_proxy_client);
+    let applied2 = policy2
+        .sync_bundle("trash-uhd-remux", Some(false))
+        .await
+        .unwrap();
+    assert!(applied2.applied);
+    assert!(!applied2.diff.as_ref().unwrap().not_modified);
+    let cfs2 = db2.list_custom_formats(Some(MediaKind::Movie)).await.unwrap();
+    assert!(cfs2.iter().any(|c| c.name == "DV Boost"));
+    assert!(db2
+        .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
+        .await
+        .unwrap()
+        .is_some());
+
+    server.abort();
 }

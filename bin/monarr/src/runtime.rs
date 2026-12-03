@@ -52,7 +52,7 @@ use monarr_arr::ops::maintainerr::RetentionEngine;
 #[cfg(feature = "notifications")]
 use monarr_arr::ops::notifiarr::NotificationsEngine;
 #[cfg(feature = "requests")]
-use monarr_arr::ops::seerr::{RequestsEngine, SubmitRequestInput};
+use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
 #[cfg(feature = "telemetry")]
 use monarr_arr::ops::tautulli::TelemetryEngine;
 #[cfg(feature = "invites")]
@@ -255,6 +255,11 @@ impl MonarrRuntime {
                         }
                     }
                 }
+            }
+        }
+        if let Ok(Some(val)) = db.get_kv("runtime:config_overlay").await {
+            if let Err(e) = cfg.apply_json_patch(&val) {
+                warn!(error = %e, "ignoring invalid persisted runtime:config_overlay");
             }
         }
         if cfg.plex.token.is_none() && cfg.media.plex_token.is_none() {
@@ -721,8 +726,24 @@ impl MonarrRuntime {
             )
             .await;
 
+        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
         #[cfg(feature = "requests")]
-        let seerr = RequestsEngine::new(cfg.arr.requests.clone(), db.clone(), events.clone());
+        let seerr = {
+            let eng = RequestsEngine::new(cfg.arr.requests.clone(), db.clone(), events.clone());
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            let eng = eng.with_provisioner(Arc::new(MediaRequestProvisioner {
+                media: Arc::clone(&media),
+                config: Arc::clone(&shared_cfg),
+            }));
+            eng
+        };
         #[cfg(feature = "requests")]
         registry
             .register(
@@ -782,8 +803,6 @@ impl MonarrRuntime {
                 cfg.modules.is_enabled(ModuleId::LiveTv),
             )
             .await;
-
-        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
 
         #[cfg(feature = "horizon")]
         let horizon = Arc::new(HorizonEngine::new(Arc::clone(&shared_cfg), db.clone())?);
@@ -1895,6 +1914,14 @@ impl ControlPlane for MonarrRuntime {
             }
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
+            #[cfg(feature = "requests")]
+            self.seerr.update_config(cfg.arr.requests.clone());
+            #[cfg(feature = "policy-sync")]
+            self.recyclarr.update_config(cfg.arr.policy_sync.clone());
+            #[cfg(feature = "retention")]
+            self.maintainerr.update_config(cfg.arr.retention.clone());
+            #[cfg(feature = "telemetry")]
+            self.tautulli.update_config(cfg.arr.telemetry.clone());
             let plex_rt = if patch.get("plex").is_some() {
                 Some(json!({
                     "enabled": cfg.plex.enabled,
@@ -1912,6 +1939,19 @@ impl ControlPlane for MonarrRuntime {
         };
         if let Some(plex_rt) = plex_snapshot_opt {
             let _ = self.db.set_kv("plex:runtime_config", &plex_rt).await;
+        }
+        let sanitized_patch = sanitize_config_patch_for_overlay(&patch);
+        if sanitized_patch.as_object().is_some_and(|m| !m.is_empty()) {
+            let mut overlay = self
+                .db
+                .get_kv("runtime:config_overlay")
+                .await
+                .ok()
+                .flatten()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            merge_json_overlay(&mut overlay, &sanitized_patch);
+            let _ = self.db.set_kv("runtime:config_overlay", &overlay).await;
         }
         Ok(redacted)
     }
@@ -3292,6 +3332,13 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("decline_request").await?;
         let rec = self.seerr.decline_request(request_id).await?;
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "requests")]
+    async fn delete_request(&self, request_id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("delete_request").await?;
+        let deleted = self.seerr.delete_request(request_id).await?;
+        Ok(json!({ "deleted": deleted }))
     }
 
     #[cfg(feature = "retention")]
@@ -6616,4 +6663,144 @@ async fn load_email_event_context(
     }
 
     Some(ctx)
+}
+
+#[cfg(all(
+    feature = "requests",
+    any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    )
+))]
+struct MediaRequestProvisioner {
+    media: Arc<monarr_media::MediaManager>,
+    config: Arc<RwLock<MonarrConfig>>,
+}
+
+#[cfg(all(
+    feature = "requests",
+    any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    )
+))]
+#[async_trait]
+impl RequestCatalogProvisioner for MediaRequestProvisioner {
+    async fn provision_request(&self, req: &monarr_core::MediaRequestRecord) -> Result<String> {
+        let root_path = {
+            let cfg = self.config.read().await;
+            let p = match req.kind {
+                MediaKind::Tv => cfg.media.tv_root.clone(),
+                MediaKind::Movie => cfg.media.movie_root.clone(),
+                MediaKind::Music => cfg.media.music_root.clone(),
+                MediaKind::Book => cfg.media.book_root.clone(),
+                _ => cfg.general.data_dir.join("media").join(req.kind.as_str()),
+            };
+            Some(p)
+        };
+        let mut hints = monarr_media::metadata::AddItemMetadataHints::default();
+        if let Some(ext) = req.external_id.as_deref().map(str::trim) {
+            if let Some(id) = ext.strip_prefix("tmdb:").and_then(|s| s.parse::<u64>().ok()) {
+                hints.tmdb_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("tvdb:").and_then(|s| s.parse::<u64>().ok()) {
+                hints.tvdb_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("tvmaze:").and_then(|s| s.parse::<u64>().ok())
+            {
+                hints.tvmaze_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("imdb:") {
+                hints.imdb_id = Some(id.to_string());
+            } else if req.kind == MediaKind::Movie {
+                if let Ok(id) = ext.parse::<u64>() {
+                    hints.tmdb_id = Some(id);
+                }
+            } else if req.kind == MediaKind::Tv {
+                if let Ok(id) = ext.parse::<u64>() {
+                    hints.tvdb_id = Some(id);
+                }
+            }
+        }
+        let item = self
+            .media
+            .add_item_with_hints(
+                monarr_media::AddCatalogRequest {
+                    kind: req.kind,
+                    title: req.title.clone(),
+                    year: None,
+                    external_id: req.external_id.clone(),
+                    quality_profile: if req.kind == MediaKind::Music {
+                        Some("lossless-flac".to_string())
+                    } else {
+                        Some("default".to_string())
+                    },
+                    monitored: true,
+                    root_path,
+                },
+                hints,
+            )
+            .await?;
+        Ok(item.id)
+    }
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "auth_token"
+            | "api_key"
+            | "password"
+            | "token"
+            | "cookie"
+            | "nickserv_password"
+            | "sasl_password"
+            | "invite_command"
+            | "sonarr_compat_api_key"
+            | "radarr_compat_api_key"
+            | "tmdb_api_key"
+            | "tvdb_api_key"
+            | "opensubtitles_api_key"
+            | "plex_token"
+    )
+}
+
+fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if is_secret_config_key(k) || v.as_str() == Some("[REDACTED]") {
+                    continue;
+                }
+                let cleaned = sanitize_config_patch_for_overlay(v);
+                if matches!(&cleaned, Value::Object(m) if m.is_empty()) {
+                    continue;
+                }
+                out.insert(k.clone(), cleaned);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_config_patch_for_overlay).collect()),
+        other => other.clone(),
+    }
+}
+
+fn merge_json_overlay(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t_map), Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                match t_map.get_mut(k) {
+                    Some(existing) => merge_json_overlay(existing, v),
+                    None => {
+                        t_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (t, p) => *t = p.clone(),
+    }
 }

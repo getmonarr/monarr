@@ -9,6 +9,7 @@ use monarr_core::{
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
@@ -24,14 +25,31 @@ pub struct TelemetrySummaryReport {
 /// Watch telemetry & analytics engine (Tautulli / Tracearr).
 #[derive(Clone)]
 pub struct TelemetryEngine {
-    cfg: TelemetryModuleConfig,
+    cfg: Arc<RwLock<TelemetryModuleConfig>>,
     db: Database,
     events: EventBus,
 }
 
 impl TelemetryEngine {
     pub fn new(cfg: TelemetryModuleConfig, db: Database, events: EventBus) -> Self {
-        Self { cfg, db, events }
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+        }
+    }
+
+    pub fn update_config(&self, cfg: TelemetryModuleConfig) {
+        if let Ok(mut guard) = self.cfg.write() {
+            *guard = cfg;
+        }
+    }
+
+    fn current_cfg(&self) -> TelemetryModuleConfig {
+        self.cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     pub async fn record_watch_event(
@@ -119,7 +137,7 @@ impl Module for TelemetryEngine {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         debug!(
-            retain_days = self.cfg.retain_days,
+            retain_days = self.current_cfg().retain_days,
             "tautulli telemetry module active"
         );
         cancel.cancelled().await;

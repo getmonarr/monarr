@@ -10,6 +10,7 @@ use monarr_db::Database;
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -28,14 +29,31 @@ pub struct RetentionAuditReport {
 /// or cross-seeded content is never prematurely deleted.
 #[derive(Clone)]
 pub struct RetentionEngine {
-    cfg: RetentionModuleConfig,
+    cfg: Arc<RwLock<RetentionModuleConfig>>,
     db: Database,
     events: EventBus,
 }
 
 impl RetentionEngine {
     pub fn new(cfg: RetentionModuleConfig, db: Database, events: EventBus) -> Self {
-        Self { cfg, db, events }
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+        }
+    }
+
+    pub fn update_config(&self, cfg: RetentionModuleConfig) {
+        if let Ok(mut guard) = self.cfg.write() {
+            *guard = cfg;
+        }
+    }
+
+    fn current_cfg(&self) -> RetentionModuleConfig {
+        self.cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     pub async fn evaluate_retention(
@@ -43,8 +61,9 @@ impl RetentionEngine {
         min_unwatched_days: Option<u32>,
         dry_run: Option<bool>,
     ) -> Result<RetentionAuditReport> {
-        let effective_dry_run = dry_run.unwrap_or(self.cfg.dry_run);
-        let threshold_days = min_unwatched_days.unwrap_or(self.cfg.default_unwatched_days);
+        let cfg = self.current_cfg();
+        let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
+        let threshold_days = min_unwatched_days.unwrap_or(cfg.default_unwatched_days);
         let now = Utc::now();
 
         let items = self.db.list_catalog_items(None).await?;
@@ -80,8 +99,8 @@ impl RetentionEngine {
             let hnr_locked = bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
             let safety = compute_safety_verdict(max_nlink, hnr_locked);
 
-            let blocked_by_hnr = self.cfg.respect_hnr_lock && safety.hnr_locked;
-            let blocked_by_hardlink = self.cfg.respect_hardlinks && safety.hardlink_count > 1;
+            let blocked_by_hnr = cfg.respect_hnr_lock && safety.hnr_locked;
+            let blocked_by_hardlink = cfg.respect_hardlinks && safety.hardlink_count > 1;
             let blocked = blocked_by_hnr || blocked_by_hardlink;
 
             let action = if blocked {
@@ -161,7 +180,7 @@ impl Module for RetentionEngine {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         debug!(
-            dry_run = self.cfg.dry_run,
+            dry_run = self.current_cfg().dry_run,
             "maintainerr retention module active"
         );
         cancel.cancelled().await;

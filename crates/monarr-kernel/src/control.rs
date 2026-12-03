@@ -155,6 +155,9 @@ pub trait ControlPlane: Send + Sync {
     async fn decline_request(&self, _request_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("requests".into()))
     }
+    async fn delete_request(&self, _request_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
     async fn evaluate_retention(
         &self,
         _min_unwatched_days: Option<u32>,
