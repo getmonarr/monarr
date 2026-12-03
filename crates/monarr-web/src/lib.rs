@@ -54,7 +54,8 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
-const MAX_WANTED_CACHE_KEYS: usize = 32;
+const MAX_WANTED_CACHE_KEYS: usize = 8;
+const MAX_CONCURRENT_HEAVY_FETCHES: usize = 4;
 
 /// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
 pub(crate) struct SingleFlightCache<T> {
@@ -104,10 +105,29 @@ impl<T> SingleFlightCache<T> {
         let mut guard = self.inner.write().await;
         *guard = None;
     }
+
+    async fn prune_if_expired(&self, max_age: Duration) -> bool {
+        let should_evict = {
+            let guard = self.inner.read().await;
+            matches!(guard.as_ref(), Some((at, _)) if at.elapsed() >= max_age)
+        };
+        if !should_evict {
+            return false;
+        }
+        let mut guard = self.inner.write().await;
+        if let Some((at, _)) = guard.as_ref() {
+            if at.elapsed() >= max_age {
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Shared short-TTL read cache across heavy web API endpoints so concurrent sessions share one fetch and serialization.
 pub(crate) struct WebReadCache {
+    heavy_fetch_sem: Arc<Semaphore>,
     transfers: SingleFlightCache<Vec<TransferInfo>>,
     transfers_full_json: SingleFlightCache<Bytes>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
@@ -125,6 +145,7 @@ pub(crate) struct WebReadCache {
 impl WebReadCache {
     pub(crate) fn new() -> Self {
         Self {
+            heavy_fetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_FETCHES)),
             transfers: SingleFlightCache::new(Duration::from_secs(4)),
             transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
@@ -138,6 +159,13 @@ impl WebReadCache {
             globe_snapshot_json: Mutex::new(HashMap::new()),
             guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
         }
+    }
+
+    async fn acquire_heavy(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.heavy_fetch_sem
+            .acquire()
+            .await
+            .map_err(|_| MonarrError::Internal("web read semaphore closed".into()))
     }
 
     fn slot_for_key<T>(
@@ -159,7 +187,10 @@ impl WebReadCache {
 
     pub(crate) async fn get_transfers(&self, st: &WebAppState) -> Result<Arc<Vec<TransferInfo>>> {
         self.transfers
-            .get_or_fetch(|| st.control.list_transfers())
+            .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
+                st.control.list_transfers().await
+            })
             .await
     }
 
@@ -184,7 +215,10 @@ impl WebReadCache {
 
     pub(crate) async fn get_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
         self.library_all
-            .get_or_fetch(|| st.control.list_library(None))
+            .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
+                st.control.list_library(None).await
+            })
             .await
     }
 
@@ -219,7 +253,11 @@ impl WebReadCache {
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
         let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(8));
-        slot.get_or_fetch(|| st.control.wanted_missing(kind)).await
+        slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
+            st.control.wanted_missing(kind).await
+        })
+        .await
     }
 
     pub(crate) async fn get_wanted_cutoff(
@@ -229,7 +267,11 @@ impl WebReadCache {
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
         let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(8));
-        slot.get_or_fetch(|| st.control.wanted_cutoff(kind)).await
+        slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
+            st.control.wanted_cutoff(kind).await
+        })
+        .await
     }
 
     pub(crate) async fn get_wanted_unreleased(
@@ -238,14 +280,21 @@ impl WebReadCache {
         kind: Option<MediaKind>,
         stage: Option<&str>,
     ) -> Result<Arc<Value>> {
+        if !is_cacheable_unreleased_stage(stage) {
+            let _permit = self.acquire_heavy().await?;
+            return st.control.wanted_unreleased(kind, stage).await.map(Arc::new);
+        }
         let key = format!(
             "{}:{}",
             media_kind_cache_key(kind),
             stage.unwrap_or("").trim()
         );
         let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(8));
-        slot.get_or_fetch(|| st.control.wanted_unreleased(kind, stage))
-            .await
+        slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
+            st.control.wanted_unreleased(kind, stage).await
+        })
+        .await
     }
 
     pub(crate) async fn get_wanted_full_json<F, Fut>(
@@ -257,6 +306,12 @@ impl WebReadCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Value>>>,
     {
+        if full_key.len() > 40 {
+            let val = fetch_val().await?;
+            let raw =
+                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            return Ok(Arc::new(Bytes::from(raw)));
+        }
         let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(8));
         slot.get_or_fetch(|| async {
             let val = fetch_val().await?;
@@ -270,6 +325,7 @@ impl WebReadCache {
     pub(crate) async fn get_guardian_audit_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
         self.guardian_audit_json
             .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
                 let val = st.control.guardian_audit().await?;
                 let raw =
                     serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
@@ -286,20 +342,14 @@ impl WebReadCache {
         include_unmonitored: bool,
         horizon_overlay: Option<&str>,
     ) -> Result<Arc<Bytes>> {
-        let key = format!(
-            "{}|{}|{}|{}",
-            start.unwrap_or(""),
-            end.unwrap_or(""),
-            include_unmonitored,
-            horizon_overlay.unwrap_or("")
-        );
-        let slot = Self::slot_for_key(&self.calendar_json, &key, Duration::from_secs(5));
-        slot.get_or_fetch(|| async {
-            let val = match st
-                .control
-                .calendar_events(start, end, include_unmonitored, horizon_overlay)
-                .await
-            {
+        let fetch_raw = || async {
+            let ev_res = {
+                let _permit = self.acquire_heavy().await?;
+                st.control
+                    .calendar_events(start, end, include_unmonitored, horizon_overlay)
+                    .await
+            };
+            let val = match ev_res {
                 Ok(val) => val,
                 Err(MonarrError::ModuleUnavailable(_)) => {
                     let items = self.get_library_all(st).await?;
@@ -336,34 +386,102 @@ impl WebReadCache {
             };
             let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
-        })
-        .await
+        };
+        if !is_cacheable_calendar_params(start, end, horizon_overlay) {
+            return fetch_raw().await.map(Arc::new);
+        }
+        let key = format!(
+            "{}|{}|{}|{}",
+            start.unwrap_or(""),
+            end.unwrap_or(""),
+            include_unmonitored,
+            horizon_overlay.unwrap_or("")
+        );
+        let slot = Self::slot_for_key(&self.calendar_json, &key, Duration::from_secs(5));
+        slot.get_or_fetch(fetch_raw).await
     }
 
     pub(crate) async fn get_globe_snapshot_val(
         &self,
         st: &WebAppState,
         hash: Option<&str>,
+        backend: Option<&str>,
     ) -> Result<Arc<Value>> {
-        let key = hash.unwrap_or("__all__");
-        let slot = Self::slot_for_key(&self.globe_snapshots, key, Duration::from_millis(750));
-        slot.get_or_fetch(|| st.control.globe_snapshot(hash)).await
+        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
+            let _permit = self.acquire_heavy().await?;
+            return st.control.globe_snapshot(hash, backend).await.map(Arc::new);
+        }
+        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
+        let slot = Self::slot_for_key(&self.globe_snapshots, &key, Duration::from_millis(750));
+        slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
+            st.control.globe_snapshot(hash, backend).await
+        })
+        .await
     }
 
     pub(crate) async fn get_globe_snapshot_json(
         &self,
         st: &WebAppState,
         hash: Option<&str>,
+        backend: Option<&str>,
     ) -> Result<Arc<Bytes>> {
-        let key = hash.unwrap_or("__all__");
-        let slot = Self::slot_for_key(&self.globe_snapshot_json, key, Duration::from_millis(750));
+        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
+            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
+            let raw =
+                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            return Ok(Arc::new(Bytes::from(raw)));
+        }
+        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
+        let slot = Self::slot_for_key(&self.globe_snapshot_json, &key, Duration::from_millis(750));
         slot.get_or_fetch(|| async {
-            let val = self.get_globe_snapshot_val(st, hash).await?;
+            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
             let raw =
                 serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         })
         .await
+    }
+
+    pub(crate) async fn prune_expired(&self) {
+        let short = Duration::from_secs(12);
+        let tiny = Duration::from_secs(5);
+        self.transfers.prune_if_expired(short).await;
+        self.transfers_full_json.prune_if_expired(short).await;
+        self.library_all.prune_if_expired(short).await;
+        self.library_full_json.prune_if_expired(short).await;
+        self.guardian_audit_json
+            .prune_if_expired(Duration::from_secs(30))
+            .await;
+        Self::prune_map(&self.wanted_missing, short).await;
+        Self::prune_map(&self.wanted_cutoff, short).await;
+        Self::prune_map(&self.wanted_unreleased, short).await;
+        Self::prune_map(&self.wanted_full_json, short).await;
+        Self::prune_map(&self.calendar_json, short).await;
+        Self::prune_map(&self.globe_snapshots, tiny).await;
+        Self::prune_map(&self.globe_snapshot_json, tiny).await;
+    }
+
+    async fn prune_map<T>(
+        map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>,
+        max_age: Duration,
+    ) {
+        let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
+            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        let mut evicted = Vec::new();
+        for (k, slot) in entries {
+            if slot.prune_if_expired(max_age).await {
+                evicted.push(k);
+            }
+        }
+        if !evicted.is_empty() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            for k in evicted {
+                guard.remove(&k);
+            }
+        }
     }
 
     pub(crate) async fn invalidate_transfers(&self) {
@@ -399,6 +517,50 @@ impl WebReadCache {
 
 fn media_kind_cache_key(kind: Option<MediaKind>) -> String {
     kind.map_or_else(|| "all".to_string(), |k| format!("{k:?}"))
+}
+
+fn is_cacheable_unreleased_stage(stage: Option<&str>) -> bool {
+    let s = stage.unwrap_or("").trim();
+    matches!(s, "" | "in_cinemas" | "upcoming" | "tba")
+}
+
+fn is_cacheable_calendar_params(
+    start: Option<&str>,
+    end: Option<&str>,
+    horizon_overlay: Option<&str>,
+) -> bool {
+    let valid_date = |opt: Option<&str>| {
+        opt.is_none_or(|s| {
+            let t = s.trim();
+            t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+        })
+    };
+    valid_date(start)
+        && valid_date(end)
+        && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
+}
+
+fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
+    hash.is_none_or(|h| {
+        let t = h.trim();
+        t.is_empty() || (t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
+    backend.is_none_or(|b| {
+        matches!(
+            b.trim().to_ascii_lowercase().as_str(),
+            "" | "all"
+                | "qbittorrent"
+                | "qbit"
+                | "native_bt"
+                | "native-bt"
+                | "monarr_bt"
+                | "monarr-bt"
+                | "transmission"
+        )
+    })
 }
 
 fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::Utc>) -> Value {
@@ -1928,6 +2090,17 @@ fn build_router_with_telemetry(
     }
 
     let read_cache = Arc::new(WebReadCache::new());
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let reaper_cache = Arc::clone(&read_cache);
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(8));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                reaper_cache.prune_expired().await;
+            }
+        });
+    }
     app.layer(Extension(read_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
@@ -8902,5 +9075,31 @@ mod tests {
         }
         server.abort();
         assert!(released, "ws_events_active should return to 0 on client close");
+    }
+
+    #[tokio::test]
+    async fn web_read_cache_prunes_expired_entries_and_ignores_fuzz_keys() {
+        assert!(is_cacheable_unreleased_stage(None));
+        assert!(is_cacheable_unreleased_stage(Some("in_cinemas")));
+        assert!(!is_cacheable_unreleased_stage(Some("../etc/passwd")));
+        assert!(is_cacheable_calendar_params(Some("2026-12-01"), None, None));
+        assert!(!is_cacheable_calendar_params(
+            Some("not a date with spaces"),
+            None,
+            None
+        ));
+        assert!(is_cacheable_globe_hash(Some(
+            "0123456789abcdef0123456789abcdef01234567"
+        )));
+        assert!(!is_cacheable_globe_hash(Some("../../etc/passwd")));
+
+        let cache = SingleFlightCache::<usize>::new(Duration::from_millis(5));
+        let v1 = cache.get_or_fetch(|| async { Ok(42usize) }).await.unwrap();
+        assert_eq!(*v1, 42);
+        assert!(!cache.prune_if_expired(Duration::from_secs(5)).await);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(cache.prune_if_expired(Duration::from_millis(10)).await);
+        let v2 = cache.get_or_fetch(|| async { Ok(99usize) }).await.unwrap();
+        assert_eq!(*v2, 99);
     }
 }
