@@ -6797,7 +6797,7 @@
        },
       })
      ),
-     authSess.auth_url ? el('div', { class: 'onb-auth-box' },
+     (authSess.auth_url && !sel.authenticated) ? el('div', { class: 'onb-auth-box' },
       el('div', { class: 'flex', style: 'justify-content:space-between;gap:8px;flex-wrap:wrap;' },
        el('a', { class: 'btn sm primary', href: authSess.auth_url, target: '_blank', rel: 'noopener noreferrer', text: '1. Open Google Sign-In ↗' }),
        el('button', { class: 'btn sm', type: 'button', text: 'Copy Link', onclick: () => copyTextWithToast(authSess.auth_url, 'Google Sign-In URL') })
@@ -6807,8 +6807,12 @@
        el('button', {
         class: 'btn sm primary',
         type: 'button',
-        text: '2. Complete Sign-In',
+        disabled: Boolean(onbState.submittingOAuth),
+        text: onbState.submittingOAuth ? 'Completing Sign-In…' : '2. Complete Sign-In',
         onclick: async () => {
+         if (onbState.submittingOAuth) return;
+         onbState.submittingOAuth = true;
+         renderOnboardingWizard();
          try {
           const res = await apiJson('/api/v1/assistant/auth/submit', {
            method: 'POST',
@@ -6827,6 +6831,8 @@
           }
          } catch (e) {
           onbState.inlineNotice = { kind: 'err', text: e.message };
+         } finally {
+          onbState.submittingOAuth = false;
          }
          renderOnboardingWizard();
         },

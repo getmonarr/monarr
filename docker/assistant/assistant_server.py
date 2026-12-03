@@ -1042,10 +1042,22 @@ def handle_ollama_pull(req):
 
 
 def auth_status_payload():
+    cfg = load_config()
+    creds_present = detect_agy_credentials_present(cfg) is True
     with _AUTH_LOCK:
+        st = _AUTH_SESSION["status"]
+        if creds_present and st != "awaiting_code":
+            return {
+                "ok": True,
+                "status": "authenticated",
+                "session_id": _AUTH_SESSION["session_id"],
+                "auth_url": None,
+                "message": "Antigravity CLI (`agy`) is signed in and ready!",
+                "updated_at": _AUTH_SESSION["updated_at"],
+            }
         return {
             "ok": True,
-            "status": _AUTH_SESSION["status"],
+            "status": st,
             "session_id": _AUTH_SESSION["session_id"],
             "auth_url": _AUTH_SESSION["auth_url"],
             "message": _AUTH_SESSION["message"],
@@ -1186,6 +1198,7 @@ def handle_auth_start():
     def reader():
         raw_buf = ""
         sent_enter = False
+        sent_done_enter = False
         probed_signed_in = False
         started_at = time.time()
         try:
@@ -1231,8 +1244,18 @@ def handle_auth_start():
                     except OSError:
                         pass
 
+                if sent_enter and not sent_done_enter and (
+                    "Privacy Policy" in stripped_all or "[Done]" in stripped_all
+                ):
+                    time.sleep(0.2)
+                    try:
+                        os.write(cur_fd, b"\r")
+                        sent_done_enter = True
+                    except OSError:
+                        pass
+
                 found_url = _extract_google_auth_url(raw_buf)
-                if found_url:
+                if found_url and not sent_done_enter:
                     with _AUTH_LOCK:
                         if _AUTH_SESSION["session_id"] != session_id:
                             return
@@ -1274,11 +1297,16 @@ def handle_auth_start():
                     break
 
             rc = proc.wait(timeout=2) if proc.poll() is None else proc.poll()
+            creds_now = detect_agy_credentials_present(load_config()) is True
             with _AUTH_LOCK:
                 if _AUTH_SESSION["session_id"] != session_id:
                     return
                 if _AUTH_SESSION["status"] != "authenticated":
-                    if rc == 0:
+                    if creds_now:
+                        _AUTH_SESSION["status"] = "authenticated"
+                        _AUTH_SESSION["auth_url"] = None
+                        _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
+                    elif rc == 0:
                         ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=12)
                         if ok_probe:
                             _AUTH_SESSION["status"] = "authenticated"
@@ -1289,9 +1317,13 @@ def handle_auth_start():
                             save_config(cfg)
                             _cleanup_auth_proc_locked()
                             return
-                    _AUTH_SESSION["status"] = "failed"
-                    tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
-                    _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
+                        _AUTH_SESSION["status"] = "failed"
+                        tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
+                        _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
+                    else:
+                        _AUTH_SESSION["status"] = "failed"
+                        tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
+                        _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
                 _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 _cleanup_auth_proc_locked()
         finally:
@@ -1350,6 +1382,17 @@ def handle_auth_submit(req):
     deadline = time.time() + 30.0
     next_probe_at = time.time() + 2.0
     while time.time() < deadline:
+        done_screen = False
+        if detect_agy_credentials_present(load_config()) is True:
+            with _AUTH_LOCK:
+                if _AUTH_SESSION.get("session_id") == session_id:
+                    _AUTH_SESSION["status"] = "authenticated"
+                    _AUTH_SESSION["auth_url"] = None
+                    _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
+                    _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    _cleanup_auth_proc_locked()
+            break
+
         with _AUTH_LOCK:
             if _AUTH_SESSION.get("session_id") != session_id:
                 break
@@ -1368,11 +1411,13 @@ def handle_auth_submit(req):
                 _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 _cleanup_auth_proc_locked()
                 break
+            if any("Privacy Policy" in ln or "[Done]" in ln for ln in recent):
+                done_screen = True
             if st == "failed":
                 break
 
         now = time.time()
-        if now >= next_probe_at:
+        if done_screen or now >= next_probe_at:
             ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=10)
             if ok_probe:
                 with _AUTH_LOCK:
