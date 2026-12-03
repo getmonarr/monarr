@@ -3673,6 +3673,7 @@ mod tests {
                 ul_meter: Arc::new(RateMeter::new()),
                 peer_reqq: Arc::new(AtomicU32::new(16)),
                 peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+                peer_ut_metadata_id: Arc::new(AtomicU8::new(0)),
                 last_block_rx_ms: Arc::new(AtomicU64::new(0)),
                 connected_at_ms: 0,
                 is_inbound: false,
