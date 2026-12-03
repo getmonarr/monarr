@@ -146,6 +146,18 @@ enum Commands {
         #[command(subcommand)]
         action: SecretsCommands,
     },
+    /// Scan specific infohashes or local non-BTN transfers against BTN getTorrents({"hash": ...})
+    CrossSeedBtnHashes {
+        /// Specific 40-char SHA-1 infohash(es) to query (omit to scan active non-BTN transfers)
+        #[arg(long = "hash")]
+        hashes: Vec<String>,
+        /// Filter active transfers by tracker domain substring (e.g. passthepopcorn.me)
+        #[arg(long)]
+        tracker: Option<String>,
+        /// Maximum active transfers to scan when --hash is omitted (1..=250)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -758,6 +770,31 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Commands::CrossSeedBtnHashes {
+            hashes,
+            tracker,
+            limit,
+        } => {
+            #[cfg(feature = "crossseed")]
+            {
+                let cfg = MonarrConfig::load_or_default(&cli.config)?;
+                let rt = MonarrRuntime::build(cfg).await?;
+                let report = if !hashes.is_empty() {
+                    rt.crossseed.lookup_btn_hashes(&hashes).await?
+                } else {
+                    rt.crossseed
+                        .scan_local_transfers_against_btn(tracker.as_deref(), limit)
+                        .await?
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            #[cfg(not(feature = "crossseed"))]
+            {
+                let _ = (hashes, tracker, limit);
+                anyhow::bail!("'crossseed' Cargo feature is not compiled in this binary");
+            }
+        }
     }
 }
 
@@ -902,6 +939,11 @@ async fn import_btn_from_prowlarr(
     let Some((prowlarr_name, raw_key)) = matched else {
         anyhow::bail!("BroadcastheNet indexer or non-empty apiKey field was not found in Prowlarr");
     };
+    if is_masked_secret_placeholder(&raw_key) {
+        anyhow::bail!(
+            "Prowlarr ({prowlarr_name}) returned a masked placeholder instead of the raw BTN key (`privacy: apiKey` redaction); enter `btn.api_key` directly via the Web UI Secrets Vault (/#config -> Set Secret -> Save & Test) or `monarr secrets set btn.api_key --verify`"
+        );
+    }
     let hint = monarr_core::mask_secret_hint(&raw_key);
     if dry_run {
         return Ok(serde_json::json!({
@@ -931,6 +973,18 @@ async fn import_btn_from_prowlarr(
     Ok(stored)
 }
 
+fn is_masked_secret_placeholder(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| matches!(c, '*' | '•' | '·' | '.')) {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("[REDACTED") || upper == "REDACTED"
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -951,5 +1005,22 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_masked_secret_placeholder;
+
+    #[test]
+    fn rejects_masked_prowlarr_placeholders_and_accepts_real_keys() {
+        assert!(is_masked_secret_placeholder(""));
+        assert!(is_masked_secret_placeholder("********"));
+        assert!(is_masked_secret_placeholder("••••••••"));
+        assert!(is_masked_secret_placeholder("[REDACTED]"));
+        assert!(is_masked_secret_placeholder("REDACTED"));
+        assert!(!is_masked_secret_placeholder(
+            "0123456789abcdef0123456789abcdef"
+        ));
     }
 }

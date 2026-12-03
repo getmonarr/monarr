@@ -15,17 +15,23 @@ use std::sync::OnceLock;
 pub fn merge_heat_signals(existing: &Value, sighting: &RawSighting) -> Value {
     let mut obj = existing.as_object().cloned().unwrap_or_default();
 
-    if sighting.popularity_users > 0
-        && (sighting.source == "pogdesign" || sighting.tvmaze_weight.is_none())
-    {
-        let prev = obj
-            .get("pogdesign_users")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        obj.insert(
-            "pogdesign_users".into(),
-            json!(prev.max(u64::from(sighting.popularity_users))),
-        );
+    if sighting.popularity_users > 0 {
+        if sighting.source == "btn" {
+            let prev = obj.get("btn_seeders").and_then(Value::as_u64).unwrap_or(0);
+            obj.insert(
+                "btn_seeders".into(),
+                json!(prev.max(u64::from(sighting.popularity_users))),
+            );
+        } else if sighting.source == "pogdesign" || sighting.tvmaze_weight.is_none() {
+            let prev = obj
+                .get("pogdesign_users")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            obj.insert(
+                "pogdesign_users".into(),
+                json!(prev.max(u64::from(sighting.popularity_users))),
+            );
+        }
     }
 
     if let Some(w) = sighting.tvmaze_weight {
@@ -114,6 +120,14 @@ pub fn compute_heat_score(signals: &Value, rating: Option<f64>, source_count: u3
             };
             weighted_sum += sub * 0.25;
             weight_total += 0.25;
+        }
+    }
+
+    if let Some(seeders) = signals.get("btn_seeders").and_then(Value::as_f64) {
+        if seeders > 0.0 {
+            let sub = (((seeders + 1.0).log10() / 3.0) * 100.0).clamp(0.0, 100.0);
+            weighted_sum += sub * 0.15;
+            weight_total += 0.15;
         }
     }
 

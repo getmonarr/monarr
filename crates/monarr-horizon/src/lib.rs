@@ -17,6 +17,7 @@ use monarr_db::horizon::{
     HorizonSourceStateRow, HorizonTitleRow,
 };
 use monarr_db::Database;
+use monarr_indexers::btn_rpc::BtnJsonRpcClient;
 #[cfg(test)]
 use reconcile::reconcile_sightings;
 use reconcile::{reconcile_sightings_batch, record_parser_drift_if_needed, ReconcileSummary};
@@ -72,6 +73,7 @@ pub struct HorizonEngine {
     config: Arc<RwLock<MonarrConfig>>,
     db: Database,
     http: PoliteHttpClient,
+    btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
@@ -88,8 +90,17 @@ impl HorizonEngine {
             config,
             db,
             http,
+            btn_rpc: Arc::new(RwLock::new(None)),
             sync_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub async fn set_btn_rpc_client(&self, client: Option<Arc<BtnJsonRpcClient>>) {
+        *self.btn_rpc.write().await = client;
+    }
+
+    pub async fn has_btn_rpc_client(&self) -> bool {
+        self.btn_rpc.read().await.is_some()
     }
 
     pub async fn status(&self) -> Result<HorizonStatusView> {
@@ -441,6 +452,36 @@ impl HorizonEngine {
                     status: "skipped".to_string(),
                     items: 0,
                     error: None,
+                });
+            }
+        }
+
+        let explicit_btn = filter_sources
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|s| s.eq_ignore_ascii_case("btn")));
+        let btn_client_opt = self.btn_rpc.read().await.clone();
+        if wants("btn", btn_client_opt.is_some() || explicit_btn) {
+            if let Some(ref client) = btn_client_opt {
+                let res = sources::btn::collect(client, &self.db).await;
+                self.handle_source_outcome(
+                    "btn",
+                    res,
+                    &mut source_reports,
+                    &mut epguides_entries,
+                    &mut drift_conflicts,
+                    &mut summary,
+                    threshold_hours,
+                    write_catalog_meta,
+                )
+                .await;
+            } else {
+                source_reports.push(SourceSyncReport {
+                    source: "btn".to_string(),
+                    status: "skipped".to_string(),
+                    items: 0,
+                    error: Some(
+                        "BTN JSON-RPC client not configured (set secret btn.api_key)".into(),
+                    ),
                 });
             }
         }
@@ -1581,5 +1622,158 @@ mod tests {
             premieres.returning_tv[0].backdrop_url.as_deref(),
             Some("https://pogd.es/assets/new/sibox/Bad-Monkey.avif")
         );
+    }
+
+    #[tokio::test]
+    async fn sync_btn_new_series_discovers_metadata_and_caches_series_details() {
+        use axum::{routing::post, Json, Router};
+        use monarr_core::config::{IndexerConfig, IndexerKind};
+        use monarr_core::SecretString;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let new_series_calls = Arc::new(AtomicUsize::new(0));
+        let detail_calls = Arc::new(AtomicUsize::new(0));
+        let ns_c = Arc::clone(&new_series_calls);
+        let dt_c = Arc::clone(&detail_calls);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let ns = Arc::clone(&ns_c);
+                let dt = Arc::clone(&dt_c);
+                async move {
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "getNewSeries" => {
+                            ns.fetch_add(1, Ordering::Relaxed);
+                            Json(json!({
+                                "id": body["id"],
+                                "result": {
+                                    "series": {
+                                        "2001": {
+                                            "Name": "Severance",
+                                            "Banner": "https://cdn.example/severance.jpg",
+                                            "ID": 2001
+                                        },
+                                        "2002": {
+                                            "Name": "Orphan BTN Show",
+                                            "Banner": "http://insecure.example/ignored.jpg",
+                                            "ID": 2002
+                                        }
+                                    }
+                                },
+                                "error": null
+                            }))
+                        }
+                        "getSeriesById" => {
+                            dt.fetch_add(1, Ordering::Relaxed);
+                            let sid = body
+                                .pointer("/params/1")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            if sid == 2002 {
+                                return Json(json!({
+                                    "id": body["id"],
+                                    "result": null,
+                                    "error": { "code": 1002, "message": "Series not found" }
+                                }));
+                            }
+                            Json(json!({
+                                "id": body["id"],
+                                "result": {
+                                    "id": "2001",
+                                    "name": "Severance",
+                                    "group_count": "2",
+                                    "torrent_count": "25",
+                                    "seeders": "450",
+                                    "tvdb_id": "371980",
+                                    "status": "Continuing",
+                                    "imdb_id": "11280740"
+                                },
+                                "error": null
+                            }))
+                        }
+                        _ => Json(json!({
+                            "id": body["id"],
+                            "result": null,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })),
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.horizon.enrich_library = false;
+        let engine = HorizonEngine::new(Arc::new(RwLock::new(cfg)), db.clone()).unwrap();
+
+        let btn_cfg = IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_secret_0123456789abcdef")),
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 2,
+            burst: 2,
+            priority: 5,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: Some(true),
+            egress_group: None,
+        };
+        let client = Arc::new(BtnJsonRpcClient::from_config(&btn_cfg).unwrap());
+        engine.set_btn_rpc_client(Some(client)).await;
+
+        let rep1 = engine.sync_all(Some(vec!["btn".into()])).await.unwrap();
+        assert_eq!(rep1.sources.len(), 1);
+        assert_eq!(rep1.sources[0].status, "ok");
+        assert_eq!(rep1.sources[0].items, 2);
+        assert_eq!(new_series_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(detail_calls.load(Ordering::Relaxed), 2);
+
+        let (recent, _, _, _) = engine
+            .list_recent_additions(HorizonRecentQuery {
+                kind: Some("tv".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sev = recent
+            .iter()
+            .find(|c| c.title == "Severance")
+            .expect("Severance discovered from BTN");
+        assert_eq!(sev.tvdb_id, Some(371980));
+        assert_eq!(sev.imdb_id.as_deref(), Some("tt11280740"));
+        assert!(sev.heat_score > 0);
+        assert_eq!(
+            sev.backdrop_url.as_deref(),
+            Some("https://cdn.example/severance.jpg")
+        );
+
+        let orphan = recent
+            .iter()
+            .find(|c| c.title == "Orphan BTN Show")
+            .expect("Orphan BTN Show discovered even after 1002 detail miss");
+        assert!(orphan.backdrop_url.is_none());
+
+        // Second sync uses DB KV cache for series 2001 (only series 2002 missing cache triggers lookup).
+        let before_details = detail_calls.load(Ordering::Relaxed);
+        let _rep2 = engine.sync_all(Some(vec!["btn".into()])).await.unwrap();
+        assert_eq!(detail_calls.load(Ordering::Relaxed), before_details + 1);
     }
 }

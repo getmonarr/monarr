@@ -140,8 +140,9 @@ pub struct BtnSearchFilter {
     pub tvrage: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imdb: Option<String>,
+    /// Single 40-char SHA-1 infohash or JSON array of infohashes (BTN v1 `hash` filter).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
+    pub hash: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +201,36 @@ where
         serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }))
+}
+
+fn de_opt_u64_positive<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| parse_value_u64(&v)).filter(|&n| n > 0))
+}
+
+fn de_opt_imdb_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let raw = match val {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::String(s)) => s,
+        _ => return Ok(None),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(None);
+    }
+    let digits = trimmed.strip_prefix("tt").unwrap_or(trimmed);
+    if digits.is_empty() || digits == "0" {
+        return Ok(None);
+    }
+    Ok(Some(format!("tt{digits}")))
 }
 
 fn parse_value_u64(val: &serde_json::Value) -> Option<u64> {
@@ -419,6 +450,54 @@ pub struct BtnUserInfo {
     pub snatch_time: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BtnNewSeriesEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub banner: String,
+    #[serde(rename = "ID", default, deserialize_with = "de_u64_lenient")]
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BtnNewSeriesResult {
+    #[serde(default, deserialize_with = "de_map_or_empty")]
+    pub series: HashMap<String, BtnNewSeriesEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BtnSeriesDetail {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub group_count: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub torrent_count: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub seeders: u64,
+    #[serde(default, deserialize_with = "de_opt_u64_positive")]
+    pub tvdb_id: Option<u64>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_opt_imdb_id")]
+    pub imdb_id: Option<String>,
+}
+
+/// Validate and normalize a 40-character hex v1 BitTorrent infohash so SQL `LIKE`
+/// metacharacters (`%`, `_`, `\`) can never be injected into BTN `getTorrents({"hash": ...})`.
+pub fn validate_sha1_infohash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct JsonRpc10Request<'a> {
     method: &'a str,
@@ -625,6 +704,10 @@ impl BtnJsonRpcClient {
                         err.message
                     ),
                 },
+                1002 => MonarrError::NotFound(format!(
+                    "BTN resource not found (1002): {}",
+                    err.message
+                )),
                 other => MonarrError::Indexer {
                     indexer: self.indexer_id.clone(),
                     message: format!("BTN JSON-RPC error ({other}): {}", err.message),
@@ -703,6 +786,93 @@ impl BtnJsonRpcClient {
             indexer: self.indexer_id.clone(),
             message: format!("failed to decode BTN getUserSnatchlist payload: {e}"),
         })
+    }
+
+    pub async fn get_new_series(&self) -> Result<BtnNewSeriesResult> {
+        let raw = self
+            .call_raw("getNewSeries", Vec::new(), IndexerSearchIntent::BacklogHunt)
+            .await?;
+        serde_json::from_value::<BtnNewSeriesResult>(raw).map_err(|e| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: format!("failed to decode BTN getNewSeries payload: {e}"),
+        })
+    }
+
+    pub async fn get_series_by_id(&self, series_id: u64) -> Result<Option<BtnSeriesDetail>> {
+        match self
+            .call_raw(
+                "getSeriesById",
+                vec![serde_json::json!(series_id)],
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await
+        {
+            Ok(raw) => serde_json::from_value::<BtnSeriesDetail>(raw)
+                .map(Some)
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: format!("failed to decode BTN getSeriesById payload: {e}"),
+                }),
+            Err(MonarrError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Batch-lookup torrents on BTN by exact 40-char SHA-1 v1 infohashes (chunked 25 hashes per RPC call
+    /// so cross-seed pre-2023 scans stay well within the 150 calls/hour budget).
+    pub async fn get_torrents_by_hashes(
+        &self,
+        hashes: &[String],
+        intent: IndexerSearchIntent,
+    ) -> Result<Vec<BtnTorrent>> {
+        let mut normalized = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in hashes {
+            if let Some(valid) = validate_sha1_infohash(h) {
+                if seen.insert(valid.clone()) {
+                    normalized.push(valid);
+                }
+            }
+        }
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        let mut seen_tids = std::collections::HashSet::new();
+        for chunk in normalized.chunks(25) {
+            let filter = BtnSearchFilter {
+                hash: Some(serde_json::json!(chunk)),
+                ..Default::default()
+            };
+            let res = self.get_torrents(&filter, 250, 0, intent).await?;
+            for (map_key, mut torrent) in res.torrents {
+                if torrent
+                    .info_hash
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                    && chunk.len() == 1
+                {
+                    torrent.info_hash = Some(chunk[0].clone());
+                } else if let Some(ref mut ih) = torrent.info_hash {
+                    *ih = ih.trim().to_ascii_lowercase();
+                }
+                let dedup_key = torrent
+                    .torrent_id
+                    .map(|id| id.to_string())
+                    .unwrap_or(map_key);
+                if seen_tids.insert(dedup_key) {
+                    out.push(torrent);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.torrent_id
+                .cmp(&b.torrent_id)
+                .then_with(|| a.release_name.cmp(&b.release_name))
+        });
+        Ok(out)
     }
 
     fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
@@ -1114,6 +1284,135 @@ mod tests {
             row.torrent_info.as_ref().map(|t| t.series.as_str()),
             Some("Severance")
         );
+    }
+
+    #[tokio::test]
+    async fn series_discovery_and_batched_hash_lookup_respect_btn_protocol() {
+        assert_eq!(
+            validate_sha1_infohash("  AABBCCDDEEFF00112233445566778899AABBCCDD  ").as_deref(),
+            Some("aabbccddeeff00112233445566778899aabbccdd")
+        );
+        assert_eq!(
+            validate_sha1_infohash("%aabbccddeeff00112233445566778899aabbccdd"),
+            None
+        );
+        assert_eq!(validate_sha1_infohash("tooshort"), None);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let c = Arc::clone(&calls_c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "getNewSeries" => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "series": {
+                                    "1001": {
+                                        "Name": "Severance",
+                                        "Banner": "https://cdn.example/banner.jpg",
+                                        "ID": 1001
+                                    }
+                                }
+                            },
+                            "error": null
+                        })),
+                        "getSeriesById" => {
+                            let sid = body.pointer("/params/1").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if sid == 999999 {
+                                return Json(serde_json::json!({
+                                    "id": body["id"],
+                                    "result": null,
+                                    "error": { "code": 1002, "message": "Series not found" }
+                                }));
+                            }
+                            Json(serde_json::json!({
+                                "id": body["id"],
+                                "result": {
+                                    "id": "1001",
+                                    "name": "Severance",
+                                    "group_count": "2",
+                                    "torrent_count": "44",
+                                    "seeders": "512",
+                                    "tvdb_id": "371980",
+                                    "status": "Continuing",
+                                    "imdb_id": "11280740"
+                                },
+                                "error": null
+                            }))
+                        }
+                        "getTorrents" => {
+                            let hashes = body
+                                .pointer("/params/1/hash")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            assert!(hashes.len() <= 25);
+                            let first_hash = hashes[0].as_str().unwrap_or_default().to_string();
+                            let tid = if hashes.len() == 25 { "777001" } else { "777002" };
+                            Json(serde_json::json!({
+                                "id": body["id"],
+                                "result": {
+                                    "results": "1",
+                                    "torrents": {
+                                        first_hash.clone(): {
+                                            "TorrentID": tid,
+                                            "Series": "Old.Show",
+                                            "ReleaseName": "Old.Show.S01E01.1080p-NTb",
+                                            "Origin": "Internal",
+                                            "Size": "2000000000",
+                                            "Seeders": "15",
+                                            "InfoHash": first_hash.to_ascii_uppercase(),
+                                            "DownloadURL": format!("https://broadcasthe.net/torrents.php?action=download&id={tid}&authkey=k&torrent_pass=p")
+                                        }
+                                    }
+                                },
+                                "error": null
+                            }))
+                        }
+                        _ => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": null,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+
+        let ns = client.get_new_series().await.unwrap();
+        assert_eq!(ns.series.get("1001").map(|s| s.id), Some(1001));
+
+        let detail = client.get_series_by_id(1001).await.unwrap().unwrap();
+        assert_eq!(detail.tvdb_id, Some(371980));
+        assert_eq!(detail.imdb_id.as_deref(), Some("tt11280740"));
+        assert_eq!(detail.seeders, 512);
+
+        let missing = client.get_series_by_id(999999).await.unwrap();
+        assert!(missing.is_none(), "error 1002 must map to Ok(None)");
+
+        // 26 distinct valid hashes + 1 invalid wildcard string -> 2 batched RPC calls (25 + 1)
+        let mut hashes: Vec<String> = (0..26).map(|i| format!("{i:040x}")).collect();
+        hashes.push("%wildcard_injection".into());
+        let before = calls.load(Ordering::Relaxed);
+        let matched = client
+            .get_torrents_by_hashes(&hashes, IndexerSearchIntent::BacklogHunt)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
+        assert_eq!(matched.len(), 2);
     }
 
     #[tokio::test]

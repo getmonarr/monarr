@@ -1119,24 +1119,30 @@ impl MonarrRuntime {
         Ok(runtime)
     }
 
-    /// Reads `btn.api_key` from the encrypted vault (if present) and wires both the
-    /// direct `btn_json_rpc` indexer and Guardian BTN live sync client without mutating `monarr.toml`.
+    /// Reads `btn.api_key` from the encrypted vault (if present) and wires one shared
+    /// `BtnJsonRpcClient` (150 calls/hour budget) into the indexer hub, Guardian live sync,
+    /// Horizon new-series radar, and CrossSeed pre-2023 hash lookup without mutating `monarr.toml`.
     pub async fn wire_btn_secret(&self) -> Result<bool> {
-        let Some(blob) = self.db.get_vault_secret_blob("btn.api_key").await? else {
+        let clear_downstream = || async {
             #[cfg(feature = "indexers")]
             let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
             #[cfg(feature = "guardian")]
             self.guardian.set_btn_rpc_client(None).await;
+            #[cfg(feature = "horizon")]
+            self.horizon.set_btn_rpc_client(None).await;
+            #[cfg(feature = "crossseed")]
+            self.crossseed.set_btn_rpc_client(None).await;
+        };
+
+        let Some(blob) = self.db.get_vault_secret_blob("btn.api_key").await? else {
+            clear_downstream().await;
             return Ok(false);
         };
         let secret = self
             .vault
             .open("btn.api_key", &blob.ciphertext, &blob.nonce)?;
         if secret.expose_secret().trim().is_empty() {
-            #[cfg(feature = "indexers")]
-            let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
-            #[cfg(feature = "guardian")]
-            self.guardian.set_btn_rpc_client(None).await;
+            clear_downstream().await;
             return Ok(false);
         }
 
@@ -1163,12 +1169,21 @@ impl MonarrRuntime {
                 egress_group: None,
             };
             self.indexers.upsert_runtime_indexer(btn_cfg.clone()).await;
-            #[cfg(feature = "guardian")]
+            #[cfg(any(feature = "guardian", feature = "horizon", feature = "crossseed"))]
             {
-                let client = monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(&btn_cfg)?;
+                let client = Arc::new(monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(
+                    &btn_cfg,
+                )?);
+                #[cfg(feature = "guardian")]
                 self.guardian
-                    .set_btn_rpc_client(Some(Arc::new(client)))
+                    .set_btn_rpc_client(Some(Arc::clone(&client)))
                     .await;
+                #[cfg(feature = "horizon")]
+                self.horizon
+                    .set_btn_rpc_client(Some(Arc::clone(&client)))
+                    .await;
+                #[cfg(feature = "crossseed")]
+                self.crossseed.set_btn_rpc_client(Some(client)).await;
             }
         }
         Ok(true)

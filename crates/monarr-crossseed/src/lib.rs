@@ -4,10 +4,12 @@ use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_clients::TransferRouter;
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, EventBus, ImportMode, InodeRecord, Module, ModuleId,
-    MonarrError, MonarrEvent, Result, TransferBackend, TransferInfo, TransferSource,
+    redact_url_secrets, AddTransferRequest, EventBus, ImportMode, IndexerSearchIntent, InodeRecord,
+    Module, ModuleId, MonarrError, MonarrEvent, Result, TransferBackend, TransferInfo,
+    TransferSource,
 };
 use monarr_db::{Database, TrackerSnatchRecord};
+use monarr_indexers::btn_rpc::{validate_sha1_infohash, BtnJsonRpcClient};
 use monarr_storage::StorageEngine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,9 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -36,6 +40,49 @@ pub struct CrossSeedMatchReport {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BtnHashMatchDisposition {
+    SafeCrossSeedCandidate,
+    AlreadySnatchedOnBtn,
+    InfohashCollisionRequiresSeparateClient,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnHashLookupHit {
+    pub info_hash: String,
+    pub torrent_id: Option<u64>,
+    pub series: String,
+    pub release_name: String,
+    pub origin: String,
+    pub size_bytes: u64,
+    pub seeders: Option<u32>,
+    pub disposition: BtnHashMatchDisposition,
+    pub conflicting_tracker: Option<String>,
+    pub conflicting_backend: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnHashScanReport {
+    pub queried_hashes: usize,
+    pub matched_on_btn: usize,
+    pub safe_candidates: usize,
+    pub already_snatched: usize,
+    pub collision_blocked: usize,
+    pub hits: Vec<BtnHashLookupHit>,
+}
+
+fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
+    domain.is_some_and(|d| {
+        let dl = d.trim().to_ascii_lowercase();
+        dl == "broadcasthe.net"
+            || dl.ends_with(".broadcasthe.net")
+            || dl == "landof.tv"
+            || dl.ends_with(".landof.tv")
+    })
+}
+
 #[derive(Clone)]
 pub struct CrossSeedEngine {
     cfg: CrossSeedConfig,
@@ -44,6 +91,7 @@ pub struct CrossSeedEngine {
     transfers: TransferRouter,
     events: EventBus,
     http: Client,
+    btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
 }
 
 impl CrossSeedEngine {
@@ -66,7 +114,169 @@ impl CrossSeedEngine {
             transfers,
             events,
             http,
+            btn_rpc: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub async fn set_btn_rpc_client(&self, client: Option<Arc<BtnJsonRpcClient>>) {
+        *self.btn_rpc.write().await = client;
+    }
+
+    pub async fn has_btn_rpc_client(&self) -> bool {
+        self.btn_rpc.read().await.is_some()
+    }
+
+    /// Look up pre-2023 shared-infohash (or any v1 SHA-1 infohash) releases on BTN via batched
+    /// `getTorrents({"hash": [...]})`, classifying each hit against active transfers and
+    /// `tracker_snatches` so pre-2023 multi-tracker collisions never merge into the same client.
+    pub async fn lookup_btn_hashes(&self, hashes: &[String]) -> Result<BtnHashScanReport> {
+        let client = self.btn_rpc.read().await.clone().ok_or_else(|| {
+            MonarrError::Config(
+                "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
+            )
+        })?;
+
+        let mut normalized = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in hashes {
+            if let Some(valid) = validate_sha1_infohash(h) {
+                if seen.insert(valid.clone()) {
+                    normalized.push(valid);
+                }
+            }
+        }
+        if normalized.is_empty() {
+            return Ok(BtnHashScanReport {
+                queried_hashes: 0,
+                matched_on_btn: 0,
+                safe_candidates: 0,
+                already_snatched: 0,
+                collision_blocked: 0,
+                hits: Vec::new(),
+            });
+        }
+
+        let torrents = client
+            .get_torrents_by_hashes(&normalized, IndexerSearchIntent::BacklogHunt)
+            .await?;
+
+        let mut hits = Vec::with_capacity(torrents.len());
+        let mut safe_candidates = 0usize;
+        let mut already_snatched = 0usize;
+        let mut collision_blocked = 0usize;
+
+        for t in torrents {
+            let Some(info_hash) = t.info_hash.as_deref().and_then(validate_sha1_infohash) else {
+                continue;
+            };
+            let tid_str = t.torrent_id.map(|id| id.to_string());
+
+            let (disposition, conflicting_tracker, conflicting_backend, note) = if let Ok(Some(
+                existing,
+            )) =
+                self.transfers.get_transfer(&info_hash).await
+            {
+                if is_btn_tracker_domain(existing.tracker_domain.as_deref()) {
+                    already_snatched += 1;
+                    (
+                        BtnHashMatchDisposition::AlreadySnatchedOnBtn,
+                        existing.tracker_domain,
+                        Some(existing.backend.to_string()),
+                        "Already loaded on BTN in transfer client".to_string(),
+                    )
+                } else {
+                    collision_blocked += 1;
+                    let trk = existing
+                        .tracker_domain
+                        .clone()
+                        .unwrap_or_else(|| "other-tracker".to_string());
+                    let bkd = existing.backend.to_string();
+                    (
+                            BtnHashMatchDisposition::InfohashCollisionRequiresSeparateClient,
+                            Some(trk.clone()),
+                            Some(bkd.clone()),
+                            format!(
+                                "Pre-2023 shared-infohash collision with active transfer on '{trk}' ({bkd}); requires a separate whitelisted client instance rather than adding BTN into the same client"
+                            ),
+                        )
+                }
+            } else if self
+                .db
+                .has_been_snatched("broadcasthe.net", Some(&info_hash), tid_str.as_deref())
+                .await
+                .unwrap_or(false)
+            {
+                already_snatched += 1;
+                (
+                    BtnHashMatchDisposition::AlreadySnatchedOnBtn,
+                    None,
+                    None,
+                    "Already recorded in persistent BTN tracker_snatches ledger (rules.php 1.11)"
+                        .to_string(),
+                )
+            } else {
+                safe_candidates += 1;
+                (
+                    BtnHashMatchDisposition::SafeCrossSeedCandidate,
+                    None,
+                    None,
+                    "Matched exact infohash on BTN with no local collision or prior snatch record"
+                        .to_string(),
+                )
+            };
+
+            hits.push(BtnHashLookupHit {
+                info_hash,
+                torrent_id: t.torrent_id,
+                series: t.series,
+                release_name: t.release_name,
+                origin: t.origin,
+                size_bytes: t.size,
+                seeders: t.seeders,
+                disposition,
+                conflicting_tracker,
+                conflicting_backend,
+                note,
+            });
+        }
+
+        Ok(BtnHashScanReport {
+            queried_hashes: normalized.len(),
+            matched_on_btn: hits.len(),
+            safe_candidates,
+            already_snatched,
+            collision_blocked,
+            hits,
+        })
+    }
+
+    /// Scan local non-BTN active transfers against BTN via batched `getTorrents({"hash": [...]})`
+    /// to identify pre-2023 shared-infohash cross-seed opportunities or isolation conflicts.
+    pub async fn scan_local_transfers_against_btn(
+        &self,
+        tracker_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<BtnHashScanReport> {
+        let transfers = self.transfers.list_transfers().await?;
+        let needle = tracker_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let hashes: Vec<String> = transfers
+            .into_iter()
+            .filter(|t| !is_btn_tracker_domain(t.tracker_domain.as_deref()))
+            .filter(|t| match needle.as_deref() {
+                Some(n) => t
+                    .tracker_domain
+                    .as_deref()
+                    .map(|d| d.to_ascii_lowercase().contains(n))
+                    .unwrap_or(false),
+                None => true,
+            })
+            .filter_map(|t| validate_sha1_infohash(&t.info_hash))
+            .take(limit.clamp(1, 250))
+            .collect();
+        self.lookup_btn_hashes(&hashes).await
     }
 
     /// Fetch candidate `.torrent` bytes from an announce URL (capped at 10 MiB) and
@@ -1136,5 +1346,218 @@ mod tests {
             .unwrap();
         assert!(!dup.injected);
         assert!(dup.reason.contains("tracker_snatches"));
+    }
+
+    #[tokio::test]
+    async fn pre2023_btn_hash_lookup_classifies_collision_snatched_and_safe_without_leaking_urls() {
+        use axum::{routing::post, Json, Router};
+        use monarr_core::config::{IndexerConfig, IndexerKind};
+        use monarr_core::{DeletePolicy, SecretString, TransferAction, TransferBackendKind};
+        use tokio::net::TcpListener;
+
+        let hash_collision = "1111111111111111111111111111111111111111";
+        let hash_snatched = "2222222222222222222222222222222222222222";
+        let hash_safe = "3333333333333333333333333333333333333333";
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body.get("method").and_then(|v| v.as_str()), Some("getTorrents"));
+                Json(serde_json::json!({
+                    "id": body["id"],
+                    "result": {
+                        "results": "3",
+                        "torrents": {
+                            "101": {
+                                "TorrentID": "101",
+                                "Series": "Shared.Old.Show",
+                                "ReleaseName": "Shared.Old.Show.S01.1080p.BluRay-GROUP",
+                                "Origin": "User",
+                                "Size": "10000000000",
+                                "Seeders": "12",
+                                "InfoHash": hash_collision,
+                                "DownloadURL": "https://broadcasthe.net/torrents.php?action=download&id=101&authkey=leak_a&torrent_pass=leak_b"
+                            },
+                            "102": {
+                                "TorrentID": "102",
+                                "Series": "Already.Snatched.Show",
+                                "ReleaseName": "Already.Snatched.Show.S01.1080p-NTb",
+                                "Origin": "Internal",
+                                "Size": "5000000000",
+                                "Seeders": "30",
+                                "InfoHash": hash_snatched,
+                                "DownloadURL": "https://broadcasthe.net/torrents.php?action=download&id=102&authkey=leak_a&torrent_pass=leak_b"
+                            },
+                            "103": {
+                                "TorrentID": "103",
+                                "Series": "Fresh.CrossSeed.Show",
+                                "ReleaseName": "Fresh.CrossSeed.Show.S01.1080p-NTb",
+                                "Origin": "Internal",
+                                "Size": "4000000000",
+                                "Seeders": "19",
+                                "InfoHash": hash_safe,
+                                "DownloadURL": "https://broadcasthe.net/torrents.php?action=download&id=103&authkey=leak_a&torrent_pass=leak_b"
+                            }
+                        }
+                    },
+                    "error": null
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        struct DummyQbit {
+            items: Vec<TransferInfo>,
+        }
+        #[async_trait]
+        impl TransferBackend for DummyQbit {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.items.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .items
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_tracker_snatch(&TrackerSnatchRecord {
+            tracker_domain: "broadcasthe.net".into(),
+            torrent_id: Some("102".into()),
+            info_hash: hash_snatched.into(),
+            release_title: "Already.Snatched.Show.S01.1080p-NTb".into(),
+            size_bytes: 5_000_000_000,
+            release_kind: "season".into(),
+            origin: "Internal".into(),
+            snatched_at: Utc::now(),
+            seed_time_secs: 86400,
+            uploaded_bytes: 0,
+            downloaded_bytes: 5_000_000_000,
+            hnr_active: false,
+            satisfied: true,
+        })
+        .await
+        .unwrap();
+
+        let active_ptp = TransferInfo {
+            id: hash_collision.into(),
+            info_hash: hash_collision.into(),
+            name: "Shared.Old.Show.S01.1080p.BluRay-GROUP".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: Some("passthepopcorn.me".into()),
+            tracker_status: None,
+            category: None,
+            tags: vec![],
+            save_path: PathBuf::from("/dl"),
+            total_bytes: 10_000_000_000,
+            downloaded_bytes: 10_000_000_000,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 1.0,
+            seed_time_secs: 3600,
+            added_at: Utc::now(),
+            completed_at: None,
+            files: vec![],
+        };
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(DummyQbit {
+                items: vec![active_ptp],
+            }))
+            .await;
+
+        let xseed = CrossSeedEngine::new(
+            CrossSeedConfig::default(),
+            db.clone(),
+            StorageEngine::new(db),
+            router,
+            EventBus::default(),
+        );
+        let btn_cfg = IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_secret_0123456789abcdef")),
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 2,
+            burst: 2,
+            priority: 5,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: Some(true),
+            egress_group: None,
+        };
+        let client = Arc::new(BtnJsonRpcClient::from_config(&btn_cfg).unwrap());
+        xseed.set_btn_rpc_client(Some(client)).await;
+
+        let rep = xseed
+            .lookup_btn_hashes(&[
+                hash_collision.into(),
+                hash_snatched.into(),
+                hash_safe.into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(rep.queried_hashes, 3);
+        assert_eq!(rep.matched_on_btn, 3);
+        assert_eq!(rep.collision_blocked, 1);
+        assert_eq!(rep.already_snatched, 1);
+        assert_eq!(rep.safe_candidates, 1);
+
+        let col_hit = rep
+            .hits
+            .iter()
+            .find(|h| h.info_hash == hash_collision)
+            .unwrap();
+        assert_eq!(
+            col_hit.disposition,
+            BtnHashMatchDisposition::InfohashCollisionRequiresSeparateClient
+        );
+        assert_eq!(
+            col_hit.conflicting_tracker.as_deref(),
+            Some("passthepopcorn.me")
+        );
+
+        let report_json = serde_json::to_string(&rep).unwrap();
+        assert!(!report_json.contains("leak_a"));
+        assert!(!report_json.contains("leak_b"));
+        assert!(!report_json.contains("DownloadURL"));
     }
 }
