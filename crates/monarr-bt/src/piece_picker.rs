@@ -353,12 +353,15 @@ impl PiecePicker {
             !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= expiry_thresh;
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
             self.last_timeout_sweep = now;
-            let timeout = if in_tight_endgame {
-                Duration::from_millis(
-                    self.dials
-                        .endgame_in_flight_expiry_ms
-                        .load(Ordering::Relaxed),
-                )
+            let endgame_expiry = Duration::from_millis(
+                self.dials
+                    .endgame_in_flight_expiry_ms
+                    .load(Ordering::Relaxed),
+            );
+            let timeout = if in_tight_endgame && self.in_flight.len() <= 4 {
+                endgame_expiry.min(Duration::from_millis(2500))
+            } else if in_tight_endgame {
+                endgame_expiry
             } else {
                 self.request_timeout
             };
@@ -681,7 +684,7 @@ impl PiecePicker {
             let tail_budget = self.dials.endgame_budget_tail.load(Ordering::Relaxed) as usize;
             let max_fanout_dial = self.dials.endgame_max_fanout.load(Ordering::Relaxed) as usize;
             let endgame_budget = max_count.saturating_sub(out.len()).min(hedge_room).min(
-                if self.in_flight.len() <= endgame_thresh {
+                if self.in_flight.len() <= 4 {
                     tail_budget
                 } else {
                     1
@@ -695,10 +698,12 @@ impl PiecePicker {
                 }
                 if enforce_piece_idle {
                     let piece_idle = now.saturating_duration_since(piece.last_block_at);
-                    let required_idle = if self.in_flight.len() <= 4 {
+                    let required_idle = if self.in_flight.len() <= 2 {
+                        Duration::ZERO
+                    } else if self.in_flight.len() <= 4 {
                         Duration::from_millis(300)
                     } else if wide_tail {
-                        Duration::from_millis(1500)
+                        Duration::from_millis(1800)
                     } else {
                         Duration::from_millis(800)
                     };
@@ -722,11 +727,16 @@ impl PiecePicker {
                         continue;
                     }
                     let max_fanout = if wide_tail {
-                        if age >= Duration::from_millis(3500) {
+                        if age >= Duration::from_secs(4) {
                             max_fanout_dial.min(3)
                         } else {
                             2
                         }
+                    } else if self.in_flight.len() <= 2
+                        && age >= Duration::from_millis(1200)
+                        && (peer_rate_bps == 0 || peer_rate_bps >= 512 * 1024)
+                    {
+                        max_fanout_dial.max(5)
                     } else if self.in_flight.len() <= 4 && age >= Duration::from_millis(2200) {
                         max_fanout_dial
                     } else if !wide_tail
@@ -1106,7 +1116,7 @@ mod tests {
         );
 
         // <= 12 (and > 4) in-flight pieces: age gate blocks now, skips < 1 MiB/s peer before 2500ms,
-        // and emits up to tail_budget (2) duplicates onto >= 1 MiB/s peer at +1600ms (age gate 1000ms).
+        // and emits 1 duplicate onto >= 1 MiB/s peer at +1600ms (age gate 1500ms).
         let tail_map = dummy_map(10, 16_384, 10 * 16_384);
         let mut tail_picker = PiecePicker::new(Bitfield::new(10), &tail_map);
         let mut tail_bf = Bitfield::new(10);
@@ -1132,7 +1142,7 @@ mod tests {
             tail_picker
                 .next_requests_with_rate(2, &tail_bf, 16, later_1600, 2 * 1024 * 1024)
                 .len(),
-            2
+            1
         );
     }
 
@@ -1157,37 +1167,26 @@ mod tests {
 
     #[test]
     fn endgame_escalates_fanout_for_stalled_tail_blocks() {
-        let map = dummy_map(2, 16_384, 2 * 16_384);
-        let mut picker = PiecePicker::new(Bitfield::new(2), &map);
-        let bf = Bitfield::full(2);
+        let map = dummy_map(3, 16_384, 3 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(3), &map);
+        let bf = Bitfield::full(3);
         for _ in 0..4 {
             picker.on_peer_bitfield(&bf);
         }
         let now = Instant::now();
-        assert_eq!(picker.next_requests(1, &bf, 2, now).len(), 2);
-        // Peer 2 duplicates both blocks immediately (piece_sizes.len() <= 2 -> min_age=0).
-        assert_eq!(picker.next_requests(2, &bf, 2, now).len(), 2);
-        // At +500ms, max_fanout is still 2 -> peer 3 gets 0.
-        assert_eq!(
-            picker
-                .next_requests(3, &bf, 2, now + Duration::from_millis(500))
-                .len(),
-            0
-        );
-        // At +2200ms, in_flight.len() <= 4 allows max_fanout=3 -> peer 3 gets both blocks.
-        assert_eq!(
-            picker
-                .next_requests(3, &bf, 2, now + Duration::from_millis(2200))
-                .len(),
-            2
-        );
-        // Default endgame_max_fanout is 3, so peer 4 does not add a 4th copy.
-        assert_eq!(
-            picker
-                .next_requests(4, &bf, 2, now + Duration::from_millis(3500))
-                .len(),
-            0
-        );
+        assert_eq!(picker.next_requests(1, &bf, 3, now).len(), 3);
+        // Past 900ms tight-tail age gate (piece_sizes.len() == 3 > 2), Peer 2 duplicates all 3 blocks (tail_budget=2 per call).
+        let t_med = now + Duration::from_millis(1000);
+        assert_eq!(picker.next_requests(2, &bf, 2, t_med).len(), 2);
+        assert_eq!(picker.next_requests(2, &bf, 2, t_med).len(), 1);
+        // At +1000ms, max_fanout is still 2 -> peer 3 gets 0.
+        assert_eq!(picker.next_requests(3, &bf, 2, t_med).len(), 0);
+        // At +2300ms (>=2200ms, <2500ms expiry), in_flight.len() == 3 <= 4 allows max_fanout=3 -> peer 3 gets all 3 blocks.
+        let t_esc = now + Duration::from_millis(2300);
+        assert_eq!(picker.next_requests(3, &bf, 2, t_esc).len(), 2);
+        assert_eq!(picker.next_requests(3, &bf, 2, t_esc).len(), 1);
+        // Default endgame_max_fanout is 3 (and in_flight.len() == 3 > 2), so peer 4 does not add a 4th copy.
+        assert_eq!(picker.next_requests(4, &bf, 2, t_esc).len(), 0);
     }
 
     #[test]
@@ -1263,10 +1262,10 @@ mod tests {
                 .len(),
             0
         );
-        // Once straggler block reaches >= 2500ms, even a decayed-rate peer rescues up to tail_budget (2) blocks.
+        // Once straggler block reaches >= 2500ms, even a decayed-rate peer rescues 1 block cleanly.
         let rescue =
             picker.next_requests_with_rate(2, &bf, 8, now + Duration::from_millis(2600), 32 * 1024);
-        assert_eq!(rescue.len(), 2);
+        assert_eq!(rescue.len(), 1);
     }
 
     #[test]
@@ -1472,31 +1471,90 @@ mod tests {
                 2 * 1024 * 1024,
             );
         }
-        // At +3200ms (<3500ms), all 15 blocks have fanout=2 so Peer 3 gets 0 rescues.
+        // At +3500ms (<4000ms), all 15 blocks have fanout=2 so Peer 3 gets 0 rescues.
         assert_eq!(
             dl_picker
                 .next_requests_with_rate(
                     3,
                     &dl_bf,
                     8,
-                    now + Duration::from_millis(3200),
+                    now + Duration::from_millis(3500),
                     2 * 1024 * 1024,
                 )
                 .len(),
             0
         );
-        // At +3600ms (>=3500ms), wide_tail escalates max_fanout to 3 so Peer 3 rescues 1 block!
+        // At +4100ms (>=4000ms), wide_tail escalates max_fanout to 3 so Peer 3 rescues 1 block!
         assert_eq!(
             dl_picker
                 .next_requests_with_rate(
                     3,
                     &dl_bf,
                     8,
-                    now + Duration::from_millis(3600),
+                    now + Duration::from_millis(4100),
                     2 * 1024 * 1024,
                 )
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn endgame_final_two_pieces_escalate_fanout_to_5_and_expire_at_2500ms_with_cancel() {
+        let now = Instant::now();
+        let map = dummy_map(2, 16_384, 2 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(2), &map);
+        let bf = Bitfield::full(2);
+        for _ in 0..6 {
+            picker.on_peer_bitfield(&bf);
+        }
+
+        // Peer 1 requests both final pieces at `now`.
+        assert_eq!(picker.next_requests(1, &bf, 2, now).len(), 2);
+        // At +1300ms (>= 1200ms), fast peers 2..=5 escalate max_fanout to 5 (2 blocks each via tail_budget=2).
+        for peer in 2u64..=5 {
+            assert_eq!(
+                picker
+                    .next_requests_with_rate(
+                        peer,
+                        &bf,
+                        8,
+                        now + Duration::from_millis(1300),
+                        2 * 1024 * 1024,
+                    )
+                    .len(),
+                2
+            );
+        }
+        // Peer 6 sees fanout=5 saturated on both final blocks -> 0 requests.
+        assert_eq!(
+            picker
+                .next_requests_with_rate(
+                    6,
+                    &bf,
+                    8,
+                    now + Duration::from_millis(1300),
+                    2 * 1024 * 1024,
+                )
+                .len(),
+            0
+        );
+
+        // Fresh 2-piece tail: > 2500ms triggers 2500ms <=4-piece expiry + BEP-3 Cancel tuples for Peer 1.
+        let mut exp_picker = PiecePicker::new(Bitfield::new(2), &map);
+        exp_picker.on_peer_bitfield(&bf);
+        exp_picker.on_peer_bitfield(&bf);
+        assert_eq!(exp_picker.next_requests(1, &bf, 2, now).len(), 2);
+        let _ = exp_picker.next_requests_with_rate(
+            2,
+            &bf,
+            8,
+            now + Duration::from_millis(2600),
+            2 * 1024 * 1024,
+        );
+        assert_eq!(exp_picker.request_timeouts, 2);
+        let cancels = exp_picker.take_timeout_cancels();
+        assert_eq!(cancels.len(), 2);
+        assert!(cancels.iter().all(|(p, _, _, _)| *p == 1));
     }
 }
