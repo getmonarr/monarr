@@ -1843,8 +1843,13 @@ fn build_router_with_telemetry(
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
         .route("/api/v1/config", patch(api_config_patch))
-        .route("/api/v1/indexers", get(api_indexers_list))
+        .route(
+            "/api/v1/indexers",
+            get(api_indexers_list).post(api_indexers_upsert),
+        )
+        .route("/api/v1/indexers/presets", get(api_indexers_presets))
         .route("/api/v1/indexers/sync", post(api_indexers_sync))
+        .route("/api/v1/indexers/{id}", delete(api_indexers_delete))
         .route("/api/v1/indexers/{id}/test", post(api_indexer_test))
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
@@ -2458,6 +2463,39 @@ async fn api_indexers_list(State(st): State<WebAppState>, headers: HeaderMap) ->
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
+}
+
+async fn api_indexers_presets(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.indexer_presets().await)
+}
+
+async fn api_indexers_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid json body: {e}")),
+    };
+    json_control_result(st.control.upsert_native_indexer(payload).await)
+}
+
+async fn api_indexers_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.delete_native_indexer(&id).await)
 }
 
 async fn api_indexers_sync(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -6054,6 +6092,7 @@ mod tests {
         transfers: RwLock<Vec<TransferInfo>>,
         library: RwLock<Vec<monarr_core::CatalogItem>>,
         vault_hints: RwLock<HashMap<String, String>>,
+        native_indexers: RwLock<Vec<Value>>,
         arr_commands: RwLock<Vec<Value>>,
         arr_cmd_seq: AtomicU64,
     }
@@ -6065,6 +6104,7 @@ mod tests {
                 transfers: RwLock::new(Vec::new()),
                 library: RwLock::new(Vec::new()),
                 vault_hints: RwLock::new(HashMap::new()),
+                native_indexers: RwLock::new(Vec::new()),
                 arr_commands: RwLock::new(Vec::new()),
                 arr_cmd_seq: AtomicU64::new(1),
             }
@@ -6115,6 +6155,159 @@ mod tests {
             let mut g = self.cfg.write().await;
             g.apply_json_patch(&patch)?;
             g.to_redacted_json()
+        }
+        async fn list_indexers(&self) -> Result<Value> {
+            let list = self.native_indexers.read().await.clone();
+            Ok(json!({ "indexers": list, "total": list.len() }))
+        }
+        async fn indexer_presets(&self) -> Result<Value> {
+            Ok(json!({
+                "groups": [
+                    { "id": "private_trackers", "label": "Private Tracker APIs" },
+                    { "id": "usenet_feeds", "label": "Usenet & Feeds" }
+                ],
+                "presets": [
+                    {
+                        "id": "ptp",
+                        "name": "PassThePopcorn (PTP)",
+                        "group": "private_trackers",
+                        "kind": "ptp",
+                        "privacy": "private",
+                        "default_url": "https://passthepopcorn.me",
+                        "default_priority": 10,
+                        "default_rpm": 12,
+                        "default_categories": [2000],
+                        "hint": "Movie private tracker — requires ApiUser + ApiKey",
+                        "fields": [
+                            { "key": "api_user", "label": "ApiUser", "secret": true, "required": true },
+                            { "key": "api_key", "label": "ApiKey", "secret": true, "required": true }
+                        ]
+                    },
+                    {
+                        "id": "btn",
+                        "name": "BroadcasTheNet (BTN)",
+                        "group": "private_trackers",
+                        "kind": "btn",
+                        "privacy": "private",
+                        "default_url": "https://api.broadcasthe.net",
+                        "default_priority": 10,
+                        "default_rpm": 2,
+                        "default_categories": [5000],
+                        "hint": "TV private tracker JSON-RPC v1 (150/hr quota)",
+                        "fields": [
+                            { "key": "api_key", "label": "JSON-RPC API Key", "secret": true, "required": true }
+                        ]
+                    },
+                    {
+                        "id": "newznab",
+                        "name": "Generic Newznab",
+                        "group": "usenet_feeds",
+                        "kind": "newznab",
+                        "privacy": "private",
+                        "default_url": "https://indexer.example.org",
+                        "default_priority": 25,
+                        "default_rpm": 30,
+                        "default_categories": [2000, 5000],
+                        "hint": "Standard Newznab API endpoint + API key",
+                        "fields": [
+                            { "key": "api_key", "label": "API Key", "secret": true, "required": true }
+                        ]
+                    }
+                ]
+            }))
+        }
+        async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            let name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("missing indexer name".into()))?
+                .to_string();
+            let kind = req
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("torznab")
+                .trim()
+                .to_string();
+            let preset_id = req
+                .get("preset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let url = req
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("missing indexer url".into()))?
+                .to_string();
+            let id = req
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let slug = preset_id.as_deref().unwrap_or(&kind);
+                    format!("{slug}-native")
+                });
+            if let Some(creds) = req.get("credentials").and_then(Value::as_object) {
+                let mut hints = self.vault_hints.write().await;
+                for (ck, cv) in creds {
+                    if let Some(raw) = cv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let slot = format!(
+                            "{}.{}",
+                            preset_id.as_deref().unwrap_or(&id),
+                            ck.trim()
+                        );
+                        hints.insert(slot, monarr_core::mask_secret_hint(raw));
+                    }
+                }
+            }
+            let entry = json!({
+                "id": id,
+                "name": name,
+                "preset_id": preset_id,
+                "kind": kind,
+                "source_app": "native",
+                "privacy": req.get("privacy").and_then(Value::as_str).unwrap_or("private"),
+                "priority": req.get("priority").and_then(Value::as_i64).unwrap_or(25),
+                "requests_per_minute": req.get("requests_per_minute").and_then(Value::as_u64).unwrap_or(10),
+                "categories": req.get("categories").cloned().unwrap_or_else(|| json!([])),
+                "enabled": req.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "hunt_enabled": req.get("hunt_enabled").and_then(Value::as_bool).unwrap_or(true),
+                "redacted_url": redact_url_secrets(&url),
+                "stats": { "queries": 0, "grabs": 0, "failedQueries": 0 },
+            });
+            let mut list = self.native_indexers.write().await;
+            if let Some(pos) = list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                list[pos] = entry.clone();
+            } else {
+                list.push(entry.clone());
+            }
+            let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({
+                "ok": true,
+                "indexer": entry,
+                "verify_result": if verify { json!({ "ok": true, "message": "verified" }) } else { Value::Null },
+            }))
+        }
+        async fn delete_native_indexer(&self, id: &str) -> Result<Value> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            let mut list = self.native_indexers.write().await;
+            let before = list.len();
+            list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
+            if list.len() == before {
+                return Err(MonarrError::NotFound(format!("native indexer '{id}' not found")));
+            }
+            Ok(json!({ "ok": true, "deleted": true, "id": id }))
         }
         async fn sync_indexers(&self) -> Result<Value> {
             Ok(json!({
@@ -6582,6 +6775,75 @@ mod tests {
             _end: Option<String>,
         ) -> Result<Value> {
             Ok(json!([]))
+        }
+        async fn onboarding_status(&self) -> Result<Value> {
+            let secrets_val = self.secrets_list().await?;
+            let secrets_arr = secrets_val
+                .get("secrets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let configured_count = secrets_arr
+                .iter()
+                .filter(|s| s.get("configured").and_then(Value::as_bool) == Some(true))
+                .count();
+            let tmdb_configured = secrets_arr.iter().any(|s| {
+                s.get("key").and_then(Value::as_str) == Some("media.tmdb_api_key")
+                    && s.get("configured").and_then(Value::as_bool) == Some(true)
+            });
+            let idx_list = self.native_indexers.read().await.clone();
+            let idx_enabled = idx_list
+                .iter()
+                .filter(|x| x.get("enabled").and_then(Value::as_bool) != Some(false))
+                .count();
+            let vault_ready = configured_count > 0;
+            let metadata_ready = tmdb_configured;
+            let indexers_ready = idx_enabled > 0;
+            let plex_ready = false;
+            let email_ready = false;
+            let core_done = [vault_ready, metadata_ready, indexers_ready, plex_ready, email_ready]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+            Ok(json!({
+                "vault": {
+                    "secrets": secrets_arr,
+                    "configured_count": configured_count,
+                    "write_only": true,
+                },
+                "metadata": {
+                    "tmdb_configured": tmdb_configured,
+                    "sidecar_policy": "preserve_only",
+                    "coverage": {
+                        "total_items": self.library.read().await.len(),
+                        "missing_posters": 0,
+                        "missing_fanart": 0,
+                    }
+                },
+                "indexers": {
+                    "items": idx_list,
+                    "native_count": idx_list.len(),
+                    "enabled_count": idx_enabled,
+                },
+                "plex": {
+                    "connected": false,
+                    "sections_count": 0,
+                    "synced_items": 0,
+                },
+                "readiness": {
+                    "vault_ready": vault_ready,
+                    "metadata_ready": metadata_ready,
+                    "indexers_ready": indexers_ready,
+                    "plex_ready": plex_ready,
+                    "email_ready": email_ready,
+                    "irc_ready": false,
+                    "irc_bridge_ready": false,
+                    "assistant_ready": false,
+                    "core_done_count": core_done,
+                    "core_total_count": 5,
+                    "all_ready": core_done == 5,
+                }
+            }))
         }
         async fn youtube_status(&self) -> Result<Value> {
             Ok(json!({
@@ -7841,7 +8103,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-            async fn youtube_status(&self) -> Result<Value> {
+        async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -8241,7 +8503,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-            async fn youtube_status(&self) -> Result<Value> {
+        async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -9666,6 +9928,174 @@ mod tests {
         assert!(!extract_tor_body.contains(raw_pk_tor));
         assert!(extract_tor_body.contains("btn.passkey"));
         assert!(extract_tor_body.contains("••••xy12"));
+    }
+
+    #[tokio::test]
+    async fn native_indexers_routes_enforce_auth_lock_and_never_echo_credentials() {
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-secret"));
+        let tc = Arc::new(TestControl::with_cfg(cfg.clone()));
+
+        let state = WebAppState {
+            cfg: cfg.web.clone(),
+            control: Arc::clone(&tc) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Unauthenticated requests are rejected with 401.
+        for (method, uri) in [
+            ("GET", "/api/v1/indexers/presets"),
+            ("POST", "/api/v1/indexers"),
+            ("DELETE", "/api/v1/indexers/ptp-native"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        // Authenticated GET /api/v1/indexers/presets returns groups and presets.
+        let presets_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/indexers/presets")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(presets_resp.status(), StatusCode::OK);
+        let presets_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(presets_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            presets_json["presets"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|p| p["id"] == "ptp")),
+            "expected ptp preset in /api/v1/indexers/presets"
+        );
+
+        // Authenticated POST /api/v1/indexers saves indexer without echoing credentials.
+        let secret_user = "ptp_super_secret_user_9988";
+        let secret_key = "ptp_super_secret_apikey_7766";
+        let upsert_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "preset_id": "ptp",
+                            "name": "PassThePopcorn",
+                            "kind": "ptp",
+                            "url": "https://passthepopcorn.me",
+                            "priority": 10,
+                            "requests_per_minute": 12,
+                            "categories": [2000],
+                            "enabled": true,
+                            "hunt_enabled": true,
+                            "privacy": "private",
+                            "credentials": {
+                                "api_user": secret_user,
+                                "api_key": secret_key
+                            },
+                            "extra_params": {},
+                            "verify": true
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_resp.status(), StatusCode::OK);
+        let upsert_text = String::from_utf8(
+            axum::body::to_bytes(upsert_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!upsert_text.contains(secret_user));
+        assert!(!upsert_text.contains(secret_key));
+        assert!(upsert_text.contains("PassThePopcorn"));
+
+        // Mutation lock blocks POST and DELETE with 403 FORBIDDEN.
+        tc.cfg.write().await.general.lock_runtime_mutations = true;
+        let locked_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset_id":"btn","name":"BTN","kind":"btn","url":"https://api.broadcasthe.net"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_post.status(), StatusCode::FORBIDDEN);
+        let locked_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_del.status(), StatusCode::FORBIDDEN);
+        tc.cfg.write().await.general.lock_runtime_mutations = false;
+
+        // Authenticated DELETE /api/v1/indexers/{id} removes it, then returns 404 on repeat.
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let del_missing = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

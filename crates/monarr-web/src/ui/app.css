@@ -614,6 +614,7 @@ details.season-box[open] > summary { border-bottom: 1px solid var(--border); }
   position: fixed; inset: 0; z-index: 75; background: rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 18px;
 }
+.modal-backdrop.top-layer { z-index: 1100; }
 .modal-card {
   width: min(1040px, 100%); max-height: 88vh; display: flex; flex-direction: column;
   background: var(--bg); border: 1px solid var(--border-strong);
@@ -636,7 +637,7 @@ details.season-box[open] > summary { border-bottom: 1px solid var(--border); }
 
 /* Toast Stack */
 .toast-stack {
-  position: fixed; right: 18px; bottom: 18px; z-index: 95;
+  position: fixed; right: 18px; bottom: 18px; z-index: 1200;
   display: flex; flex-direction: column; gap: 8px; max-width: 360px;
 }
 .toast {
@@ -1180,10 +1181,10 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
   .yt-bulk-bar { position: static; }
 }
 
-/* 5-Step Onboarding Wizard (Human-Factors UX) */
-.onb-modal-card { width: min(820px, 100%); max-height: 90vh; display: flex; flex-direction: column; }
+/* 7-Step Onboarding Wizard (Human-Factors UX) */
+.onb-modal-card { width: min(920px, 100%); max-height: 90vh; display: flex; flex-direction: column; }
 .onb-stepper {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px;
   padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--bg-elevated);
 }
 .onb-step-btn {
@@ -1717,4 +1718,43 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
 .artwork-choice.pinned { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .artwork-choice img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; background: rgba(148,163,184,0.12); }
 .artwork-picker-grid.fanart-mode .artwork-choice img { aspect-ratio: 16 / 9; }
+
+/* ---- Native Indexer Preset Picker & 7-Step Onboarding Additions ---- */
+.preset-groups { display: flex; flex-direction: column; gap: 14px; }
+.preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.preset-card {
+  display: flex; flex-direction: column; gap: 6px; padding: 11px 13px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); text-align: left; cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.preset-card:hover { border-color: var(--accent-border); background: var(--panel-2); }
+.preset-card.active {
+  border-color: var(--accent); background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.onb-vault-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+.onb-subtabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.onb-subtab {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--bg); color: var(--text-soft); cursor: pointer;
+  font-size: 12.5px; font-weight: 600; transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.onb-subtab:hover { border-color: var(--accent-border); color: var(--text); background: var(--panel-2); }
+.onb-subtab.active {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.coverage-track {
+  width: 100%; height: 8px; border-radius: 999px;
+  background: var(--inset); border: 1px solid var(--border); overflow: hidden;
+}
+.coverage-fill {
+  height: 100%; border-radius: 999px; background: var(--accent);
+  transition: width 0.2s ease;
+}
+.coverage-fill.ok { background: var(--ok); }
+.coverage-fill.warn { background: var(--warn); }
+
 

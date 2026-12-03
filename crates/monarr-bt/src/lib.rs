@@ -1052,7 +1052,7 @@ impl TransferBackend for NativeBtEngine {
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Paused;
                 }
-                self.coordinator.stop_swarm(&entry, true).await;
+                self.coordinator.stop_swarm_detached(&entry, true);
                 save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
                 let _ = self
                     .db
@@ -1148,7 +1148,7 @@ impl TransferBackend for NativeBtEngine {
                 }
                 .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?;
 
-                self.coordinator.stop_swarm(&removed, true).await;
+                self.coordinator.stop_swarm_detached(&removed, true);
 
                 if delete_policy != DeletePolicy::TorrentOnly {
                     for (path, _) in removed.metainfo.resolved_file_paths(&removed.save_path) {

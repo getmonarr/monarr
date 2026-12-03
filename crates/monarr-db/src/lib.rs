@@ -33,6 +33,7 @@ const MIGRATION_0010: &str = include_str!("../migrations/0010_globe_backend.sql"
 const MIGRATION_0011: &str = include_str!("../migrations/0011_plex_integration.sql");
 const MIGRATION_0012: &str = include_str!("../migrations/0012_native_metadata_artwork.sql");
 const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.sql");
+const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sql");
 const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -697,7 +698,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
-        // Version 15 deliberately skips 14 to avoid colliding with concurrent native-indexer migration 0014.
+        let applied_v14: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 14",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v14.is_none() {
+            conn.execute_batch(MIGRATION_0014)
+                .map_err(|e| MonarrError::Database(format!("migration 0014 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         let applied_v15: Option<i64> = conn
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = 15",
@@ -5295,6 +5314,117 @@ impl Database {
         .await
     }
 
+    pub async fn list_native_indexers(&self) -> Result<Vec<NativeIndexerRow>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, preset_id, kind, url, enabled, priority, categories_json,
+                            requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
+                            hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
+                            cookie_slot, extra_json, created_at, updated_at
+                     FROM native_indexers
+                     ORDER BY priority ASC, name ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_native_indexer_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_native_indexer(&self, id: &str) -> Result<Option<NativeIndexerRow>> {
+        let idx_id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, name, preset_id, kind, url, enabled, priority, categories_json,
+                        requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
+                        hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
+                        cookie_slot, extra_json, created_at, updated_at
+                 FROM native_indexers WHERE id = ?1",
+                params![idx_id],
+                map_native_indexer_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn upsert_native_indexer(&self, row: &NativeIndexerRow) -> Result<()> {
+        let r = row.clone();
+        let cats_json = serde_json::to_string(&r.categories)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let extra_json = serde_json::to_string(&r.extra_params)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let created_s = r.created_at.to_rfc3339();
+        let updated_s = r.updated_at.to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO native_indexers (
+                    id, name, preset_id, kind, url, enabled, priority, categories_json,
+                    requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
+                    hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
+                    cookie_slot, extra_json, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    preset_id = excluded.preset_id,
+                    kind = excluded.kind,
+                    url = excluded.url,
+                    enabled = excluded.enabled,
+                    priority = excluded.priority,
+                    categories_json = excluded.categories_json,
+                    requests_per_minute = excluded.requests_per_minute,
+                    burst = excluded.burst,
+                    max_queries_per_hour = excluded.max_queries_per_hour,
+                    interactive_reserve = excluded.interactive_reserve,
+                    hunt_enabled = excluded.hunt_enabled,
+                    privacy = excluded.privacy,
+                    api_key_slot = excluded.api_key_slot,
+                    api_user_slot = excluded.api_user_slot,
+                    passkey_slot = excluded.passkey_slot,
+                    cookie_slot = excluded.cookie_slot,
+                    extra_json = excluded.extra_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    r.id,
+                    r.name,
+                    r.preset_id,
+                    r.kind,
+                    r.url,
+                    if r.enabled { 1i64 } else { 0i64 },
+                    r.priority,
+                    cats_json,
+                    i64::from(r.requests_per_minute),
+                    i64::from(r.burst),
+                    r.max_queries_per_hour.map(i64::from),
+                    r.interactive_reserve.map(i64::from),
+                    if r.hunt_enabled { 1i64 } else { 0i64 },
+                    r.privacy,
+                    r.api_key_slot,
+                    r.api_user_slot,
+                    r.passkey_slot,
+                    r.cookie_slot,
+                    extra_json,
+                    created_s,
+                    updated_s,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn list_retention_rules(&self) -> Result<Vec<RetentionRuleRow>> {
         self.with_conn(|conn| {
             let mut stmt = conn
@@ -5466,6 +5596,20 @@ impl Database {
         })
         .await
     }
+
+    pub async fn delete_native_indexer(&self, id: &str) -> Result<bool> {
+        let idx_id = id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM native_indexers WHERE id = ?1",
+                    params![idx_id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(changed > 0)
+        })
+        .await
+    }
 }
 
 fn map_media_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRequestRecord> {
@@ -5562,6 +5706,45 @@ fn map_racer_filter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RacerFilter
         updated_at: DateTime::parse_from_rfc3339(&u_s)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn map_native_indexer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeIndexerRow> {
+    let cats_s: String = row.get(7)?;
+    let extra_s: String = row.get(18)?;
+    let cr_s: String = row.get(19)?;
+    let up_s: String = row.get(20)?;
+    let parse_dt = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now())
+    };
+    Ok(NativeIndexerRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        preset_id: row.get(2)?,
+        kind: row.get(3)?,
+        url: row.get(4)?,
+        enabled: row.get::<_, i64>(5)? != 0,
+        priority: row.get(6)?,
+        categories: serde_json::from_str(&cats_s).unwrap_or_default(),
+        requests_per_minute: u32::try_from(row.get::<_, i64>(8)?.max(1)).unwrap_or(10),
+        burst: u32::try_from(row.get::<_, i64>(9)?.max(1)).unwrap_or(3),
+        max_queries_per_hour: row
+            .get::<_, Option<i64>>(10)?
+            .and_then(|v| u32::try_from(v).ok()),
+        interactive_reserve: row
+            .get::<_, Option<i64>>(11)?
+            .and_then(|v| u32::try_from(v).ok()),
+        hunt_enabled: row.get::<_, i64>(12)? != 0,
+        privacy: row.get(13)?,
+        api_key_slot: row.get(14)?,
+        api_user_slot: row.get(15)?,
+        passkey_slot: row.get(16)?,
+        cookie_slot: row.get(17)?,
+        extra_params: serde_json::from_str(&extra_s).unwrap_or_default(),
+        created_at: parse_dt(&cr_s),
+        updated_at: parse_dt(&up_s),
     })
 }
 
@@ -5713,6 +5896,31 @@ pub struct VaultSecretMeta {
     pub key: String,
     pub label: String,
     pub hint: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeIndexerRow {
+    pub id: String,
+    pub name: String,
+    pub preset_id: Option<String>,
+    pub kind: String,
+    pub url: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub categories: Vec<u32>,
+    pub requests_per_minute: u32,
+    pub burst: u32,
+    pub max_queries_per_hour: Option<u32>,
+    pub interactive_reserve: Option<u32>,
+    pub hunt_enabled: bool,
+    pub privacy: String,
+    pub api_key_slot: Option<String>,
+    pub api_user_slot: Option<String>,
+    pub passkey_slot: Option<String>,
+    pub cookie_slot: Option<String>,
+    pub extra_params: std::collections::BTreeMap<String, String>,
+    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -6818,5 +7026,48 @@ mod tests {
         db.upsert_racer_filter(&rf).await.unwrap();
         assert_eq!(db.list_racer_filters().await.unwrap().len(), 1);
         assert!(db.delete_racer_filter("rf-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn native_indexers_migration_and_crud_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut extra_params = std::collections::BTreeMap::new();
+        extra_params.insert("freeleech_only".to_string(), "false".to_string());
+        let row = NativeIndexerRow {
+            id: "ptp-native".into(),
+            name: "PassThePopcorn".into(),
+            preset_id: Some("ptp".into()),
+            kind: "ptp".into(),
+            url: "https://passthepopcorn.me".into(),
+            enabled: true,
+            priority: 10,
+            categories: vec![2000],
+            requests_per_minute: 6,
+            burst: 2,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            privacy: "private".into(),
+            api_key_slot: Some("ptp.api_key".into()),
+            api_user_slot: Some("ptp.api_user".into()),
+            passkey_slot: None,
+            cookie_slot: None,
+            extra_params,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_native_indexer(&row).await.unwrap();
+        let fetched = db.get_native_indexer("ptp-native").await.unwrap().unwrap();
+        assert_eq!(fetched.name, "PassThePopcorn");
+        assert_eq!(fetched.kind, "ptp");
+        assert_eq!(fetched.api_key_slot.as_deref(), Some("ptp.api_key"));
+        assert_eq!(fetched.extra_params.get("freeleech_only").map(String::as_str), Some("false"));
+
+        let list = db.list_native_indexers().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(db.delete_native_indexer("ptp-native").await.unwrap());
+        assert!(!db.delete_native_indexer("ptp-native").await.unwrap());
+        assert!(db.list_native_indexers().await.unwrap().is_empty());
     }
 }

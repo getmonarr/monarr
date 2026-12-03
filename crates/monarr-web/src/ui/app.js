@@ -6003,40 +6003,347 @@
   } catch (_) {}
  }
  // ---- INDEXERS & SCORER LAB ----
+ const idxModalState = {
+  presetsData: null,
+  selectedPreset: null,
+  fieldInputs: [],
+ };
+
+ function renderLegacyIndexerBanner(list) {
+  const banner = document.getElementById('idx-legacy-banner');
+  if (!banner) return;
+  const nativeList = list.filter(ix => (ix.source_app || '') === 'native');
+  const prowlarrList = list.filter(ix => (ix.source_app || '').toLowerCase().includes('prowlarr'));
+  if (!prowlarrList.length) {
+   banner.classList.add('hidden');
+   banner.replaceChildren();
+   return;
+  }
+  const nativeNames = new Set(nativeList.map(ix => String(ix.name || '').trim().toLowerCase()));
+  const dupes = prowlarrList.filter(ix => nativeNames.has(String(ix.name || '').trim().toLowerCase()));
+  if (!nativeList.length && !dupes.length) {
+   banner.classList.add('hidden');
+   banner.replaceChildren();
+   return;
+  }
+  banner.classList.remove('hidden');
+  banner.replaceChildren(
+   el('strong', { text: dupes.length ? `Duplicate Prowlarr indexers detected (${dupes.length}): ` : 'Legacy Prowlarr indexers active alongside native APIs: ' }),
+   el('span', {
+    text: dupes.length
+     ? `${dupes.map(d => d.name || d.id).join(', ')} are configured in both Native and Prowlarr. Native tracker APIs use Vault credentials and central rate limits; remove or disable Prowlarr duplicates to avoid double-querying.`
+     : `${prowlarrList.length} Prowlarr-synced indexer(s) coexist with ${nativeList.length} native indexer(s). You can migrate remaining trackers via Add Indexer.`,
+   })
+  );
+ }
+
  async function loadIndexers() {
   try {
    const d = await apiJson('/api/v1/indexers');
    const list = d.indexers || [];
+   onbState.indexersList = list;
    document.getElementById('idx-summary').textContent = `${list.length} configured indexers`;
+   renderLegacyIndexerBanner(list);
    const grid = document.getElementById('indexers-cards');
    grid.replaceChildren(...list.map(ix => {
     const st = ix.stats || {};
+    const isNative = ix.source_app === 'native';
     return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
      el('div', { class: 'row' },
       el('strong', { text: ix.name || ix.id }),
       pill(ix.circuit_open_until ? 'Circuit Open' : (ix.enabled ? 'Enabled' : 'Disabled'), ix.circuit_open_until ? 'bad' : (ix.enabled ? 'ok' : 'muted'))
      ),
-     el('div', { class: 'flex' },
-      pill(ix.source_app || 'manual', 'info'),
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      ix.kind ? pill(ix.kind, 'accent') : null,
+      pill(ix.source_app || 'manual', isNative ? 'ok' : 'info'),
       pill(ix.privacy || 'private', ix.privacy === 'private' ? 'violet' : 'muted'),
       pill('prio ' + (ix.priority ?? 25), 'muted')
      ),
      el('div', { class: 'mono small soft', text: `Queries: ${st.queries ?? 0} · Grabs: ${st.grabs ?? 0} · Failed: ${st.failedQueries ?? 0}` }),
-     el('div', { class: 'row' },
+     el('div', { class: 'row', style: 'gap:8px;' },
       el('span', { class: 'mono small muted trunc', text: ix.redacted_url || '-' }),
-      el('button', {
-       class: 'btn sm',
-       onclick: async () => {
-        const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
-        toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
-       },
-      }, 'Test')
+      el('div', { class: 'flex', style: 'gap:6px;flex-shrink:0;' },
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        onclick: async () => {
+         const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+         toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
+        },
+       }, 'Test'),
+       isNative ? el('button', {
+        class: 'btn sm',
+        type: 'button',
+        onclick: () => window.deleteNativeIndexer(ix.id),
+       }, 'Delete') : null
+      )
      )
     );
    }));
   } catch (_) {}
  }
  window.loadIndexers = loadIndexers;
+
+ async function fetchIndexerPresets(force = false) {
+  if (!force && idxModalState.presetsData) return idxModalState.presetsData;
+  const data = await apiJson('/api/v1/indexers/presets');
+  idxModalState.presetsData = data || { presets: [], groups: [] };
+  return idxModalState.presetsData;
+ }
+
+ function fallbackFieldsForPreset(preset) {
+  const kind = String(preset?.kind || preset?.id || '').toLowerCase();
+  if (kind === 'ptp') {
+   return [
+    { key: 'api_user', label: 'ApiUser', secret: true, required: true, placeholder: 'PTP ApiUser (sealed in Vault)' },
+    { key: 'api_key', label: 'ApiKey', secret: true, required: true, placeholder: 'PTP ApiKey (sealed in Vault)' },
+   ];
+  }
+  if (kind === 'hdbits' || kind === 'filelist') {
+   return [
+    { key: 'username', label: 'Username', secret: true, required: true, placeholder: 'Tracker username (sealed in Vault)' },
+    { key: 'passkey', label: 'Passkey', secret: true, required: true, placeholder: 'Tracker passkey (sealed in Vault)' },
+   ];
+  }
+  if (kind === 'rss') {
+   return [
+    { key: 'passkey', label: 'Feed Passkey / Token (Optional)', secret: true, required: false, placeholder: 'Optional RSS auth token (sealed in Vault)' },
+   ];
+  }
+  return [
+   { key: 'api_key', label: 'API Key', secret: true, required: true, placeholder: 'Paste API key (sealed in Vault)' },
+  ];
+ }
+
+ function renderIndexerPresetPicker() {
+  const box = document.getElementById('idx-preset-list');
+  if (!box) return;
+  const data = idxModalState.presetsData || { presets: [], groups: [] };
+  const presets = Array.isArray(data.presets) ? data.presets : [];
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  const q = (document.getElementById('idx-preset-search')?.value || '').trim().toLowerCase();
+  const filtered = presets.filter((p) => {
+   if (!q) return true;
+   const hay = [p.id, p.name, p.kind, p.group, p.hint, p.description].filter(Boolean).join(' ').toLowerCase();
+   return hay.includes(q);
+  });
+  if (!filtered.length) {
+   box.replaceChildren(el('div', { class: 'empty-state', text: presets.length ? 'No presets match your search.' : 'No indexer presets available.' }));
+   return;
+  }
+  const byGroup = new Map();
+  for (const p of filtered) {
+   const gKey = p.group || 'other';
+   if (!byGroup.has(gKey)) byGroup.set(gKey, []);
+   byGroup.get(gKey).push(p);
+  }
+  const orderedKeys = [];
+  for (const g of groups) {
+   const k = typeof g === 'string' ? g : (g.id || g.key);
+   if (k && byGroup.has(k) && !orderedKeys.includes(k)) orderedKeys.push(k);
+  }
+  for (const k of byGroup.keys()) {
+   if (!orderedKeys.includes(k)) orderedKeys.push(k);
+  }
+  const sections = orderedKeys.map((gKey) => {
+   const gMeta = groups.find(g => (typeof g === 'string' ? g : (g.id || g.key)) === gKey);
+   const gLabel = (typeof gMeta === 'object' && gMeta) ? (gMeta.label || gMeta.title || gKey) : gKey;
+   const gItems = byGroup.get(gKey) || [];
+   return el('div', { class: 'view-stack', style: 'gap:8px;' },
+    el('div', { class: 'small soft', style: 'font-weight:700;text-transform:uppercase;letter-spacing:0.04em;', text: gLabel }),
+    el('div', { class: 'preset-grid' }, ...gItems.map((p) =>
+     el('button', {
+      type: 'button',
+      class: 'preset-card' + (idxModalState.selectedPreset?.id === p.id ? ' active' : ''),
+      onclick: () => selectIndexerPreset(p),
+     },
+      el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;width:100%;' },
+       el('strong', { text: p.name || p.id }),
+       pill(p.privacy || 'private', (p.privacy || 'private') === 'private' ? 'violet' : 'muted')
+      ),
+      el('div', { class: 'small muted', text: p.hint || p.description || p.default_url || p.kind || '' }),
+      el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;margin-top:2px;' },
+       p.kind ? pill(p.kind, 'info') : null,
+       (p.default_rpm || p.requests_per_minute) ? pill(`${p.default_rpm || p.requests_per_minute} rpm`, 'muted') : null
+      )
+     )
+    ))
+   );
+  });
+  box.replaceChildren(...sections);
+ }
+
+ function selectIndexerPreset(preset) {
+  idxModalState.selectedPreset = preset;
+  document.getElementById('idx-preset-picker')?.classList.add('hidden');
+  document.getElementById('idx-form-wrap')?.classList.remove('hidden');
+  const titleEl = document.getElementById('idx-form-title');
+  if (titleEl) titleEl.textContent = `Configure ${preset.name || preset.id}`;
+  const hintEl = document.getElementById('idx-form-hint');
+  const hintTxt = preset.hint || preset.description || '';
+  if (hintEl) {
+   hintEl.textContent = hintTxt;
+   hintEl.classList.toggle('hidden', !hintTxt);
+  }
+  const nameEl = document.getElementById('idx-f-name');
+  const urlEl = document.getElementById('idx-f-url');
+  const prioEl = document.getElementById('idx-f-priority');
+  const rpmEl = document.getElementById('idx-f-rpm');
+  const catsEl = document.getElementById('idx-f-cats');
+  const enEl = document.getElementById('idx-f-enabled');
+  const huntEl = document.getElementById('idx-f-hunt');
+  if (nameEl) nameEl.value = preset.name || preset.id || '';
+  if (urlEl) urlEl.value = preset.default_url || preset.url || '';
+  if (prioEl) prioEl.value = String(preset.default_priority ?? preset.priority ?? 25);
+  if (rpmEl) rpmEl.value = String(preset.default_rpm ?? preset.requests_per_minute ?? 10);
+  const rawCats = preset.default_categories ?? preset.categories ?? [];
+  if (catsEl) catsEl.value = Array.isArray(rawCats) ? rawCats.join(', ') : String(rawCats || '');
+  if (enEl) enEl.checked = true;
+  if (huntEl) huntEl.checked = preset.default_hunt_enabled !== false;
+  const resEl = document.getElementById('idx-form-result');
+  if (resEl) resEl.textContent = '';
+
+  const fields = Array.isArray(preset.fields) && preset.fields.length
+   ? preset.fields
+   : (Array.isArray(preset.credential_fields) && preset.credential_fields.length ? preset.credential_fields : fallbackFieldsForPreset(preset));
+  idxModalState.fieldInputs = [];
+  const fieldsBox = document.getElementById('idx-form-fields');
+  if (fieldsBox) {
+   fieldsBox.replaceChildren(...fields.map((f) => {
+    const isExtra = Boolean(f.is_extra_param || f.extra_param);
+    const isSecret = f.secret !== undefined ? Boolean(f.secret) : (!isExtra && f.type !== 'text');
+    const inp = el('input', {
+     type: isSecret ? 'password' : (f.type || 'text'),
+     autocomplete: isSecret ? 'new-password' : 'off',
+     value: isSecret ? '' : (f.default_value ?? ''),
+     placeholder: isSecret
+      ? (f.configured ? 'Saved in Vault (leave blank to keep, or enter new value)' : (f.placeholder || 'Paste secret (write-only, sealed in Vault)'))
+      : (f.placeholder || ''),
+    });
+    idxModalState.fieldInputs.push({ key: f.key, label: f.label || f.key, el: inp, secret: isSecret, isExtra, required: Boolean(f.required) });
+    return el('div', { class: 'view-stack', style: 'gap:4px;' },
+     el('label', { class: 'small soft', text: `${f.label || f.key}${f.required ? ' *' : ''}${isSecret ? ' (Vault write-only)' : ''}` }),
+     inp
+    );
+   }));
+  }
+ }
+
+ window.showIndexerPresetPicker = () => {
+  document.getElementById('idx-form-wrap')?.classList.add('hidden');
+  document.getElementById('idx-preset-picker')?.classList.remove('hidden');
+  renderIndexerPresetPicker();
+ };
+ window.filterIndexerPresets = () => renderIndexerPresetPicker();
+ window.openAddIndexerModal = async (presetId) => {
+  const modal = document.getElementById('indexer-add-modal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  const searchEl = document.getElementById('idx-preset-search');
+  if (searchEl) searchEl.value = '';
+  const resEl = document.getElementById('idx-form-result');
+  if (resEl) resEl.textContent = '';
+  window.showIndexerPresetPicker();
+  try {
+   const data = await fetchIndexerPresets();
+   renderIndexerPresetPicker();
+   if (presetId) {
+    const p = (data.presets || []).find(item => item.id === presetId || item.kind === presetId);
+    if (p) selectIndexerPreset(p);
+   }
+  } catch (e) {
+   const box = document.getElementById('idx-preset-list');
+   if (box) box.replaceChildren(el('div', { class: 'alert-err', text: `Failed to load indexer presets: ${e.message}` }));
+  }
+ };
+ window.closeAddIndexerModal = () => {
+  for (const f of idxModalState.fieldInputs) {
+   if (f.el && f.secret) f.el.value = '';
+  }
+  idxModalState.fieldInputs = [];
+  document.getElementById('indexer-add-modal')?.classList.add('hidden');
+ };
+ window.submitNativeIndexer = async (verify) => {
+  const preset = idxModalState.selectedPreset;
+  if (!preset) return;
+  const name = (document.getElementById('idx-f-name')?.value || '').trim();
+  const url = (document.getElementById('idx-f-url')?.value || '').trim();
+  const priority = parseInt(document.getElementById('idx-f-priority')?.value || '25', 10);
+  const rpm = parseInt(document.getElementById('idx-f-rpm')?.value || '10', 10);
+  const catsRaw = (document.getElementById('idx-f-cats')?.value || '').trim();
+  const categories = catsRaw
+   ? catsRaw.split(',').map(s => parseInt(s.trim(), 10)).filter(n => Number.isFinite(n) && n > 0)
+   : [];
+  const enabled = Boolean(document.getElementById('idx-f-enabled')?.checked);
+  const hunt_enabled = Boolean(document.getElementById('idx-f-hunt')?.checked);
+  const credentials = {};
+  const extra_params = {};
+  for (const f of idxModalState.fieldInputs) {
+   const val = (f.el?.value || '').trim();
+   if (f.secret && f.el) f.el.value = '';
+   if (!val) continue;
+   if (f.isExtra) extra_params[f.key] = val;
+   else credentials[f.key] = val;
+  }
+  if (!name || !url) {
+   toast('Name and URL are required', 'warn');
+   return;
+  }
+  const out = document.getElementById('idx-form-result');
+  if (out) out.textContent = verify ? 'Saving & verifying live...' : 'Saving...';
+  try {
+   const res = await apiJson('/api/v1/indexers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     preset_id: preset.id,
+     name,
+     kind: preset.kind || preset.id,
+     url,
+     priority: Number.isFinite(priority) ? priority : 25,
+     requests_per_minute: Number.isFinite(rpm) ? rpm : 10,
+     categories,
+     enabled,
+     hunt_enabled,
+     privacy: preset.privacy || 'private',
+     credentials,
+     extra_params,
+     verify: Boolean(verify),
+    }),
+   });
+   const vr = res.verify_result;
+   if (vr && !vr.ok) {
+    if (out) out.textContent = `Saved, but live verify failed: ${vr.error || vr.message || 'unknown error'}`;
+    toast('Indexer saved; live test failed (see note)', 'warn');
+   } else if (vr && vr.ok) {
+    if (out) out.textContent = `Saved & verified: ${vr.message || 'OK'}`;
+    toast(`${name} saved and verified`, 'ok');
+    window.closeAddIndexerModal();
+   } else {
+    toast(`${name} saved with Vault credentials`, 'ok');
+    window.closeAddIndexerModal();
+   }
+   await loadIndexers();
+   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+    await fetchOnboardingStatus().catch(() => {});
+    renderOnboardingWizard();
+   }
+  } catch (e) {
+   if (out) out.textContent = `Error: ${e.message}`;
+  }
+ };
+ window.deleteNativeIndexer = async (id) => {
+  if (!id) return;
+  try {
+   await apiJson(`/api/v1/indexers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+   toast(`Removed native indexer ${id}`, 'ok');
+   await loadIndexers();
+   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+    await fetchOnboardingStatus().catch(() => {});
+    renderOnboardingWizard();
+   }
+  } catch (_) {}
+ };
  window.syncIndexers = async () => {
   try {
    const d = await apiJson('/api/v1/indexers/sync', { method: 'POST' });
@@ -6958,6 +7265,10 @@
     window.closeVaultModal();
    }
    await loadConfig();
+   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+    await fetchOnboardingStatus().catch(() => {});
+    renderOnboardingWizard();
+   }
   } catch (_) {}
  };
  window.deleteVaultSecret = async (key) => {
@@ -6966,7 +7277,25 @@
    await apiJson(`/api/v1/secrets/${encodeURIComponent(key)}`, { method: 'DELETE' });
    toast(`Removed secret ${key}`, 'ok');
    await loadConfig();
+   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+    await fetchOnboardingStatus().catch(() => {});
+    renderOnboardingWizard();
+   }
   } catch (_) {}
+ };
+ window.openSecretsVault = (scrollToPasskey = false) => {
+  if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+   window.closeOnboardingWizard();
+  }
+  window.showTab('config');
+  setTimeout(() => {
+   const target = scrollToPasskey
+    ? (document.getElementById('passkey-tracker-filter') || document.getElementById('vault-secrets-list'))
+    : document.getElementById('vault-secrets-list');
+   if (target && typeof target.scrollIntoView === 'function') {
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+   }
+  }, 60);
  };
  function bytesToBase64(bytes) {
   const chunk = 8192;
@@ -7938,6 +8267,9 @@
   const extraViews = [
    { badge: 'View', label: 'Horizon Radar Ops', run: () => { window.showTab('calendar'); window.openHorizonDrawer('recent'); } },
    { badge: 'Wizard', label: 'Setup Guide / Onboarding Wizard', run: () => window.openOnboardingWizard() },
+   { badge: 'Vault', label: 'Secrets & Credentials Vault (AES-256-GCM)', run: () => window.openSecretsVault() },
+   { badge: 'Metadata', label: 'Set TMDB API Key (Metadata & Artwork)', run: () => window.openOnboardingWizard(1) },
+   { badge: 'Indexer', label: 'Add Native Indexer (PTP, BTN, HDBits, BeyondHD, UNIT3D, Newznab...)', run: () => { window.showTab('indexers'); window.openAddIndexerModal(); } },
   ];
   const viewHits = [...baseViews, ...wantedSubViews, ...extraViews]
    .filter(v => !q || v.label.toLowerCase().includes(qLow));
@@ -8302,11 +8634,16 @@
    refreshAssistantSidecarStatus();
   } catch (_) {}
  };
- // ---- 5-STEP HUMAN-FACTORS ONBOARDING WIZARD ----
+ // ---- 7-STEP FULL-STACK HUMAN-FACTORS ONBOARDING WIZARD ----
  const ONBOARDING_DISMISS_KEY = 'monarr_onboarding_banner_dismissed';
  const onbState = {
   step: 0,
+  alertSubtab: 'email',
   status: null,
+  vaultSecrets: null,
+  metaStatus: null,
+  indexersList: null,
+  plexStatus: null,
   trackerPreset: 'btn',
   ircNick: '',
   ircChannels: '#BTN-Announce, #BTN',
@@ -8323,6 +8660,7 @@
   aiApiKeyDraft: '',
   oauthCodeDraft: '',
   installPollTimer: null,
+  backfillingMeta: false,
  };
 
  function stopInstallPoll() {
@@ -8398,8 +8736,78 @@
  }
 
  async function fetchOnboardingStatus() {
-  onbState.status = await apiJson('/api/v1/onboarding/status');
+  const st = await apiJson('/api/v1/onboarding/status');
+  onbState.status = st;
+  const needVault = !(st && st.vault && Array.isArray(st.vault.secrets));
+  const needMeta = !(st && st.metadata);
+  const needIdx = !(st && st.indexers);
+  const needPlex = !(st && st.plex);
+  if (needVault || needMeta || needIdx || needPlex) {
+   const [vRes, mRes, iRes, pRes] = await Promise.allSettled([
+    needVault ? apiJson('/api/v1/secrets') : Promise.resolve(null),
+    needMeta ? apiJson('/api/v1/metadata/status') : Promise.resolve(null),
+    needIdx ? apiJson('/api/v1/indexers') : Promise.resolve(null),
+    needPlex ? apiJson('/api/v1/plex/status') : Promise.resolve(null),
+   ]);
+   if (vRes.status === 'fulfilled' && vRes.value) onbState.vaultSecrets = vRes.value.secrets || [];
+   if (mRes.status === 'fulfilled' && mRes.value) onbState.metaStatus = mRes.value;
+   if (iRes.status === 'fulfilled' && iRes.value) onbState.indexersList = iRes.value.indexers || [];
+   if (pRes.status === 'fulfilled' && pRes.value) onbState.plexStatus = pRes.value;
+  }
   return onbState.status;
+ }
+
+ function vaultGroupForKey(key) {
+  const k = String(key || '').toLowerCase();
+  if (k.startsWith('media.')) return 'Metadata';
+  if (k.startsWith('plex.') || k.startsWith('qbit.')) return 'Media Server';
+  if (k.startsWith('web.') || k.startsWith('mcp.')) return 'Security';
+  return 'Trackers';
+ }
+
+ function computeOnbReadiness(st) {
+  const ready = (st && st.readiness) || {};
+  const vaultSec = (st && st.vault && st.vault.secrets) || onbState.vaultSecrets || [];
+  const meta = (st && st.metadata) || onbState.metaStatus || {};
+  const idxInfo = (st && st.indexers) || {};
+  const idxList = idxInfo.items || idxInfo.indexers || onbState.indexersList || [];
+  const plex = (st && st.plex) || onbState.plexStatus || {};
+  const aHealth = (st && st.assistant && st.assistant.health) || {};
+
+  const vaultConfiguredCount = st?.vault?.configured_count ?? vaultSec.filter(s => s.configured).length;
+  const vaultReady = ready.vault_ready !== undefined ? Boolean(ready.vault_ready) : vaultConfiguredCount > 0;
+  const metaReady = ready.metadata_ready !== undefined ? Boolean(ready.metadata_ready) : Boolean(meta.tmdb_configured);
+  const idxReady = ready.indexers_ready !== undefined ? Boolean(ready.indexers_ready) : idxList.some(ix => ix.enabled !== false);
+  const plexReady = ready.plex_ready !== undefined ? Boolean(ready.plex_ready) : Boolean(plex.connected);
+  const emailReady = Boolean(ready.email_ready);
+  const ircReady = Boolean(ready.irc_ready);
+  const bridgeReady = Boolean(ready.irc_bridge_ready);
+  const aiReady = Boolean((onbState.aiCfg && onbState.aiCfg.active_ready) || (aHealth && aHealth.active_ready) || ready.assistant_ready);
+
+  const hasCoreCounts = typeof ready.core_done_count === 'number' && typeof ready.core_total_count === 'number';
+  const coreDoneCount = hasCoreCounts
+   ? ready.core_done_count
+   : [vaultReady, metaReady, idxReady, plexReady, emailReady].filter(Boolean).length;
+  const coreTotalCount = hasCoreCounts ? ready.core_total_count : 5;
+  const legacyDoneCount = [emailReady, ircReady, bridgeReady, aiReady].filter(Boolean).length;
+  const allReady = ready.all_ready !== undefined
+   ? Boolean(ready.all_ready)
+   : Boolean(vaultReady && metaReady && idxReady && plexReady && emailReady);
+  return {
+   hasCoreCounts,
+   coreDoneCount,
+   coreTotalCount,
+   legacyDoneCount,
+   vaultReady,
+   metaReady,
+   idxReady,
+   plexReady,
+   emailReady,
+   ircReady,
+   bridgeReady,
+   aiReady,
+   allReady,
+  };
  }
 
  async function loadOverviewOnboardingBanner() {
@@ -8408,22 +8816,36 @@
   try {
    const st = await fetchOnboardingStatus();
    const ready = st.readiness || {};
+   const r = computeOnbReadiness(st);
    const openBtn = document.getElementById('onboarding-open-btn');
    if (openBtn) {
-    const doneCount = [ready.email_ready, ready.irc_ready, ready.irc_bridge_ready, ready.assistant_ready].filter(Boolean).length;
-    openBtn.textContent = ready.all_ready ? 'Setup Guide (4/4)' : `Setup Guide (${doneCount}/4)`;
+    if (r.hasCoreCounts) {
+     openBtn.textContent = r.allReady
+      ? `Setup Guide (${r.coreTotalCount}/${r.coreTotalCount})`
+      : `Setup Guide (${r.coreDoneCount}/${r.coreTotalCount})`;
+    } else {
+     openBtn.textContent = ready.all_ready ? 'Setup Guide (4/4)' : `Setup Guide (${r.legacyDoneCount}/4)`;
+    }
    }
    let dismissed = false;
    try { dismissed = localStorage.getItem(ONBOARDING_DISMISS_KEY) === '1'; } catch (_) {}
-   if (ready.all_ready || dismissed) {
+   if (r.allReady || dismissed) {
     banner.classList.add('hidden');
     return;
    }
    const missing = [];
-   if (!ready.email_ready) missing.push('Email Alerts');
-   if (!ready.irc_ready) missing.push('Tracker IRC');
-   if (!ready.irc_bridge_ready) missing.push('Two-Way IRC Email');
-   if (!ready.assistant_ready) missing.push('AGY Summaries');
+   if (r.hasCoreCounts) {
+    if (!r.vaultReady) missing.push('Secrets Vault');
+    if (!r.metaReady) missing.push('TMDB Metadata');
+    if (!r.idxReady) missing.push('Native Indexers');
+    if (!r.plexReady) missing.push('Plex Server');
+    if (!r.emailReady) missing.push('Email Alerts');
+   } else {
+    if (!ready.email_ready) missing.push('Email Alerts');
+    if (!ready.irc_ready) missing.push('Tracker IRC');
+    if (!ready.irc_bridge_ready) missing.push('Two-Way IRC Email');
+    if (!ready.assistant_ready) missing.push('AGY Summaries');
+   }
    banner.classList.remove('hidden');
    banner.replaceChildren(
     el('div', { style: 'min-width:220px;flex:1;' },
@@ -8431,7 +8853,7 @@
       pill('Setup Incomplete', 'info'),
       el('strong', { text: `Finish configuring: ${missing.join(' · ')}` })
      ),
-     el('div', { class: 'small muted', style: 'margin-top:3px;', text: 'Takes ~2 minutes with the guided 5-step walkthrough (zero spam & safety locks enforced).' })
+     el('div', { class: 'small muted', style: 'margin-top:3px;', text: 'Guided 7-step full-stack walkthrough for Vault, Metadata, Indexers, Plex, Alerts & Safety Locks.' })
     ),
     el('div', { class: 'flex', style: 'gap:8px;flex-shrink:0;' },
      el('button', { class: 'btn sm primary', type: 'button', text: 'Open Setup Guide', onclick: () => window.openOnboardingWizard() }),
@@ -8468,6 +8890,12 @@
  function renderOnboardingWizard() {
   const st = onbState.status || {};
   const readiness = st.readiness || {};
+  const r = computeOnbReadiness(st);
+  const vaultSecrets = (st.vault && st.vault.secrets) || onbState.vaultSecrets || [];
+  const meta = st.metadata || onbState.metaStatus || {};
+  const idxInfo = st.indexers || {};
+  const idxItems = idxInfo.items || idxInfo.indexers || onbState.indexersList || [];
+  const plex = st.plex || onbState.plexStatus || {};
   const emailCfg = (st.email && st.email.config) || {};
   const irc = st.irc || {};
   const ircNets = (irc.snapshot && irc.snapshot.networks) || [];
@@ -8480,22 +8908,20 @@
 
   const overallPill = document.getElementById('onb-overall-pill');
   if (overallPill) {
-   const aiDone = Boolean((onbState.aiCfg && onbState.aiCfg.active_ready) || (aHealth && aHealth.active_ready));
-   const coreDone = Boolean(readiness.email_ready && readiness.irc_ready && readiness.irc_bridge_ready);
-   const cnt = [readiness.email_ready, readiness.irc_ready, readiness.irc_bridge_ready, aiDone].filter(Boolean).length;
-   const allReady = Boolean(coreDone && aiDone);
-   overallPill.className = `pill ${allReady ? 'ok' : 'info'}`;
-   overallPill.textContent = allReady
-    ? 'All Systems Ready (4/4)'
-    : (coreDone ? 'Core Ready (3/4 · AI Optional)' : `${cnt}/4 Ready`);
+   overallPill.className = `pill ${r.allReady ? 'ok' : 'info'}`;
+   overallPill.textContent = r.allReady
+    ? `All Core Systems Ready (${r.coreTotalCount}/${r.coreTotalCount})`
+    : `${r.coreDoneCount}/${r.coreTotalCount} Core Ready`;
   }
 
-   const stepsMeta = [
-   { title: 'Email Alerts', done: Boolean(readiness.email_ready) },
-   { title: 'Tracker IRC', done: Boolean(readiness.irc_ready) },
-   { title: 'Two-Way irc@', done: Boolean(readiness.irc_bridge_ready) },
-   { title: 'AI Assistant', done: Boolean((onbState.aiCfg && onbState.aiCfg.active_ready) || (aHealth && aHealth.active_ready)) },
-   { title: 'Safety & Review', done: Boolean(readiness.all_ready) },
+  const stepsMeta = [
+   { title: 'Secrets Vault', done: r.vaultReady },
+   { title: 'Metadata & Artwork', done: r.metaReady },
+   { title: 'Native Indexers', done: r.idxReady },
+   { title: 'Plex Server', done: r.plexReady },
+   { title: 'Alerts & IRC', done: r.emailReady },
+   { title: 'AI Assistant', done: r.aiReady },
+   { title: 'Safety & Review', done: r.allReady },
   ];
 
   const stepper = document.getElementById('onb-stepper');
@@ -8524,7 +8950,281 @@
   if (notice) children.push(notice);
 
   if (onbState.step === 0) {
-   // STEP 1: EMAIL ALERTS
+   // STEP 1: SECRETS VAULT
+   const groupsOrder = ['Metadata', 'Trackers', 'Media Server', 'Security'];
+   const grouped = new Map(groupsOrder.map(g => [g, []]));
+   for (const entry of vaultSecrets) {
+    const g = vaultGroupForKey(entry.key);
+    if (!grouped.has(g)) grouped.set(g, []);
+    grouped.get(g).push(entry);
+   }
+   const configuredCnt = st?.vault?.configured_count ?? vaultSecrets.filter(s => s.configured).length;
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '1. AES-256-GCM Secrets Vault (Write-Only)' }),
+       el('div', { class: 'small muted', text: 'Seal API keys, passkeys, and tokens directly in SQLite — never echoed back to browser, logs, or MCP.' })
+      ),
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+       pill(`${configuredCnt}/${vaultSecrets.length} Configured`, configuredCnt > 0 ? 'ok' : 'warn'),
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Zero-Exposure Passkey Extractor',
+        onclick: () => window.openSecretsVault(true),
+       })
+      )
+     )
+    )
+   );
+   for (const gName of grouped.keys()) {
+    const entries = grouped.get(gName) || [];
+    if (!entries.length) continue;
+    children.push(
+     el('div', { class: 'onb-card' },
+      el('strong', { class: 'small', style: 'text-transform:uppercase;letter-spacing:0.04em;', text: gName }),
+      el('div', { class: 'onb-vault-grid' }, ...entries.map((entry) =>
+       el('div', { class: 'subbox view-stack', style: 'gap:8px;justify-content:space-between;' },
+        el('div', { class: 'view-stack', style: 'gap:4px;' },
+         el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;' },
+          el('strong', { class: 'small', text: entry.label || entry.key }),
+          entry.configured ? pill(`Set ${entry.hint || ''}`, 'ok') : pill('Not set', 'warn')
+         ),
+         el('div', { class: 'small mono muted', text: entry.key }),
+         entry.description ? el('div', { class: 'small muted', text: entry.description }) : null
+        ),
+        el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+         el('button', {
+          class: 'btn sm primary',
+          type: 'button',
+          text: entry.configured ? 'Rotate' : 'Set Secret',
+          onclick: () => window.openVaultModal(entry),
+         }),
+         entry.configured ? el('button', {
+          class: 'btn sm',
+          type: 'button',
+          text: 'Delete',
+          onclick: () => window.deleteVaultSecret(entry.key),
+         }) : null
+        )
+       )
+      ))
+     )
+    );
+   }
+  } else if (onbState.step === 1) {
+   // STEP 2: METADATA & ARTWORK
+   const cov = meta.coverage || {};
+   const totalItems = Number(cov.total_items ?? meta.total_items ?? 0);
+   const missingPosters = Number(cov.missing_posters ?? cov.missing_poster ?? meta.missing_poster ?? 0);
+   const missingFanart = Number(cov.missing_fanart ?? meta.missing_fanart ?? 0);
+   const postersDone = Math.max(0, totalItems - missingPosters);
+   const fanartDone = Math.max(0, totalItems - missingFanart);
+   const posterPct = totalItems > 0 ? Math.round((postersDone / totalItems) * 100) : 0;
+   const fanartPct = totalItems > 0 ? Math.round((fanartDone / totalItems) * 100) : 0;
+   const tmdbSet = Boolean(meta.tmdb_configured);
+   const sidecarPolicy = meta.sidecar_policy || 'preserve_only';
+   const tmdbEntry = vaultSecrets.find(s => s.key === 'media.tmdb_api_key') || {
+    key: 'media.tmdb_api_key',
+    label: 'TMDB v3 API Key',
+    setup_hint: 'Create a free personal API Key in your TMDB account settings (Settings -> API).',
+    verifies_live: true,
+    configured: tmdbSet,
+   };
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '2. Native Metadata & Artwork Engine' }),
+       el('div', { class: 'small muted', text: 'Fetches TMDB metadata, release dates, posters, and fanart without touching existing NFO or artwork sidecars.' })
+      ),
+      el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+       pill(tmdbSet ? 'TMDB Ready' : 'TMDB Key Missing', tmdbSet ? 'ok' : 'warn'),
+       pill(`Sidecars: ${sidecarPolicy}`, 'info')
+      )
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: tmdbSet ? 'Rotate / Verify TMDB Key' : 'Set / Verify TMDB Key',
+       onclick: () => window.openVaultModal(tmdbEntry),
+      }),
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       disabled: Boolean(onbState.backfillingMeta),
+       text: onbState.backfillingMeta ? 'Backfilling...' : 'Run Missing Backfill',
+       onclick: async () => {
+        onbState.backfillingMeta = true;
+        renderOnboardingWizard();
+        try {
+         const rep = await apiJson('/api/v1/metadata/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ missing_only: true, force: false }),
+         });
+         await fetchOnboardingStatus().catch(() => {});
+         onbState.metaStatus = await apiJson('/api/v1/metadata/status').catch(() => onbState.metaStatus);
+         onbState.inlineNotice = { kind: 'ok', text: `Metadata backfill complete: ${rep.updated ?? 0} updated (${rep.processed ?? 0} checked).` };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: `Backfill failed: ${e.message}` };
+        } finally {
+         onbState.backfillingMeta = false;
+        }
+        renderOnboardingWizard();
+       },
+      })
+     )
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Live Artwork Coverage' }),
+     el('div', { class: 'view-stack', style: 'gap:10px;' },
+      el('div', { class: 'view-stack', style: 'gap:4px;' },
+       el('div', { class: 'row' },
+        el('span', { class: 'small soft', text: `Posters (${postersDone}/${totalItems} · ${missingPosters} missing)` }),
+        el('span', { class: 'small mono muted', text: `${posterPct}%` })
+       ),
+       el('div', { class: 'coverage-track' },
+        el('div', { class: `coverage-fill ${posterPct >= 95 ? 'ok' : (posterPct >= 50 ? '' : 'warn')}`, style: `width:${posterPct}%;` })
+       )
+      ),
+      el('div', { class: 'view-stack', style: 'gap:4px;' },
+       el('div', { class: 'row' },
+        el('span', { class: 'small soft', text: `Fanart / Backdrops (${fanartDone}/${totalItems} · ${missingFanart} missing)` }),
+        el('span', { class: 'small mono muted', text: `${fanartPct}%` })
+       ),
+       el('div', { class: 'coverage-track' },
+        el('div', { class: `coverage-fill ${fanartPct >= 95 ? 'ok' : (fanartPct >= 50 ? '' : 'warn')}`, style: `width:${fanartPct}%;` })
+       )
+      )
+     )
+    )
+   );
+  } else if (onbState.step === 2) {
+   // STEP 3: NATIVE INDEXERS
+   const nativeCount = idxInfo.native_count ?? idxItems.filter(ix => ix.source_app === 'native').length;
+   const enabledCount = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '3. Native Tracker APIs & Indexers' }),
+       el('div', { class: 'small muted', text: 'Direct PTP, BTN, HDBits, BeyondHD, FileList, UNIT3D, Newznab, AvistaZ & RSS indexers with Vault credentials.' })
+      ),
+      pill(`${enabledCount} Enabled (${nativeCount} Native)`, enabledCount > 0 ? 'ok' : 'warn')
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', { class: 'btn sm primary', type: 'button', text: 'Configure PTP', onclick: () => window.openAddIndexerModal('ptp') }),
+      el('button', { class: 'btn sm primary', type: 'button', text: 'Configure BTN', onclick: () => window.openAddIndexerModal('btn') }),
+      el('button', { class: 'btn sm', type: 'button', text: '+ Add Any Indexer Preset', onclick: () => window.openAddIndexerModal() })
+     )
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Configured Indexers' }),
+     idxItems.length
+      ? el('div', { class: 'view-stack', style: 'gap:8px;' }, ...idxItems.map((ix) =>
+         el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);gap:8px;flex-wrap:wrap;' },
+          el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;min-width:0;' },
+           el('strong', { class: 'small', text: ix.name || ix.id }),
+           ix.kind ? pill(ix.kind, 'accent') : null,
+           pill(ix.source_app || 'manual', ix.source_app === 'native' ? 'ok' : 'info'),
+           pill(ix.enabled === false ? 'Disabled' : 'Enabled', ix.enabled === false ? 'muted' : 'ok')
+          ),
+          el('div', { class: 'flex', style: 'gap:6px;' },
+           el('button', {
+            class: 'btn sm',
+            type: 'button',
+            text: 'Test',
+            onclick: async () => {
+             try {
+              const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+              onbState.inlineNotice = { kind: rep.ok ? 'ok' : 'err', text: `${ix.name || ix.id}: ${rep.ok ? (rep.message || 'OK') : (rep.error || 'Failed')}` };
+             } catch (e) {
+              onbState.inlineNotice = { kind: 'err', text: `${ix.name || ix.id} test failed: ${e.message}` };
+             }
+             renderOnboardingWizard();
+            },
+           }),
+           ix.source_app === 'native' ? el('button', {
+            class: 'btn sm',
+            type: 'button',
+            text: 'Delete',
+            onclick: () => window.deleteNativeIndexer(ix.id),
+           }) : null
+          )
+         )
+        ))
+      : el('div', { class: 'small muted', text: 'No indexers configured yet. Click Configure PTP, Configure BTN, or + Add Any Indexer Preset above.' })
+    )
+   );
+  } else if (onbState.step === 3) {
+   // STEP 4: PLEX SERVER
+   const plexConnected = Boolean(plex.connected);
+   const plexName = plex.server_name || plex.friendly_name || (plexConnected ? 'Connected Server' : 'Not connected');
+   const sectionsCnt = plex.sections_count ?? (Array.isArray(plex.sections) ? plex.sections.length : 0);
+   const syncedItems = plex.items_synced ?? plex.synced_items ?? plex.matched_items ?? plex.indexed_items ?? 0;
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '4. Plex Media Server Integration' }),
+       el('div', { class: 'small muted', text: 'Sign in with Plex PIN OAuth, sync library drift, proxy posters securely, and defer maintenance during active streams.' })
+      ),
+      pill(plexConnected ? `Connected: ${plexName}` : 'Not Connected', plexConnected ? 'ok' : 'warn')
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      pill(`Server: ${plexName}`, plexConnected ? 'info' : 'muted'),
+      pill(`Sections: ${sectionsCnt}`, 'muted'),
+      pill(`Synced Items: ${Number(syncedItems).toLocaleString()}`, 'muted')
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: 'Open Plex Setup (PIN OAuth)',
+       onclick: () => {
+        window.closeOnboardingWizard();
+        window.showTab('plex');
+       },
+      })
+     )
+    )
+   );
+  } else if (onbState.step === 4) {
+   // STEP 5: ALERTS & IRC (3 SUBTABS: EMAIL / LISTEN-ONLY IRC / TWO-WAY IRC@)
+   const sub = ['email', 'irc', 'bridge'].includes(onbState.alertSubtab) ? onbState.alertSubtab : 'email';
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '5. Alerts & Private Tracker IRC' }),
+       el('div', { class: 'small muted', text: 'Configure system Email Alerts (monarr@), Listen-Only IRC Radar, and Two-Way IRC Email Bridge (irc@).' })
+      )
+     ),
+     el('div', { class: 'onb-subtabs', role: 'tablist' },
+      el('button', {
+       type: 'button',
+       class: 'onb-subtab' + (sub === 'email' ? ' active' : ''),
+       onclick: () => { onbState.alertSubtab = 'email'; renderOnboardingWizard(); },
+      }, el('span', { text: 'Email Alerts (monarr@)' }), pill(r.emailReady ? 'Ready' : 'Setup', r.emailReady ? 'ok' : 'muted')),
+      el('button', {
+       type: 'button',
+       class: 'onb-subtab' + (sub === 'irc' ? ' active' : ''),
+       onclick: () => { onbState.alertSubtab = 'irc'; renderOnboardingWizard(); },
+      }, el('span', { text: 'Listen-Only IRC' }), pill(r.ircReady ? 'Live' : 'Optional', r.ircReady ? 'ok' : 'muted')),
+      el('button', {
+       type: 'button',
+       class: 'onb-subtab' + (sub === 'bridge' ? ' active' : ''),
+       onclick: () => { onbState.alertSubtab = 'bridge'; renderOnboardingWizard(); },
+      }, el('span', { text: 'Two-Way irc@ Bridge' }), pill(r.bridgeReady ? 'Active' : 'Optional', r.bridgeReady ? 'ok' : 'muted'))
+     )
+    )
+   );
+   if (sub === 'email') {
+    // EMAIL ALERTS SUBTAB
    const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
    const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@getmonarr.com').split('@')[0], placeholder: 'monarr' });
    const notifyInp = el('input', { id: 'onb-em-notify', type: 'email', value: (emailCfg.notify_to || [])[0] || '', placeholder: 'you@gmail.com' });
@@ -8691,7 +9391,7 @@
      )
     )
    );
-  } else if (onbState.step === 1) {
+  } else if (sub === 'irc') {
    // STEP 2: TRACKER IRC (LISTEN-ONLY)
    const presets = [
     { id: 'btn', title: 'BTN (BroadcasTheNet)', desc: 'irc.broadcasthe.net:6697 TLS · Barney 4-line parser · #BTN-Announce & #BTN', ch: '#BTN-Announce, #BTN', bot: 'Barney' },
@@ -8784,7 +9484,7 @@
      )
     )
    );
-  } else if (onbState.step === 2) {
+  } else {
    // STEP 3: TWO-WAY IRC EMAIL BRIDGE (irc@)
    const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
    const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@getmonarr.com').split('@')[0], placeholder: 'irc' });
@@ -8898,8 +9598,9 @@
      )
     )
    );
-  } else if (onbState.step === 3) {
-   // STEP 4: MULTI-BACKEND AI ASSISTANT SETUP (agy / claude / codex / ollama)
+   }
+  } else if (onbState.step === 5) {
+   // STEP 6: MULTI-BACKEND AI ASSISTANT SETUP (agy / claude / codex / ollama)
    const aiCfg = onbState.aiCfg || {};
    const backends = aiCfg.backends || aHealth.backends || {};
    const order = ['agy', 'claude', 'codex', 'ollama'];
@@ -9303,15 +10004,23 @@
     )
    );
   } else {
-   // STEP 5: REVIEW & SAFETY CHECKLIST
+   // STEP 7: SAFETY & REVIEW CHECKLIST
    const aiCfg5 = onbState.aiCfg || {};
    const activeAiId = aiCfg5.active_backend || aHealth.active_backend || 'agy';
    const activeAiModel = aiCfg5.active_model || aHealth.active_model || aHealth.diagnose_model || 'default';
-   const checklist = [
-    { label: 'Primary Email Alerts (monarr@)', ok: Boolean(readiness.email_ready), detail: emailCfg.address || 'Not configured' },
-    { label: 'Private Tracker IRC Listener', ok: Boolean(readiness.irc_ready), detail: ircNets.map(n => `${n.name} (${(n.joined_channels || []).join(', ') || 'connecting'})`).join(' | ') || 'Not connected' },
-    { label: 'Two-Way IRC Email Bridge (irc@)', ok: Boolean(readiness.irc_bridge_ready), detail: bridgeCfg.bridge_address ? `${bridgeCfg.bridge_address} -> ${(bridgeCfg.allowed_reply_senders || []).join(', ')}` : 'Not configured' },
-    { label: `AI Assistant (${activeAiId})`, ok: Boolean(aiCfg5.active_ready || readiness.assistant_ready), detail: `${activeAiId} · ${activeAiModel} (${assistant.url || '127.0.0.1:8788'})` },
+   const configuredVaultCnt = st?.vault?.configured_count ?? vaultSecrets.filter(s => s.configured).length;
+   const enabledIdxCnt = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
+   const coreChecklist = [
+    { label: 'Secrets Vault (AES-256-GCM)', ok: r.vaultReady, detail: `${configuredVaultCnt}/${vaultSecrets.length} vault slots sealed` },
+    { label: 'Metadata & Artwork (TMDB)', ok: r.metaReady, detail: meta.tmdb_configured ? `TMDB ready · sidecars: ${meta.sidecar_policy || 'preserve_only'}` : 'TMDB API key not configured' },
+    { label: 'Native Indexers', ok: r.idxReady, detail: `${enabledIdxCnt} enabled indexer(s)` },
+    { label: 'Plex Media Server', ok: r.plexReady, detail: plex.connected ? `${plex.server_name || plex.friendly_name || 'Connected'} (${plex.sections_count ?? 0} sections)` : 'Not connected' },
+    { label: 'Primary Email Alerts (monarr@)', ok: r.emailReady, detail: emailCfg.address || 'Not configured' },
+   ];
+   const optionalChecklist = [
+    { label: 'Private Tracker IRC Listener', ok: r.ircReady, detail: ircNets.map(n => `${n.name} (${(n.joined_channels || []).join(', ') || 'connecting'})`).join(' | ') || 'Not connected' },
+    { label: 'Two-Way IRC Email Bridge (irc@)', ok: r.bridgeReady, detail: bridgeCfg.bridge_address ? `${bridgeCfg.bridge_address} -> ${(bridgeCfg.allowed_reply_senders || []).join(', ')}` : 'Not configured' },
+    { label: `AI Assistant (${activeAiId})`, ok: Boolean(aiCfg5.active_ready || r.aiReady), detail: `${activeAiId} · ${activeAiModel} (${assistant.url || '127.0.0.1:8788'})` },
    ];
    const locks = [
     { name: 'Listen-Only IRC Racing', ok: safety.racer_listen_only !== false, desc: 'Zero automatic torrent grabs or unsolicited IRC chatter.' },
@@ -9320,18 +10029,23 @@
     { name: 'qBit & Guardian Shadow Locks', ok: Boolean(safety.qbit_read_only && safety.guardian_dry_run), desc: `qBit write categories: ${(safety.qbit_allowed_write_categories || ['tv-sonarr']).join(', ') || 'none'} · Guardian dry-run: ${Boolean(safety.guardian_dry_run)}` },
    ];
 
+   const renderChecklistRow = (item) =>
+    el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);' },
+     el('div', {},
+      el('div', { class: 'small', style: 'font-weight:700;', text: item.label }),
+      el('div', { class: 'small muted', text: item.detail })
+     ),
+     pill(item.ok ? 'Ready' : 'Action Needed', item.ok ? 'ok' : 'warn')
+    );
+
    children.push(
     el('div', { class: 'onb-card' },
-     el('strong', { text: '5. Readiness Checklist' }),
-     el('div', { class: 'view-stack', style: 'gap:8px;' }, ...checklist.map(item =>
-      el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);' },
-       el('div', {},
-        el('div', { class: 'small', style: 'font-weight:700;', text: item.label }),
-        el('div', { class: 'small muted', text: item.detail })
-       ),
-       pill(item.ok ? 'Ready' : 'Action Needed', item.ok ? 'ok' : 'warn')
-      )
-     ))
+     el('strong', { text: 'Core Setup Checklist' }),
+     el('div', { class: 'view-stack', style: 'gap:8px;' }, ...coreChecklist.map(renderChecklistRow))
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Optional Automation' }),
+     el('div', { class: 'view-stack', style: 'gap:8px;' }, ...optionalChecklist.map(renderChecklistRow))
     ),
     el('div', { class: 'onb-card' },
      el('strong', { text: 'Active Safety Locks (Human-Factors Guardrails)' }),
@@ -9360,9 +10074,9 @@
      text: 'Back',
      onclick: () => { if (onbState.step > 0) { onbState.inlineNotice = null; onbState.step -= 1; renderOnboardingWizard(); } },
     }),
-    el('span', { class: 'small muted', text: `Step ${onbState.step + 1} of 5` }),
+    el('span', { class: 'small muted', text: `Step ${onbState.step + 1} of 7` }),
     el('div', { class: 'flex', style: 'gap:8px;' },
-     onbState.step < 4
+     onbState.step < 6
       ? el('button', {
          class: 'btn sm primary',
          type: 'button',
@@ -9381,7 +10095,7 @@
  }
 
  window.openOnboardingWizard = async (startStep) => {
-  if (typeof startStep === 'number') onbState.step = Math.max(0, Math.min(4, startStep));
+  if (typeof startStep === 'number') onbState.step = Math.max(0, Math.min(6, startStep));
   onbState.inlineNotice = null;
   document.getElementById('onboarding-modal').classList.remove('hidden');
   renderOnboardingWizard();

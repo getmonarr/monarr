@@ -1524,19 +1524,16 @@ mod tests {
             kind: IndexerKind::Torznab,
             url,
             api_key: Some(SecretString::new("btn_secret_api_key_0123456789")),
-            cookie: None,
             enabled: true,
             requests_per_minute: 2,
             burst: 2,
             priority: 10,
             categories: vec![5000],
-            rss_interval_secs: None,
             max_queries_per_hour: Some(150),
             interactive_reserve: Some(30),
             hunt_enabled: true,
-            proxy_url: None,
             ignore_env_proxy: Some(true),
-            egress_group: None,
+            ..Default::default()
         }
     }
 

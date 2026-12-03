@@ -28,6 +28,15 @@ pub trait ControlPlane: Send + Sync {
     async fn search_indexers(&self, _query: SearchQuery) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
+    async fn indexer_presets(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "presets": [], "groups": [] }))
+    }
+    async fn upsert_native_indexer(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn delete_native_indexer(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         Err(MonarrError::ModuleUnavailable("transfers".into()))
