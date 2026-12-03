@@ -2499,7 +2499,7 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "guardian")]
     async fn guardian_audit(&self) -> Result<Value> {
         if let Some(cached) = self.guardian.last_report().await {
-            if (chrono::Utc::now() - cached.generated_at).num_seconds() < 30 {
+            if (chrono::Utc::now() - cached.generated_at).num_seconds() < 120 {
                 return serde_json::to_value(cached)
                     .map_err(|e| MonarrError::Internal(e.to_string()));
             }
