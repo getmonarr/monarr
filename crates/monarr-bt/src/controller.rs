@@ -900,7 +900,7 @@ mod tests {
             .expect("should widen gates on 0.99% overhead");
         assert_eq!(d1.source, "deterministic");
         assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 3000);
-        assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1650);
+        assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1150);
 
         // Cooldown respected, then disk write pressure triggers max_in_flight_pieces_cap backoff.
         let mut s2 = dummy_snap(dials.epoch(), 0.97, 200_000_000, 200_050_000, 500_000);
