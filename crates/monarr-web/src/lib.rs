@@ -3,6 +3,7 @@ pub mod qbit_compat;
 pub mod sonarr_compat;
 
 use async_trait::async_trait;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -14,7 +15,7 @@ use monarr_core::config::WebConfig;
 use monarr_core::{
     redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
     ModuleId, ModuleState, MonarrError, MonarrEvent, Result, SearchQuery, SecretString,
-    TransferAction, TransferSource, TransferState,
+    TransferAction, TransferInfo, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -53,6 +54,279 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
+const MAX_WANTED_CACHE_KEYS: usize = 32;
+
+/// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
+pub(crate) struct SingleFlightCache<T> {
+    ttl: Duration,
+    inner: tokio::sync::RwLock<Option<(Instant, Arc<T>)>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl<T> SingleFlightCache<T> {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            inner: tokio::sync::RwLock::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn get_or_fetch<F, Fut>(&self, fetch: F) -> Result<Arc<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        {
+            let guard = self.inner.read().await;
+            if let Some((at, val)) = guard.as_ref() {
+                if at.elapsed() < self.ttl {
+                    return Ok(Arc::clone(val));
+                }
+            }
+        }
+        let _refresh = self.refresh_lock.lock().await;
+        {
+            let guard = self.inner.read().await;
+            if let Some((at, val)) = guard.as_ref() {
+                if at.elapsed() < self.ttl {
+                    return Ok(Arc::clone(val));
+                }
+            }
+        }
+        let fresh = Arc::new(fetch().await?);
+        let mut guard = self.inner.write().await;
+        *guard = Some((Instant::now(), Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
+    async fn invalidate(&self) {
+        let mut guard = self.inner.write().await;
+        *guard = None;
+    }
+}
+
+/// Shared short-TTL read cache across heavy web API endpoints so concurrent sessions share one fetch and serialization.
+pub(crate) struct WebReadCache {
+    transfers: SingleFlightCache<Vec<TransferInfo>>,
+    transfers_full_json: SingleFlightCache<Bytes>,
+    library_all: SingleFlightCache<Vec<CatalogItem>>,
+    library_full_json: SingleFlightCache<Bytes>,
+    wanted_missing: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
+    wanted_cutoff: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
+    wanted_unreleased: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
+    wanted_full_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
+    guardian_audit_json: SingleFlightCache<Bytes>,
+}
+
+impl WebReadCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            transfers: SingleFlightCache::new(Duration::from_secs(4)),
+            transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
+            library_all: SingleFlightCache::new(Duration::from_secs(5)),
+            library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
+            wanted_missing: Mutex::new(HashMap::new()),
+            wanted_cutoff: Mutex::new(HashMap::new()),
+            wanted_unreleased: Mutex::new(HashMap::new()),
+            wanted_full_json: Mutex::new(HashMap::new()),
+            guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
+        }
+    }
+
+    fn slot_for_key<T>(
+        map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>,
+        key: &str,
+        ttl: Duration,
+    ) -> Arc<SingleFlightCache<T>> {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(key) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_WANTED_CACHE_KEYS {
+            guard.clear();
+        }
+        let created = Arc::new(SingleFlightCache::new(ttl));
+        guard.insert(key.to_string(), Arc::clone(&created));
+        created
+    }
+
+    pub(crate) async fn get_transfers(&self, st: &WebAppState) -> Result<Arc<Vec<TransferInfo>>> {
+        self.transfers
+            .get_or_fetch(|| st.control.list_transfers())
+            .await
+    }
+
+    pub(crate) async fn get_transfers_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        #[derive(Serialize)]
+        struct TransfersPayload<'a> {
+            transfers: &'a [TransferInfo],
+            total: usize,
+        }
+        self.transfers_full_json
+            .get_or_fetch(|| async {
+                let list = self.get_transfers(st).await?;
+                let raw = serde_json::to_vec(&TransfersPayload {
+                    transfers: list.as_slice(),
+                    total: list.len(),
+                })
+                .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
+        self.library_all
+            .get_or_fetch(|| st.control.list_library(None))
+            .await
+    }
+
+    pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        #[derive(Serialize)]
+        struct LibraryPayload<'a> {
+            items: &'a [Value],
+            total: usize,
+        }
+        self.library_full_json
+            .get_or_fetch(|| async {
+                let items = self.get_library_all(st).await?;
+                let now = chrono::Utc::now();
+                let mut enriched = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    enriched.push(enrich_library_item_value(item, now));
+                }
+                let raw = serde_json::to_vec(&LibraryPayload {
+                    items: enriched.as_slice(),
+                    total: enriched.len(),
+                })
+                .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_wanted_missing(
+        &self,
+        st: &WebAppState,
+        kind: Option<MediaKind>,
+    ) -> Result<Arc<Value>> {
+        let key = media_kind_cache_key(kind);
+        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(8));
+        slot.get_or_fetch(|| st.control.wanted_missing(kind)).await
+    }
+
+    pub(crate) async fn get_wanted_cutoff(
+        &self,
+        st: &WebAppState,
+        kind: Option<MediaKind>,
+    ) -> Result<Arc<Value>> {
+        let key = media_kind_cache_key(kind);
+        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(8));
+        slot.get_or_fetch(|| st.control.wanted_cutoff(kind)).await
+    }
+
+    pub(crate) async fn get_wanted_unreleased(
+        &self,
+        st: &WebAppState,
+        kind: Option<MediaKind>,
+        stage: Option<&str>,
+    ) -> Result<Arc<Value>> {
+        let key = format!(
+            "{}:{}",
+            media_kind_cache_key(kind),
+            stage.unwrap_or("").trim()
+        );
+        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(8));
+        slot.get_or_fetch(|| st.control.wanted_unreleased(kind, stage))
+            .await
+    }
+
+    pub(crate) async fn get_wanted_full_json<F, Fut>(
+        &self,
+        full_key: &str,
+        fetch_val: F,
+    ) -> Result<Arc<Bytes>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Value>>>,
+    {
+        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(8));
+        slot.get_or_fetch(|| async {
+            let val = fetch_val().await?;
+            let raw =
+                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            Ok(Bytes::from(raw))
+        })
+        .await
+    }
+
+    pub(crate) async fn get_guardian_audit_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.guardian_audit_json
+            .get_or_fetch(|| async {
+                let val = st.control.guardian_audit().await?;
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn invalidate_transfers(&self) {
+        self.transfers.invalidate().await;
+        self.transfers_full_json.invalidate().await;
+    }
+
+    pub(crate) async fn invalidate_library_and_wanted(&self) {
+        self.library_all.invalidate().await;
+        self.library_full_json.invalidate().await;
+        Self::invalidate_map(&self.wanted_missing).await;
+        Self::invalidate_map(&self.wanted_cutoff).await;
+        Self::invalidate_map(&self.wanted_unreleased).await;
+        Self::invalidate_map(&self.wanted_full_json).await;
+    }
+
+    pub(crate) async fn invalidate_guardian_and_transfers(&self) {
+        self.guardian_audit_json.invalidate().await;
+        self.invalidate_transfers().await;
+    }
+
+    async fn invalidate_map<T>(map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>) {
+        let slots: Vec<_> = {
+            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        for slot in slots {
+            slot.invalidate().await;
+        }
+    }
+}
+
+fn media_kind_cache_key(kind: Option<MediaKind>) -> String {
+    kind.map_or_else(|| "all".to_string(), |k| format!("{k:?}"))
+}
+
+fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::Utc>) -> Value {
+    let (avail_state, eff_date) = classify_movie_availability(item, now);
+    let mut val = serde_json::to_value(item).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("availability_state".into(), json!(avail_state));
+        obj.insert("effective_release_date".into(), json!(eff_date));
+    }
+    val
+}
+
+fn bytes_json_response(bytes: Bytes) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response()
+}
 
 #[derive(Debug, Default, Clone, Serialize)]
 struct RouteStats {
@@ -719,7 +993,19 @@ async fn web_telemetry_middleware(
     let status = resp.status().as_u16();
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
-    if status >= 500 || duration_ms >= 3000 {
+    let slow_threshold_ms: u64 = {
+        let norm_path = normalize_route_path(&path);
+        if norm_path == "/api/v1/guardian/btn-intel"
+            || norm_path == "/api/v1/guardian/audit"
+            || norm_path == "/api/v1/search"
+            || norm_path.ends_with("/interactive-search")
+        {
+            10_000
+        } else {
+            3_000
+        }
+    };
+    if status >= 500 || duration_ms >= slow_threshold_ms {
         let norm_path = normalize_route_path(&path);
         warn!(
             method = %method,
@@ -1546,7 +1832,9 @@ fn build_router_with_telemetry(
         app = app.nest("/media", media_router);
     }
 
-    app.layer(Extension(Arc::clone(&web_tel)))
+    let read_cache = Arc::new(WebReadCache::new());
+    app.layer(Extension(read_cache))
+        .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
             layer_state,
             local_lan_auth_middleware,
@@ -1794,106 +2082,130 @@ async fn api_search(
 
 async fn api_transfers_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(p): Query<TransfersParams>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.list_transfers().await {
-        Ok(mut list) => {
-            let q_needle =
-                p.q.as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase);
-            let cat_needle = p
-                .category
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
-            let tag_needle = p
-                .tag
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
-            let state_needle = p
-                .state
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
+    let q_needle = p
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let cat_needle = p
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tag_needle = p
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let state_needle = p
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let has_filters = q_needle.is_some()
+        || cat_needle.is_some()
+        || tag_needle.is_some()
+        || state_needle.is_some();
+    let has_paging = p.offset.is_some() || p.limit.is_some();
 
-            if q_needle.is_some()
-                || cat_needle.is_some()
-                || tag_needle.is_some()
-                || state_needle.is_some()
-            {
-                list.retain(|t| {
-                    if let Some(ref q) = q_needle {
-                        let name_match = t.name.to_ascii_lowercase().contains(q);
-                        let hash_match = t.info_hash.to_ascii_lowercase().contains(q);
-                        let tracker_match = t
-                            .tracker_domain
-                            .as_deref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(q));
-                        if !(name_match || hash_match || tracker_match) {
-                            return false;
-                        }
-                    }
-                    if let Some(ref cat) = cat_needle {
-                        if t.category
-                            .as_deref()
-                            .is_none_or(|c| c.to_ascii_lowercase() != *cat)
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(ref tag) = tag_needle {
-                        if !t.tags.iter().any(|tg| tg.to_ascii_lowercase() == *tag) {
-                            return false;
-                        }
-                    }
-                    if let Some(ref st_f) = state_needle {
-                        if transfer_state_str(t.state) != st_f {
-                            return false;
-                        }
-                    }
-                    true
-                });
-            }
+    if !has_filters && !has_paging {
+        return match cache.get_transfers_full_json(&st).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        };
+    }
 
-            let total = list.len();
-            if p.offset.is_some() || p.limit.is_some() {
-                let offset = p.offset.unwrap_or(0);
-                let iter = list.into_iter().skip(offset);
-                let paged: Vec<_> = match p.limit {
-                    Some(lim) => iter.take(lim).collect(),
-                    None => iter.collect(),
-                };
-                Json(json!({
-                    "transfers": paged,
-                    "total": total,
-                    "offset": offset,
-                    "limit": p.limit,
-                }))
-                .into_response()
-            } else {
-                Json(json!({
-                    "transfers": list,
-                    "total": total,
-                }))
-                .into_response()
+    let list = match cache.get_transfers(&st).await {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    };
+
+    let matched: Vec<&TransferInfo> = list
+        .iter()
+        .filter(|t| {
+            if let Some(ref q) = q_needle {
+                let name_match = t.name.to_ascii_lowercase().contains(q);
+                let hash_match = t.info_hash.to_ascii_lowercase().contains(q);
+                let tracker_match = t
+                    .tracker_domain
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+                if !(name_match || hash_match || tracker_match) {
+                    return false;
+                }
             }
-        }
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            if let Some(ref cat) = cat_needle {
+                if t.category
+                    .as_deref()
+                    .is_none_or(|c| c.to_ascii_lowercase() != *cat)
+                {
+                    return false;
+                }
+            }
+            if let Some(ref tag) = tag_needle {
+                if !t.tags.iter().any(|tg| tg.to_ascii_lowercase() == *tag) {
+                    return false;
+                }
+            }
+            if let Some(ref st_f) = state_needle {
+                if transfer_state_str(t.state) != st_f {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total = matched.len();
+    #[derive(Serialize)]
+    struct TransfersSlicePayload<'a> {
+        transfers: Vec<&'a TransferInfo>,
+        total: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<Option<usize>>,
+    }
+
+    if has_paging {
+        let offset = p.offset.unwrap_or(0);
+        let iter = matched.into_iter().skip(offset);
+        let paged: Vec<&TransferInfo> = match p.limit {
+            Some(lim) => iter.take(lim).collect(),
+            None => iter.collect(),
+        };
+        Json(TransfersSlicePayload {
+            transfers: paged,
+            total,
+            offset: Some(offset),
+            limit: Some(p.limit),
+        })
+        .into_response()
+    } else {
+        Json(TransfersSlicePayload {
+            transfers: matched,
+            total,
+            offset: None,
+            limit: None,
+        })
+        .into_response()
     }
 }
 
 async fn api_transfer_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<AddTransferBody>,
 ) -> Response {
@@ -1932,13 +2244,17 @@ async fn api_transfer_add(
         })
         .await
     {
-        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Ok(info) => {
+            cache.invalidate_transfers().await;
+            (StatusCode::CREATED, Json(info)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_transfer_control(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     Json(body): Json<ControlTransferBody>,
@@ -1959,7 +2275,10 @@ async fn api_transfer_control(
         _ => DeletePolicy::SafeHardlink,
     };
     match st.control.control_transfer(&hash, action, policy).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            cache.invalidate_transfers().await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -2288,6 +2607,7 @@ fn classify_movie_availability(
 
 async fn api_library_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(p): Query<LibraryParams>,
 ) -> Response {
@@ -2295,97 +2615,105 @@ async fn api_library_list(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind = p.kind.as_deref().and_then(MediaKind::parse);
+    let q_needle = p
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let avail_filter = p
+        .availability
+        .as_deref()
+        .or(p.status.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let has_paging = p.offset.is_some() || p.limit.is_some();
+
+    if kind.is_none() && q_needle.is_none() && avail_filter.is_none() && !has_paging {
+        return match cache.get_library_full_json(&st).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        };
+    }
+
+    let items = match cache.get_library_all(&st).await {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    };
     let now = chrono::Utc::now();
-    match st.control.list_library(kind).await {
-        Ok(items) => {
-            let q_needle =
-                p.q.as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase);
-            let avail_filter = p
-                .availability
+    let matched: Vec<&CatalogItem> = items
+        .iter()
+        .filter(|item| kind.map_or(true, |k| item.kind == k))
+        .filter(|item| {
+            let Some(ref q) = q_needle else {
+                return true;
+            };
+            let title_match = item.title.to_ascii_lowercase().contains(q);
+            let ext_match = item
+                .external_id
                 .as_deref()
-                .or(p.status.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
-
-            let enriched: Vec<Value> = items
-                .into_iter()
-                .filter(|item| {
-                    let Some(ref q) = q_needle else {
-                        return true;
-                    };
-                    let title_match = item.title.to_ascii_lowercase().contains(q);
-                    let ext_match = item
-                        .external_id
-                        .as_deref()
-                        .is_some_and(|e| e.to_ascii_lowercase().contains(q));
-                    let path_match = item
-                        .root_path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(q);
-                    title_match || ext_match || path_match
-                })
-                .filter_map(|item| {
-                    let (avail_state, eff_date) = classify_movie_availability(&item, now);
-                    if let Some(ref af) = avail_filter {
-                        let matched = match af.as_str() {
-                            "on_disk" | "available" => avail_state == "on_disk",
-                            "missing_released" | "wanted" => avail_state == "missing_released",
-                            "unreleased" => {
-                                matches!(avail_state, "in_cinemas" | "upcoming" | "tba")
-                            }
-                            "in_cinemas" => avail_state == "in_cinemas",
-                            "upcoming" => avail_state == "upcoming",
-                            "tba" => avail_state == "tba",
-                            "unmonitored" => avail_state == "unmonitored",
-                            other => item.status.eq_ignore_ascii_case(other),
-                        };
-                        if !matched {
-                            return None;
-                        }
-                    }
-                    let mut val = serde_json::to_value(&item).unwrap_or(Value::Null);
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("availability_state".into(), json!(avail_state));
-                        obj.insert("effective_release_date".into(), json!(eff_date));
-                    }
-                    Some(val)
-                })
-                .collect();
-
-            let total = enriched.len();
-            if p.offset.is_some() || p.limit.is_some() {
-                let offset = p.offset.unwrap_or(0);
-                let iter = enriched.into_iter().skip(offset);
-                let paged: Vec<_> = match p.limit {
-                    Some(lim) => iter.take(lim).collect(),
-                    None => iter.collect(),
-                };
-                Json(json!({
-                    "items": paged,
-                    "total": total,
-                    "offset": offset,
-                    "limit": p.limit,
-                }))
-                .into_response()
-            } else {
-                Json(json!({
-                    "items": enriched,
-                    "total": total,
-                }))
-                .into_response()
+                .is_some_and(|e| e.to_ascii_lowercase().contains(q));
+            let path_match = item
+                .root_path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(q);
+            title_match || ext_match || path_match
+        })
+        .filter(|item| {
+            let Some(ref af) = avail_filter else {
+                return true;
+            };
+            let (avail_state, _) = classify_movie_availability(item, now);
+            match af.as_str() {
+                "on_disk" | "available" => avail_state == "on_disk",
+                "missing_released" | "wanted" => avail_state == "missing_released",
+                "unreleased" => matches!(avail_state, "in_cinemas" | "upcoming" | "tba"),
+                "in_cinemas" => avail_state == "in_cinemas",
+                "upcoming" => avail_state == "upcoming",
+                "tba" => avail_state == "tba",
+                "unmonitored" => avail_state == "unmonitored",
+                other => item.status.eq_ignore_ascii_case(other),
             }
-        }
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        })
+        .collect();
+
+    let total = matched.len();
+    if has_paging {
+        let offset = p.offset.unwrap_or(0);
+        let iter = matched.into_iter().skip(offset);
+        let paged_items: Vec<&CatalogItem> = match p.limit {
+            Some(lim) => iter.take(lim).collect(),
+            None => iter.collect(),
+        };
+        let enriched: Vec<Value> = paged_items
+            .into_iter()
+            .map(|item| enrich_library_item_value(item, now))
+            .collect();
+        Json(json!({
+            "items": enriched,
+            "total": total,
+            "offset": offset,
+            "limit": p.limit,
+        }))
+        .into_response()
+    } else {
+        let enriched: Vec<Value> = matched
+            .into_iter()
+            .map(|item| enrich_library_item_value(item, now))
+            .collect();
+        Json(json!({
+            "items": enriched,
+            "total": total,
+        }))
+        .into_response()
     }
 }
 
 async fn api_library_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -2393,13 +2721,17 @@ async fn api_library_add(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.add_library_item(body).await {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(item) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(item)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_library_discover(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2411,7 +2743,10 @@ async fn api_library_discover(
         Err(resp) => return resp,
     };
     match st.control.discover_library(payload).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -2428,6 +2763,7 @@ async fn api_arr_discover(State(st): State<WebAppState>, headers: HeaderMap) -> 
 
 async fn api_arr_port(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2439,7 +2775,10 @@ async fn api_arr_port(
         Err(resp) => return resp,
     };
     match st.control.port_local_arr(payload).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -2562,6 +2901,7 @@ async fn api_tv_monitor(
 
 async fn api_library_node_monitor(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath((id, node_id)): AxumPath<(String, String)>,
     Json(body): Json<NodeMonitorBody>,
@@ -2569,11 +2909,14 @@ async fn api_library_node_monitor(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(
-        st.control
-            .library_node_monitor(&id, &node_id, body.monitored)
-            .await,
-    )
+    let res = st
+        .control
+        .library_node_monitor(&id, &node_id, body.monitored)
+        .await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_movie_detail(
@@ -2610,11 +2953,16 @@ async fn api_library_interactive_search(
     json_control_result(st.control.interactive_search(&id, req).await)
 }
 
-fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response {
-    let val = match res {
-        Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
-    };
+async fn serve_wanted_cached<F, Fut>(
+    cache: &WebReadCache,
+    full_key: &str,
+    params: &WantedParams,
+    fetch_val: F,
+) -> Response
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<Value>>>,
+{
     let q_str = params
         .q
         .as_deref()
@@ -2623,15 +2971,25 @@ fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response
         .map(str::to_ascii_lowercase);
     let has_paging = params.offset.is_some() || params.limit.is_some() || q_str.is_some();
     if !has_paging {
-        return Json(val).into_response();
+        return match cache.get_wanted_full_json(full_key, fetch_val).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => json_err(err_status(&e), e.to_string()),
+        };
     }
+    match fetch_val().await {
+        Ok(val) => paginate_wanted_value(&val, params, q_str.as_deref()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+fn paginate_wanted_value(val: &Value, params: &WantedParams, q_str: Option<&str>) -> Response {
     let Some(items) = val.get("items").and_then(Value::as_array) else {
         return Json(val).into_response();
     };
     let filtered: Vec<&Value> = items
         .iter()
         .filter(|item| {
-            let Some(ref q) = q_str else {
+            let Some(q) = q_str else {
                 return true;
             };
             [
@@ -2677,6 +3035,7 @@ fn paginate_wanted_result(res: Result<Value>, params: &WantedParams) -> Response
 
 async fn api_wanted_missing(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<WantedParams>,
 ) -> Response {
@@ -2687,11 +3046,13 @@ async fn api_wanted_missing(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    paginate_wanted_result(st.control.wanted_missing(kind).await, &q)
+    let full_key = format!("missing:{}", media_kind_cache_key(kind));
+    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_missing(&st, kind)).await
 }
 
 async fn api_wanted_unreleased(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<WantedParams>,
 ) -> Response {
@@ -2702,14 +3063,20 @@ async fn api_wanted_unreleased(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    paginate_wanted_result(
-        st.control.wanted_unreleased(kind, q.stage.as_deref()).await,
-        &q,
-    )
+    let full_key = format!(
+        "unreleased:{}:{}",
+        media_kind_cache_key(kind),
+        q.stage.as_deref().unwrap_or("").trim()
+    );
+    serve_wanted_cached(&cache, &full_key, &q, || {
+        cache.get_wanted_unreleased(&st, kind, q.stage.as_deref())
+    })
+    .await
 }
 
 async fn api_wanted_cutoff(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<WantedParams>,
 ) -> Response {
@@ -2720,7 +3087,8 @@ async fn api_wanted_cutoff(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    paginate_wanted_result(st.control.wanted_cutoff(kind).await, &q)
+    let full_key = format!("cutoff:{}", media_kind_cache_key(kind));
+    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_cutoff(&st, kind)).await
 }
 
 async fn api_activity_queue(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -2780,6 +3148,7 @@ async fn api_library_rename_preview(
 
 async fn api_library_rename_apply(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
@@ -2795,7 +3164,11 @@ async fn api_library_rename_apply(
             Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
         }
     };
-    json_control_result(st.control.rename_apply(&id, dry_run).await)
+    let res = st.control.rename_apply(&id, dry_run).await;
+    if res.is_ok() && !dry_run {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2947,18 +3320,23 @@ async fn api_naming_set(
     json_control_result(st.control.naming_config_set(kind, body).await)
 }
 
-async fn api_guardian_audit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_guardian_audit(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.guardian_audit().await {
-        Ok(v) => Json(v).into_response(),
+    match cache.get_guardian_audit_json(&st).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }
 
 async fn api_guardian_prune(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<PruneBody>,
 ) -> Response {
@@ -2970,12 +3348,18 @@ async fn api_guardian_prune(
         "force_delete" => DeletePolicy::ForceDelete,
         _ => DeletePolicy::SafeHardlink,
     });
+    let dry_run = body.dry_run.unwrap_or(true);
     match st
         .control
-        .guardian_prune(Some(body.dry_run.unwrap_or(true)), policy)
+        .guardian_prune(Some(dry_run), policy)
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            if !dry_run {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -3116,6 +3500,7 @@ async fn api_library_search(
 
 async fn api_library_grab(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(mut body): Json<Value>,
@@ -3125,7 +3510,11 @@ async fn api_library_grab(
     }
     resolve_cached_search_url(&mut body);
     match st.control.library_item_grab(&id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -3146,6 +3535,7 @@ async fn api_library_nodes(
 
 async fn api_library_node_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
@@ -3154,13 +3544,17 @@ async fn api_library_node_add(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.add_library_node(&id, body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_library_external_id_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
@@ -3169,13 +3563,17 @@ async fn api_library_external_id_add(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.add_external_id(&id, body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_transfer_blocklist(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
     body: axum::body::Bytes,
@@ -3192,7 +3590,10 @@ async fn api_transfer_blocklist(
         .and_then(|v| v.as_str())
         .unwrap_or("operator blocklisted");
     match st.control.blocklist_transfer(&hash, reason).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -8315,5 +8716,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_auto.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn single_flight_cache_coalesces_concurrent_fetches_and_invalidates() {
+        let cache = Arc::new(SingleFlightCache::<usize>::new(Duration::from_secs(30)));
+        let calls = Arc::new(AtomicU64::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let c = Arc::clone(&cache);
+            let n = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                c.get_or_fetch(|| async {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let v = n.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(v as usize)
+                })
+                .await
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            let val = h.await.unwrap();
+            assert_eq!(*val, 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        cache.invalidate().await;
+        let next = cache
+            .get_or_fetch(|| async {
+                let v = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(v as usize)
+            })
+            .await
+            .unwrap();
+        assert_eq!(*next, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
