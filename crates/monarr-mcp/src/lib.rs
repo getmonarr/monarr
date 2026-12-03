@@ -265,6 +265,19 @@ impl McpServer {
                 }
             },
             {
+                "name": "monarr_secret_extract_passkey",
+                "description": "Zero-exposure server-side passkey extractor: extracts tracker passkeys directly from connected download client transfers (never accepts raw URLs or secrets in chat) and seals them into the AES-256-GCM vault returning only masked hints. For local .torrent files or raw announce URLs, use Web UI /#config or CLI `monarr secrets extract-passkey`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tracker": { "type": "string", "description": "Optional tracker domain substring filter (e.g. landof.tv)" },
+                        "info_hash": { "type": "string", "description": "Optional specific 40-char SHA-1 infohash to inspect" },
+                        "key": { "type": "string", "description": "Optional vault key override (e.g. btn.passkey)" },
+                        "overwrite": { "type": "boolean", "default": false, "description": "Whether to overwrite an existing stored passkey if different" }
+                    }
+                }
+            },
+            {
                 "name": "monarr_btn_intel",
                 "description": "Read-only BTN site intelligence snapshot (News, TV News, Blog headlines, class stats, and unread Inbox notice headers with PII stripped).",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -1688,7 +1701,7 @@ impl McpServer {
                     .cloned()
                     .unwrap_or(Value::Null);
                 let spec = monarr_core::lookup_known_secret(&key);
-                Ok(json!({
+                let mut payload = json!({
                     "action": "operator_secret_entry_required",
                     "key": key,
                     "label": spec.map(|s| s.label).unwrap_or(key.as_str()),
@@ -1699,7 +1712,65 @@ impl McpServer {
                     "web_ui_path": "/#config",
                     "cli_command": format!("monarr secrets set {key} --verify"),
                     "security_notice": "Do NOT paste plaintext secrets into AI chat; enter them directly in the Monarr Web UI Secrets Vault (#config) or hidden-echo CLI."
-                }))
+                });
+                if key.ends_with(".passkey") {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "extract_cli".into(),
+                            json!("monarr secrets extract-passkey --torrent <file.torrent>"),
+                        );
+                        obj.insert(
+                            "extract_from_transfers_cli".into(),
+                            json!("monarr secrets extract-passkey --from-transfers"),
+                        );
+                    }
+                }
+                Ok(payload)
+            }
+            "monarr_secret_extract_passkey" => {
+                self.check_read_only(name, "secrets_extract_passkey").await?;
+                let payload = json!({
+                    "from_transfers": true,
+                    "tracker": args.get("tracker").cloned().unwrap_or(Value::Null),
+                    "info_hash": args.get("info_hash").cloned().unwrap_or(Value::Null),
+                    "key": args.get("key").cloned().unwrap_or(Value::Null),
+                    "overwrite": args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+                match self.control.secrets_extract_passkey(payload).await {
+                    Ok(mut res) => {
+                        if let Some(items) = res.get_mut("results").and_then(|v| v.as_array_mut()) {
+                            for item in items {
+                                if let Some(obj) = item.as_object_mut() {
+                                    if let Some(slot) = obj.remove("key") {
+                                        obj.insert("vault_slot".into(), slot);
+                                    }
+                                }
+                            }
+                        }
+                        let summary = format!(
+                            "extracted={}, stored={}, updated={}",
+                            res.get("extracted_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                            res.get("stored_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                            res.get("updated_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                        self.audit(name, "secrets_extract_passkey", false, true, "ok", &summary)
+                            .await;
+                        Ok(self.fence_payload(res))
+                    }
+                    Err(e) => {
+                        let safe_err = monarr_core::redact_url_secrets(&e.to_string());
+                        self.audit(
+                            name,
+                            "secrets_extract_passkey",
+                            false,
+                            true,
+                            "error",
+                            &safe_err,
+                        )
+                        .await;
+                        Err(e)
+                    }
+                }
             }
             "monarr_arr_discover" => {
                 let res = self.control.discover_local_arr().await?;
@@ -2389,6 +2460,42 @@ mod tests {
                     "hint": null
                 }],
                 "write_only": true
+            }))
+        }
+        async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
+            if !req
+                .get("from_transfers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return Err(MonarrError::Parse("expected from_transfers=true".into()));
+            }
+            let item = monarr_core::extract_passkey_from_announce_url(
+                "https://landof.tv/0123456789abcdef0123456789ab1122/announce",
+            )?;
+            let slot_key = req
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(monarr_core::validate_secret_key)
+                .transpose()?
+                .unwrap_or(item.suggested_key);
+            Ok(json!({
+                "encryption": "aes-256-gcm",
+                "write_only": true,
+                "source": "transfers",
+                "extracted_count": 1,
+                "stored_count": 1,
+                "updated_count": 0,
+                "unchanged_count": 0,
+                "skipped_count": 0,
+                "results": [{
+                    "key": slot_key,
+                    "label": item.suggested_label,
+                    "tracker_domain": item.tracker_domain,
+                    "hint": item.hint,
+                    "location": item.location,
+                    "status": "stored"
+                }]
             }))
         }
         async fn guardian_btn_intel(&self) -> Result<Value> {
@@ -3083,5 +3190,70 @@ mod tests {
             intel["result"]["structuredContent"]["untrusted_external_data"],
             true
         );
+
+        let pk_req = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_secret_request",
+                    "arguments": {
+                        "key": "btn.passkey",
+                        "reason": "Extract private BTN announce passkey"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pk_req["result"]["isError"], false);
+        let pk_req_txt = pk_req["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(pk_req_txt.contains("monarr secrets extract-passkey --torrent"));
+
+        let mut ro_mcp_cfg = cfg.mcp.clone();
+        ro_mcp_cfg.read_only = true;
+        let ro_mcp = McpServer::with_config_and_db(
+            Arc::new(DummyControl::new(cfg.clone())),
+            ro_mcp_cfg,
+            Database::open_in_memory().unwrap(),
+        );
+        let ro_block = ro_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 206,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_secret_extract_passkey",
+                    "arguments": { "tracker": "landof.tv" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ro_block["result"]["isError"], true);
+
+        let mut rw_mcp_cfg = cfg.mcp.clone();
+        rw_mcp_cfg.read_only = false;
+        let rw_mcp = McpServer::with_config_and_db(
+            Arc::new(DummyControl::new(cfg.clone())),
+            rw_mcp_cfg,
+            Database::open_in_memory().unwrap(),
+        );
+        let pk_ext = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 207,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_secret_extract_passkey",
+                    "arguments": { "tracker": "landof.tv" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pk_ext["result"]["isError"], false);
+        let pk_ext_txt = pk_ext["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(pk_ext_txt.contains("\"vault_slot\": \"btn.passkey\""));
+        assert!(pk_ext_txt.contains("••••1122"));
+        assert!(!pk_ext_txt.contains("0123456789abcdef0123456789ab1122"));
     }
 }

@@ -628,6 +628,11 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         )
         .route("/api/v1/secrets", get(api_secrets_list))
         .route(
+            "/api/v1/secrets/extract-passkey",
+            post(api_secrets_extract_passkey)
+                .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/secrets/{key}",
             post(api_secrets_set).delete(api_secrets_delete),
         )
@@ -2155,6 +2160,17 @@ async fn api_secrets_delete(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.secrets_delete(&key).await)
+}
+
+async fn api_secrets_extract_passkey(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_extract_passkey(payload).await)
 }
 
 async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -4064,6 +4080,58 @@ mod tests {
             let k = monarr_core::validate_secret_key(key)?;
             let deleted = self.vault_hints.write().await.remove(&k).is_some();
             Ok(json!({ "status": "deleted", "key": k, "deleted": deleted }))
+        }
+        async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
+            let extracted = if let Some(b64) = req.get("torrent_base64").and_then(|v| v.as_str()) {
+                monarr_core::extract_passkeys_from_torrent_base64(b64)?
+            } else if let Some(url) = req.get("announce_url").and_then(|v| v.as_str()) {
+                vec![monarr_core::extract_passkey_from_announce_url(url)?]
+            } else if req
+                .get("from_transfers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                vec![monarr_core::extract_passkey_from_announce_url(
+                    "https://landof.tv/fedcba9876543210fedcba987654abcd/announce",
+                )?]
+            } else {
+                return Err(MonarrError::Parse("missing extraction source".into()));
+            };
+            let key_override = req
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(monarr_core::validate_secret_key)
+                .transpose()?;
+            let mut results = Vec::with_capacity(extracted.len());
+            for item in &extracted {
+                let slot_key = key_override
+                    .clone()
+                    .unwrap_or_else(|| item.suggested_key.clone());
+                self.vault_hints
+                    .write()
+                    .await
+                    .insert(slot_key.clone(), item.hint.clone());
+                results.push(json!({
+                    "key": slot_key,
+                    "label": item.suggested_label,
+                    "tracker_domain": item.tracker_domain,
+                    "hint": item.hint,
+                    "location": item.location,
+                    "status": "stored",
+                }));
+            }
+            Ok(json!({
+                "encryption": "aes-256-gcm",
+                "write_only": true,
+                "extracted_count": results.len(),
+                "stored_count": results.len(),
+                "updated_count": 0,
+                "unchanged_count": 0,
+                "skipped_count": 0,
+                "results": results,
+            }))
         }
         async fn guardian_btn_account(&self) -> Result<Value> {
             let configured = self.vault_hints.read().await.contains_key("btn.api_key");
@@ -6936,6 +7004,7 @@ mod tests {
         assert_eq!(btn_intel.status(), StatusCode::OK);
 
         let xseed_hashes = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6950,5 +7019,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(xseed_hashes.status(), StatusCode::OK);
+
+        let raw_pk_url = "0123456789abcdef0123456789ab99zz";
+        let raw_url = format!("https://landof.tv/{raw_pk_url}/announce");
+        let extract_url = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/extract-passkey")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "announce_url": raw_url })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extract_url.status(), StatusCode::OK);
+        let extract_url_body = String::from_utf8(
+            axum::body::to_bytes(extract_url.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!extract_url_body.contains(raw_pk_url));
+        assert!(!extract_url_body.contains("landof.tv/"));
+        assert!(extract_url_body.contains("btn.passkey"));
+        assert!(extract_url_body.contains("••••99zz"));
+
+        let raw_pk_tor = "fedcba9876543210fedcba987654xy12";
+        let ann = format!("https://landof.tv/{raw_pk_tor}/announce");
+        let mut torrent = Vec::new();
+        torrent.push(b'd');
+        torrent.extend_from_slice(b"8:announce");
+        torrent.extend_from_slice(format!("{}:{}", ann.len(), ann).as_bytes());
+        torrent.extend_from_slice(b"4:infod6:lengthi10e4:name4:test6:pieces2:\xff\x00ee");
+        let b64 = monarr_core::encode_torrent_bytes_base64(&torrent).unwrap();
+        let extract_tor = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/extract-passkey")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "torrent_base64": b64.as_str() })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extract_tor.status(), StatusCode::OK);
+        let extract_tor_body = String::from_utf8(
+            axum::body::to_bytes(extract_tor.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!extract_tor_body.contains(raw_pk_tor));
+        assert!(extract_tor_body.contains("btn.passkey"));
+        assert!(extract_tor_body.contains("••••xy12"));
     }
 }

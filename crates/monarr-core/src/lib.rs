@@ -2,6 +2,7 @@ pub mod arr;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod passkey;
 pub mod secret;
 pub mod traits;
 pub mod types;
@@ -11,6 +12,12 @@ pub use arr::*;
 pub use config::MonarrConfig;
 pub use error::{MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
+pub use passkey::{
+    canonical_passkey_slot, encode_torrent_bytes_base64, extract_announce_urls_from_torrent,
+    extract_passkey_from_announce_url, extract_passkeys_from_torrent,
+    extract_passkeys_from_torrent_base64, ExtractedPasskey, PasskeyLocation,
+    MAX_TORRENT_EXTRACT_BYTES,
+};
 pub use secret::{redact_url_secrets, SecretString};
 pub use traits::{
     ArrCatalogDomain, IndexerClient, LifecycleCoordinator, Module, PolicySyncProvider,
@@ -21,3 +28,4 @@ pub use vault::{
     lookup_known_secret, mask_secret_hint, validate_secret_key, KnownSecretSpec,
     SecretCatalogEntry, SecretVault, KNOWN_SECRETS,
 };
+pub use zeroize::Zeroizing;

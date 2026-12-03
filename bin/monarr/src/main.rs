@@ -189,6 +189,33 @@ enum SecretsCommands {
         #[arg(long)]
         verify: bool,
     },
+    /// Extract tracker passkey(s) from a .torrent file, hidden-input announce URL, or active transfers and seal into the vault without ever printing plaintext
+    ExtractPasskey {
+        /// Path to a local .torrent file
+        #[arg(long)]
+        torrent: Option<std::path::PathBuf>,
+        /// Read announce URL via hidden TTY prompt or piped stdin (never pass secrets as CLI flags)
+        #[arg(long)]
+        announce_url_stdin: bool,
+        /// Extract directly from active download client transfers via TransferRouter
+        #[arg(long)]
+        from_transfers: bool,
+        /// Optional tracker domain substring filter when scanning active transfers
+        #[arg(long)]
+        tracker: Option<String>,
+        /// Optional specific transfer infohash when extracting from active transfers
+        #[arg(long)]
+        info_hash: Option<String>,
+        /// Optional vault secret key override (e.g. btn.passkey)
+        #[arg(long)]
+        key: Option<String>,
+        /// Optional human-readable label override
+        #[arg(long)]
+        label: Option<String>,
+        /// Overwrite existing stored passkey if a different passkey is extracted
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -766,6 +793,61 @@ async fn main() -> Result<()> {
                 SecretsCommands::ImportBtnFromProwlarr { dry_run, verify } => {
                     let out = import_btn_from_prowlarr(&rt, dry_run, verify).await?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                SecretsCommands::ExtractPasskey {
+                    torrent,
+                    announce_url_stdin,
+                    from_transfers,
+                    tracker,
+                    info_hash,
+                    key,
+                    label,
+                    overwrite,
+                } => {
+                    use std::io::IsTerminal as _;
+                    let payload = if let Some(path) = torrent {
+                        let meta = std::fs::metadata(&path)?;
+                        if meta.len() > monarr_core::MAX_TORRENT_EXTRACT_BYTES as u64 {
+                            anyhow::bail!(
+                                ".torrent file exceeds {} byte extraction limit",
+                                monarr_core::MAX_TORRENT_EXTRACT_BYTES
+                            );
+                        }
+                        let raw = monarr_core::Zeroizing::new(std::fs::read(&path)?);
+                        let b64 = monarr_core::encode_torrent_bytes_base64(&raw)?;
+                        serde_json::json!({
+                            "torrent_base64": b64.as_str(),
+                            "key": key,
+                            "label": label,
+                            "overwrite": true,
+                        })
+                    } else if announce_url_stdin {
+                        let url_val = monarr_core::Zeroizing::new(read_secret_input(
+                            "announce_url",
+                            !std::io::stdin().is_terminal(),
+                        )?);
+                        serde_json::json!({
+                            "announce_url": url_val.as_str(),
+                            "key": key,
+                            "label": label,
+                            "overwrite": true,
+                        })
+                    } else if from_transfers {
+                        serde_json::json!({
+                            "from_transfers": true,
+                            "tracker": tracker,
+                            "info_hash": info_hash,
+                            "key": key,
+                            "label": label,
+                            "overwrite": overwrite,
+                        })
+                    } else {
+                        anyhow::bail!(
+                            "specify one source: `--torrent <PATH>`, `--announce-url-stdin`, or `--from-transfers`"
+                        );
+                    };
+                    let res = rt.secrets_extract_passkey(payload).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
                 }
             }
             return Ok(());

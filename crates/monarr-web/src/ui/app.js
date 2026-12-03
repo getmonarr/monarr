@@ -5161,6 +5161,121 @@
    await loadConfig();
   } catch (_) {}
  };
+ function bytesToBase64(bytes) {
+  const chunk = 8192;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+   binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+ }
+ function renderPasskeyExtractResult(rep) {
+  const box = document.getElementById('passkey-extract-result');
+  if (!box) return;
+  const rows = (rep && rep.results) || [];
+  if (!rows.length) {
+   box.textContent = 'No private tracker passkeys extracted.';
+   return;
+  }
+  box.replaceChildren(
+   el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;margin-bottom:6px;' },
+    pill(`Extracted: ${rep.extracted_count || rows.length}`, 'info'),
+    pill(`Stored: ${rep.stored_count || 0}`, 'ok'),
+    pill(`Updated: ${rep.updated_count || 0}`, 'info'),
+    pill(`Unchanged: ${rep.unchanged_count || 0}`, 'ok'),
+    rep.skipped_count ? pill(`Skipped: ${rep.skipped_count}`, 'warn') : null
+   ),
+   ...rows.map((r) => el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;margin-top:3px;' },
+    pill(r.status || 'ok', r.status === 'skipped_existing' ? 'warn' : 'ok'),
+    el('strong', { class: 'mono', text: r.key }),
+    el('span', { class: 'muted', text: `${r.tracker_domain} · ${r.hint} (${r.location})` })
+   ))
+  );
+ }
+ window.extractPasskeyFromTransfers = async () => {
+  const btn = document.getElementById('passkey-harvest-btn');
+  const tracker = (document.getElementById('passkey-tracker-filter')?.value || '').trim();
+  const key = (document.getElementById('passkey-key-override')?.value || '').trim();
+  const overwrite = !!document.getElementById('passkey-overwrite')?.checked;
+  if (btn) { btn.disabled = true; btn.textContent = 'Extracting...'; }
+  try {
+   const rep = await apiJson('/api/v1/secrets/extract-passkey', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from_transfers: true, tracker: tracker || null, key: key || null, overwrite }),
+   });
+   renderPasskeyExtractResult(rep);
+   toast(`Extracted & sealed ${rep.extracted_count || 0} passkey(s)`, 'ok');
+   await loadConfig();
+  } catch (e) {
+   const box = document.getElementById('passkey-extract-result');
+   if (box) box.textContent = `Extraction failed: ${e?.message || 'see logs'}`;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'Harvest from Active Transfers'; }
+ };
+ window.extractPasskeyFromTorrentFile = async () => {
+  const fileEl = document.getElementById('passkey-torrent-file');
+  const btn = document.getElementById('passkey-torrent-btn');
+  const key = (document.getElementById('passkey-key-override')?.value || '').trim();
+  const overwrite = !!document.getElementById('passkey-overwrite')?.checked;
+  const file = fileEl?.files?.[0];
+  if (!file) {
+   toast('Select a .torrent file first', 'warn');
+   return;
+  }
+  if (file.size > 8 * 1024 * 1024) {
+   if (fileEl) fileEl.value = '';
+   toast('.torrent file exceeds 8 MiB limit', 'warn');
+   return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Sealing...'; }
+  try {
+   const buf = new Uint8Array(await file.arrayBuffer());
+   const b64 = bytesToBase64(buf);
+   buf.fill(0);
+   if (fileEl) fileEl.value = '';
+   const rep = await apiJson('/api/v1/secrets/extract-passkey', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ torrent_base64: b64, key: key || null, overwrite: overwrite || true }),
+   });
+   renderPasskeyExtractResult(rep);
+   toast(`Extracted & sealed ${rep.extracted_count || 0} passkey(s) from .torrent`, 'ok');
+   await loadConfig();
+  } catch (e) {
+   if (fileEl) fileEl.value = '';
+   const box = document.getElementById('passkey-extract-result');
+   if (box) box.textContent = `Torrent extraction failed: ${e?.message || 'invalid .torrent'}`;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'Extract & Seal .torrent'; }
+ };
+ window.extractPasskeyFromUrl = async () => {
+  const urlEl = document.getElementById('passkey-announce-url');
+  const btn = document.getElementById('passkey-url-btn');
+  const raw = (urlEl?.value || '').trim();
+  const key = (document.getElementById('passkey-key-override')?.value || '').trim();
+  const overwrite = !!document.getElementById('passkey-overwrite')?.checked;
+  if (!raw) {
+   toast('Paste a tracker announce URL first', 'warn');
+   return;
+  }
+  if (urlEl) urlEl.value = '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Sealing...'; }
+  try {
+   const rep = await apiJson('/api/v1/secrets/extract-passkey', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ announce_url: raw, key: key || null, overwrite: overwrite || true }),
+   });
+   renderPasskeyExtractResult(rep);
+   toast(`Extracted & sealed passkey (${(rep.results && rep.results[0]?.hint) || 'masked'})`, 'ok');
+   await loadConfig();
+  } catch (e) {
+   const box = document.getElementById('passkey-extract-result');
+   if (box) box.textContent = `URL extraction failed: ${e?.message || 'no passkey detected'}`;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'Extract & Seal URL'; }
+ };
  window.syncBtnAccountNow = async () => {
   const btn = document.getElementById('btn-sync-now-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }

@@ -2431,16 +2431,11 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn guardian_btn_intel(&self) -> Result<Value> {
-        let client = self
-            .btn_rpc
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| {
-                MonarrError::Config(
-                    "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
-                )
-            })?;
+        let client = self.btn_rpc.read().await.clone().ok_or_else(|| {
+            MonarrError::Config(
+                "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
+            )
+        })?;
         let snap = client.fetch_intel_snapshot().await;
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -4596,6 +4591,300 @@ impl ControlPlane for MonarrRuntime {
             "key": key,
             "deleted": deleted,
         }))
+    }
+
+    async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
+        let torrent_b64 = req
+            .get("torrent_base64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let announce_url = req
+            .get("announce_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let from_transfers = req
+            .get("from_transfers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let source_modes = usize::from(torrent_b64.is_some())
+            + usize::from(announce_url.is_some())
+            + usize::from(from_transfers);
+        if source_modes == 0 {
+            return Err(MonarrError::Parse(
+                "specify one extraction source: `torrent_base64`, `announce_url`, or `from_transfers: true`"
+                    .into(),
+            ));
+        }
+        if source_modes > 1 {
+            return Err(MonarrError::Parse(
+                "specify only one extraction source at a time (`torrent_base64`, `announce_url`, or `from_transfers`)"
+                    .into(),
+            ));
+        }
+
+        let explicit_key = req
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_secret_key)
+            .transpose()?;
+        let explicit_label = req
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let single_info_hash = req
+            .get("info_hash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let overwrite = req
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(!from_transfers || single_info_hash.is_some());
+
+        let (source_name, extracted) = if let Some(b64) = torrent_b64 {
+            (
+                "torrent_file",
+                monarr_core::extract_passkeys_from_torrent_base64(b64)?,
+            )
+        } else if let Some(url) = announce_url {
+            (
+                "announce_url",
+                vec![monarr_core::extract_passkey_from_announce_url(url)?],
+            )
+        } else {
+            let tracker_filter = req
+                .get("tracker")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let limit = req
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 500) as usize;
+            (
+                "transfers",
+                self.extract_passkeys_from_active_transfers(
+                    tracker_filter.as_deref(),
+                    single_info_hash.as_deref(),
+                    limit,
+                )
+                .await?,
+            )
+        };
+
+        if explicit_key.is_some() && extracted.len() > 1 {
+            return Err(MonarrError::Parse(
+                "cannot apply a single `key` override to multiple extracted passkeys; filter by `tracker` or omit `key`"
+                    .into(),
+            ));
+        }
+
+        let mut stored_count = 0usize;
+        let mut updated_count = 0usize;
+        let mut unchanged_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut results = Vec::with_capacity(extracted.len());
+
+        for item in &extracted {
+            let slot_key = explicit_key
+                .clone()
+                .unwrap_or_else(|| item.suggested_key.clone());
+            let slot_label = explicit_label
+                .clone()
+                .or_else(|| lookup_known_secret(&slot_key).map(|s| s.label.to_string()))
+                .unwrap_or_else(|| item.suggested_label.clone());
+
+            let existing = self.db.get_vault_secret_blob(&slot_key).await?;
+            let (status, effective_hint) = match existing {
+                Some(blob) => {
+                    let matches_existing = self
+                        .vault
+                        .open(&slot_key, &blob.ciphertext, &blob.nonce)
+                        .is_ok_and(|cur| cur == item.passkey);
+                    if matches_existing {
+                        unchanged_count += 1;
+                        ("unchanged", blob.hint)
+                    } else if !overwrite {
+                        skipped_count += 1;
+                        ("skipped_existing", blob.hint)
+                    } else {
+                        let (ciphertext, nonce) =
+                            self.vault.seal(&slot_key, item.passkey.expose_secret())?;
+                        self.db
+                            .upsert_vault_secret(
+                                &slot_key,
+                                &ciphertext,
+                                &nonce,
+                                &slot_label,
+                                &item.hint,
+                            )
+                            .await?;
+                        updated_count += 1;
+                        ("updated", item.hint.clone())
+                    }
+                }
+                None => {
+                    let (ciphertext, nonce) =
+                        self.vault.seal(&slot_key, item.passkey.expose_secret())?;
+                    self.db
+                        .upsert_vault_secret(
+                            &slot_key,
+                            &ciphertext,
+                            &nonce,
+                            &slot_label,
+                            &item.hint,
+                        )
+                        .await?;
+                    stored_count += 1;
+                    ("stored", item.hint.clone())
+                }
+            };
+
+            results.push(json!({
+                "key": slot_key,
+                "label": slot_label,
+                "tracker_domain": item.tracker_domain,
+                "hint": effective_hint,
+                "location": item.location,
+                "status": status,
+            }));
+        }
+
+        Ok(json!({
+            "encryption": "aes-256-gcm",
+            "write_only": true,
+            "source": source_name,
+            "extracted_count": extracted.len(),
+            "stored_count": stored_count,
+            "updated_count": updated_count,
+            "unchanged_count": unchanged_count,
+            "skipped_count": skipped_count,
+            "results": results,
+        }))
+    }
+}
+
+impl MonarrRuntime {
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn extract_passkeys_from_active_transfers(
+        &self,
+        tracker_filter: Option<&str>,
+        info_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<monarr_core::ExtractedPasskey>> {
+        if let Some(hash) = info_hash {
+            let raw = monarr_core::Zeroizing::new(self.transfers.export_torrent(hash).await?);
+            return monarr_core::extract_passkeys_from_torrent(&raw);
+        }
+
+        let transfers = self.transfers.list_transfers().await?;
+        let mut covered_domains: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut failed_per_domain: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut extracted: Vec<monarr_core::ExtractedPasskey> = Vec::new();
+        let mut attempts = 0usize;
+
+        for t in transfers {
+            if attempts >= limit {
+                break;
+            }
+            let domain_hint = t
+                .tracker_domain
+                .as_deref()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty());
+            if let Some(filter) = tracker_filter {
+                match domain_hint.as_deref() {
+                    Some(d) if d.contains(filter) => {}
+                    _ => continue,
+                }
+            }
+            if let Some(ref d) = domain_hint {
+                if covered_domains.contains(d) {
+                    continue;
+                }
+                if failed_per_domain.get(d).copied().unwrap_or(0) >= 2 {
+                    continue;
+                }
+            }
+            attempts += 1;
+            let raw = match self.transfers.export_torrent(&t.info_hash).await {
+                Ok(bytes) => monarr_core::Zeroizing::new(bytes),
+                Err(_) => {
+                    if let Some(d) = domain_hint {
+                        *failed_per_domain.entry(d).or_insert(0) += 1;
+                    }
+                    continue;
+                }
+            };
+            match monarr_core::extract_passkeys_from_torrent(&raw) {
+                Ok(items) => {
+                    if let Some(d) = domain_hint {
+                        covered_domains.insert(d);
+                    }
+                    for item in items {
+                        if let Some(filter) = tracker_filter {
+                            if !item.tracker_domain.contains(filter) {
+                                continue;
+                            }
+                        }
+                        covered_domains.insert(item.tracker_domain.clone());
+                        let dup = extracted.iter().any(|cur| {
+                            cur.suggested_key == item.suggested_key
+                                && cur.tracker_domain == item.tracker_domain
+                                && cur.passkey == item.passkey
+                        });
+                        if !dup {
+                            extracted.push(item);
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Some(d) = domain_hint {
+                        *failed_per_domain.entry(d).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        if extracted.is_empty() {
+            return Err(MonarrError::NotFound(
+                "no private tracker passkeys found in active transfers".into(),
+            ));
+        }
+        Ok(extracted)
+    }
+
+    #[cfg(not(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    )))]
+    async fn extract_passkeys_from_active_transfers(
+        &self,
+        _tracker_filter: Option<&str>,
+        _info_hash: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<monarr_core::ExtractedPasskey>> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
     }
 }
 

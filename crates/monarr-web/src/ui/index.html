@@ -826,6 +826,29 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 </div>
 <p class="small muted" style="margin:6px 0 12px;">Credentials entered here are sealed with AES-256-GCM in SQLite and never returned by any API, log, or MCP tool.</p>
 <div id="vault-secrets-list" class="view-stack" style="gap:8px;"></div>
+<div class="subbox" style="margin-top:12px;">
+<div class="flex" style="gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+<strong>Zero-Exposure Passkey Extractor</strong>
+<span class="small muted">Extracts &amp; seals passkeys directly into AES-256-GCM vault without displaying plaintext</span>
+</div>
+<div class="view-stack" style="gap:8px;">
+<div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
+<input id="passkey-tracker-filter" type="text" placeholder="Optional tracker filter (e.g. landof.tv)" style="flex:1;min-width:180px;" />
+<label class="small flex" style="gap:4px;align-items:center;"><input id="passkey-overwrite" type="checkbox" /><span>Overwrite existing</span></label>
+<button id="passkey-harvest-btn" class="btn sm primary" type="button" onclick="extractPasskeyFromTransfers()">Harvest from Active Transfers</button>
+</div>
+<div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
+<input id="passkey-torrent-file" type="file" accept=".torrent" style="flex:1;min-width:200px;" />
+<button id="passkey-torrent-btn" class="btn sm" type="button" onclick="extractPasskeyFromTorrentFile()">Extract &amp; Seal .torrent</button>
+</div>
+<div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
+<input id="passkey-announce-url" type="password" autocomplete="new-password" placeholder="Paste tracker announce URL (masked, wiped immediately)" style="flex:2;min-width:220px;" />
+<input id="passkey-key-override" type="text" placeholder="Auto-detect slot (e.g. btn.passkey)" style="flex:1;min-width:160px;" />
+<button id="passkey-url-btn" class="btn sm" type="button" onclick="extractPasskeyFromUrl()">Extract &amp; Seal URL</button>
+</div>
+</div>
+<div id="passkey-extract-result" class="small" style="margin-top:8px;"></div>
+</div>
 </div>
 <div class="card" style="margin-bottom:16px;">
 <div class="card-head">
