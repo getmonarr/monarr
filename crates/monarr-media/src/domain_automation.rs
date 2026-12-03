@@ -1285,6 +1285,40 @@ impl MediaManager {
         Ok(command_row_to_arr_json(&row))
     }
 
+    pub async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("empty tag label".into()));
+        }
+        let prefix = if domain == "radarr" {
+            "radarr:"
+        } else {
+            "sonarr:"
+        };
+        let existing = self.db.list_tags().await?;
+        if let Some(found) = existing
+            .iter()
+            .filter(|t| t.id.starts_with(prefix) || (prefix == "sonarr:" && !t.id.starts_with("radarr:")))
+            .find(|t| t.label.eq_ignore_ascii_case(trimmed))
+        {
+            let tid = found
+                .id
+                .strip_prefix(prefix)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_else(|| deterministic_compat_id(&found.id, 100));
+            return Ok(json!({ "id": tid, "label": found.label }));
+        }
+        let next_num = existing
+            .iter()
+            .filter_map(|t| t.id.strip_prefix(prefix)?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(10)
+            + 1;
+        let id = format!("{prefix}{next_num}");
+        self.db.upsert_tag(&id, trimmed).await?;
+        Ok(json!({ "id": next_num, "label": trimmed }))
+    }
+
     pub async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
         let cmd_name = body
             .get("name")

@@ -168,7 +168,12 @@ impl TrackerSession {
                     }
                 }
             }
-            AnnounceEvent::Started | AnnounceEvent::Stopped => {}
+            AnnounceEvent::Stopped => {
+                if !self.session_started {
+                    return None;
+                }
+            }
+            AnnounceEvent::Started => {}
         }
 
         let numwant = match event {
@@ -699,5 +704,19 @@ mod tests {
         assert!(session
             .plan_announce(AnnounceEvent::None, 4096, false, due_at, false)
             .is_some());
+    }
+
+    #[test]
+    fn plan_announce_skips_stopped_when_session_not_started() {
+        let mut session = TrackerSession::new(false);
+        let now = Instant::now();
+        assert!(session
+            .plan_announce(AnnounceEvent::Stopped, 1024, false, now, true)
+            .is_none());
+
+        session.session_started = true;
+        let stopped = session.plan_announce(AnnounceEvent::Stopped, 1024, false, now, true);
+        assert!(stopped.is_some());
+        assert_eq!(stopped.unwrap().event, AnnounceEvent::Stopped);
     }
 }
