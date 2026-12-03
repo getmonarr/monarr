@@ -1,4 +1,5 @@
 use crate::bencode::{decode, BencodeValue};
+use crate::dials::BtTuningDials;
 use crate::swarm::TorrentRuntimeEntry;
 use crate::telemetry::BtTelemetryCounters;
 use monarr_core::{MonarrError, Result, TransferState};
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -278,6 +279,93 @@ async fn dispatch_lookup_batch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn launch_missing_lookups(
+    sock: &UdpSocket,
+    node_id: &[u8; 20],
+    bootstrap_addrs: &[SocketAddr],
+    routing: &HashMap<SocketAddr, CompactNode>,
+    lookups: &mut HashMap<[u8; 20], ActiveLookup>,
+    pending: &mut HashMap<Vec<u8>, PendingDhtQuery>,
+    entries: &RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>,
+    telemetry: &BtTelemetryCounters,
+    tx_seq: &mut u32,
+    strict_private_mode: &AtomicBool,
+    cancel: &CancellationToken,
+    rate_limiter: &mut DhtRateLimiter,
+) {
+    let now = Instant::now();
+    let targets_snapshot: Vec<Arc<TorrentRuntimeEntry>> = entries
+        .read()
+        .await
+        .values()
+        .filter(|e| {
+            if !e.policy.dht_enabled
+                || e.policy.is_private
+                || e.current_state() != TransferState::Downloading
+            {
+                return false;
+            }
+            let unchoked_active = e
+                .peers
+                .lock()
+                .map(|g| {
+                    g.values()
+                        .filter(|p| p.am_interested && !p.peer_choking)
+                        .count()
+                })
+                .unwrap_or(0);
+            let cand_count = e.peer_candidates.lock().map(|q| q.len()).unwrap_or(0);
+            unchoked_active < 20 && cand_count < 120
+        })
+        .cloned()
+        .collect();
+
+    for entry in targets_snapshot {
+        if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            break;
+        }
+        let ih = entry.metainfo.info_hash_v1;
+        if lookups.contains_key(&ih) {
+            continue;
+        }
+        let mut candidates: Vec<([u8; 20], SocketAddr)> = routing
+            .values()
+            .map(|node| (xor_distance(&node.id, &ih), node.addr))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.truncate(32);
+        for &baddr in bootstrap_addrs {
+            if !candidates.iter().any(|(_, a)| *a == baddr) {
+                candidates.push(([0xFFu8; 20], baddr));
+            }
+        }
+        let mut lookup = ActiveLookup {
+            info_hash: ih,
+            info_hash_hex: entry.metainfo.info_hash_v1_hex.clone(),
+            candidates,
+            queried: HashSet::new(),
+            queries_sent: 0,
+            started_at: now,
+        };
+        dispatch_lookup_batch(
+            sock,
+            node_id,
+            &mut lookup,
+            pending,
+            telemetry,
+            tx_seq,
+            12,
+            strict_private_mode,
+            cancel,
+            rate_limiter,
+        )
+        .await;
+        lookups.insert(ih, lookup);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_dht_loop(
     cancel: CancellationToken,
     strict_private_mode: Arc<AtomicBool>,
@@ -286,6 +374,8 @@ pub fn spawn_dht_loop(
     telemetry: Arc<BtTelemetryCounters>,
     listen_port: u16,
     dht_upload_rate_limit_bps: u64,
+    dht_notify: Arc<Notify>,
+    dials: Arc<BtTuningDials>,
 ) -> Result<()> {
     if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
         dht_socket_running.store(false, Ordering::SeqCst);
@@ -370,9 +460,10 @@ pub fn spawn_dht_loop(
                                         }
                                     }
                                 }
-                                if !shortened && bootstrap_addrs.len() >= 2 {
+                                if !shortened && !bootstrap_addrs.is_empty() {
                                     shortened = true;
-                                    let quick_cap = tokio::time::Instant::now() + Duration::from_millis(400);
+                                    let quick_cap =
+                                        tokio::time::Instant::now() + Duration::from_millis(200);
                                     if quick_cap < deadline {
                                         deadline = quick_cap;
                                     }
@@ -403,6 +494,26 @@ pub fn spawn_dht_loop(
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = dht_notify.notified() => {
+                    if strict_private_mode.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    launch_missing_lookups(
+                        &sock,
+                        &node_id,
+                        &bootstrap_addrs,
+                        &routing,
+                        &mut lookups,
+                        &mut pending,
+                        &entries,
+                        &telemetry,
+                        &mut tx_seq,
+                        &strict_private_mode,
+                        &cancel,
+                        &mut rate_limiter,
+                    )
+                    .await;
+                }
                 _ = pump_tick.tick() => {
                     if strict_private_mode.load(Ordering::SeqCst) {
                         break;
@@ -448,7 +559,15 @@ pub fn spawn_dht_loop(
                                             && !entry.policy.is_private
                                             && !strict_private_mode.load(Ordering::SeqCst)
                                         {
-                                            let added = entry.merge_peer_candidates(&resp.peers, listen_port);
+                                            let interleave_k = dials
+                                                .dht_interleave_front_k
+                                                .load(Ordering::Relaxed)
+                                                as usize;
+                                            let added = entry.merge_dht_candidates(
+                                                &resp.peers,
+                                                listen_port,
+                                                interleave_k,
+                                            );
                                             if added > 0 {
                                                 telemetry.dht_peers_discovered.fetch_add(added as u64, Ordering::Relaxed);
                                             }
@@ -539,74 +658,21 @@ pub fn spawn_dht_loop(
                         }
                     }
 
-                    let targets_snapshot: Vec<Arc<TorrentRuntimeEntry>> = entries
-                        .read()
-                        .await
-                        .values()
-                        .filter(|e| {
-                            if !e.policy.dht_enabled
-                                || e.policy.is_private
-                                || e.current_state() != TransferState::Downloading
-                            {
-                                return false;
-                            }
-                            let unchoked_active = e
-                                .peers
-                                .lock()
-                                .map(|g| {
-                                    g.values()
-                                        .filter(|p| p.am_interested && !p.peer_choking)
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            let cand_count =
-                                e.peer_candidates.lock().map(|q| q.len()).unwrap_or(0);
-                            unchoked_active < 20 && cand_count < 120
-                        })
-                        .cloned()
-                        .collect();
-
-                    for entry in targets_snapshot {
-                        if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
-                            break;
-                        }
-                        let ih = entry.metainfo.info_hash_v1;
-                        if lookups.contains_key(&ih) {
-                            continue;
-                        }
-                        let mut candidates: Vec<([u8; 20], SocketAddr)> = routing
-                            .values()
-                            .map(|node| (xor_distance(&node.id, &ih), node.addr))
-                            .collect();
-                        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-                        candidates.truncate(32);
-                        for &baddr in &bootstrap_addrs {
-                            if !candidates.iter().any(|(_, a)| *a == baddr) {
-                                candidates.push(([0xFFu8; 20], baddr));
-                            }
-                        }
-                        let mut lookup = ActiveLookup {
-                            info_hash: ih,
-                            info_hash_hex: entry.metainfo.info_hash_v1_hex.clone(),
-                            candidates,
-                            queried: HashSet::new(),
-                            queries_sent: 0,
-                            started_at: now,
-                        };
-                        dispatch_lookup_batch(
-                            &sock,
-                            &node_id,
-                            &mut lookup,
-                            &mut pending,
-                            &telemetry,
-                            &mut tx_seq,
-                            12,
-                            &strict_private_mode,
-                            &cancel,
-                            &mut rate_limiter,
-                        ).await;
-                        lookups.insert(ih, lookup);
-                    }
+                    launch_missing_lookups(
+                        &sock,
+                        &node_id,
+                        &bootstrap_addrs,
+                        &routing,
+                        &mut lookups,
+                        &mut pending,
+                        &entries,
+                        &telemetry,
+                        &mut tx_seq,
+                        &strict_private_mode,
+                        &cancel,
+                        &mut rate_limiter,
+                    )
+                    .await;
                 }
             }
         }

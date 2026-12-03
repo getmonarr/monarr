@@ -654,7 +654,7 @@ impl Default for BtTuningDials {
 
 impl BtTuningDials {
     pub fn from_config(cfg: &BtNativeConfig) -> Self {
-        let mut dials = Self {
+        let dials = Self {
             tuning_epoch: AtomicU64::new(1),
             leash: Mutex::new(LeashEnvelope::default()),
             connection_speed_per_sec: AtomicU64::new(u64::from(cfg.connection_speed_per_sec)),

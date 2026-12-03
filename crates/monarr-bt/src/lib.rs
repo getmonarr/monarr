@@ -1,6 +1,7 @@
 pub mod bencode;
 #[cfg(feature = "bt-public-discovery")]
 pub mod dht;
+pub mod dials;
 pub mod metainfo;
 pub mod pex;
 pub mod piece_picker;
@@ -57,6 +58,7 @@ pub struct NativeBtEngine {
     disk: DiskIoEngine,
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
+    dials: Arc<dials::BtTuningDials>,
     coordinator: SwarmCoordinator,
     global_dl_limit: Arc<BandwidthLimiter>,
     global_ul_limit: Arc<BandwidthLimiter>,
@@ -80,6 +82,7 @@ impl NativeBtEngine {
 
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = Arc::new(BtTelemetryCounters::default());
+        let dials = Arc::new(dials::BtTuningDials::from_config(&cfg));
         let disk = DiskIoEngine::with_counters(16 * 1024 * 1024, Arc::clone(&telemetry));
         let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
         let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
@@ -92,6 +95,7 @@ impl NativeBtEngine {
             events.clone(),
             Arc::clone(&entries),
             Arc::clone(&telemetry),
+            Arc::clone(&dials),
             Arc::clone(&global_dl_limit),
             Arc::clone(&global_ul_limit),
             Arc::clone(&alt_speed_enabled),
@@ -107,6 +111,7 @@ impl NativeBtEngine {
             disk,
             entries,
             telemetry,
+            dials,
             coordinator,
             global_dl_limit,
             global_ul_limit,
@@ -118,6 +123,10 @@ impl NativeBtEngine {
 
     pub fn peer_id(&self) -> [u8; 20] {
         self.peer_id
+    }
+
+    pub fn dials(&self) -> &Arc<dials::BtTuningDials> {
+        &self.dials
     }
 
     pub fn listen_port(&self) -> u16 {
