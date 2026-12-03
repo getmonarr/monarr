@@ -254,6 +254,8 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-toolbar">
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddLibraryModal('tv')"><span data-ico="plus"></span><span>Add Series</span></button>
+<button class="tb-btn" type="button" onclick="openDomainRssSyncModal('tv')"><span data-ico="rss"></span><span>RSS Sync</span></button>
+<button class="tb-btn" type="button" onclick="openManualImportModal('tv')"><span data-ico="upload"></span><span>Manual Import</span></button>
 <button class="tb-btn" type="button" onclick="discoverLibraryFromUi()"><span data-ico="folder"></span><span>Discover FS</span></button>
 <button class="tb-btn" type="button" onclick="refreshMissingMetadataFromUi('tv')"><span data-ico="sync"></span><span>Refresh Artwork</span></button>
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
@@ -282,11 +284,14 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-toolbar">
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddLibraryModal('movie')"><span data-ico="plus"></span><span>Add Movie</span></button>
+<button class="tb-btn" type="button" onclick="openDomainRssSyncModal('movie')"><span data-ico="rss"></span><span>RSS Sync</span></button>
+<button class="tb-btn" type="button" onclick="openManualImportModal('movie')"><span data-ico="upload"></span><span>Manual Import</span></button>
 <button class="tb-btn" type="button" onclick="refreshMissingMetadataFromUi('movie')"><span data-ico="sync"></span><span>Refresh Artwork</span></button>
 <div class="tb-sep"></div>
 <div class="segmented">
 <button class="seg-btn active" id="mv-sub-movies" type="button" onclick="setMoviesSub('movies')">Movies</button>
 <button class="seg-btn" id="mv-sub-collections" type="button" onclick="setMoviesSub('collections')">Collections</button>
+<button class="seg-btn" id="mv-sub-exclusions" type="button" onclick="setMoviesSub('exclusions')">Exclusions</button>
 </div>
 </div>
 <div class="tb-group">
@@ -1055,6 +1060,16 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <textarea id="naming-editor" rows="10" class="mono" style="width:100%;font-size:12px;"></textarea>
 </div>
 </div>
+<div class="subbox" id="rules-qdefs-card" style="margin-top:14px;">
+<div class="row" style="margin-bottom:8px;">
+<div class="flex" style="gap:8px;align-items:center;">
+<strong>Quality Definitions (MB/min Size Limits)</strong>
+<span id="qdefs-count" class="small muted"></span>
+</div>
+<span class="small muted">0 = unlimited max · Bounds: Min &le; Preferred &le; Max</span>
+</div>
+<div id="rules-qdefs-body" class="table-wrap" style="max-height:380px;overflow-y:auto;"></div>
+</div>
 </div>
 </div>
 </section>
@@ -1174,6 +1189,16 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <input id="btn-xseed-hashes" type="text" placeholder="Optional 40-char SHA-1 hashes (comma/space separated)" style="flex:2;min-width:220px;" />
 </div>
 <div id="btn-xseed-results" class="small muted">Queries up to 25 hashes per RPC call and flags Safe Candidates, Already Snatched, and Same-Client Collisions.</div>
+</div>
+<div class="card" id="arr-compat-config-card" style="margin-bottom:16px;">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>*arr v3 Compat &amp; Domain Automation</h2>
+<span class="pill muted" id="cfg-lock-pill">Loading...</span>
+</div>
+<button class="btn sm primary" id="arr-compat-save-btn" type="button" onclick="saveArrCompatConfig()">Save Settings</button>
+</div>
+<div id="arr-compat-config-body" class="view-stack" style="gap:10px;"></div>
 </div>
 <div class="card">
 <div class="card-head"><h2>Active Configuration (Secrets Redacted)</h2></div>
@@ -1397,6 +1422,22 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div id="help-ai-output" class="view-stack" style="gap:8px;"></div>
 </div>
+</div>
+</div>
+<!-- PR BLAST-RADIUS APPROVE & MERGE MODAL -->
+<div id="pr-merge-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closePrMergeModal()">
+<div class="modal-card narrow" style="width:min(680px,100%);" role="dialog" aria-modal="true">
+<div class="modal-head">
+<div style="min-width:0;">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h3 id="pr-merge-title" style="margin:0;font-size:15.5px;">Review &amp; Merge PR</h3>
+<span id="pr-merge-blast-pill" class="pill warn">Medium Blast Radius</span>
+</div>
+<div id="pr-merge-sub" class="small muted" style="margin-top:2px;"></div>
+</div>
+<button class="btn sm" type="button" onclick="closePrMergeModal()">Close</button>
+</div>
+<div id="pr-merge-body" class="modal-body" style="gap:12px;"></div>
 </div>
 </div>
 <!-- 7-STEP FULL-STACK ONBOARDING WIZARD -->

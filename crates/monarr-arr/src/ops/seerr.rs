@@ -10,6 +10,7 @@ use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
@@ -30,19 +31,48 @@ pub struct RequestSummary {
     pub available_count: usize,
 }
 
+#[async_trait]
+pub trait RequestCatalogProvisioner: Send + Sync {
+    async fn provision_request(&self, req: &MediaRequestRecord) -> Result<String>;
+}
+
 /// Multi-user media request portal (Seerr / Overseerr / Jellyseerr).
 /// Enforces weekly per-user quotas, links approved requests directly into `catalog_items`,
 /// and automatically marks fulfilled requests `"available"` on `MonarrEvent::FileImported`.
 #[derive(Clone)]
 pub struct RequestsEngine {
-    cfg: RequestsModuleConfig,
+    cfg: Arc<RwLock<RequestsModuleConfig>>,
     db: Database,
     events: EventBus,
+    prov: Option<Arc<dyn RequestCatalogProvisioner>>,
 }
 
 impl RequestsEngine {
     pub fn new(cfg: RequestsModuleConfig, db: Database, events: EventBus) -> Self {
-        Self { cfg, db, events }
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+            prov: None,
+        }
+    }
+
+    pub fn with_provisioner(mut self, prov: Arc<dyn RequestCatalogProvisioner>) -> Self {
+        self.prov = Some(prov);
+        self
+    }
+
+    pub fn update_config(&self, cfg: RequestsModuleConfig) {
+        if let Ok(mut guard) = self.cfg.write() {
+            *guard = cfg;
+        }
+    }
+
+    fn current_cfg(&self) -> RequestsModuleConfig {
+        self.cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     pub async fn list_requests(&self) -> Result<Vec<MediaRequestRecord>> {
@@ -50,6 +80,7 @@ impl RequestsEngine {
     }
 
     pub async fn submit_request(&self, input: SubmitRequestInput) -> Result<MediaRequestRecord> {
+        let cfg = self.current_cfg();
         let title = input.title.trim();
         if title.is_empty() {
             return Err(MonarrError::Parse("request title cannot be empty".into()));
@@ -60,26 +91,39 @@ impl RequestsEngine {
             input.requested_by.trim().to_string()
         };
 
-        let existing = self.db.list_media_requests().await?;
         let week_ago = Utc::now() - ChronoDuration::days(7);
-        let user_recent = existing
-            .iter()
-            .filter(|r| {
-                r.requested_by == user && r.created_at >= week_ago && r.status != "declined"
-            })
-            .count();
-        if user_recent >= usize::try_from(self.cfg.default_weekly_quota).unwrap_or(10) {
+        let user_recent = self.db.count_user_requests_since(&user, week_ago).await?;
+        if user_recent >= usize::try_from(cfg.default_weekly_quota).unwrap_or(10) {
             return Err(MonarrError::Policy(format!(
                 "user '{user}' reached weekly request quota ({})",
-                self.cfg.default_weekly_quota
+                cfg.default_weekly_quota
             )));
         }
 
-        // Check if already in catalog.
+        if let Some(dup) = self
+            .db
+            .find_active_duplicate_request(input.kind, title, input.external_id.as_deref())
+            .await?
+        {
+            return Err(MonarrError::Policy(format!(
+                "duplicate active request '{}' (status: {})",
+                dup.title, dup.status
+            )));
+        }
+
+        // Check if already in catalog by normalized title or external_id.
+        let ext_norm = input
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let catalog = self.db.list_catalog_items(Some(input.kind)).await?;
         let existing_item = catalog
             .iter()
-            .find(|c| c.title.eq_ignore_ascii_case(title))
+            .find(|c| {
+                c.title.eq_ignore_ascii_case(title)
+                    || ext_norm.is_some_and(|eid| c.external_id.as_deref() == Some(eid))
+            })
             .cloned();
 
         let now = Utc::now();
@@ -88,7 +132,7 @@ impl RequestsEngine {
             .is_some_and(|c| c.status == "available")
         {
             "available".to_string()
-        } else if self.cfg.auto_approve_default {
+        } else if cfg.auto_approve_default {
             "approved".to_string()
         } else {
             "pending".to_string()
@@ -124,10 +168,8 @@ impl RequestsEngine {
     pub async fn approve_request(&self, request_id: &str) -> Result<MediaRequestRecord> {
         let mut req = self
             .db
-            .list_media_requests()
+            .get_media_request(request_id)
             .await?
-            .into_iter()
-            .find(|r| r.id == request_id)
             .ok_or_else(|| MonarrError::NotFound(format!("request '{request_id}' not found")))?;
         if req.catalog_item_id.is_none() {
             req.catalog_item_id = Some(self.ensure_catalog_item(&req).await?);
@@ -141,15 +183,17 @@ impl RequestsEngine {
     pub async fn decline_request(&self, request_id: &str) -> Result<MediaRequestRecord> {
         let mut req = self
             .db
-            .list_media_requests()
+            .get_media_request(request_id)
             .await?
-            .into_iter()
-            .find(|r| r.id == request_id)
             .ok_or_else(|| MonarrError::NotFound(format!("request '{request_id}' not found")))?;
         req.status = "declined".to_string();
         req.updated_at = Utc::now();
         self.db.upsert_media_request(&req).await?;
         Ok(req)
+    }
+
+    pub async fn delete_request(&self, request_id: &str) -> Result<bool> {
+        self.db.delete_media_request(request_id).await
     }
 
     pub async fn mark_fulfilled_for_item(&self, catalog_item_id: &str) -> Result<usize> {
@@ -168,6 +212,9 @@ impl RequestsEngine {
     }
 
     async fn ensure_catalog_item(&self, req: &MediaRequestRecord) -> Result<String> {
+        if let Some(prov) = &self.prov {
+            return prov.provision_request(req).await;
+        }
         let now = Utc::now();
         let item = CatalogItem {
             id: format!("req:{}", req.id),

@@ -504,6 +504,9 @@ pub struct WebConfig {
     /// Maximum number of autonomous triage dispatches permitted per rolling hour.
     #[serde(default = "default_assistant_triage_max_per_hour")]
     pub assistant_triage_max_per_hour: usize,
+    /// Fail-closed gate for UI-initiated GitHub PR squash merges (never deploys to NAS).
+    #[serde(default)]
+    pub assistant_allow_ui_merge: bool,
 }
 
 fn default_assistant_triage_cooldown_secs() -> u64 {
@@ -534,6 +537,7 @@ impl Default for WebConfig {
             assistant_auto_repair: true,
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
+            assistant_allow_ui_merge: false,
         }
     }
 }
@@ -1415,6 +1419,10 @@ pub struct RacerFilterConfig {
     pub exclude_foreign: bool,
     #[serde(default)]
     pub require_dual_audio: bool,
+    #[serde(default)]
+    pub fasttorrent_only: bool,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

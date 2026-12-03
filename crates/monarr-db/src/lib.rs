@@ -34,6 +34,7 @@ const MIGRATION_0011: &str = include_str!("../migrations/0011_plex_integration.s
 const MIGRATION_0012: &str = include_str!("../migrations/0012_native_metadata_artwork.sql");
 const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.sql");
 const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sql");
+const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -176,6 +177,63 @@ pub struct CustomFormatRow {
     pub include_when_renaming: bool,
     pub specs_json: serde_json::Value,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicySyncStateRow {
+    pub bundle_id: String,
+    pub etag: Option<String>,
+    pub upstream_sha: Option<String>,
+    pub last_checked_at: DateTime<Utc>,
+    pub last_applied_at: Option<DateTime<Utc>>,
+    pub last_diff_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionRuleRow {
+    pub id: String,
+    pub name: String,
+    pub media_kind: MediaKind,
+    pub min_unwatched_days: u32,
+    pub grace_days: u32,
+    pub respect_hnr_lock: bool,
+    pub respect_hardlinks: bool,
+    pub dry_run: bool,
+    pub enabled: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionQueueRow {
+    pub id: String,
+    pub rule_id: String,
+    pub catalog_item_id: String,
+    pub title: String,
+    pub status: String,
+    pub queued_at: DateTime<Utc>,
+    pub eligible_at: DateTime<Utc>,
+    pub verdict_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RacerFilterRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub filter_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchTelemetrySummaryRow {
+    pub total_events: usize,
+    pub completed_plays: usize,
+    pub unique_items_watched: usize,
+    pub top_users: Vec<(String, usize)>,
+    pub top_items: Vec<(String, String, usize)>,
+    pub recent_events: Vec<WatchTelemetryEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,6 +712,100 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("migration 0014 failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v15: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 15",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v15.is_none() {
+            conn.execute_batch(MIGRATION_0015)
+                .map_err(|e| MonarrError::Database(format!("migration 0015 failed: {e}")))?;
+            let existing_req_cols: std::collections::HashSet<String> = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(media_requests)")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut set = std::collections::HashSet::new();
+                for col in cols {
+                    set.insert(col.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                set
+            };
+            for (col, ddl) in [
+                ("tmdb_id", "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER"),
+                ("tvdb_id", "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER"),
+                (
+                    "season_numbers_json",
+                    "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
+                ),
+                (
+                    "quality_profile",
+                    "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
+                ),
+                ("root_path", "ALTER TABLE media_requests ADD COLUMN root_path TEXT"),
+                ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
+            ] {
+                if !existing_req_cols.contains(col) {
+                    conn.execute(ddl, [])
+                        .map_err(|e| MonarrError::Database(format!("migration 0015 {col} failed: {e}")))?;
+                }
+            }
+            for (table, cols) in [
+                (
+                    "retention_rules",
+                    vec![
+                        ("grace_days", "ALTER TABLE retention_rules ADD COLUMN grace_days INTEGER NOT NULL DEFAULT 7"),
+                        ("enabled", "ALTER TABLE retention_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+                    ],
+                ),
+                (
+                    "retention_queue",
+                    vec![
+                        ("title", "ALTER TABLE retention_queue ADD COLUMN title TEXT NOT NULL DEFAULT ''"),
+                        ("status", "ALTER TABLE retention_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'"),
+                        ("queued_at", "ALTER TABLE retention_queue ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''"),
+                        ("eligible_at", "ALTER TABLE retention_queue ADD COLUMN eligible_at TEXT NOT NULL DEFAULT ''"),
+                        ("verdict_json", "ALTER TABLE retention_queue ADD COLUMN verdict_json TEXT NOT NULL DEFAULT '{}'"),
+                        ("updated_at", "ALTER TABLE retention_queue ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"),
+                    ],
+                ),
+            ] {
+                let mut existing = std::collections::HashSet::new();
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for c in rows {
+                    existing.insert(c.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                for (col, ddl) in cols {
+                    if !existing.contains(col) {
+                        conn.execute(ddl, []).map_err(|e| {
+                            MonarrError::Database(format!("migration 0015 {table}.{col} failed: {e}"))
+                        })?;
+                    }
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_retention_queue_status
+                 ON retention_queue(status, eligible_at);",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0015 index failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (15, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3065,6 +3217,125 @@ impl Database {
         .await
     }
 
+    pub async fn watch_telemetry_summary(
+        &self,
+        recent_limit: usize,
+    ) -> Result<WatchTelemetrySummaryRow> {
+        let lim = i64::try_from(recent_limit.clamp(1, 200)).unwrap_or(50);
+        self.with_conn(move |conn| {
+            let (total_events, completed_plays, unique_items_watched): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN completed != 0 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT catalog_item_id)
+                     FROM watch_events",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut top_users = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT profile_name, COUNT(*) AS plays
+                         FROM watch_events GROUP BY profile_name
+                         ORDER BY plays DESC, profile_name ASC LIMIT 10",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    top_users.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            let mut top_items = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT w.catalog_item_id, COALESCE(c.title, w.catalog_item_id), COUNT(*) AS plays
+                         FROM watch_events w
+                         LEFT JOIN catalog_items c ON c.id = w.catalog_item_id
+                         GROUP BY w.catalog_item_id
+                         ORDER BY plays DESC LIMIT 10",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    top_items.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            let mut recent_events = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, catalog_item_id, media_file_id, profile_name,
+                                position_secs, duration_secs, completed, watched_at
+                         FROM watch_events ORDER BY watched_at DESC LIMIT ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![lim], |row| {
+                        let watched_s: String = row.get(7)?;
+                        Ok(WatchTelemetryEvent {
+                            id: row.get(0)?,
+                            catalog_item_id: row.get(1)?,
+                            media_file_id: row.get(2)?,
+                            profile_name: row.get(3)?,
+                            position_secs: row.get(4)?,
+                            duration_secs: row.get(5)?,
+                            completed: row.get::<_, i64>(6)? != 0,
+                            watched_at: DateTime::parse_from_rfc3339(&watched_s)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now()),
+                        })
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in rows {
+                    recent_events.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+
+            Ok(WatchTelemetrySummaryRow {
+                total_events: usize::try_from(total_events).unwrap_or(0),
+                completed_plays: usize::try_from(completed_plays).unwrap_or(0),
+                unique_items_watched: usize::try_from(unique_items_watched).unwrap_or(0),
+                top_users,
+                top_items,
+                recent_events,
+            })
+        })
+        .await
+    }
+
+    pub async fn prune_watch_events_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let cutoff_s = cutoff.to_rfc3339();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM watch_events WHERE watched_at < ?1",
+                    params![cutoff_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n)
+        })
+        .await
+    }
+
     pub async fn upsert_policy_bundle(
         &self,
         bundle: &PolicyBundleSpec,
@@ -4845,6 +5116,204 @@ impl Database {
         .await
     }
 
+    pub async fn get_media_request(&self, id: &str) -> Result<Option<MediaRequestRecord>> {
+        let req_id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, kind, title, external_id, requested_by, status,
+                        catalog_item_id, created_at, updated_at
+                 FROM media_requests WHERE id = ?1",
+                params![req_id],
+                map_media_request_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn delete_media_request(&self, id: &str) -> Result<bool> {
+        let req_id = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute("DELETE FROM media_requests WHERE id = ?1", params![req_id])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn count_user_requests_since(
+        &self,
+        user: &str,
+        since: DateTime<Utc>,
+    ) -> Result<usize> {
+        let u = user.to_string();
+        let since_s = since.to_rfc3339();
+        self.with_conn(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_requests
+                     WHERE requested_by = ?1 AND created_at >= ?2 AND status != 'declined'",
+                    params![u, since_s],
+                    |row| row.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+    }
+
+    pub async fn find_active_duplicate_request(
+        &self,
+        kind: MediaKind,
+        title: &str,
+        external_id: Option<&str>,
+    ) -> Result<Option<MediaRequestRecord>> {
+        let kind_s = kind.as_str().to_string();
+        let title_trimmed = title.trim().to_string();
+        let ext = external_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self.with_conn(move |conn| {
+            if let Some(ext_id) = ext.as_deref() {
+                if let Some(found) = conn
+                    .query_row(
+                        "SELECT id, kind, title, external_id, requested_by, status,
+                                catalog_item_id, created_at, updated_at
+                         FROM media_requests
+                         WHERE kind = ?1 AND external_id = ?2 AND status IN ('pending', 'approved')
+                         ORDER BY created_at DESC LIMIT 1",
+                        params![kind_s, ext_id],
+                        map_media_request_row,
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            conn.query_row(
+                "SELECT id, kind, title, external_id, requested_by, status,
+                        catalog_item_id, created_at, updated_at
+                 FROM media_requests
+                 WHERE kind = ?1 AND lower(trim(title)) = lower(?2) AND status IN ('pending', 'approved')
+                 ORDER BY created_at DESC LIMIT 1",
+                params![kind_s, title_trimmed],
+                map_media_request_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn upsert_policy_sync_state(&self, row: &PolicySyncStateRow) -> Result<()> {
+        let r = row.clone();
+        let diff_s = serde_json::to_string(&r.last_diff_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO policy_sync_state (
+                    bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(bundle_id) DO UPDATE SET
+                   etag = excluded.etag,
+                   upstream_sha = excluded.upstream_sha,
+                   last_checked_at = excluded.last_checked_at,
+                   last_applied_at = COALESCE(excluded.last_applied_at, policy_sync_state.last_applied_at),
+                   last_diff_json = excluded.last_diff_json",
+                params![
+                    r.bundle_id,
+                    r.etag,
+                    r.upstream_sha,
+                    r.last_checked_at.to_rfc3339(),
+                    r.last_applied_at.map(|d| d.to_rfc3339()),
+                    diff_s,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_policy_sync_state(
+        &self,
+        bundle_id: &str,
+    ) -> Result<Option<PolicySyncStateRow>> {
+        let id = bundle_id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
+                 FROM policy_sync_state WHERE bundle_id = ?1",
+                params![id],
+                map_policy_sync_state_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn list_policy_sync_states(&self) -> Result<Vec<PolicySyncStateRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
+                     FROM policy_sync_state ORDER BY bundle_id ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_policy_sync_state_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn upsert_retention_rule(&self, row: &RetentionRuleRow) -> Result<()> {
+        let r = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO retention_rules (
+                    id, name, media_kind, min_unwatched_days, grace_days,
+                    respect_hnr_lock, respect_hardlinks, dry_run, enabled, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   media_kind = excluded.media_kind,
+                   min_unwatched_days = excluded.min_unwatched_days,
+                   grace_days = excluded.grace_days,
+                   respect_hnr_lock = excluded.respect_hnr_lock,
+                   respect_hardlinks = excluded.respect_hardlinks,
+                   dry_run = excluded.dry_run,
+                   enabled = excluded.enabled,
+                   updated_at = excluded.updated_at",
+                params![
+                    r.id,
+                    r.name,
+                    r.media_kind.as_str(),
+                    i64::from(r.min_unwatched_days),
+                    i64::from(r.grace_days),
+                    i64::from(r.respect_hnr_lock),
+                    i64::from(r.respect_hardlinks),
+                    i64::from(r.dry_run),
+                    i64::from(r.enabled),
+                    r.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn list_native_indexers(&self) -> Result<Vec<NativeIndexerRow>> {
         self.with_conn(move |conn| {
             let mut stmt = conn
@@ -4956,6 +5425,178 @@ impl Database {
         .await
     }
 
+    pub async fn list_retention_rules(&self) -> Result<Vec<RetentionRuleRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, media_kind, min_unwatched_days, grace_days,
+                            respect_hnr_lock, respect_hardlinks, dry_run, enabled, updated_at
+                     FROM retention_rules ORDER BY name ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_retention_rule_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn delete_retention_rule(&self, id: &str) -> Result<bool> {
+        let rid = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute("DELETE FROM retention_rules WHERE id = ?1", params![rid])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn upsert_retention_queue_entry(&self, row: &RetentionQueueRow) -> Result<()> {
+        let r = row.clone();
+        let vj = serde_json::to_string(&r.verdict_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let sched_s = r.eligible_at.to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO retention_queue (
+                    id, rule_id, catalog_item_id, eligible, scheduled_at,
+                    title, status, queued_at, eligible_at, verdict_json, updated_at
+                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?4, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   rule_id = excluded.rule_id,
+                   catalog_item_id = excluded.catalog_item_id,
+                   scheduled_at = excluded.scheduled_at,
+                   title = excluded.title,
+                   status = excluded.status,
+                   eligible_at = excluded.eligible_at,
+                   verdict_json = excluded.verdict_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    r.id,
+                    r.rule_id,
+                    r.catalog_item_id,
+                    sched_s,
+                    r.title,
+                    r.status,
+                    r.queued_at.to_rfc3339(),
+                    vj,
+                    r.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_retention_queue(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<RetentionQueueRow>> {
+        let st = status.map(ToOwned::to_owned);
+        self.with_conn(move |conn| {
+            let sql = if st.is_some() {
+                "SELECT id, rule_id, catalog_item_id, title, status, queued_at, eligible_at, verdict_json, updated_at
+                 FROM retention_queue WHERE status = ?1 ORDER BY eligible_at ASC"
+            } else {
+                "SELECT id, rule_id, catalog_item_id, title, status, queued_at, eligible_at, verdict_json, updated_at
+                 FROM retention_queue ORDER BY eligible_at ASC"
+            };
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = if let Some(ref s) = st {
+                stmt.query_map(params![s], map_retention_queue_row)
+            } else {
+                stmt.query_map([], map_retention_queue_row)
+            }
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn delete_retention_queue_entry(&self, id: &str) -> Result<bool> {
+        let qid = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute("DELETE FROM retention_queue WHERE id = ?1", params![qid])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn upsert_racer_filter(&self, row: &RacerFilterRow) -> Result<()> {
+        let r = row.clone();
+        let fj = serde_json::to_string(&r.filter_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO racer_filters (id, name, enabled, priority, filter_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   enabled = excluded.enabled,
+                   priority = excluded.priority,
+                   filter_json = excluded.filter_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    r.id,
+                    r.name,
+                    i64::from(r.enabled),
+                    i64::from(r.priority),
+                    fj,
+                    r.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_racer_filters(&self) -> Result<Vec<RacerFilterRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, enabled, priority, filter_json, updated_at
+                     FROM racer_filters ORDER BY priority DESC, name ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_racer_filter_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn delete_racer_filter(&self, id: &str) -> Result<bool> {
+        let fid = id.to_string();
+        self.with_conn(move |conn| {
+            let n = conn
+                .execute("DELETE FROM racer_filters WHERE id = ?1", params![fid])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
     pub async fn delete_native_indexer(&self, id: &str) -> Result<bool> {
         let idx_id = id.to_string();
         self.with_conn(move |conn| {
@@ -4969,6 +5610,103 @@ impl Database {
         })
         .await
     }
+}
+
+fn map_media_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRequestRecord> {
+    let kind_s: String = row.get(1)?;
+    let created_s: String = row.get(7)?;
+    let updated_s: String = row.get(8)?;
+    Ok(MediaRequestRecord {
+        id: row.get(0)?,
+        kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
+        title: row.get(2)?,
+        external_id: row.get(3)?,
+        requested_by: row.get(4)?,
+        status: row.get(5)?,
+        catalog_item_id: row.get(6)?,
+        created_at: DateTime::parse_from_rfc3339(&created_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        updated_at: DateTime::parse_from_rfc3339(&updated_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn map_policy_sync_state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PolicySyncStateRow> {
+    let checked_s: String = row.get(3)?;
+    let applied_s: Option<String> = row.get(4)?;
+    let diff_s: String = row.get(5)?;
+    let parse_dt = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now())
+    };
+    Ok(PolicySyncStateRow {
+        bundle_id: row.get(0)?,
+        etag: row.get(1)?,
+        upstream_sha: row.get(2)?,
+        last_checked_at: parse_dt(&checked_s),
+        last_applied_at: applied_s.as_deref().map(parse_dt),
+        last_diff_json: serde_json::from_str(&diff_s).unwrap_or_else(|_| serde_json::json!({})),
+    })
+}
+
+fn map_retention_rule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RetentionRuleRow> {
+    let kind_s: String = row.get(2)?;
+    let upd_s: String = row.get(9)?;
+    Ok(RetentionRuleRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        media_kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
+        min_unwatched_days: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        grace_days: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(7),
+        respect_hnr_lock: row.get::<_, i64>(5)? != 0,
+        respect_hardlinks: row.get::<_, i64>(6)? != 0,
+        dry_run: row.get::<_, i64>(7)? != 0,
+        enabled: row.get::<_, i64>(8)? != 0,
+        updated_at: DateTime::parse_from_rfc3339(&upd_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn map_retention_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RetentionQueueRow> {
+    let q_s: String = row.get(5)?;
+    let e_s: String = row.get(6)?;
+    let v_s: String = row.get(7)?;
+    let u_s: String = row.get(8)?;
+    let parse_dt = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now())
+    };
+    Ok(RetentionQueueRow {
+        id: row.get(0)?,
+        rule_id: row.get(1)?,
+        catalog_item_id: row.get(2)?,
+        title: row.get(3)?,
+        status: row.get(4)?,
+        queued_at: parse_dt(&q_s),
+        eligible_at: parse_dt(&e_s),
+        verdict_json: serde_json::from_str(&v_s).unwrap_or_else(|_| serde_json::json!({})),
+        updated_at: parse_dt(&u_s),
+    })
+}
+
+fn map_racer_filter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RacerFilterRow> {
+    let fj_s: String = row.get(4)?;
+    let u_s: String = row.get(5)?;
+    Ok(RacerFilterRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        priority: i32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        filter_json: serde_json::from_str(&fj_s).unwrap_or_else(|_| serde_json::json!({})),
+        updated_at: DateTime::parse_from_rfc3339(&u_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
 }
 
 fn map_native_indexer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeIndexerRow> {
@@ -6175,6 +6913,119 @@ mod tests {
         assert!(listed[0].id > listed[1].id);
         // cmd1 was evicted by 200-row cap
         assert!(db.get_arr_command("radarr", cmd1.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_0015_companion_tables_and_request_queries_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("companion_0015.db")).unwrap();
+        let now = Utc::now();
+
+        let req = MediaRequestRecord {
+            id: "req-1".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            external_id: Some("tmdb:329865".into()),
+            requested_by: "alice".into(),
+            status: "pending".into(),
+            catalog_item_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_media_request(&req).await.unwrap();
+        assert_eq!(db.get_media_request("req-1").await.unwrap().unwrap().title, "Arrival");
+        assert_eq!(
+            db.count_user_requests_since("alice", now - chrono::Duration::hours(1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .find_active_duplicate_request(MediaKind::Movie, "arrival", Some("tmdb:329865"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db.delete_media_request("req-1").await.unwrap());
+        assert!(db.get_media_request("req-1").await.unwrap().is_none());
+
+        let sync_state = PolicySyncStateRow {
+            bundle_id: "trash-uhd-remux".into(),
+            etag: Some("\"etag-v1\"".into()),
+            upstream_sha: Some("sha123".into()),
+            last_checked_at: now,
+            last_applied_at: Some(now),
+            last_diff_json: serde_json::json!({"added": ["DV"]}),
+        };
+        db.upsert_policy_sync_state(&sync_state).await.unwrap();
+        assert_eq!(
+            db.get_policy_sync_state("trash-uhd-remux")
+                .await
+                .unwrap()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("\"etag-v1\"")
+        );
+        assert_eq!(db.list_policy_sync_states().await.unwrap().len(), 1);
+
+        let rule = RetentionRuleRow {
+            id: "rule-1".into(),
+            name: "Stale Movies".into(),
+            media_kind: MediaKind::Movie,
+            min_unwatched_days: 180,
+            grace_days: 14,
+            respect_hnr_lock: true,
+            respect_hardlinks: true,
+            dry_run: true,
+            enabled: true,
+            updated_at: now,
+        };
+        db.upsert_retention_rule(&rule).await.unwrap();
+        assert_eq!(db.list_retention_rules().await.unwrap().len(), 1);
+
+        let item = CatalogItem {
+            id: "movie-1".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tmdb:329865".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+
+        let qrow = RetentionQueueRow {
+            id: "rq-1".into(),
+            rule_id: "rule-1".into(),
+            catalog_item_id: "movie-1".into(),
+            title: "Arrival".into(),
+            status: "queued".into(),
+            queued_at: now,
+            eligible_at: now + chrono::Duration::days(14),
+            verdict_json: serde_json::json!({"safe": true}),
+            updated_at: now,
+        };
+        db.upsert_retention_queue_entry(&qrow).await.unwrap();
+        assert_eq!(db.list_retention_queue(Some("queued")).await.unwrap().len(), 1);
+        assert!(db.delete_retention_queue_entry("rq-1").await.unwrap());
+        assert!(db.delete_retention_rule("rule-1").await.unwrap());
+
+        let rf = RacerFilterRow {
+            id: "rf-1".into(),
+            name: "FLAC ZeroDay".into(),
+            enabled: true,
+            priority: 10,
+            filter_json: serde_json::json!({"categories": ["FLAC"]}),
+            updated_at: now,
+        };
+        db.upsert_racer_filter(&rf).await.unwrap();
+        assert_eq!(db.list_racer_filters().await.unwrap().len(), 1);
+        assert!(db.delete_racer_filter("rf-1").await.unwrap());
     }
 
     #[tokio::test]

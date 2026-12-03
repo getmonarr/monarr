@@ -11,9 +11,9 @@ use monarr_core::DeletePolicy;
 #[cfg(feature = "indexers")]
 use monarr_core::SearchQuery;
 use monarr_core::{
-    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, ModuleDescriptor,
-    ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry, SecretString,
-    SecretVault, KNOWN_SECRETS,
+    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, MediaKind,
+    ModuleDescriptor, ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry,
+    SecretString, SecretVault, KNOWN_SECRETS,
 };
 #[cfg(any(
     feature = "bt-native",
@@ -33,7 +33,7 @@ use monarr_core::{
     feature = "media-books",
     feature = "media-subtitles"
 ))]
-use monarr_core::{CatalogItem, MediaKind};
+use monarr_core::CatalogItem;
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, ModuleRegistry};
 use monarr_storage::StorageEngine;
@@ -52,7 +52,7 @@ use monarr_arr::ops::maintainerr::RetentionEngine;
 #[cfg(feature = "notifications")]
 use monarr_arr::ops::notifiarr::NotificationsEngine;
 #[cfg(feature = "requests")]
-use monarr_arr::ops::seerr::{RequestsEngine, SubmitRequestInput};
+use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
 #[cfg(feature = "telemetry")]
 use monarr_arr::ops::tautulli::TelemetryEngine;
 #[cfg(feature = "invites")]
@@ -254,6 +254,20 @@ impl MonarrRuntime {
                             cfg.plex.sections = s;
                         }
                     }
+                }
+            }
+        }
+        if let Ok(Some(val)) = db.get_kv("runtime:config_overlay").await {
+            if let Err(e) = cfg.apply_json_patch(&val) {
+                warn!(error = %e, "ignoring invalid persisted runtime:config_overlay");
+            }
+        }
+        if cfg.media.opensubtitles_api_key.is_none() {
+            if let Ok(Some(blob)) = db.get_vault_secret_blob("media.opensubtitles_api_key").await {
+                if let Ok(secret) =
+                    vault.open("media.opensubtitles_api_key", &blob.ciphertext, &blob.nonce)
+                {
+                    cfg.media.opensubtitles_api_key = Some(secret);
                 }
             }
         }
@@ -523,9 +537,18 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "media-subtitles")]
+        let bazarr = BazarrEngine::new(db.clone(), cfg.media.subtitle_languages.clone())
+            .with_events(events.clone())
+            .with_api_key(
+                cfg.media
+                    .opensubtitles_api_key
+                    .as_ref()
+                    .map(|s| s.expose_secret().to_string()),
+            );
+        #[cfg(feature = "media-subtitles")]
         registry
             .register(
-                Arc::new(monarr_media::SubtitleMediaModule::new(Arc::clone(&media))),
+                Arc::new(bazarr.clone()),
                 cfg.modules.is_enabled(ModuleId::MediaSubtitles),
             )
             .await;
@@ -563,7 +586,27 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "racer")]
-        let racer = RacerEngine::new(cfg.racer.clone(), events.clone());
+        let racer = {
+            let eng = RacerEngine::new(cfg.racer.clone(), events.clone());
+            if let Ok(db_filters) = db.list_racer_filters().await {
+                let parsed: Vec<monarr_core::config::RacerFilterConfig> = db_filters
+                    .into_iter()
+                    .filter_map(|row| {
+                        serde_json::from_value::<monarr_core::config::RacerFilterConfig>(row.filter_json)
+                            .ok()
+                            .map(|mut fc| {
+                                fc.name = row.name;
+                                fc.enabled = row.enabled;
+                                fc
+                            })
+                    })
+                    .collect();
+                if !parsed.is_empty() {
+                    eng.set_filters(parsed);
+                }
+            }
+            eng
+        };
         #[cfg(feature = "racer")]
         registry
             .register(
@@ -677,9 +720,6 @@ impl MonarrRuntime {
             )
             .await;
 
-        #[cfg(feature = "media-subtitles")]
-        let bazarr = BazarrEngine::new(db.clone(), cfg.media.subtitle_languages.clone());
-
         #[cfg(feature = "transcode")]
         let tdarr = TranscodeEngine::new(cfg.arr.transcode.clone(), db.clone(), events.clone());
         #[cfg(feature = "transcode")]
@@ -721,8 +761,24 @@ impl MonarrRuntime {
             )
             .await;
 
+        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+
         #[cfg(feature = "requests")]
-        let seerr = RequestsEngine::new(cfg.arr.requests.clone(), db.clone(), events.clone());
+        let seerr = {
+            let eng = RequestsEngine::new(cfg.arr.requests.clone(), db.clone(), events.clone());
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            let eng = eng.with_provisioner(Arc::new(MediaRequestProvisioner {
+                media: Arc::clone(&media),
+                config: Arc::clone(&shared_cfg),
+            }));
+            eng
+        };
         #[cfg(feature = "requests")]
         registry
             .register(
@@ -782,8 +838,6 @@ impl MonarrRuntime {
                 cfg.modules.is_enabled(ModuleId::LiveTv),
             )
             .await;
-
-        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
 
         #[cfg(feature = "horizon")]
         let horizon = Arc::new(HorizonEngine::new(Arc::clone(&shared_cfg), db.clone())?);
@@ -1733,13 +1787,6 @@ impl MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
     async fn ensure_item_mutations_allowed(&self, item_id: &str, action: &str) -> Result<()> {
         let kind_opt = self
             .db
@@ -2006,6 +2053,8 @@ impl ControlPlane for MonarrRuntime {
         let mut status = json!({
             "instance_name": instance_name,
             "version": env!("CARGO_PKG_VERSION"),
+            "git_sha": env!("MONARR_GIT_SHA"),
+            "build_utc": env!("MONARR_BUILD_UTC"),
             "compiled_modules": compiled_count,
             "running_modules": running_count,
             "db_journal_mode": journal,
@@ -2085,6 +2134,22 @@ impl ControlPlane for MonarrRuntime {
             }
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
+            #[cfg(feature = "requests")]
+            self.seerr.update_config(cfg.arr.requests.clone());
+            #[cfg(feature = "policy-sync")]
+            self.recyclarr.update_config(cfg.arr.policy_sync.clone());
+            #[cfg(feature = "retention")]
+            self.maintainerr.update_config(cfg.arr.retention.clone());
+            #[cfg(feature = "telemetry")]
+            self.tautulli.update_config(cfg.arr.telemetry.clone());
+            #[cfg(feature = "media-subtitles")]
+            self.bazarr.update_config(
+                cfg.media.subtitle_languages.clone(),
+                cfg.media
+                    .opensubtitles_api_key
+                    .as_ref()
+                    .map(|s| s.expose_secret().to_string()),
+            );
             let plex_rt = if patch.get("plex").is_some() {
                 Some(json!({
                     "enabled": cfg.plex.enabled,
@@ -2102,6 +2167,19 @@ impl ControlPlane for MonarrRuntime {
         };
         if let Some(plex_rt) = plex_snapshot_opt {
             let _ = self.db.set_kv("plex:runtime_config", &plex_rt).await;
+        }
+        let sanitized_patch = sanitize_config_patch_for_overlay(&patch);
+        if sanitized_patch.as_object().is_some_and(|m| !m.is_empty()) {
+            let mut overlay = self
+                .db
+                .get_kv("runtime:config_overlay")
+                .await
+                .ok()
+                .flatten()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            merge_json_overlay(&mut overlay, &sanitized_patch);
+            let _ = self.db.set_kv("runtime:config_overlay", &overlay).await;
         }
         Ok(redacted)
     }
@@ -2707,6 +2785,54 @@ impl ControlPlane for MonarrRuntime {
         }
         let snap = self.bt_native.set_strict_private_mode(enabled).await;
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_get(&self) -> Result<Value> {
+        Ok(self.bt_native.dials_status())
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_patch(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_patch")
+            .await?;
+        let patch: std::collections::BTreeMap<String, u64> = match req.get("patch") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| MonarrError::Config(format!("invalid 'patch' dial map: {e}")))?,
+            None => std::collections::BTreeMap::new(),
+        };
+        let canary_ttl_secs = req.get("canary_ttl_secs").and_then(|v| v.as_u64());
+        let reason = req
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let auto_tune = req.get("auto_tune_enabled").and_then(|v| v.as_bool());
+        if patch.is_empty() && auto_tune.is_none() {
+            return Err(MonarrError::Config(
+                "bt-dials patch requires non-empty 'patch' map or 'auto_tune_enabled'".into(),
+            ));
+        }
+        self.bt_native
+            .patch_dials(patch, canary_ttl_secs, reason, auto_tune)
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_commit(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_commit")
+            .await?;
+        self.bt_native.commit_dials_canary()
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_rollback(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_rollback")
+            .await?;
+        self.bt_native.rollback_dials_canary()
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_telemetry_windows(&self) -> Result<Value> {
+        Ok(self.bt_native.telemetry_windows())
     }
 
     #[cfg(any(
@@ -3846,6 +3972,13 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "requests")]
+    async fn delete_request(&self, request_id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("delete_request").await?;
+        let deleted = self.seerr.delete_request(request_id).await?;
+        Ok(json!({ "deleted": deleted }))
+    }
+
     #[cfg(feature = "retention")]
     async fn evaluate_retention(
         &self,
@@ -3857,6 +3990,85 @@ impl ControlPlane for MonarrRuntime {
             .evaluate_retention(min_unwatched_days, dry_run)
             .await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "retention")]
+    async fn retention_rules_list(&self) -> Result<Value> {
+        let rules = self.maintainerr.list_rules().await?;
+        serde_json::to_value(rules).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "retention")]
+    async fn retention_rule_upsert(&self, rule: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("retention_rule_upsert")
+            .await?;
+        let name = rule
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing retention rule 'name'".into()))?
+            .to_string();
+        let kind_s = rule
+            .get("media_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("movie");
+        let media_kind = MediaKind::parse(kind_s)
+            .ok_or_else(|| MonarrError::Parse(format!("unknown media_kind '{kind_s}'")))?;
+        let row = monarr_db::RetentionRuleRow {
+            id: rule
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("")
+                .to_string(),
+            name,
+            media_kind,
+            min_unwatched_days: u32::try_from(
+                rule.get("min_unwatched_days")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(180),
+            )
+            .unwrap_or(180),
+            grace_days: u32::try_from(rule.get("grace_days").and_then(Value::as_u64).unwrap_or(7))
+                .unwrap_or(7),
+            respect_hnr_lock: rule
+                .get("respect_hnr_lock")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            respect_hardlinks: rule
+                .get("respect_hardlinks")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            dry_run: rule.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+            enabled: rule.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            updated_at: chrono::Utc::now(),
+        };
+        let saved = self.maintainerr.upsert_rule(row).await?;
+        serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "retention")]
+    async fn retention_rule_delete(&self, id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("retention_rule_delete")
+            .await?;
+        let deleted = self.maintainerr.delete_rule(id).await?;
+        Ok(json!({ "deleted": deleted }))
+    }
+
+    #[cfg(feature = "retention")]
+    async fn retention_queue_list(&self, status: Option<&str>) -> Result<Value> {
+        let rows = self.maintainerr.list_queue(status).await?;
+        serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "retention")]
+    async fn retention_queue_execute(&self, dry_run: Option<bool>) -> Result<Value> {
+        if dry_run == Some(false) {
+            self.ensure_mutations_allowed("retention_queue_execute")
+                .await?;
+        }
+        self.maintainerr.execute_due_queue(dry_run).await
     }
 
     #[cfg(feature = "telemetry")]
@@ -5340,7 +5552,14 @@ impl ControlPlane for MonarrRuntime {
         let html_body = html_override.unwrap_or_else(|| {
             crate::email_template::render_generic_email(subject, text_body).html
         });
-        crate::email::send_smtp_email_html(&email_cfg, recipients, subject, text_body, Some(&html_body)).await
+        crate::email::send_smtp_email_html(
+            &email_cfg,
+            recipients,
+            subject,
+            text_body,
+            Some(&html_body),
+        )
+        .await
     }
 
     #[cfg(feature = "racer")]
@@ -5351,6 +5570,90 @@ impl ControlPlane for MonarrRuntime {
             obj.insert("module_enabled".to_string(), json!(module_enabled));
         }
         Ok(st)
+    }
+
+    #[cfg(feature = "racer")]
+    async fn list_racer_filters(&self) -> Result<Value> {
+        let rows = self.db.list_racer_filters().await?;
+        let active = self.racer.current_filters();
+        Ok(json!({ "filters": rows, "active_filters": active }))
+    }
+
+    #[cfg(feature = "racer")]
+    async fn upsert_racer_filter(&self, body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("upsert_racer_filter").await?;
+        let name = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing racer filter 'name'".into()))?
+            .to_string();
+        let filter_cfg: monarr_core::config::RacerFilterConfig =
+            serde_json::from_value(body.get("filter").cloned().unwrap_or_else(|| body.clone()))
+                .map_err(|e| MonarrError::Parse(format!("invalid racer filter config: {e}")))?;
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let priority = body
+            .get("priority")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(0);
+        let row = monarr_db::RacerFilterRow {
+            id,
+            name: name.clone(),
+            enabled: filter_cfg.enabled,
+            priority,
+            filter_json: serde_json::to_value(&filter_cfg)
+                .map_err(|e| MonarrError::Internal(e.to_string()))?,
+            updated_at: chrono::Utc::now(),
+        };
+        self.db.upsert_racer_filter(&row).await?;
+        let all_rows = self.db.list_racer_filters().await?;
+        let active: Vec<monarr_core::config::RacerFilterConfig> = all_rows
+            .iter()
+            .filter_map(|r| {
+                serde_json::from_value::<monarr_core::config::RacerFilterConfig>(
+                    r.filter_json.clone(),
+                )
+                .ok()
+                .map(|mut fc| {
+                    fc.name = r.name.clone();
+                    fc.enabled = r.enabled;
+                    fc
+                })
+            })
+            .collect();
+        self.racer.set_filters(active);
+        serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "racer")]
+    async fn delete_racer_filter(&self, id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("delete_racer_filter").await?;
+        let deleted = self.db.delete_racer_filter(id).await?;
+        let all_rows = self.db.list_racer_filters().await?;
+        let active: Vec<monarr_core::config::RacerFilterConfig> = all_rows
+            .iter()
+            .filter_map(|r| {
+                serde_json::from_value::<monarr_core::config::RacerFilterConfig>(
+                    r.filter_json.clone(),
+                )
+                .ok()
+                .map(|mut fc| {
+                    fc.name = r.name.clone();
+                    fc.enabled = r.enabled;
+                    fc
+                })
+            })
+            .collect();
+        self.racer.set_filters(active);
+        Ok(json!({ "deleted": deleted }))
     }
 
     #[cfg(feature = "media-tv")]
@@ -6219,6 +6522,14 @@ impl ControlPlane for MonarrRuntime {
             } else {
                 false
             }
+        } else if key == "media.opensubtitles_api_key" {
+            let secret = monarr_core::SecretString::new(raw_value.to_string());
+            let mut cfg = self.config.write().await;
+            cfg.media.opensubtitles_api_key = Some(secret);
+            #[cfg(feature = "media-subtitles")]
+            self.bazarr
+                .update_config(cfg.media.subtitle_languages.clone(), Some(raw_value.to_string()));
+            true
         } else {
             false
         };
@@ -6278,6 +6589,12 @@ impl ControlPlane for MonarrRuntime {
         } else if key == "media.tvdb_api_key" {
             let mut cfg = self.config.write().await;
             cfg.media.tvdb_api_key = None;
+        } else if key == "media.opensubtitles_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.media.opensubtitles_api_key = None;
+            #[cfg(feature = "media-subtitles")]
+            self.bazarr
+                .update_config(cfg.media.subtitle_languages.clone(), None);
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -6628,10 +6945,9 @@ impl ControlPlane for MonarrRuntime {
     async fn globe_ban_peer(&self, peer_token: &str) -> Result<Value> {
         self.ensure_mutations_allowed("globe_ban_peer").await?;
         let token = peer_token.trim();
-        let endpoint = self
-            .globe
-            .resolve_token_endpoint(token)
-            .ok_or_else(|| MonarrError::NotFound(format!("unknown or expired peer token '{token}'")))?;
+        let endpoint = self.globe.resolve_token_endpoint(token).ok_or_else(|| {
+            MonarrError::NotFound(format!("unknown or expired peer token '{token}'"))
+        })?;
         #[cfg(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -7911,6 +8227,7 @@ async fn resolve_config_vault_placeholders(
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.plex_token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.tmdb_api_key).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.media.tvdb_api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.media.opensubtitles_api_key).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.plex.token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.web.auth_token).await;
     resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
@@ -7990,6 +8307,146 @@ async fn load_email_event_context(
     }
 
     Some(ctx)
+}
+
+#[cfg(all(
+    feature = "requests",
+    any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    )
+))]
+struct MediaRequestProvisioner {
+    media: Arc<monarr_media::MediaManager>,
+    config: Arc<RwLock<MonarrConfig>>,
+}
+
+#[cfg(all(
+    feature = "requests",
+    any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    )
+))]
+#[async_trait]
+impl RequestCatalogProvisioner for MediaRequestProvisioner {
+    async fn provision_request(&self, req: &monarr_core::MediaRequestRecord) -> Result<String> {
+        let root_path = {
+            let cfg = self.config.read().await;
+            let p = match req.kind {
+                MediaKind::Tv => cfg.media.tv_root.clone(),
+                MediaKind::Movie => cfg.media.movie_root.clone(),
+                MediaKind::Music => cfg.media.music_root.clone(),
+                MediaKind::Book => cfg.media.book_root.clone(),
+                _ => cfg.general.data_dir.join("media").join(req.kind.as_str()),
+            };
+            Some(p)
+        };
+        let mut hints = monarr_media::metadata::AddItemMetadataHints::default();
+        if let Some(ext) = req.external_id.as_deref().map(str::trim) {
+            if let Some(id) = ext.strip_prefix("tmdb:").and_then(|s| s.parse::<u64>().ok()) {
+                hints.tmdb_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("tvdb:").and_then(|s| s.parse::<u64>().ok()) {
+                hints.tvdb_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("tvmaze:").and_then(|s| s.parse::<u64>().ok())
+            {
+                hints.tvmaze_id = Some(id);
+            } else if let Some(id) = ext.strip_prefix("imdb:") {
+                hints.imdb_id = Some(id.to_string());
+            } else if req.kind == MediaKind::Movie {
+                if let Ok(id) = ext.parse::<u64>() {
+                    hints.tmdb_id = Some(id);
+                }
+            } else if req.kind == MediaKind::Tv {
+                if let Ok(id) = ext.parse::<u64>() {
+                    hints.tvdb_id = Some(id);
+                }
+            }
+        }
+        let item = self
+            .media
+            .add_item_with_hints(
+                monarr_media::AddCatalogRequest {
+                    kind: req.kind,
+                    title: req.title.clone(),
+                    year: None,
+                    external_id: req.external_id.clone(),
+                    quality_profile: if req.kind == MediaKind::Music {
+                        Some("lossless-flac".to_string())
+                    } else {
+                        Some("default".to_string())
+                    },
+                    monitored: true,
+                    root_path,
+                },
+                hints,
+            )
+            .await?;
+        Ok(item.id)
+    }
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "auth_token"
+            | "api_key"
+            | "password"
+            | "token"
+            | "cookie"
+            | "nickserv_password"
+            | "sasl_password"
+            | "invite_command"
+            | "sonarr_compat_api_key"
+            | "radarr_compat_api_key"
+            | "tmdb_api_key"
+            | "tvdb_api_key"
+            | "opensubtitles_api_key"
+            | "plex_token"
+    )
+}
+
+fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if is_secret_config_key(k) || v.as_str() == Some("[REDACTED]") {
+                    continue;
+                }
+                let cleaned = sanitize_config_patch_for_overlay(v);
+                if matches!(&cleaned, Value::Object(m) if m.is_empty()) {
+                    continue;
+                }
+                out.insert(k.clone(), cleaned);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_config_patch_for_overlay).collect()),
+        other => other.clone(),
+    }
+}
+
+fn merge_json_overlay(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t_map), Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                match t_map.get_mut(k) {
+                    Some(existing) => merge_json_overlay(existing, v),
+                    None => {
+                        t_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (t, p) => *t = p.clone(),
+    }
 }
 
 #[cfg(feature = "indexers")]

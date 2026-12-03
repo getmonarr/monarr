@@ -1,4 +1,6 @@
-use monarr_core::{EventBus, ModuleId, ModuleState, MonarrConfig, MonarrEvent};
+use monarr_core::{
+    normalize_incident_slug, EventBus, ModuleId, ModuleState, MonarrConfig, MonarrEvent,
+};
 use monarr_kernel::ControlPlane;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -18,26 +20,34 @@ pub struct AutoIncident {
     pub raw_event: Value,
 }
 
-fn normalize_fingerprint_part(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
-    let mut prev_dash = false;
-    for ch in raw.chars() {
-        if out.len() >= 64 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "unknown".to_string()
-    } else {
-        trimmed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoResolution {
+    pub fingerprint: String,
+    pub reason: String,
+}
+
+pub fn classify_recovery_resolution(event: &MonarrEvent) -> Option<AutoResolution> {
+    match event {
+        MonarrEvent::ModuleStateChanged {
+            module,
+            state: ModuleState::Running,
+            ..
+        } => Some(AutoResolution {
+            fingerprint: format!("module_failed:{module}"),
+            reason: format!("Module '{module}' recovered to Running"),
+        }),
+        MonarrEvent::IndexerHealthChanged {
+            indexer_id,
+            healthy: true,
+            reason,
+            ..
+        } => Some(AutoResolution {
+            fingerprint: format!("indexer_down:{indexer_id}"),
+            reason: reason
+                .clone()
+                .unwrap_or_else(|| format!("Indexer '{indexer_id}' recovered healthy")),
+        }),
+        _ => None,
     }
 }
 
@@ -107,7 +117,7 @@ pub fn classify_warning_incident(event: &MonarrEvent) -> Option<AutoIncident> {
             reason,
             ..
         } => Some(AutoIncident {
-            fingerprint: format!("blocklist:{}", normalize_fingerprint_part(reason)),
+            fingerprint: format!("blocklist:{}", normalize_incident_slug(reason)),
             severity: "warning",
             event_type: "release_blocklisted",
             title: format!("Release Blocklisted: {release_title}"),
@@ -138,7 +148,7 @@ pub fn classify_warning_incident(event: &MonarrEvent) -> Option<AutoIncident> {
             reason,
             ..
         } => Some(AutoIncident {
-            fingerprint: format!("retention_blocked:{}", normalize_fingerprint_part(reason)),
+            fingerprint: format!("retention_blocked:{}", normalize_incident_slug(reason)),
             severity: "warning",
             event_type: "retention_evaluated",
             title: "Retention Blocked by Safety Guard".to_string(),
@@ -233,6 +243,31 @@ pub fn spawn_auto_triage_watcher(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+
+                    if let Some(res) = classify_recovery_resolution(&ev) {
+                        let web_cfg = config.read().await.web.clone();
+                        if let Some(base_url) = web_cfg
+                            .assistant_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                        {
+                            let client = http.clone();
+                            tokio::spawn(async move {
+                                let url = format!("{}/v1/incidents/resolve", base_url.trim_end_matches('/'));
+                                let _ = client
+                                    .post(&url)
+                                    .json(&json!({
+                                        "fingerprint": res.fingerprint,
+                                        "resolution_reason": res.reason,
+                                    }))
+                                    .send()
+                                    .await;
+                            });
+                        }
+                        continue;
+                    }
 
                     let Some(incident) = classify_warning_incident(&ev) else {
                         continue;
@@ -439,5 +474,27 @@ mod tests {
 
         // After 1 hour window expires, new dispatches are allowed again
         assert!(lim.allow("fp-a", t0 + Duration::from_secs(3601)));
+    }
+
+    #[test]
+    fn recovery_events_produce_matching_resolution_fingerprints() {
+        let now = Utc::now();
+        let mod_rec = classify_recovery_resolution(&MonarrEvent::ModuleStateChanged {
+            module: ModuleId::Racer,
+            state: ModuleState::Running,
+            detail: None,
+            at: now,
+        })
+        .expect("running module should resolve failure fingerprint");
+        assert_eq!(mod_rec.fingerprint, "module_failed:racer");
+
+        let idx_rec = classify_recovery_resolution(&MonarrEvent::IndexerHealthChanged {
+            indexer_id: "btn-rpc".into(),
+            healthy: true,
+            reason: None,
+            at: now,
+        })
+        .expect("healthy indexer should resolve indexer_down fingerprint");
+        assert_eq!(idx_rec.fingerprint, "indexer_down:btn-rpc");
     }
 }

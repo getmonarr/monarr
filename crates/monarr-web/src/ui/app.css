@@ -1018,8 +1018,11 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
 .incident-card { background: var(--inset); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
 .incident-card.status-active { border-left-color: var(--accent); background: rgba(53, 197, 244, 0.05); }
 .incident-card.status-remediated { border-left-color: var(--ok); background: rgba(16, 185, 129, 0.05); }
+.incident-card.status-deployed { border-left-color: var(--ok); background: rgba(16, 185, 129, 0.08); }
+.incident-card.status-closed { border-left-color: var(--border-strong); opacity: 0.82; }
 .incident-card.status-warn { border-left-color: var(--warn); }
 .incident-card.status-failed { border-left-color: var(--bad); }
+.merge-warn-box { padding: 9px 11px; border-radius: var(--radius-sm); border: 1px solid var(--warn); background: rgba(245, 158, 11, 0.08); color: var(--warn-fg); font-weight: 500; }
 .incident-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .incident-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .incident-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }

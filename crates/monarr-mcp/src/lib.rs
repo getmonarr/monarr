@@ -515,6 +515,44 @@ impl McpServer {
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
+                "name": "monarr_bt_telemetry_windows",
+                "description": "Inspect the 60-window causal delta telemetry ring buffer, regime classifications, bottleneck hints, active canary state, and recent dial controller decisions.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_bt_dials_get",
+                "description": "Inspect all live atomic native_bt tuning dials, metadata bounds, active LeashEnvelope constraints, canary state, and deterministic controller status.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_bt_dials_tune",
+                "description": "Apply a bounded dial patch under a time-bounded canary lease (auto-reverts on >5% goodput regression, corrupt/protocol tripwires, or TTL expiry) or toggle deterministic auto-tuning.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "patch": {
+                            "type": "object",
+                            "additionalProperties": { "type": "integer", "minimum": 0 },
+                            "description": "Map of dial key -> new integer value within DialSpec bounds and LeashEnvelope."
+                        },
+                        "canary_ttl_secs": { "type": "integer", "minimum": 15, "maximum": 900, "default": 120 },
+                        "reason": { "type": "string" },
+                        "auto_tune_enabled": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_bt_dials_canary",
+                "description": "Commit or manually roll back the active native_bt dial canary experiment.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["commit", "rollback"] }
+                    }
+                }
+            },
+            {
                 "name": "monarr_bt_strict_mode",
                 "description": "Toggle native_bt strict private-tracker kill-switch (immediately closes DHT UDP socket and drops BEP-10/PEX when enabled).",
                 "inputSchema": {
@@ -1577,12 +1615,50 @@ impl McpServer {
                 Ok(self.fence_payload(res))
             }
             "monarr_bt_telemetry" => self.control.bt_native_telemetry().await,
+            "monarr_bt_telemetry_windows" => self.control.bt_native_telemetry_windows().await,
+            "monarr_bt_dials_get" => self.control.bt_native_dials_get().await,
+            "monarr_bt_dials_tune" => {
+                self.check_read_only(name, "bt_dials_tune").await?;
+                let res = self.control.bt_native_dials_patch(args.clone()).await?;
+                self.audit(
+                    name,
+                    "bt_dials_tune",
+                    false,
+                    true,
+                    "ok",
+                    "dial_patch_applied",
+                )
+                .await;
+                Ok(res)
+            }
+            "monarr_bt_dials_canary" => {
+                let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(|| {
+                    MonarrError::Config(
+                        "monarr_bt_dials_canary requires 'action' ('commit' or 'rollback')".into(),
+                    )
+                })?;
+                self.check_read_only(name, "bt_dials_canary").await?;
+                let res = match action {
+                    "commit" => self.control.bt_native_dials_commit().await?,
+                    "rollback" => self.control.bt_native_dials_rollback().await?,
+                    other => {
+                        return Err(MonarrError::Config(format!(
+                        "invalid bt_dials_canary action '{other}'; expected 'commit' or 'rollback'"
+                    )))
+                    }
+                };
+                self.audit(name, "bt_dials_canary", false, true, "ok", action)
+                    .await;
+                Ok(res)
+            }
             "monarr_bt_strict_mode" => {
                 let enabled = args
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| {
-                        MonarrError::Config("monarr_bt_strict_mode requires boolean 'enabled'".into())
+                        MonarrError::Config(
+                            "monarr_bt_strict_mode requires boolean 'enabled'".into(),
+                        )
                     })?;
                 if !enabled {
                     self.check_read_only(name, "bt_strict_mode").await?;
@@ -1594,7 +1670,11 @@ impl McpServer {
                     false,
                     true,
                     "ok",
-                    if enabled { "strict_enabled" } else { "strict_disabled" },
+                    if enabled {
+                        "strict_enabled"
+                    } else {
+                        "strict_disabled"
+                    },
                 )
                 .await;
                 Ok(res)
@@ -1958,7 +2038,8 @@ impl McpServer {
                 Ok(payload)
             }
             "monarr_secret_extract_passkey" => {
-                self.check_read_only(name, "secrets_extract_passkey").await?;
+                self.check_read_only(name, "secrets_extract_passkey")
+                    .await?;
                 let payload = json!({
                     "from_transfers": true,
                     "tracker": args.get("tracker").cloned().unwrap_or(Value::Null),
@@ -1979,9 +2060,15 @@ impl McpServer {
                         }
                         let summary = format!(
                             "extracted={}, stored={}, updated={}",
-                            res.get("extracted_count").and_then(|v| v.as_u64()).unwrap_or(0),
-                            res.get("stored_count").and_then(|v| v.as_u64()).unwrap_or(0),
-                            res.get("updated_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                            res.get("extracted_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            res.get("stored_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            res.get("updated_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
                         );
                         self.audit(name, "secrets_extract_passkey", false, true, "ok", &summary)
                             .await;

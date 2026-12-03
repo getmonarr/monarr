@@ -1,6 +1,8 @@
 pub mod bencode;
+pub mod controller;
 #[cfg(feature = "bt-public-discovery")]
 pub mod dht;
+pub mod dials;
 pub mod metainfo;
 pub mod pex;
 pub mod piece_picker;
@@ -30,7 +32,7 @@ use policy::{
 };
 use reqwest::Client;
 use resume::{delete_compact_state, load_all_states, save_compact_state, save_torrent_bytes};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,8 +40,9 @@ use std::time::{Duration, Instant};
 use storage_io::{Bitfield, DiskIoEngine, PieceMap};
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_telemetry_jsonl, check_resume_file_permissions, read_process_rss_bytes,
-    BtComplianceAuditReport, BtEngineTelemetry, BtTelemetryCounters, BtTorrentTelemetry,
+    append_security_event_jsonl, append_telemetry_jsonl, check_resume_file_permissions,
+    read_process_rss_bytes, BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent,
+    BtTelemetryCounters, BtTorrentTelemetry,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +60,8 @@ pub struct NativeBtEngine {
     disk: DiskIoEngine,
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
+    dials: Arc<dials::BtTuningDials>,
+    controller: Arc<controller::BtTuningController>,
     coordinator: SwarmCoordinator,
     global_dl_limit: Arc<BandwidthLimiter>,
     global_ul_limit: Arc<BandwidthLimiter>,
@@ -80,6 +85,8 @@ impl NativeBtEngine {
 
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = Arc::new(BtTelemetryCounters::default());
+        let dials = Arc::new(dials::BtTuningDials::from_config(&cfg));
+        let controller = Arc::new(controller::BtTuningController::new(Arc::clone(&dials)));
         let disk = DiskIoEngine::with_counters(16 * 1024 * 1024, Arc::clone(&telemetry));
         let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
         let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
@@ -92,6 +99,7 @@ impl NativeBtEngine {
             events.clone(),
             Arc::clone(&entries),
             Arc::clone(&telemetry),
+            Arc::clone(&dials),
             Arc::clone(&global_dl_limit),
             Arc::clone(&global_ul_limit),
             Arc::clone(&alt_speed_enabled),
@@ -107,6 +115,8 @@ impl NativeBtEngine {
             disk,
             entries,
             telemetry,
+            dials,
+            controller,
             coordinator,
             global_dl_limit,
             global_ul_limit,
@@ -118,6 +128,44 @@ impl NativeBtEngine {
 
     pub fn peer_id(&self) -> [u8; 20] {
         self.peer_id
+    }
+
+    pub fn dials(&self) -> &Arc<dials::BtTuningDials> {
+        &self.dials
+    }
+
+    pub fn dials_status(&self) -> serde_json::Value {
+        self.controller.dials_status_json()
+    }
+
+    pub fn patch_dials(
+        &self,
+        patch: BTreeMap<String, u64>,
+        canary_ttl_secs: Option<u64>,
+        reason: Option<String>,
+        auto_tune: Option<bool>,
+    ) -> Result<serde_json::Value> {
+        if let Some(enabled) = auto_tune {
+            self.controller.set_auto_tune_enabled(enabled);
+        }
+        if patch.is_empty() {
+            return Ok(self.controller.dials_status_json());
+        }
+        self.controller
+            .start_canary_patch(patch, canary_ttl_secs, reason)
+    }
+
+    pub fn commit_dials_canary(&self) -> Result<serde_json::Value> {
+        self.controller.commit_canary()
+    }
+
+    pub fn rollback_dials_canary(&self) -> Result<serde_json::Value> {
+        self.controller
+            .rollback_canary("manual canary rollback requested")
+    }
+
+    pub fn telemetry_windows(&self) -> serde_json::Value {
+        self.controller.windows_snapshot()
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -311,9 +359,17 @@ impl NativeBtEngine {
         }
 
         let mut connected_peers_total = 0usize;
+        let mut downloading_torrents = 0usize;
+        let mut seeding_torrents = 0usize;
         let mut torrents = Vec::with_capacity(entries.len());
 
         for entry in entries {
+            let entry_state = entry.current_state();
+            match entry_state {
+                TransferState::Downloading => downloading_torrents += 1,
+                TransferState::Seeding => seeding_torrents += 1,
+                _ => {}
+            }
             let total_bytes = entry.metainfo.total_size;
             let total_pieces = entry.metainfo.pieces_v1.len();
             let downloaded_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
@@ -461,7 +517,7 @@ impl NativeBtEngine {
             torrents.push(BtTorrentTelemetry {
                 info_hash: entry.metainfo.info_hash_v1_hex.clone(),
                 name: entry.metainfo.name.clone(),
-                state: entry.current_state(),
+                state: entry_state,
                 is_private: entry.metainfo.is_private,
                 dht_enabled: entry.policy.dht_enabled,
                 pex_enabled: entry.policy.pex_enabled,
@@ -514,6 +570,7 @@ impl NativeBtEngine {
         BtEngineTelemetry {
             captured_at: Utc::now(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            tuning_epoch: self.dials.epoch(),
             peer_id_prefix: String::from_utf8_lossy(&self.peer_id[..8]).into_owned(),
             user_agent: self.cfg.user_agent.clone(),
             listen_port: self.listen_port(),
@@ -522,7 +579,10 @@ impl NativeBtEngine {
             strict_private_mode_active: strict_active,
             dht_socket_running: dht_running,
             active_torrents: torrents.len(),
+            downloading_torrents,
+            seeding_torrents,
             connected_peers_total,
+            global_active_peers: self.coordinator.global_active_peers.load(Ordering::Relaxed),
             banned_ips_count,
             process_rss_bytes: read_process_rss_bytes(),
             disk_cache: self.disk.cache_stats(),
@@ -541,6 +601,7 @@ impl NativeBtEngine {
                 overall_compliant: violations.is_empty(),
                 violations,
             },
+            recent_security_events: self.telemetry.recent_security_events_snapshot(),
             torrents,
         }
     }
@@ -624,6 +685,13 @@ impl NativeBtEngine {
             self.telemetry
                 .strict_whitelist_blocks
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "strict_whitelist_blocked",
+                "warn",
+                None,
+                Some(&meta.info_hash_v1_hex),
+                e.to_string(),
+            );
             return Err(e);
         }
         let hash = meta.info_hash_v1_hex.clone();
@@ -631,6 +699,13 @@ impl NativeBtEngine {
             self.telemetry
                 .infohash_collision_blocks
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "infohash_collision_blocked",
+                "info",
+                None,
+                Some(&hash),
+                "refused duplicate active info_hash",
+            );
             return Err(MonarrError::Policy(format!(
                 "refusing duplicate active info_hash '{hash}'"
             )));
@@ -1052,7 +1127,7 @@ impl TransferBackend for NativeBtEngine {
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Paused;
                 }
-                self.coordinator.stop_swarm(&entry, true).await;
+                self.coordinator.stop_swarm_detached(&entry, true);
                 save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
                 let _ = self
                     .db
@@ -1148,16 +1223,34 @@ impl TransferBackend for NativeBtEngine {
                 }
                 .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?;
 
-                self.coordinator.stop_swarm(&removed, true).await;
+                self.coordinator.stop_swarm_detached(&removed, true);
+
+                let resolved_paths: Vec<std::path::PathBuf> = removed
+                    .metainfo
+                    .resolved_file_paths(&removed.save_path)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect();
+                self.disk
+                    .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
 
                 if delete_policy != DeletePolicy::TorrentOnly {
-                    for (path, _) in removed.metainfo.resolved_file_paths(&removed.save_path) {
+                    for path in &resolved_paths {
                         let _ = self
                             .storage
-                            .delete_with_policy(&path, delete_policy, false)
+                            .delete_with_policy(path, delete_policy, false)
                             .await;
                     }
+                    if removed.metainfo.files.len() > 1 {
+                        let root_dir = removed.save_path.join(&removed.metainfo.name);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cleanup_empty_torrent_dirs(&root_dir);
+                        })
+                        .await;
+                    }
                 }
+                self.disk
+                    .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
                 delete_compact_state(&self.cfg.resume_dir, &key);
             }
         }
@@ -1184,6 +1277,18 @@ impl Module for NativeBtEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let (sec_tx, mut sec_rx) = tokio::sync::mpsc::channel::<BtSecurityEvent>(2048);
+        self.telemetry.set_security_log_sender(sec_tx);
+        let sec_resume_dir = self.cfg.resume_dir.clone();
+        let sec_writer_handle = tokio::spawn(async move {
+            while let Some(ev) = sec_rx.recv().await {
+                let dir = sec_resume_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || append_security_event_jsonl(&dir, &ev))
+                    .await;
+            }
+        });
+        let _ = &sec_writer_handle;
+
         if !self.coordinator.listener_running.load(Ordering::Relaxed) {
             if let Err(e) = self.coordinator.start_listener(cancel.clone()).await {
                 warn!(addr = %self.cfg.listen_addr, error = %e, "native_bt TCP listener bind failed (continuing outbound-only)");
@@ -1209,14 +1314,22 @@ impl Module for NativeBtEngine {
                 .cloned()
                 .collect()
         };
-        for entry in to_resume {
-            self.coordinator.start_swarm(entry).await;
+        let total_resume = to_resume.len();
+        for (idx, entry) in to_resume.into_iter().enumerate() {
+            let delay = if total_resume > 5 {
+                Duration::from_millis(((idx as u64) * 30_000) / (total_resume as u64))
+            } else {
+                Duration::ZERO
+            };
+            self.coordinator.start_swarm_with_delay(entry, delay).await;
         }
 
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         let mut telemetry_ticker = tokio::time::interval(Duration::from_secs(
             self.cfg.telemetry_interval_secs.max(10),
         ));
+        let mut controller_ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut save_tick: u64 = 0;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1227,12 +1340,36 @@ impl Module for NativeBtEngine {
                     break;
                 }
                 _ = ticker.tick() => {
+                    save_tick = save_tick.wrapping_add(1);
                     let entries: Vec<Arc<TorrentRuntimeEntry>> = self.entries.read().await.values().cloned().collect();
+                    let mut snapshots = Vec::new();
                     for entry in entries {
-                        if entry.current_state() == TransferState::Seeding {
+                        let st = entry.current_state();
+                        if st == TransferState::Seeding {
                             entry.seed_time_secs.fetch_add(60, Ordering::Relaxed);
                         }
-                        let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+                        if st != TransferState::Seeding || save_tick % 5 == 0 {
+                            snapshots.push(entry.to_compact_state());
+                        }
+                    }
+                    if !snapshots.is_empty() {
+                        let resume_dir = self.cfg.resume_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            for st in snapshots {
+                                let _ = save_compact_state(&resume_dir, &st);
+                            }
+                        });
+                    }
+                }
+                _ = controller_ticker.tick() => {
+                    let snap = self.telemetry_snapshot().await;
+                    if let Some(decision) = self.controller.tick(&snap, Instant::now()) {
+                        info!(
+                            source = %decision.source,
+                            epoch = decision.tuning_epoch,
+                            reason = %decision.reason,
+                            "bt tuning controller updated dials"
+                        );
                     }
                 }
                 _ = telemetry_ticker.tick() => {
@@ -1245,6 +1382,21 @@ impl Module for NativeBtEngine {
         }
         Ok(())
     }
+}
+
+fn cleanup_empty_torrent_dirs(dir: &std::path::Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                cleanup_empty_torrent_dirs(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn parse_magnet_stub(uri: &str) -> Result<TorrentMetainfo> {

@@ -16,8 +16,8 @@ use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
     redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
-    ModuleId, ModuleState, MonarrError, MonarrEvent, Result, SearchQuery, SecretString,
-    TransferAction, TransferInfo, TransferSource, TransferState,
+    ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
+    TransferInfo, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -988,7 +988,9 @@ fn error_fingerprint(kind: &str, source: &str, route_or_tab: &str, message: &str
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
-    format!("{hash:016x}")
+    let kind_slug = monarr_core::normalize_incident_slug(kind);
+    let target_slug = monarr_core::normalize_incident_slug(route_or_tab);
+    format!("{kind_slug}:{target_slug}:{hash:08x}")
 }
 
 fn capture_site_error(
@@ -1138,26 +1140,50 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
         let body = json!({
             "fingerprint": entry.fingerprint,
             "severity": entry.severity,
+            "event_type": entry.kind,
+            "title": if entry.route_or_tab.is_empty() {
+                format!("{}: {}", entry.kind, entry.source)
+            } else {
+                entry.route_or_tab.clone()
+            },
+            "summary": entry.message,
             "kind": entry.kind,
             "source": entry.source,
             "route_or_tab": entry.route_or_tab,
             "message": entry.message,
             "count": entry.count,
+            "raw_event": {
+                "kind": entry.kind,
+                "source": entry.source,
+                "route_or_tab": entry.route_or_tab,
+                "message": entry.message,
+                "count": entry.count,
+            },
             "recent_events": recent_events,
             "apply": true,
+            "auto_repair": true,
             "force": force,
+            "async_mode": true,
         });
-        let (status, resp) = proxy_json_post(url, body, 280).await;
+        let (status, resp) = proxy_json_post(url, body, 15).await;
+        let inc = resp.get("incident").and_then(Value::as_object);
         let skipped_reason = resp.get("skipped").and_then(Value::as_str);
         let stage = if skipped_reason.is_some() {
             "skipped".to_string()
+        } else if resp.get("queued").and_then(Value::as_bool) == Some(true)
+            || resp.get("deduped").and_then(Value::as_bool) == Some(true)
+        {
+            inc.and_then(|o| o.get("status"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "queued".to_string())
         } else {
             resp.get("stage")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
                     if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                        "diagnosed".to_string()
+                        "queued".to_string()
                     } else {
                         "failed".to_string()
                     }
@@ -1860,6 +1886,22 @@ fn build_router_with_telemetry(
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
         .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
         .route(
+            "/api/v1/transfers/bt-telemetry/windows",
+            get(api_bt_telemetry_windows),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials",
+            get(api_bt_dials_get).post(api_bt_dials_patch),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/commit",
+            post(api_bt_dials_commit),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/rollback",
+            post(api_bt_dials_rollback),
+        )
+        .route(
             "/api/v1/transfers/bt-strict-mode",
             post(api_bt_strict_mode_set),
         )
@@ -1915,9 +1957,20 @@ fn build_router_with_telemetry(
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
         .route("/api/v1/requests", post(api_requests_submit))
+        .route("/api/v1/requests/{id}", delete(api_request_delete))
         .route("/api/v1/requests/{id}/approve", post(api_request_approve))
         .route("/api/v1/requests/{id}/decline", post(api_request_decline))
         .route("/api/v1/retention/evaluate", post(api_retention_evaluate))
+        .route(
+            "/api/v1/retention/rules",
+            get(api_retention_rules_list).post(api_retention_rule_upsert),
+        )
+        .route("/api/v1/retention/rules/{id}", delete(api_retention_rule_delete))
+        .route("/api/v1/retention/queue", get(api_retention_queue_list))
+        .route(
+            "/api/v1/retention/queue/execute",
+            post(api_retention_queue_execute),
+        )
         .route("/api/v1/telemetry", get(api_telemetry_summary))
         .route("/api/v1/telemetry/events", post(api_telemetry_record))
         .route("/api/v1/notifications", get(api_notifications_list))
@@ -2114,6 +2167,14 @@ fn build_router_with_telemetry(
             post(api_assistant_incidents_retry),
         )
         .route(
+            "/api/v1/assistant/incidents/{id}/verification",
+            post(api_assistant_incidents_verification),
+        )
+        .route(
+            "/api/v1/assistant/incidents/{id}/merge",
+            post(api_assistant_incidents_merge),
+        )
+        .route(
             "/api/v1/tv-alerts",
             get(api_tv_alerts_list).post(api_tv_alerts_create),
         )
@@ -2123,6 +2184,11 @@ fn build_router_with_telemetry(
         .route("/api/v1/tv/refresh-metadata", post(api_tv_refresh_metadata))
         .route("/api/v1/tv/release-metrics", get(api_tv_release_metrics))
         .route("/api/v1/racer/status", get(api_racer_status))
+        .route(
+            "/api/v1/racer/filters",
+            get(api_racer_filters_list).post(api_racer_filter_upsert),
+        )
+        .route("/api/v1/racer/filters/{id}", delete(api_racer_filter_delete))
         .route("/api/v1/email/status", get(api_email_status))
         .route("/api/v1/email/config", put(api_email_config))
         .route("/api/v1/email/provision", post(api_email_provision))
@@ -2320,6 +2386,11 @@ async fn api_web_errors_config(
     }
     tel.auto_remediate_enabled
         .store(body.auto_remediate_enabled, Ordering::Relaxed);
+    let url = format!("{}/v1/config", resolved_assistant_url(&st.cfg));
+    let enabled = body.auto_remediate_enabled;
+    tokio::spawn(async move {
+        let _ = proxy_json_post(url, json!({ "auto_triage_enabled": enabled }), 5).await;
+    });
     Json(tel.errors_snapshot()).into_response()
 }
 
@@ -2890,6 +2961,60 @@ async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> 
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bt_native_telemetry().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_telemetry_windows().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_get().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_patch(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_patch(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_commit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_commit().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_rollback().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -4534,6 +4659,20 @@ async fn api_request_decline(
     }
 }
 
+async fn api_request_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.delete_request(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_retention_evaluate(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -4555,6 +4694,67 @@ async fn api_retention_evaluate(
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RetentionQueueQuery {
+    status: Option<String>,
+}
+
+async fn api_retention_rules_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rules_list().await)
+}
+
+async fn api_retention_rule_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rule_upsert(body).await)
+}
+
+async fn api_retention_rule_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_rule_delete(&id).await)
+}
+
+async fn api_retention_queue_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<RetentionQueueQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.retention_queue_list(q.status.as_deref()).await)
+}
+
+async fn api_retention_queue_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
+    json_control_result(st.control.retention_queue_execute(dry_run).await)
 }
 
 async fn api_telemetry_summary(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -4970,6 +5170,35 @@ async fn api_racer_status(State(st): State<WebAppState>, headers: HeaderMap) -> 
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_racer_filters_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.list_racer_filters().await)
+}
+
+async fn api_racer_filter_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.upsert_racer_filter(body).await)
+}
+
+async fn api_racer_filter_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.delete_racer_filter(&id).await)
 }
 
 async fn api_tv_release_metrics(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -5518,7 +5747,6 @@ fn assistant_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(180))
             .build()
             .expect("assistant proxy http client")
     })
@@ -5628,7 +5856,7 @@ async fn api_assistant_repair(
         obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
     }
     let url = format!("{}/v1/repair", resolved_assistant_url(&st.cfg));
-    let (status, payload) = proxy_json_post(url, body, 175).await;
+    let (status, payload) = proxy_json_post(url, body, 330).await;
     (status, Json(payload)).into_response()
 }
 
@@ -5666,9 +5894,17 @@ async fn api_assistant_config_get(State(st): State<WebAppState>, headers: Header
 
 async fn api_assistant_config_set(
     State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(enabled) = body.get("auto_triage_enabled").and_then(Value::as_bool) {
+        tel.auto_remediate_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
     assistant_proxy_post(&st, &headers, "/v1/config", body, 15).await
 }
 
@@ -5716,17 +5952,36 @@ struct IncidentsQueryParams {
     include_dismissed: Option<bool>,
 }
 
+fn valid_incident_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 async fn api_assistant_incidents(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     Query(q): Query<IncidentsQueryParams>,
 ) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     let path = if q.include_dismissed.unwrap_or(false) {
         "/v1/incidents?include_dismissed=1"
     } else {
         "/v1/incidents"
     };
-    assistant_proxy_get(&st, &headers, path, 8).await
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    let mut payload = proxy_json_get(url, 8).await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "allow_ui_merge".to_string(),
+            json!(st.cfg.assistant_allow_ui_merge),
+        );
+    }
+    Json(payload).into_response()
 }
 
 async fn api_assistant_auto_remediate(
@@ -5762,6 +6017,44 @@ async fn api_assistant_incidents_retry(
     Json(body): Json<Value>,
 ) -> Response {
     assistant_proxy_post(&st, &headers, "/v1/incidents/retry", body, 15).await
+}
+
+async fn api_assistant_incidents_verification(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !valid_incident_id(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
+    }
+    let path = format!("/v1/incidents/{id}/verification");
+    assistant_proxy_post(&st, &headers, &path, body, 15).await
+}
+
+async fn api_assistant_incidents_merge(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !st.cfg.assistant_allow_ui_merge {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "UI PR merge is disabled (set web.assistant_allow_ui_merge = true to enable)",
+        );
+    }
+    if !valid_incident_id(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
+    }
+    let path = format!("/v1/incidents/{id}/merge");
+    assistant_proxy_post(&st, &headers, &path, body, 45).await
 }
 
 async fn api_tv_alerts_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -5932,31 +6225,39 @@ impl Module for WebServerModule {
                     _ = cancel_ev.cancelled() => break,
                     res = rx.recv() => {
                         match res {
-                            Ok(MonarrEvent::ModuleStateChanged { module, state, detail, .. })
-                                if state == ModuleState::Failed =>
-                            {
-                                let msg = detail.unwrap_or_else(|| format!("module '{module}' entered Failed state"));
-                                capture_site_error(
-                                    &tel_listener,
-                                    "error",
-                                    "module_fault",
-                                    "kernel",
-                                    module.as_str(),
-                                    &msg,
-                                    false,
-                                );
-                            }
-                            Ok(MonarrEvent::IndexerHealthChanged { indexer_id, healthy: false, reason, .. }) => {
-                                let msg = reason.unwrap_or_else(|| format!("indexer '{indexer_id}' circuit opened"));
-                                capture_site_error(
-                                    &tel_listener,
-                                    "warning",
-                                    "indexer_down",
-                                    "indexers",
-                                    &indexer_id,
-                                    &msg,
-                                    false,
-                                );
+                            // Keep active_errors synchronized with EventBus triage outcomes without
+                            // duplicating ModuleStateChanged / IndexerHealthChanged dispatch (handled
+                            // canonically by bin/monarr/src/auto_triage.rs).
+                            Ok(MonarrEvent::AutoRemediationUpdated {
+                                fingerprint,
+                                stage,
+                                summary,
+                                plan_excerpt,
+                                branch,
+                                pr_url,
+                                ..
+                            }) => {
+                                let mut guard = tel_listener
+                                    .buffers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(cur) = guard
+                                    .active_errors
+                                    .iter_mut()
+                                    .find(|it| it.fingerprint == fingerprint)
+                                {
+                                    cur.remediation_stage = stage;
+                                    cur.summary = Some(summary);
+                                    if plan_excerpt.is_some() {
+                                        cur.plan = plan_excerpt;
+                                    }
+                                    if branch.is_some() {
+                                        cur.branch = branch;
+                                    }
+                                    if pr_url.is_some() {
+                                        cur.pr_url = pr_url;
+                                    }
+                                }
                             }
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -10327,6 +10628,7 @@ mod tests {
         assert_eq!(r_inc.status(), StatusCode::UNAUTHORIZED);
 
         let r_auto = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -10338,6 +10640,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_auto.status(), StatusCode::UNAUTHORIZED);
+
+        // Unauthenticated /api/v1/assistant/config must not flip auto_remediate_enabled
+        let r_cfg_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "auto_triage_enabled": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cfg_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_err_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let err_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_err_list.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_json["auto_remediate_enabled"], true);
+
+        // Merge endpoint enforces auth and fail-closed config flag
+        let r_merge_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/incidents/inc-1/merge")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "head_sha": "abc" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_merge_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_merge_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/incidents/inc-1/merge")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "head_sha": "abc" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_merge_forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Verification endpoint enforces auth and rejects path traversal / invalid ids
+        let r_ver_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/incidents/inc-1/verification")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ver_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_ver_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/incidents/inc%2E%2Ebad/verification")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ver_bad.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
