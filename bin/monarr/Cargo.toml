@@ -138,3 +138,6 @@ monarr-racer = { workspace = true, optional = true }
 monarr-unpack = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

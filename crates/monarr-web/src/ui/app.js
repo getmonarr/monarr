@@ -170,7 +170,7 @@
   ws: null,
   wsRetryMs: 1500,
   events: [],
-  overview: { modules: [], filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting' },
+  overview: { modules: [], activeErrors: [], autoRemediate: true, incidents: [], autoTriageEnabled: true, incidentPollTimer: null, incidentWsDebounce: null, filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting' },
   tv: {
    q: '',
    monitored: '',
@@ -458,22 +458,33 @@
   const headers = Object.assign({}, opts.headers || {});
   const tok = getStoredToken();
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
-  const r = await fetch(url, Object.assign({}, opts, { headers }));
+  let r;
+  try {
+   r = await fetch(url, Object.assign({}, opts, { headers }));
+  } catch (netErr) {
+   if (state.unlocked && !String(url).includes('/api/v1/web/telemetry/client-error')) {
+    reportClientError('api_error', netErr, { severity: 'error', source: String(url).slice(0, 120) });
+   }
+   throw netErr;
+  }
   if (r.status === 401 && state.unlocked) {
    showGate('Session expired or invalid token.');
+  } else if (r.status >= 500 && state.unlocked && !String(url).includes('/api/v1/web/telemetry/client-error')) {
+   reportClientError('api_error', `HTTP ${r.status} from ${url}`, { severity: 'error', source: String(url).slice(0, 120) });
   }
   return r;
  }
  const telemetryReporter = { windowStart: 0, count: 0, lastMsg: '', lastAt: 0 };
  function reportClientError(kind, errObj, extra) {
   try {
+   if (extra && extra._reporting) return;
    const msg = String(
     (errObj && (errObj.message || (typeof errObj === 'string' ? errObj : ''))) ||
     (extra && extra.message) ||
     errObj ||
     'Unknown client error'
    ).trim().slice(0, 500);
-   if (!msg) return;
+   if (!msg || msg.includes('/api/v1/web/telemetry/client-error')) return;
    const now = Date.now();
    if (now - telemetryReporter.windowStart > 60000) {
     telemetryReporter.windowStart = now;
@@ -493,6 +504,7 @@
     headers,
     body: JSON.stringify({
      kind: String(kind || 'error').slice(0, 32),
+     severity: String((extra && extra.severity) || 'error').slice(0, 16),
      message: msg,
      source: String((extra && extra.source) || '').slice(0, 200),
      line: extra && Number.isFinite(Number(extra.line)) ? Number(extra.line) : null,
@@ -504,6 +516,7 @@
  }
  window.addEventListener('error', (ev) => {
   reportClientError('error', ev.error || ev.message, {
+   severity: 'error',
    message: ev.message,
    source: ev.filename,
    line: ev.lineno,
@@ -511,8 +524,19 @@
   });
  });
  window.addEventListener('unhandledrejection', (ev) => {
-  reportClientError('unhandledrejection', ev.reason, { source: 'promise' });
+  reportClientError('unhandledrejection', ev.reason, { severity: 'error', source: 'promise' });
  });
+ const origConsoleError = console.error.bind(console);
+ console.error = (...args) => {
+  origConsoleError(...args);
+  try {
+   if (!state.unlocked) return;
+   const joined = args.map(a => (a && a.message) ? a.message : (typeof a === 'string' ? a : JSON.stringify(a))).join(' ').slice(0, 450);
+   if (joined && !joined.includes('/api/v1/web/telemetry/client-error') && !joined.includes('401')) {
+    reportClientError('console_error', joined, { severity: 'warning', source: 'console.error' });
+   }
+  } catch (_) {}
+ };
  async function apiJson(url, opts = {}) {
   const r = await apiFetch(url, opts);
   let body = null;
@@ -648,6 +672,17 @@
     try {
      const parsed = JSON.parse(ev.data);
      const rec = makeEventRecord(parsed);
+     if (parsed && (parsed.type === 'site_error_captured' || parsed.type === 'auto_remediation_updated')) {
+      loadActiveErrorStack().catch(() => {});
+     }
+     const evMeta = formatEvent(parsed);
+     if (evMeta.tone === 'bad' || evMeta.category === 'warn' || evMeta.secondaryWarn) {
+      if (state.overview.incidentWsDebounce) clearTimeout(state.overview.incidentWsDebounce);
+      state.overview.incidentWsDebounce = setTimeout(() => {
+       state.overview.incidentWsDebounce = null;
+       refreshAssistantIncidents();
+      }, 1500);
+     }
      if (state.overview.paused) {
       state.overview.pending.unshift(rec);
       if (state.overview.pending.length > 100) state.overview.pending.length = 100;
@@ -840,7 +875,7 @@
   const upBox = document.getElementById('overview-upcoming');
   try {
    const shouldHydrate = !state.overview.hydrated || state.events.length === 0;
-   const [status, tv, mv, tr, wm, wu, wc, cal, idx, mods, recent] = await Promise.all([
+   const [status, tv, mv, tr, wm, wu, wc, cal, idx, mods, errStack, recent] = await Promise.all([
     apiJson('/api/v1/status'),
     apiJson('/api/v1/library?kind=tv&limit=1'),
     apiJson('/api/v1/library?kind=movie&limit=1'),
@@ -851,11 +886,16 @@
     apiJson('/api/v1/calendar'),
     apiJson('/api/v1/indexers'),
     apiJson('/api/v1/modules').catch(() => null),
+    apiJson('/api/v1/web/errors').catch(() => null),
     shouldHydrate ? apiJson('/api/v1/events/recent?limit=50').catch(() => null) : Promise.resolve(null),
    ]);
    applyStatusHeader(status);
    if (mods && Array.isArray(mods.modules)) {
     state.overview.modules = mods.modules;
+   }
+   if (errStack && Array.isArray(errStack.items)) {
+    state.overview.activeErrors = errStack.items;
+    state.overview.autoRemediate = Boolean(errStack.auto_remediate_enabled);
    }
    if (recent && Array.isArray(recent.events)) {
     const seen = new Set(state.events.map(e => e.id));
@@ -904,6 +944,7 @@
    updateWsStatusUi();
    renderActiveStack();
    renderOverviewEvents();
+   refreshAssistantIncidents();
    attachHelpBubbles();
    loadOverviewOnboardingBanner();
   } catch (_) {}
@@ -920,6 +961,62 @@
   web: 'config',
   mcp: 'config',
  };
+ async function loadActiveErrorStack() {
+  try {
+   const data = await apiJson('/api/v1/web/errors');
+   if (data && Array.isArray(data.items)) {
+    state.overview.activeErrors = data.items;
+    state.overview.autoRemediate = Boolean(data.auto_remediate_enabled);
+    renderActiveStack();
+   }
+  } catch (_) {}
+ }
+ function openErrorDetailsModal(errItem) {
+  window.openHelpAssistant({
+   id: `site-error:${errItem.fingerprint}`,
+   label: `${errItem.kind || 'Site Error'}: ${errItem.route_or_tab || errItem.source}`,
+   what: `First seen ${fmtLocalTime(errItem.first_seen)} · Seen ${errItem.count}x · AGY Stage: ${errItem.remediation_stage}`,
+   errorText: errItem.message,
+  });
+  const out = document.getElementById('help-ai-output');
+  if (!out) return;
+  const stageTone = errItem.remediation_stage === 'pr_ready' || errItem.remediation_stage === 'branch_ready'
+   ? 'ok'
+   : (errItem.remediation_stage === 'researching_and_planning' ? 'info' : (errItem.remediation_stage === 'failed' ? 'bad' : 'muted'));
+  out.replaceChildren(
+   el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     pill(`AGY Stage: ${errItem.remediation_stage}`, stageTone),
+     errItem.branch ? pill(errItem.branch, 'info') : null,
+     errItem.pr_url ? el('a', { class: 'btn sm primary', href: errItem.pr_url, target: '_blank', rel: 'noopener noreferrer', text: 'Open PR' }) : null,
+     el('button', {
+      class: 'btn sm primary',
+      type: 'button',
+      text: 'Re-run AGY Plan & Fix',
+      onclick: async () => {
+       await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/remediate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+       toast('Dispatched autonomous AGY first-principles planning & fix!', 'info');
+       await loadActiveErrorStack();
+      },
+     }),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Dismiss',
+      onclick: async () => {
+       await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/dismiss`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+       window.closeHelpAssistant();
+       await loadActiveErrorStack();
+      },
+     })
+    ),
+    errItem.root_cause ? el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.4;' }, el('strong', { text: 'Root Cause:\n' }), errItem.root_cause) : null,
+    errItem.plan ? el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.4;' }, el('strong', { text: 'First-Principles Plan:\n' }), errItem.plan) : null,
+    errItem.diff_stat ? el('pre', { class: 'code-out', text: errItem.diff_stat }) : null,
+    errItem.summary ? el('div', { class: 'small muted', style: 'white-space:pre-wrap;', text: errItem.summary }) : null
+   )
+  );
+ }
  function renderActiveStack() {
   const box = document.getElementById('overview-stack');
   if (!box) return;
@@ -928,10 +1025,44 @@
    box.replaceChildren(el('span', { class: 'small muted', text: 'Loading module stack...' }));
    return;
   }
+  const activeErrs = (state.overview.activeErrors || []).filter(e => !e.dismissed);
   const failed = mods.filter(m => m.state === 'failed');
   const running = mods.filter(m => m.state === 'running');
   const disabledCount = mods.filter(m => m.state !== 'running' && m.state !== 'failed').length;
   const nodes = [];
+  nodes.push(el('button', {
+   type: 'button',
+   id: 'active-stack-auto-agy-btn',
+   class: `stack-chip ${state.overview.autoRemediate ? '' : 'muted'}`,
+   title: 'Toggle autonomous AGY first-principles planning & remediation on captured site errors',
+   onclick: async () => {
+    const next = !state.overview.autoRemediate;
+    const res = await apiJson('/api/v1/web/errors/config', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ auto_remediate_enabled: next }),
+    });
+    state.overview.autoRemediate = Boolean(res.auto_remediate_enabled);
+    renderActiveStack();
+   },
+  },
+   el('span', { class: `dot ${state.overview.autoRemediate ? 'ok' : ''}` }),
+   el('span', { text: `Auto-AGY: ${state.overview.autoRemediate ? 'ON' : 'OFF'}` })
+  ));
+  for (const errItem of activeErrs) {
+   const stageLabel = errItem.remediation_stage === 'researching_and_planning'
+    ? 'AGY Planning…'
+    : (errItem.remediation_stage === 'pr_ready' ? 'PR Ready' : (errItem.remediation_stage === 'branch_ready' ? 'Fix Branched' : errItem.remediation_stage));
+   nodes.push(el('button', {
+    type: 'button',
+    class: 'stack-chip failed',
+    title: `${errItem.message}\nStage: ${errItem.remediation_stage}`,
+    onclick: () => openErrorDetailsModal(errItem),
+   },
+    el('span', { class: `dot ${errItem.severity === 'warning' ? 'warn' : 'bad'}` }),
+    el('span', { text: `${errItem.route_or_tab || errItem.source} (${errItem.count}x · ${stageLabel})` })
+   ));
+  }
   for (const m of failed) {
    nodes.push(el('button', {
     type: 'button',
@@ -963,6 +1094,188 @@
    }, el('span', { text: `+${disabledCount} disabled` })));
   }
   box.replaceChildren(...nodes);
+ }
+ function updateAutoTriagePill() {
+  const pillEl = document.getElementById('overview-autotriage-pill');
+  if (!pillEl) return;
+  const on = Boolean(state.overview.autoTriageEnabled);
+  const activeN = (state.overview.incidents || []).filter(i =>
+   ['queued', 'researching', 'remediating'].includes(i.status)
+  ).length;
+  pillEl.className = `pill ${activeN > 0 ? 'info' : (on ? 'ok' : 'muted')}`;
+  pillEl.textContent = activeN > 0
+   ? `AGY Investigating (${activeN})`
+   : (on ? 'AGY Auto-Triage: ON' : 'AGY Auto-Triage: OFF');
+ }
+ function renderOverviewIncidents() {
+  const box = document.getElementById('overview-incidents');
+  if (!box) return;
+  const items = (state.overview.incidents || []).filter(i => !i.dismissed);
+  if (items.length === 0) {
+   box.classList.add('hidden');
+   box.replaceChildren();
+   return;
+  }
+  box.classList.remove('hidden');
+  const statusMeta = (st, inc) => {
+   switch (st) {
+    case 'queued': return { label: 'Queued', tone: 'info', cls: 'status-active' };
+    case 'researching': return { label: 'Researching…', tone: 'info', cls: 'status-active' };
+    case 'remediating': return { label: 'Remediating…', tone: 'info', cls: 'status-active' };
+    case 'remediated': return {
+     label: inc?.repair?.pr_url ? 'PR Ready' : 'Fix Branched',
+     tone: 'ok',
+     cls: 'status-remediated',
+    };
+    case 'needs_repo_auth': return { label: 'GH Auth Needed', tone: 'warn', cls: 'status-warn' };
+    case 'diagnosed': return { label: 'Diagnosed', tone: 'info', cls: 'status-warn' };
+    case 'dismissed_benign': return { label: 'Benign', tone: 'muted', cls: '' };
+    case 'failed': return { label: 'Failed', tone: 'bad', cls: 'status-failed' };
+    default: return { label: humanizeSlug(st || 'unknown'), tone: 'muted', cls: '' };
+   }
+  };
+  box.replaceChildren(...items.slice(0, 8).map(inc => {
+   const sm = statusMeta(inc.status, inc);
+   const verdict = inc.verdict || {};
+   const rep = inc.repair || {};
+   const validPr = typeof rep.pr_url === 'string' && rep.pr_url.startsWith('https://');
+   const bodyNodes = [];
+   if (verdict.root_cause) {
+    bodyNodes.push(el('div', {}, el('strong', { text: 'Root Cause: ' }), el('span', { text: verdict.root_cause })));
+   } else if (inc.summary) {
+    bodyNodes.push(el('div', {}, el('span', { text: inc.summary.slice(0, 320) })));
+   }
+   if (verdict.proposed_fix) {
+    bodyNodes.push(el('div', {}, el('strong', { text: 'Fix: ' }), el('span', { text: verdict.proposed_fix })));
+   }
+   if (inc.sync_warning) {
+    bodyNodes.push(el('div', { class: 'small', style: 'color:var(--warn-fg);', text: inc.sync_warning }));
+   }
+   if (inc.error) {
+    bodyNodes.push(el('div', { class: 'small', style: 'color:var(--bad-fg);', text: inc.error }));
+   }
+   if (Array.isArray(verdict.operator_steps) && verdict.operator_steps.length > 0) {
+    bodyNodes.push(el('div', { class: 'small muted', text: 'Next: ' + verdict.operator_steps.join(' · ') }));
+   }
+   if (rep.pr_note) {
+    bodyNodes.push(el('div', { class: 'small muted', text: rep.pr_note }));
+   }
+   let diffDetails = null;
+   if (rep.diff_stat || rep.diff_preview) {
+    const pre = el('pre', { class: 'code-out hidden', text: [rep.diff_stat, rep.diff_preview].filter(Boolean).join('\n\n') });
+    const diffBtn = el('button', {
+     type: 'button',
+     class: 'btn sm',
+     text: 'Diff',
+     onclick: () => pre.classList.toggle('hidden'),
+    });
+    diffDetails = { pre, diffBtn };
+   }
+   const isBusy = ['queued', 'researching', 'remediating'].includes(inc.status);
+   return el('div', { class: `incident-card ${sm.cls}` },
+    el('div', { class: 'incident-head' },
+     el('div', { class: 'incident-title-row' },
+      pill(sm.label, sm.tone),
+      inc.severity ? pill(String(inc.severity).toUpperCase(), inc.severity === 'critical' ? 'bad' : (inc.severity === 'warning' ? 'warn' : 'muted')) : null,
+      el('strong', { style: 'font-size:12.6px;', text: inc.title || inc.event_type || 'Incident' }),
+      (inc.occurrences || 1) > 1 ? pill(`×${inc.occurrences}`, 'info') : null,
+      rep.branch ? pill(rep.branch, 'muted') : null
+     ),
+     el('div', { class: 'incident-actions' },
+      validPr ? el('a', { class: 'btn sm primary', href: rep.pr_url, target: '_blank', rel: 'noopener noreferrer', text: 'Open GitHub PR' }) : null,
+      diffDetails ? diffDetails.diffBtn : null,
+      !isBusy ? el('button', { type: 'button', class: 'btn sm', text: 'Retry', onclick: () => retryAssistantIncident(inc.id) }) : null,
+      el('button', { type: 'button', class: 'btn sm', text: 'Dismiss', onclick: () => dismissAssistantIncident(inc.id) })
+     )
+    ),
+    bodyNodes.length > 0 ? el('div', { class: 'incident-body' }, ...bodyNodes) : null,
+    diffDetails ? diffDetails.pre : null
+   );
+  }));
+ }
+ async function refreshAssistantIncidents() {
+  try {
+   const d = await apiJson('/api/v1/assistant/incidents');
+   if (!d || d.ok === false) return;
+   state.overview.incidents = Array.isArray(d.incidents) ? d.incidents : [];
+   if (typeof d.auto_triage_enabled === 'boolean') {
+    state.overview.autoTriageEnabled = d.auto_triage_enabled;
+   }
+   updateAutoTriagePill();
+   renderOverviewIncidents();
+   const activeCount = Number(d.active_count || 0);
+   if (activeCount > 0) {
+    if (!state.overview.incidentPollTimer) {
+     state.overview.incidentPollTimer = setTimeout(() => {
+      state.overview.incidentPollTimer = null;
+      refreshAssistantIncidents();
+     }, 5000);
+    }
+   } else if (state.overview.incidentPollTimer) {
+    clearTimeout(state.overview.incidentPollTimer);
+    state.overview.incidentPollTimer = null;
+   }
+  } catch (_) {}
+ }
+ window.toggleAutoTriage = async () => {
+  try {
+   const next = !Boolean(state.overview.autoTriageEnabled);
+   const res = await apiJson('/api/v1/assistant/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_triage_enabled: next }),
+   });
+   if (typeof res?.auto_triage_enabled === 'boolean') {
+    state.overview.autoTriageEnabled = res.auto_triage_enabled;
+   } else {
+    state.overview.autoTriageEnabled = next;
+   }
+   updateAutoTriagePill();
+   toast(`AGY Auto-Triage ${state.overview.autoTriageEnabled ? 'enabled' : 'paused'}`, 'ok');
+  } catch (_) {}
+ };
+ async function triggerManualAutoRemediate(eventData, meta) {
+  try {
+   const evType = String(eventData?.type || 'warning');
+   const fp = `manual:${evType}:${String(eventData?.info_hash || eventData?.indexer_id || eventData?.module || meta?.headline || 'warn').slice(0, 48)}`;
+   await apiJson('/api/v1/assistant/auto-remediate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     fingerprint: fp,
+     severity: meta?.tone === 'bad' ? 'critical' : 'warning',
+     event_type: evType,
+     title: meta?.headline || evType,
+     summary: meta?.detail || '',
+     raw_event: eventData || {},
+     force: true,
+     async_mode: true,
+    }),
+   });
+   toast('Queued AGY root-cause research & auto-fix', 'info');
+   refreshAssistantIncidents();
+  } catch (_) {}
+ }
+ async function dismissAssistantIncident(id) {
+  try {
+   await apiJson('/api/v1/assistant/incidents/dismiss', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ incident_id: id }),
+   });
+   refreshAssistantIncidents();
+  } catch (_) {}
+ }
+ async function retryAssistantIncident(id) {
+  try {
+   await apiJson('/api/v1/assistant/incidents/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ incident_id: id }),
+   });
+   toast('Re-queued AGY investigation', 'info');
+   refreshAssistantIncidents();
+  } catch (_) {}
  }
  function formatEvent(d) {
   if (!d || typeof d !== 'object') {
@@ -1109,17 +1422,35 @@
      dryRun: false,
      groupKey: `xseed:${d.tracker || ''}:${Boolean(d.injected)}`,
     };
-   case 'guardian_action':
+   case 'guardian_action': {
+    const act = String(d.action || 'Action');
+    const isAlert = act === 'btn_account_alert' || /alert|error|fail/i.test(act);
+    const ih = String(d.info_hash || '');
+    const headline = ih.includes('.') ? ih : ih.slice(0, 12);
+    if (isAlert) {
+     return {
+      category: 'warn',
+      secondaryWarn: true,
+      tone: 'bad',
+      badge: act === 'btn_account_alert' ? 'Guardian · BTN Alert' : `Guardian · ${humanizeSlug(act)}`,
+      headline,
+      detail: d.reason || '',
+      catalogId: null,
+      dryRun,
+      groupKey: `guard:${act}:${d.reason || ''}`,
+     };
+    }
     return {
      category: 'activity',
-     tone: 'warn',
-     badge: `Guardian · ${d.action || 'Action'}`,
-     headline: String(d.info_hash || '').slice(0, 12),
+     tone: (act === 'would_prune' && dryRun) ? 'info' : 'warn',
+     badge: (act === 'would_prune' && dryRun) ? 'Guardian · Would Prune' : `Guardian · ${act}`,
+     headline,
      detail: d.reason || '',
      catalogId: null,
      dryRun,
-     groupKey: `guard:${d.action || ''}:${d.reason || ''}`,
+     groupKey: `guard:${act}:${d.reason || ''}`,
     };
+   }
    case 'release_blocklisted':
     return {
      category: 'warn',
@@ -1198,6 +1529,30 @@
      catalogId: null,
      dryRun,
      groupKey: `notif:${d.channel || ''}:${d.event_kind || ''}`,
+    };
+   case 'site_error_captured':
+    return {
+     category: 'warn',
+     secondaryWarn: true,
+     tone: d.severity === 'warning' ? 'warn' : 'bad',
+     badge: d.severity === 'warning' ? 'Site Warning' : 'Site Error',
+     headline: `${d.route_or_tab || d.source || 'monarr'} (${d.count || 1}x)`,
+     detail: d.message || '',
+     catalogId: null,
+     dryRun: false,
+     groupKey: `siteerr:${d.fingerprint || ''}`,
+    };
+   case 'auto_remediation_updated':
+    return {
+     category: 'warn',
+     secondaryWarn: d.stage === 'failed',
+     tone: (d.stage === 'pr_ready' || d.stage === 'branch_ready') ? 'ok' : (d.stage === 'failed' ? 'bad' : 'info'),
+     badge: `AGY · ${humanizeSlug(d.stage || 'update')}`,
+     headline: d.branch ? `Branch ${d.branch}` : `Error ${(d.fingerprint || '').slice(0, 8)}`,
+     detail: d.summary || d.plan_excerpt || '',
+     catalogId: null,
+     dryRun: false,
+     groupKey: `autoremed:${d.fingerprint || ''}:${d.stage || ''}`,
     };
    case 'stream_lagged':
     return {
@@ -1371,6 +1726,18 @@
       meta.detail ? el('span', { class: 'event-detail-text', text: meta.detail }) : null
      ),
      el('div', { class: 'event-meta' },
+      (meta.tone === 'bad' || meta.tone === 'warn')
+       ? el('button', {
+        type: 'button',
+        class: 'btn sm',
+        title: 'Have AGY research root cause & prepare fix',
+        text: 'Research',
+        onclick: (e) => {
+         e.stopPropagation();
+         triggerManualAutoRemediate(items.length > 1 ? items[0].data : primary.data, meta);
+        },
+       })
+       : null,
       makeHelpBtn(
        'event:live',
        meta.headline,

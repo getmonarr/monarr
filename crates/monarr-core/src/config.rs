@@ -412,6 +412,26 @@ pub struct WebConfig {
     pub assistant_url: Option<String>,
     /// Optional URL of the living-room TV gateway alert queue (`http://127.0.0.1:8765`).
     pub tv_gateway_url: Option<String>,
+    /// Automatically dispatch warnings/faults from the live EventBus to the AGY assistant sidecar.
+    #[serde(default = "default_true")]
+    pub assistant_auto_triage: bool,
+    /// Allow AGY to prepare automated worktree/PR code fixes for safe root-cause remediations.
+    #[serde(default = "default_true")]
+    pub assistant_auto_repair: bool,
+    /// Minimum cooldown in seconds before re-dispatching the same warning fingerprint.
+    #[serde(default = "default_assistant_triage_cooldown_secs")]
+    pub assistant_triage_cooldown_secs: u64,
+    /// Maximum number of autonomous triage dispatches permitted per rolling hour.
+    #[serde(default = "default_assistant_triage_max_per_hour")]
+    pub assistant_triage_max_per_hour: usize,
+}
+
+fn default_assistant_triage_cooldown_secs() -> u64 {
+    1800
+}
+
+fn default_assistant_triage_max_per_hour() -> usize {
+    6
 }
 
 impl Default for WebConfig {
@@ -428,6 +448,10 @@ impl Default for WebConfig {
             sonarr_compat_api_key: None,
             assistant_url: Some("http://127.0.0.1:8788".to_string()),
             tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
+            assistant_auto_triage: true,
+            assistant_auto_repair: true,
+            assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
+            assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
         }
     }
 }
@@ -523,10 +547,26 @@ pub struct BtNativeConfig {
     /// Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`.
     #[serde(default = "default_bt_telemetry_interval_secs")]
     pub telemetry_interval_secs: u64,
+    /// Outbound peer dial rate cap in connections/second (0 = unlimited).
+    #[serde(default)]
+    pub connection_speed_per_sec: u32,
+    /// Maximum concurrent half-open outbound TCP+handshake dials (0 = unlimited).
+    #[serde(default)]
+    pub max_half_open_connections: usize,
+    /// Outbound DHT UDP packet budget in bytes/second (0 = unlimited).
+    #[serde(default)]
+    pub dht_upload_rate_limit_bps: u64,
+    /// Minimum interval in seconds between slow-peer turnover evictions.
+    #[serde(default = "default_bt_peer_turnover_interval_secs")]
+    pub peer_turnover_interval_secs: u64,
 }
 
 fn default_bt_telemetry_interval_secs() -> u64 {
     60
+}
+
+fn default_bt_peer_turnover_interval_secs() -> u64 {
+    5
 }
 
 impl Default for BtNativeConfig {
@@ -547,6 +587,10 @@ impl Default for BtNativeConfig {
             shutdown_announce_timeout_secs: 5,
             approved_private_trackers: Vec::new(),
             telemetry_interval_secs: default_bt_telemetry_interval_secs(),
+            connection_speed_per_sec: 0,
+            max_half_open_connections: 0,
+            dht_upload_rate_limit_bps: 0,
+            peer_turnover_interval_secs: default_bt_peer_turnover_interval_secs(),
         }
     }
 }

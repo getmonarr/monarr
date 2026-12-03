@@ -269,7 +269,9 @@ impl MonarrRuntime {
         let email_cancel = cancel.clone();
         let bridge_cancel = cancel.clone();
         let globe_cancel = cancel.clone();
+        let triage_cancel = cancel.clone();
         let email_events = events.clone();
+        let triage_events = events.clone();
         let globe = crate::globe::GlobeService::init(&cfg);
         let registry = ModuleRegistry::new(events.clone(), cancel);
 
@@ -760,6 +762,13 @@ impl MonarrRuntime {
                 .register(Arc::new(web_mod), cfg.modules.is_enabled(ModuleId::Web))
                 .await;
         }
+
+        crate::auto_triage::spawn_auto_triage_watcher(
+            triage_events,
+            Arc::clone(&runtime.config),
+            Arc::clone(&runtime) as Arc<dyn ControlPlane>,
+            triage_cancel,
+        );
 
         // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
         let email_cfg_handle = Arc::clone(&runtime.config);
@@ -2489,6 +2498,12 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_audit(&self) -> Result<Value> {
+        if let Some(cached) = self.guardian.last_report().await {
+            if (chrono::Utc::now() - cached.generated_at).num_seconds() < 30 {
+                return serde_json::to_value(cached)
+                    .map_err(|e| MonarrError::Internal(e.to_string()));
+            }
+        }
         let rep = self.guardian.audit().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }

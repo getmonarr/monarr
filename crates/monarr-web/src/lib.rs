@@ -13,8 +13,8 @@ use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
     redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
-    ModuleId, MonarrError, Result, SearchQuery, SecretString, TransferAction, TransferSource,
-    TransferState,
+    ModuleId, ModuleState, MonarrError, MonarrEvent, Result, SearchQuery, SecretString,
+    TransferAction, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -49,6 +50,9 @@ pub struct WebAppState {
 
 const MAX_TELEMETRY_ROUTES: usize = 256;
 const MAX_TELEMETRY_ERRORS: usize = 200;
+const MAX_ACTIVE_SITE_ERRORS: usize = 64;
+const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
 
 #[derive(Debug, Default, Clone, Serialize)]
 struct RouteStats {
@@ -82,6 +86,7 @@ struct ClientErrorRecord {
 #[derive(Debug, Deserialize)]
 struct ClientErrorBody {
     kind: Option<String>,
+    severity: Option<String>,
     message: String,
     source: Option<String>,
     line: Option<u32>,
@@ -89,11 +94,41 @@ struct ClientErrorBody {
     tab: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ErrorConfigBody {
+    auto_remediate_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ActiveErrorEntry {
+    fingerprint: String,
+    severity: String,
+    kind: String,
+    source: String,
+    route_or_tab: String,
+    message: String,
+    count: u64,
+    first_seen: String,
+    last_seen: String,
+    dismissed: bool,
+    remediation_stage: String,
+    root_cause: Option<String>,
+    plan: Option<String>,
+    summary: Option<String>,
+    branch: Option<String>,
+    pr_url: Option<String>,
+    diff_stat: Option<String>,
+    #[serde(skip_serializing)]
+    last_remediated_instant: Option<Instant>,
+}
+
 #[derive(Default)]
 struct TelemetryBuffers {
     routes: HashMap<String, RouteStats>,
     recent_http_errors: VecDeque<HttpErrorRecord>,
     recent_client_errors: VecDeque<ClientErrorRecord>,
+    active_errors: VecDeque<ActiveErrorEntry>,
+    remediate_runs_hour: VecDeque<Instant>,
 }
 
 pub(crate) struct WebTelemetryState {
@@ -112,11 +147,19 @@ pub(crate) struct WebTelemetryState {
     ws_globe_active: AtomicU64,
     ws_total_connected: AtomicU64,
     ws_errors: AtomicU64,
+    auto_remediate_enabled: AtomicBool,
+    remediate_semaphore: Arc<Semaphore>,
+    events: Option<EventBus>,
+    assistant_url: String,
     buffers: Mutex<TelemetryBuffers>,
 }
 
 impl WebTelemetryState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_runtime(events: EventBus, assistant_url: String) -> Self {
+        Self::new_inner(Some(events), assistant_url)
+    }
+
+    fn new_inner(events: Option<EventBus>, assistant_url: String) -> Self {
         Self {
             started_at: Instant::now(),
             started_utc: chrono::Utc::now().to_rfc3339(),
@@ -133,6 +176,10 @@ impl WebTelemetryState {
             ws_globe_active: AtomicU64::new(0),
             ws_total_connected: AtomicU64::new(0),
             ws_errors: AtomicU64::new(0),
+            auto_remediate_enabled: AtomicBool::new(true),
+            remediate_semaphore: Arc::new(Semaphore::new(1)),
+            events,
+            assistant_url,
             buffers: Mutex::new(TelemetryBuffers::default()),
         }
     }
@@ -198,7 +245,7 @@ impl WebTelemetryState {
         self.ws_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_client_error(&self, req: ClientErrorBody) {
+    fn record_client_error(&self, req: &ClientErrorBody) {
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if guard.recent_client_errors.len() >= MAX_TELEMETRY_ERRORS {
             guard.recent_client_errors.pop_front();
@@ -221,6 +268,31 @@ impl WebTelemetryState {
             "browser client error reported"
         );
         guard.recent_client_errors.push_back(rec);
+    }
+
+    fn errors_snapshot(&self) -> Value {
+        let guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let items: Vec<ActiveErrorEntry> = guard.active_errors.iter().rev().cloned().collect();
+        let active_count = items.iter().filter(|it| !it.dismissed).count();
+        json!({
+            "auto_remediate_enabled": self.auto_remediate_enabled.load(Ordering::Relaxed),
+            "active_count": active_count,
+            "total_count": items.len(),
+            "items": items,
+        })
+    }
+
+    fn dismiss_error(&self, fingerprint: &str) -> bool {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard
+            .active_errors
+            .iter_mut()
+            .find(|it| it.fingerprint == fingerprint)
+        {
+            entry.dismissed = true;
+            return true;
+        }
+        false
     }
 
     fn snapshot(&self) -> Value {
@@ -261,6 +333,7 @@ impl WebTelemetryState {
             .cloned()
             .collect();
 
+        let active_stack_errors = guard.active_errors.iter().filter(|e| !e.dismissed).count();
         json!({
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "started_utc": self.started_utc,
@@ -286,8 +359,264 @@ impl WebTelemetryState {
             "recent_http_errors": recent_http_errors,
             "recent_client_errors": recent_client_errors,
             "client_error_count": guard.recent_client_errors.len(),
+            "active_stack_error_count": active_stack_errors,
+            "auto_remediate_enabled": self.auto_remediate_enabled.load(Ordering::Relaxed),
         })
     }
+}
+
+fn error_fingerprint(kind: &str, source: &str, route_or_tab: &str, message: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [kind, "|", source, "|", route_or_tab, "|", message] {
+        for b in part.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+fn capture_site_error(
+    tel: &Arc<WebTelemetryState>,
+    severity: &str,
+    kind: &str,
+    source: &str,
+    route_or_tab: &str,
+    message: &str,
+    force_remediate: bool,
+) -> String {
+    let sev = if severity.eq_ignore_ascii_case("warning") {
+        "warning".to_string()
+    } else {
+        "error".to_string()
+    };
+    let clean_kind = truncate_ascii(kind.trim(), 32);
+    let clean_src = truncate_ascii(source.trim(), 120);
+    let clean_route = truncate_ascii(route_or_tab.trim(), 120);
+    let clean_msg = truncate_ascii(message.trim(), 800);
+    let fp = error_fingerprint(&clean_kind, &clean_src, &clean_route, &clean_msg);
+    let now_utc = chrono::Utc::now();
+    let now_str = now_utc.to_rfc3339();
+
+    let (count, should_dispatch, entry_snapshot) = {
+        let mut guard = tel.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let now_inst = Instant::now();
+        while let Some(&front) = guard.remediate_runs_hour.front() {
+            if now_inst.saturating_duration_since(front) >= Duration::from_secs(3600) {
+                guard.remediate_runs_hour.pop_front();
+            } else {
+                break;
+            }
+        }
+        let hour_budget_ok = guard.remediate_runs_hour.len() < AUTO_REMEDIATE_MAX_PER_HOUR;
+
+        let idx_opt = guard
+            .active_errors
+            .iter()
+            .position(|it| it.fingerprint == fp);
+        let idx = if let Some(pos) = idx_opt {
+            pos
+        } else {
+            if guard.active_errors.len() >= MAX_ACTIVE_SITE_ERRORS {
+                guard.active_errors.pop_front();
+            }
+            guard.active_errors.push_back(ActiveErrorEntry {
+                fingerprint: fp.clone(),
+                severity: sev.clone(),
+                kind: clean_kind.clone(),
+                source: clean_src.clone(),
+                route_or_tab: clean_route.clone(),
+                message: clean_msg.clone(),
+                count: 0,
+                first_seen: now_str.clone(),
+                last_seen: now_str.clone(),
+                dismissed: false,
+                remediation_stage: "captured".to_string(),
+                root_cause: None,
+                plan: None,
+                summary: None,
+                branch: None,
+                pr_url: None,
+                diff_stat: None,
+                last_remediated_instant: None,
+            });
+            guard.active_errors.len() - 1
+        };
+
+        let entry = &mut guard.active_errors[idx];
+        entry.count = entry.count.saturating_add(1);
+        entry.last_seen = now_str.clone();
+        entry.dismissed = false;
+        if sev == "error" {
+            entry.severity = "error".to_string();
+        }
+
+        let cooldown_ok = entry
+            .last_remediated_instant
+            .is_none_or(|t| now_inst.saturating_duration_since(t) >= AUTO_REMEDIATE_COOLDOWN);
+        let auto_ok = tel.auto_remediate_enabled.load(Ordering::Relaxed)
+            && cooldown_ok
+            && hour_budget_ok
+            && entry.remediation_stage != "researching_and_planning";
+        let dispatch = (force_remediate || auto_ok) && !tel.assistant_url.is_empty();
+        let snap = entry.clone();
+        (snap.count, dispatch, snap)
+    };
+
+    if let Some(ref bus) = tel.events {
+        bus.publish(MonarrEvent::SiteErrorCaptured {
+            fingerprint: fp.clone(),
+            severity: sev,
+            source: clean_src,
+            message: clean_msg,
+            route_or_tab: clean_route,
+            count,
+            at: now_utc,
+        });
+    }
+
+    if should_dispatch {
+        spawn_auto_remediate(Arc::clone(tel), entry_snapshot, false);
+    }
+
+    fp
+}
+
+fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, force: bool) {
+    let Ok(permit) = Arc::clone(&tel.remediate_semaphore).try_acquire_owned() else {
+        return;
+    };
+    let now_inst = Instant::now();
+    {
+        let mut guard = tel.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remediate_runs_hour.push_back(now_inst);
+        if let Some(cur) = guard
+            .active_errors
+            .iter_mut()
+            .find(|it| it.fingerprint == entry.fingerprint)
+        {
+            cur.remediation_stage = "researching_and_planning".to_string();
+            cur.last_remediated_instant = Some(now_inst);
+        }
+    }
+
+    if let Some(ref bus) = tel.events {
+        bus.publish(MonarrEvent::AutoRemediationUpdated {
+            fingerprint: entry.fingerprint.clone(),
+            stage: "researching_and_planning".to_string(),
+            summary: "AGY is researching root cause & drafting a first-principles plan...".into(),
+            plan_excerpt: None,
+            branch: None,
+            pr_url: None,
+            at: chrono::Utc::now(),
+        });
+    }
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let url = format!("{}/v1/auto-remediate", tel.assistant_url.trim_end_matches('/'));
+        let recent_events = tel
+            .events
+            .as_ref()
+            .map(|b| b.recent(15))
+            .unwrap_or_default();
+        let body = json!({
+            "fingerprint": entry.fingerprint,
+            "severity": entry.severity,
+            "kind": entry.kind,
+            "source": entry.source,
+            "route_or_tab": entry.route_or_tab,
+            "message": entry.message,
+            "count": entry.count,
+            "recent_events": recent_events,
+            "apply": true,
+            "force": force,
+        });
+        let (status, resp) = proxy_json_post(url, body, 280).await;
+        let skipped_reason = resp.get("skipped").and_then(Value::as_str);
+        let stage = if skipped_reason.is_some() {
+            "skipped".to_string()
+        } else {
+            resp.get("stage")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                        "diagnosed".to_string()
+                    } else {
+                        "failed".to_string()
+                    }
+                })
+        };
+        let root_cause = resp
+            .get("root_cause")
+            .and_then(Value::as_str)
+            .map(|s| truncate_ascii(s, 1500));
+        let plan = resp
+            .get("plan")
+            .and_then(Value::as_str)
+            .map(|s| truncate_ascii(s, 2500));
+        let branch = resp
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let pr_url = resp
+            .get("pr_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let diff_stat = resp
+            .get("diff_stat")
+            .and_then(Value::as_str)
+            .map(|s| truncate_ascii(s, 1200));
+        let summary = skipped_reason
+            .map(|reason| format!("Skipped by assistant: {reason}"))
+            .or_else(|| {
+                resp.get("summary")
+                    .or_else(|| resp.get("error"))
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_ascii(s, 1800))
+            })
+            .unwrap_or_else(|| format!("AGY finished with HTTP {status}"));
+
+        {
+            let mut guard = tel.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = guard
+                .active_errors
+                .iter_mut()
+                .find(|it| it.fingerprint == entry.fingerprint)
+            {
+                cur.remediation_stage = stage.clone();
+                if root_cause.is_some() {
+                    cur.root_cause = root_cause.clone();
+                }
+                if plan.is_some() {
+                    cur.plan = plan.clone();
+                }
+                cur.summary = Some(summary.clone());
+                if branch.is_some() {
+                    cur.branch = branch.clone();
+                }
+                if pr_url.is_some() {
+                    cur.pr_url = pr_url.clone();
+                }
+                if diff_stat.is_some() {
+                    cur.diff_stat = diff_stat;
+                }
+            }
+        }
+
+        if let Some(ref bus) = tel.events {
+            bus.publish(MonarrEvent::AutoRemediationUpdated {
+                fingerprint: entry.fingerprint,
+                stage,
+                summary: truncate_ascii(&summary, 400),
+                plan_excerpt: plan.as_deref().map(|p| truncate_ascii(p, 400)),
+                branch,
+                pr_url,
+                at: chrono::Utc::now(),
+            });
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -390,14 +719,35 @@ async fn web_telemetry_middleware(
     let status = resp.status().as_u16();
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
-    if status >= 500 || duration_ms >= 2000 {
+    if status >= 500 || duration_ms >= 3000 {
+        let norm_path = normalize_route_path(&path);
         warn!(
             method = %method,
-            path = %normalize_route_path(&path),
+            path = %norm_path,
             status,
             duration_ms,
             "monarr-web flagged slow or 5xx HTTP response"
         );
+        if norm_path != "/api/v1/assistant/auth/submit"
+            && norm_path != "/api/v1/assistant/auth/start"
+            && norm_path != "/api/v1/onboarding/test-summary"
+        {
+            let sev = if status >= 500 { "error" } else { "warning" };
+            let msg = if status >= 500 {
+                format!("HTTP {status} on {method} {norm_path} ({duration_ms}ms)")
+            } else {
+                format!("Slow HTTP response {status} on {method} {norm_path} ({duration_ms}ms)")
+            };
+            capture_site_error(
+                &tel,
+                sev,
+                if status >= 500 { "http_5xx" } else { "http_slow" },
+                "monarr-web",
+                &format!("{method} {norm_path}"),
+                &msg,
+                false,
+            );
+        }
     }
     resp
 }
@@ -838,6 +1188,18 @@ fn transfer_state_str(s: TransferState) -> &'static str {
 }
 
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(
+        state.events.clone(),
+        resolved_assistant_url(&state.cfg),
+    ));
+    build_router_with_telemetry(state, extra_media_router, web_tel)
+}
+
+fn build_router_with_telemetry(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    web_tel: Arc<WebTelemetryState>,
+) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(index_html))
@@ -1047,6 +1409,19 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         )
         .route("/api/v1/assistant/diagnose", post(api_assistant_diagnose))
         .route("/api/v1/assistant/repair", post(api_assistant_repair))
+        .route("/api/v1/assistant/incidents", get(api_assistant_incidents))
+        .route(
+            "/api/v1/assistant/auto-remediate",
+            post(api_assistant_auto_remediate),
+        )
+        .route(
+            "/api/v1/assistant/incidents/dismiss",
+            post(api_assistant_incidents_dismiss),
+        )
+        .route(
+            "/api/v1/assistant/incidents/retry",
+            post(api_assistant_incidents_retry),
+        )
         .route(
             "/api/v1/tv-alerts",
             get(api_tv_alerts_list).post(api_tv_alerts_create),
@@ -1146,6 +1521,16 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             "/api/v1/web/telemetry/client-error",
             post(api_web_telemetry_client_error),
         )
+        .route("/api/v1/web/errors", get(api_web_errors_list))
+        .route("/api/v1/web/errors/config", post(api_web_errors_config))
+        .route(
+            "/api/v1/web/errors/{fingerprint}/remediate",
+            post(api_web_errors_remediate),
+        )
+        .route(
+            "/api/v1/web/errors/{fingerprint}/dismiss",
+            post(api_web_errors_dismiss),
+        )
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
@@ -1161,7 +1546,6 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         app = app.nest("/media", media_router);
     }
 
-    let web_tel = Arc::new(WebTelemetryState::new());
     app.layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
             layer_state,
@@ -1196,8 +1580,77 @@ async fn api_web_telemetry_client_error(
     if body.message.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "message is required");
     }
-    tel.record_client_error(body);
-    Json(json!({ "ok": true })).into_response()
+    tel.record_client_error(&body);
+    let sev = body.severity.as_deref().unwrap_or("error");
+    let kind = body.kind.as_deref().unwrap_or("client_error");
+    let src = body.source.as_deref().unwrap_or("browser");
+    let tab = body.tab.as_deref().unwrap_or("unknown");
+    let fp = capture_site_error(&tel, sev, kind, src, tab, &body.message, false);
+    Json(json!({ "ok": true, "fingerprint": fp })).into_response()
+}
+
+async fn api_web_errors_list(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    Json(tel.errors_snapshot()).into_response()
+}
+
+async fn api_web_errors_config(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+    Json(body): Json<ErrorConfigBody>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    tel.auto_remediate_enabled
+        .store(body.auto_remediate_enabled, Ordering::Relaxed);
+    Json(tel.errors_snapshot()).into_response()
+}
+
+async fn api_web_errors_remediate(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+    AxumPath(fingerprint): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let entry = {
+        let guard = tel.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_errors
+            .iter()
+            .find(|it| it.fingerprint == fingerprint)
+            .cloned()
+    };
+    let Some(entry) = entry else {
+        return json_err(StatusCode::NOT_FOUND, "error fingerprint not found");
+    };
+    spawn_auto_remediate(Arc::clone(&tel), entry, true);
+    Json(json!({ "ok": true, "started": true, "fingerprint": fingerprint })).into_response()
+}
+
+async fn api_web_errors_dismiss(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+    AxumPath(fingerprint): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !tel.dismiss_error(&fingerprint) {
+        return json_err(StatusCode::NOT_FOUND, "error fingerprint not found");
+    }
+    Json(tel.errors_snapshot()).into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -4123,6 +4576,59 @@ async fn api_assistant_ollama_pull(
     assistant_proxy_post(&st, &headers, "/v1/ollama/pull", body, 15).await
 }
 
+#[derive(Debug, Deserialize)]
+struct IncidentsQueryParams {
+    include_dismissed: Option<bool>,
+}
+
+async fn api_assistant_incidents(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<IncidentsQueryParams>,
+) -> Response {
+    let path = if q.include_dismissed.unwrap_or(false) {
+        "/v1/incidents?include_dismissed=1"
+    } else {
+        "/v1/incidents"
+    };
+    assistant_proxy_get(&st, &headers, path, 8).await
+}
+
+async fn api_assistant_auto_remediate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("recent_events".to_string())
+            .or_insert_with(|| json!(st.events.recent(15)));
+        obj.entry("async_mode".to_string())
+            .or_insert_with(|| json!(true));
+    }
+    let url = format!("{}/v1/auto-remediate", resolved_assistant_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, body, 15).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn api_assistant_incidents_dismiss(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/incidents/dismiss", body, 15).await
+}
+
+async fn api_assistant_incidents_retry(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/incidents/retry", body, 15).await
+}
+
 async fn api_tv_alerts_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -4262,7 +4768,54 @@ impl Module for WebServerModule {
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         validate_web_bind_security(&self.state.cfg)?;
         let addr = self.state.cfg.bind_addr.clone();
-        let app = build_router(self.state.clone(), self.media_router.clone());
+        let web_tel = Arc::new(WebTelemetryState::with_runtime(
+            self.state.events.clone(),
+            resolved_assistant_url(&self.state.cfg),
+        ));
+        let tel_listener = Arc::clone(&web_tel);
+        let mut rx = self.state.events.subscribe();
+        let cancel_ev = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_ev.cancelled() => break,
+                    res = rx.recv() => {
+                        match res {
+                            Ok(MonarrEvent::ModuleStateChanged { module, state, detail, .. })
+                                if state == ModuleState::Failed =>
+                            {
+                                let msg = detail.unwrap_or_else(|| format!("module '{module}' entered Failed state"));
+                                capture_site_error(
+                                    &tel_listener,
+                                    "error",
+                                    "module_fault",
+                                    "kernel",
+                                    module.as_str(),
+                                    &msg,
+                                    false,
+                                );
+                            }
+                            Ok(MonarrEvent::IndexerHealthChanged { indexer_id, healthy: false, reason, .. }) => {
+                                let msg = reason.unwrap_or_else(|| format!("indexer '{indexer_id}' circuit opened"));
+                                capture_site_error(
+                                    &tel_listener,
+                                    "warning",
+                                    "indexer_down",
+                                    "indexers",
+                                    &indexer_id,
+                                    &msg,
+                                    false,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        let app = build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -7600,5 +8153,167 @@ mod tests {
             "ReferenceError: boom is not defined"
         );
         assert_eq!(body["recent_client_errors"][0]["tab"], "automation");
+    }
+
+    #[tokio::test]
+    async fn active_error_stack_captures_publishes_live_event_toggles_and_dismisses() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("err-secret")),
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events,
+        };
+        let app = build_router(state, None);
+
+        // Disable auto-remediate so test does not hit assistant sidecar URL
+        let cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/web/errors/config")
+                    .header(header::AUTHORIZATION, "Bearer err-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "auto_remediate_enabled": false })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+        let report_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/web/telemetry/client-error")
+                    .header(header::AUTHORIZATION, "Bearer err-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "kind": "api_error",
+                            "severity": "error",
+                            "message": "TypeError: cannot read settings",
+                            "source": "app.js",
+                            "tab": "rules"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report_resp.status(), StatusCode::OK);
+        let report_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(report_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let fp = report_json["fingerprint"].as_str().unwrap().to_string();
+
+        // Live event must be emitted immediately on EventBus
+        let ev = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev,
+            MonarrEvent::SiteErrorCaptured {
+                ref fingerprint,
+                ref route_or_tab,
+                ..
+            } if fingerprint == &fp && route_or_tab == "rules"
+        ));
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer err-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["active_count"], 1);
+        assert_eq!(list_json["auto_remediate_enabled"], false);
+        assert_eq!(list_json["items"][0]["fingerprint"], fp);
+
+        // Dismiss removes it from active_count
+        let dismiss_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/web/errors/{fp}/dismiss"))
+                    .header(header::AUTHORIZATION, "Bearer err-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismiss_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(dismiss_resp.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dismiss_json["active_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn assistant_incidents_and_auto_remediate_enforce_auth() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("secret-token")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_inc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/assistant/incidents")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_inc.status(), StatusCode::UNAUTHORIZED);
+
+        let r_auto = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/assistant/auto-remediate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "fingerprint": "test:1" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_auto.status(), StatusCode::UNAUTHORIZED);
     }
 }

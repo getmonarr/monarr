@@ -136,6 +136,24 @@ pub enum MonarrEvent {
         context_lines: Vec<String>,
         at: DateTime<Utc>,
     },
+    SiteErrorCaptured {
+        fingerprint: String,
+        severity: String,
+        source: String,
+        message: String,
+        route_or_tab: String,
+        count: u64,
+        at: DateTime<Utc>,
+    },
+    AutoRemediationUpdated {
+        fingerprint: String,
+        stage: String,
+        summary: String,
+        plan_excerpt: Option<String>,
+        branch: Option<String>,
+        pr_url: Option<String>,
+        at: DateTime<Utc>,
+    },
 }
 
 pub const RECENT_HISTORY_CAP: usize = 64;

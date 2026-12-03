@@ -54,6 +54,11 @@ enable_qbit_compat = false
 # Disable auth_token prompt for direct RFC1918/loopback LAN clients (Sonarr/Radarr style):
 auth_bypass_local_lan = false
 # auth_token = "set-a-long-random-token-if-binding-lan"
+# Autonomous AGY incident research & root-cause remediation for live warnings/faults:
+assistant_auto_triage = true
+assistant_auto_repair = true
+assistant_triage_cooldown_secs = 1800
+assistant_triage_max_per_hour = 6
 
 [mcp]
 enable_stdio = true

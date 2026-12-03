@@ -37,6 +37,55 @@ const MAX_UNCHOKED_PEERS: usize = 5;
 const STRIKES_BEFORE_BAN: u32 = 3;
 
 #[derive(Debug)]
+struct DialLimiterState {
+    tokens: f64,
+    last: Instant,
+}
+
+#[derive(Debug)]
+pub struct DialRateLimiter {
+    rate_per_sec: f64,
+    max_burst: f64,
+    state: Mutex<DialLimiterState>,
+}
+
+impl DialRateLimiter {
+    pub fn new(rate_per_sec: u32) -> Self {
+        let rate = f64::from(rate_per_sec.max(1));
+        Self {
+            rate_per_sec: rate,
+            max_burst: rate,
+            state: Mutex::new(DialLimiterState {
+                tokens: rate,
+                last: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn try_take(&self, wanted: usize) -> usize {
+        self.try_take_at(wanted, Instant::now())
+    }
+
+    fn try_take_at(&self, wanted: usize, now: Instant) -> usize {
+        if wanted == 0 {
+            return 0;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return wanted;
+        };
+        if now > st.last {
+            let elapsed = now.duration_since(st.last).as_secs_f64();
+            st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.max_burst);
+            st.last = now;
+        }
+        let avail = st.tokens.floor().max(0.0) as usize;
+        let granted = wanted.min(avail);
+        st.tokens -= granted as f64;
+        granted
+    }
+}
+
+#[derive(Debug)]
 struct BucketInner {
     tokens: f64,
     last: Instant,
@@ -463,6 +512,8 @@ pub struct SwarmCoordinator {
     pub strict_private_mode: Arc<AtomicBool>,
     pub dht_socket_running: Arc<AtomicBool>,
     dht_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    dial_limiter: Option<Arc<DialRateLimiter>>,
+    half_open_sem: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl SwarmCoordinator {
@@ -481,6 +532,10 @@ impl SwarmCoordinator {
     ) -> Self {
         let initial_strict = cfg.private_tracker_mode == PrivateTrackerMode::AlwaysStrict
             || !cfg!(feature = "bt-public-discovery");
+        let dial_limiter = (cfg.connection_speed_per_sec > 0)
+            .then(|| Arc::new(DialRateLimiter::new(cfg.connection_speed_per_sec)));
+        let half_open_sem = (cfg.max_half_open_connections > 0)
+            .then(|| Arc::new(tokio::sync::Semaphore::new(cfg.max_half_open_connections)));
         Self {
             cfg,
             peer_id,
@@ -499,6 +554,8 @@ impl SwarmCoordinator {
             strict_private_mode: Arc::new(AtomicBool::new(initial_strict)),
             dht_socket_running: Arc::new(AtomicBool::new(false)),
             dht_cancel: Arc::new(Mutex::new(None)),
+            dial_limiter,
+            half_open_sem,
         }
     }
 
@@ -544,6 +601,7 @@ impl SwarmCoordinator {
                 Arc::clone(&self.entries),
                 Arc::clone(&self.telemetry),
                 self.effective_listen_port(),
+                self.cfg.dht_upload_rate_limit_bps,
             ) {
                 Ok(()) => {
                     *guard = Some(tok);
@@ -994,10 +1052,13 @@ impl SwarmCoordinator {
         {
             let now_ms = entry.epoch.elapsed().as_millis() as u64;
             let total_rate = entry.dl_meter.rate_bps();
+            let turnover_interval =
+                Duration::from_secs(self.cfg.peer_turnover_interval_secs.max(1));
+            let turnover_cap = ((max_peers * 4) / 100).clamp(1, 3);
             let hillclimb_due = entry
                 .last_hillclimb_at
                 .lock()
-                .map(|g| g.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
+                .map(|g| g.is_none_or(|t| t.elapsed() >= turnover_interval))
                 .unwrap_or(false);
             let mut did_slow_evict = false;
             let to_evict: Vec<CancellationToken> = entry
@@ -1046,7 +1107,10 @@ impl SwarmCoordinator {
                     {
                         did_slow_evict = true;
                         slow.sort_by_key(|(r, _)| *r);
-                        slow.into_iter().take(3).map(|(_, t)| t).collect()
+                        slow.into_iter()
+                            .take(turnover_cap)
+                            .map(|(_, t)| t)
+                            .collect()
                     } else {
                         Vec::new()
                     }
@@ -1075,7 +1139,16 @@ impl SwarmCoordinator {
         let now = Instant::now();
         let mut to_dial = Vec::new();
         let batch_cap = if connected_count < 25 { 40 } else { 32 };
-        let budget = (max_peers - connected_count).min(batch_cap);
+        let mut budget = (max_peers - connected_count).min(batch_cap);
+        if let Some(ref sem) = self.half_open_sem {
+            budget = budget.min(sem.available_permits());
+        }
+        if let Some(ref dl) = self.dial_limiter {
+            budget = dl.try_take(budget);
+        }
+        if budget == 0 {
+            return;
+        }
         if let Ok(mut q) = entry.peer_candidates.lock() {
             if q.is_empty() && connected_count < 3 {
                 if let Ok(known) = entry.known_peers.lock() {
@@ -1110,8 +1183,32 @@ impl SwarmCoordinator {
             }
         }
 
+        let mut scheduled: Vec<(SocketAddr, Option<tokio::sync::OwnedSemaphorePermit>)> =
+            Vec::with_capacity(to_dial.len());
+        let mut unscheduled_idx = None;
+        for (i, &addr) in to_dial.iter().enumerate() {
+            if let Some(ref sem) = self.half_open_sem {
+                match sem.clone().try_acquire_owned() {
+                    Ok(permit) => scheduled.push((addr, Some(permit))),
+                    Err(_) => {
+                        unscheduled_idx = Some(i);
+                        break;
+                    }
+                }
+            } else {
+                scheduled.push((addr, None));
+            }
+        }
+        if let Some(idx) = unscheduled_idx {
+            if let Ok(mut q) = entry.peer_candidates.lock() {
+                for &addr in to_dial[idx..].iter().rev() {
+                    q.push_front(addr);
+                }
+            }
+        }
+
         if let Ok(mut known) = entry.known_peers.lock() {
-            for &addr in &to_dial {
+            for &(addr, _) in &scheduled {
                 known
                     .entry(addr)
                     .and_modify(|e| e.0 = Some(now))
@@ -1119,12 +1216,12 @@ impl SwarmCoordinator {
             }
         }
 
-        for addr in to_dial {
+        for (addr, permit) in scheduled {
             let coord = self.clone();
             let ent = Arc::clone(entry);
             let tok = swarm_cancel.clone();
             tokio::spawn(async move {
-                coord.connect_outbound(ent, addr, tok).await;
+                coord.connect_outbound(ent, addr, tok, permit).await;
             });
         }
     }
@@ -1134,6 +1231,7 @@ impl SwarmCoordinator {
         entry: Arc<TorrentRuntimeEntry>,
         addr: SocketAddr,
         swarm_cancel: CancellationToken,
+        half_open_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         if swarm_cancel.is_cancelled() || self.is_ip_banned(addr.ip()) {
             return;
@@ -1222,6 +1320,7 @@ impl SwarmCoordinator {
         self.telemetry
             .outbound_dials_succeeded
             .fetch_add(1, Ordering::Relaxed);
+        drop(half_open_permit);
 
         self.run_peer_session(
             entry,
@@ -2201,5 +2300,23 @@ impl SwarmCoordinator {
             save_path: entry.save_path.clone(),
             at: Utc::now(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dial_rate_limiter_enforces_burst_and_refills_linearly() {
+        let limiter = DialRateLimiter::new(30);
+        let t0 = Instant::now();
+        assert_eq!(limiter.try_take_at(20, t0), 20);
+        assert_eq!(limiter.try_take_at(20, t0), 10);
+        assert_eq!(limiter.try_take_at(5, t0), 0);
+
+        let t1 = t0 + Duration::from_millis(500);
+        assert_eq!(limiter.try_take_at(20, t1), 15);
+        assert_eq!(limiter.try_take_at(1, t1), 0);
     }
 }

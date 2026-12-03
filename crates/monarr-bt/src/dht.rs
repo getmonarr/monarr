@@ -25,6 +25,48 @@ const MAX_PENDING_TX: usize = 512;
 const MAX_QUERIES_PER_ROUND: usize = 200;
 const MAX_LOOKUP_CANDIDATES: usize = 128;
 
+struct DhtRateLimiter {
+    rate_bps: f64,
+    max_burst: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl DhtRateLimiter {
+    fn new(rate_bps: u64) -> Self {
+        let rate = rate_bps as f64;
+        let max_burst = if rate_bps == 0 {
+            0.0
+        } else {
+            (rate * 0.5).max(1024.0)
+        };
+        Self {
+            rate_bps: rate,
+            max_burst,
+            tokens: max_burst,
+            last: Instant::now(),
+        }
+    }
+
+    fn try_consume(&mut self, bytes: usize, now: Instant) -> bool {
+        if self.rate_bps <= 0.0 {
+            return true;
+        }
+        if now > self.last {
+            let elapsed = now.duration_since(self.last).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * self.rate_bps).min(self.max_burst);
+            self.last = now;
+        }
+        let cost = bytes as f64;
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactNode {
     pub id: [u8; 20],
@@ -190,26 +232,36 @@ async fn dispatch_lookup_batch(
     alpha: usize,
     strict_private_mode: &AtomicBool,
     cancel: &CancellationToken,
+    rate_limiter: &mut DhtRateLimiter,
 ) {
     let now = Instant::now();
-    let mut batch = Vec::with_capacity(alpha);
-    while batch.len() < alpha
+    let mut sent = 0usize;
+    let mut batch: Vec<(SocketAddr, Vec<u8>, Vec<u8>)> = Vec::with_capacity(alpha);
+    while sent < alpha
         && lookup.queries_sent < MAX_QUERIES_PER_ROUND
         && !lookup.candidates.is_empty()
     {
-        let (_, addr) = lookup.candidates.remove(0);
-        if lookup.queried.insert(addr) {
-            batch.push(addr);
-            lookup.queries_sent += 1;
-        }
-    }
-    for addr in batch {
-        if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
-            break;
+        let (_, addr) = lookup.candidates[0];
+        if lookup.queried.contains(&addr) {
+            lookup.candidates.remove(0);
+            continue;
         }
         *tx_seq = tx_seq.wrapping_add(1);
         let tx = tx_seq.to_be_bytes().to_vec();
         let pkt = encode_get_peers(&tx, node_id, &lookup.info_hash);
+        if !rate_limiter.try_consume(pkt.len(), now) {
+            break;
+        }
+        lookup.candidates.remove(0);
+        lookup.queried.insert(addr);
+        lookup.queries_sent += 1;
+        batch.push((addr, tx, pkt));
+        sent += 1;
+    }
+    for (addr, tx, pkt) in batch {
+        if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            break;
+        }
         if pending.len() < MAX_PENDING_TX {
             pending.insert(
                 tx,
@@ -233,6 +285,7 @@ pub fn spawn_dht_loop(
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
     listen_port: u16,
+    dht_upload_rate_limit_bps: u64,
 ) -> Result<()> {
     if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
         dht_socket_running.store(false, Ordering::SeqCst);
@@ -258,6 +311,7 @@ pub fn spawn_dht_loop(
         let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
         let mut tx_seq: u32 = 1;
         let mut bootstrap_sent: usize = 0;
+        let mut rate_limiter = DhtRateLimiter::new(dht_upload_rate_limit_bps);
 
         if !strict_private_mode.load(Ordering::SeqCst) && !cancel.is_cancelled() {
             let mut dns_set: tokio::task::JoinSet<Vec<SocketAddr>> = tokio::task::JoinSet::new();
@@ -298,18 +352,20 @@ pub fn spawn_dht_loop(
                                             tx_seq = tx_seq.wrapping_add(1);
                                             let tx = tx_seq.to_be_bytes().to_vec();
                                             let pkt = encode_find_node(&tx, &node_id, &random_node_id());
-                                            if pending.len() < MAX_PENDING_TX {
-                                                pending.insert(
-                                                    tx,
-                                                    PendingDhtQuery {
-                                                        info_hash: None,
-                                                        info_hash_hex: None,
-                                                        created_at: now_dns,
-                                                    },
-                                                );
-                                            }
-                                            if sock.send_to(&pkt, addr).await.is_ok() {
-                                                telemetry.dht_queries_sent.fetch_add(1, Ordering::Relaxed);
+                                            if rate_limiter.try_consume(pkt.len(), now_dns) {
+                                                if pending.len() < MAX_PENDING_TX {
+                                                    pending.insert(
+                                                        tx,
+                                                        PendingDhtQuery {
+                                                            info_hash: None,
+                                                            info_hash_hex: None,
+                                                            created_at: now_dns,
+                                                        },
+                                                    );
+                                                }
+                                                if sock.send_to(&pkt, addr).await.is_ok() {
+                                                    telemetry.dht_queries_sent.fetch_add(1, Ordering::Relaxed);
+                                                }
                                             }
                                         }
                                     }
@@ -364,6 +420,7 @@ pub fn spawn_dht_loop(
                                 6,
                                 &strict_private_mode,
                                 &cancel,
+                                &mut rate_limiter,
                             ).await;
                         }
                     }
@@ -421,6 +478,7 @@ pub fn spawn_dht_loop(
                                                 6,
                                                 &strict_private_mode,
                                                 &cancel,
+                                                &mut rate_limiter,
                                             ).await;
                                         } else if !lookup.candidates.is_empty() {
                                             dispatch_lookup_batch(
@@ -433,6 +491,7 @@ pub fn spawn_dht_loop(
                                                 4,
                                                 &strict_private_mode,
                                                 &cancel,
+                                                &mut rate_limiter,
                                             ).await;
                                         }
                                     }
@@ -461,6 +520,9 @@ pub fn spawn_dht_loop(
                             tx_seq = tx_seq.wrapping_add(1);
                             let tx = tx_seq.to_be_bytes().to_vec();
                             let pkt = encode_find_node(&tx, &node_id, &random_node_id());
+                            if !rate_limiter.try_consume(pkt.len(), now) {
+                                break;
+                            }
                             if pending.len() < MAX_PENDING_TX {
                                 pending.insert(tx, PendingDhtQuery {
                                     info_hash: None,
@@ -538,6 +600,7 @@ pub fn spawn_dht_loop(
                             12,
                             &strict_private_mode,
                             &cancel,
+                            &mut rate_limiter,
                         ).await;
                         lookups.insert(ih, lookup);
                     }
@@ -663,5 +726,20 @@ mod tests {
             },
         );
         assert!(!lookup.is_exhausted(Instant::now(), &pending));
+    }
+
+    #[test]
+    fn dht_rate_limiter_enforces_byte_budget() {
+        let mut lim = DhtRateLimiter::new(8000);
+        let t0 = lim.last;
+        // Max burst for 8000 B/s is 4000 B (0.5s): 40 x 100 B = 4000 B allowed, 41st denied.
+        for _ in 0..40 {
+            assert!(lim.try_consume(100, t0));
+        }
+        assert!(!lim.try_consume(100, t0));
+
+        // After 500 ms, 4000 B refills cleanly.
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(lim.try_consume(100, t1));
     }
 }

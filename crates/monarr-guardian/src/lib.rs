@@ -240,11 +240,7 @@ impl GuardianEngine {
                 if !is_btn_tracker_domain(t.tracker_domain.as_deref()) {
                     continue;
                 }
-                let kind = if t.files.len() > 3 {
-                    BtnTorrentKind::SeasonPack
-                } else {
-                    BtnTorrentKind::Episode
-                };
+                let kind = infer_btn_torrent_kind(&t);
                 let age_secs = (now - t.added_at).num_seconds();
                 let eval = evaluate_btn_hnr(
                     kind,
@@ -255,6 +251,13 @@ impl GuardianEngine {
                     age_secs,
                     0,
                 );
+                let actively_downloading = matches!(
+                    t.state,
+                    TransferState::Downloading | TransferState::Checking | TransferState::Queued
+                ) && age_secs < 6 * 3600;
+                if actively_downloading && eval.status == BtnHnrStatus::PartialPackTrap {
+                    continue;
+                }
                 if matches!(
                     eval.status,
                     BtnHnrStatus::PartialPackTrap | BtnHnrStatus::HitAndRun
@@ -755,6 +758,74 @@ fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
     })
 }
 
+/// Classify a BTN transfer as `SeasonPack` vs `Episode`, falling back to release-title
+/// heuristics when `t.files` is unhydrated (e.g., fast `list_transfers()` queries).
+pub fn infer_btn_torrent_kind(t: &TransferInfo) -> BtnTorrentKind {
+    if t.files.len() > 3 {
+        return BtnTorrentKind::SeasonPack;
+    }
+    if !t.files.is_empty() {
+        return BtnTorrentKind::Episode;
+    }
+
+    let lower = t.name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    let is_digits = |s: &str, max_len: usize| -> bool {
+        !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let is_episode_token = |tok: &str| -> bool {
+        if let Some(rest) = tok.strip_prefix('s') {
+            if let Some((season, ep)) = rest.split_once('e') {
+                return is_digits(season, 2)
+                    && ep
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .is_some_and(|d| is_digits(d, 3));
+            }
+        }
+        if let Some((season, ep)) = tok.split_once('x') {
+            return is_digits(season, 2) && ep.len() >= 2 && is_digits(ep, 3);
+        }
+        false
+    };
+    let is_season_token = |tok: &str| -> bool {
+        tok.strip_prefix('s')
+            .is_some_and(|rest| is_digits(rest, 2))
+    };
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if is_episode_token(tok) {
+            return BtnTorrentKind::Episode;
+        }
+        if is_season_token(tok)
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.strip_prefix('e').is_some_and(|d| is_digits(d, 3)))
+        {
+            return BtnTorrentKind::Episode;
+        }
+    }
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if is_season_token(tok) || *tok == "complete" {
+            return BtnTorrentKind::SeasonPack;
+        }
+        if *tok == "season"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| is_digits(next, 2))
+        {
+            return BtnTorrentKind::SeasonPack;
+        }
+    }
+
+    BtnTorrentKind::Episode
+}
+
 const BTN_HNR_WINDOW_HOURS: f64 = 14.0 * 24.0;
 const BTN_SOLE_SEEDER_PRUNE_WARNING_DAYS: f64 = 42.0;
 const BTN_INACTIVITY_REMINDER_DAYS: i64 = 75;
@@ -810,11 +881,12 @@ pub fn evaluate_btn_hnr(
         BtnHnrStatus::HitAndRun
     } else {
         let remaining_hours = (required_seed_hours - seeded_hours).max(0.0);
-        if age_hours >= 9.0 && remaining_hours > 0.0 {
+        let unseeded_hours = (age_hours - seeded_hours).max(0.0);
+        if unseeded_hours >= 9.0 && remaining_hours > 0.0 {
             alerts.push(format!(
-                "9h BTN heartbeat critical warning: {remaining_hours:.1}h seed time remaining — ensure client remains active before 12h inactive threshold"
+                "9h BTN heartbeat critical warning: {unseeded_hours:.1}h unseeded gap with {remaining_hours:.1}h seed time remaining — ensure client remains active before 12h inactive threshold"
             ));
-        } else if age_hours >= 6.0 && seeded_hours < 0.25 {
+        } else if unseeded_hours >= 6.0 && seeded_hours < 0.25 {
             alerts.push(
                 "6h BTN heartbeat warning: torrent has negligible recorded seed time — check port forwarding and announce status"
                     .to_string(),
@@ -1456,5 +1528,74 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn btn_heartbeat_does_not_false_positive_on_actively_seeding_torrents() {
+        // Healthy season pack seeding for 15.0h out of 15.4h age -> zero heartbeat alerts.
+        let pack = evaluate_btn_hnr(
+            BtnTorrentKind::SeasonPack,
+            1.0,
+            0,
+            10_000_000_000,
+            15 * 3600,
+            (15.4 * 3600.0) as i64,
+            0,
+        );
+        assert!(
+            pack.alerts.is_empty(),
+            "healthy seeding pack should not alert: {:?}",
+            pack.alerts
+        );
+
+        // Healthy episode seeding for 22.1h out of 22.1h age -> zero heartbeat alerts.
+        let ep = evaluate_btn_hnr(
+            BtnTorrentKind::Episode,
+            1.0,
+            0,
+            2_000_000_000,
+            (22.1 * 3600.0) as u64,
+            (22.1 * 3600.0) as i64,
+            0,
+        );
+        assert!(
+            ep.alerts.is_empty(),
+            "healthy seeding episode should not alert: {:?}",
+            ep.alerts
+        );
+
+        // Stalled/unseeded torrent with >=9h unseeded gap still fires 9h heartbeat warning.
+        let stalled = evaluate_btn_hnr(
+            BtnTorrentKind::Episode,
+            1.0,
+            0,
+            1_000_000_000,
+            60,
+            10 * 3600,
+            0,
+        );
+        assert!(
+            stalled.alerts.iter().any(|a| a.contains("9h BTN heartbeat")),
+            "stalled torrent should alert: {:?}",
+            stalled.alerts
+        );
+    }
+
+    #[test]
+    fn infer_btn_torrent_kind_handles_unhydrated_names() {
+        let mut pack1 = sample_transfer(10, 1.0, None);
+        pack1.files.clear();
+        pack1.name = "Family.Guy.S01.Hybrid.1080p.STAN.WEB-DL.DD2.0.H.264-PHOENiX".into();
+        assert_eq!(infer_btn_torrent_kind(&pack1), BtnTorrentKind::SeasonPack);
+
+        let mut pack2 = sample_transfer(10, 1.0, None);
+        pack2.files.clear();
+        pack2.name = "Breaking Bad S01 720p WEB-DL DD5.1 AVC-CtrlHD".into();
+        assert_eq!(infer_btn_torrent_kind(&pack2), BtnTorrentKind::SeasonPack);
+
+        let mut ep = sample_transfer(10, 1.0, None);
+        ep.files.clear();
+        ep.name = "Animal.Control.S05E08.Boas.and.Spiders.720p.AMZN.WEB-DL.DDP5.1.H.264-Kitsune.mkv".into();
+        assert_eq!(infer_btn_torrent_kind(&ep), BtnTorrentKind::Episode);
     }
 }

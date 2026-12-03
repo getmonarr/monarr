@@ -6,8 +6,10 @@ use monarr_core::{
     SearchQuery, SecretString,
 };
 use reqwest::Client;
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +20,8 @@ const BTN_DEFAULT_API_URL: &str = "https://api.broadcasthe.net/";
 const BTN_DEFAULT_HOURLY_CAP: u32 = 150;
 const BTN_DEFAULT_RESERVE: u32 = 30;
 const BTN_DEFAULT_TTL_SECS: u64 = 120;
-const BTN_MAX_CACHE_ENTRIES: usize = 256;
+const BTN_MAX_CACHE_ENTRIES: usize = 32;
+const BTN_INTEL_CACHE_TTL_SECS: u64 = 600;
 
 /// Environment variables checked so private-tracker HTTP clients warn when proxy env vars exist
 /// while `.no_proxy()` bypasses them.
@@ -296,14 +299,159 @@ pub fn parse_btn_snatch_time(raw: &str) -> Option<DateTime<Utc>> {
 fn de_map_or_empty<'de, D, V>(deserializer: D) -> std::result::Result<HashMap<String, V>, D::Error>
 where
     D: Deserializer<'de>,
-    V: serde::de::DeserializeOwned,
+    V: DeserializeOwned,
 {
-    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match val {
-        None | Some(serde_json::Value::Null) => Ok(HashMap::new()),
-        Some(serde_json::Value::Array(arr)) if arr.is_empty() => Ok(HashMap::new()),
-        Some(other) => serde_json::from_value(other).map_err(serde::de::Error::custom),
+    struct MapOrEmptyVisitor<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: DeserializeOwned> Visitor<'de> for MapOrEmptyVisitor<V> {
+        type Value = HashMap<String, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map, empty array, or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(HashMap::new())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = HashMap::new();
+            while let Some((k, v)) = map.next_entry::<String, V>()? {
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
     }
+
+    deserializer.deserialize_any(MapOrEmptyVisitor(std::marker::PhantomData))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LatestClassPoint {
+    as_of_ms: Option<i64>,
+    count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamStatPair(
+    #[serde(default, deserialize_with = "de_opt_i64_lenient")] Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")] Option<u64>,
+);
+
+struct LatestSeriesSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for LatestSeriesSeed {
+    type Value = Option<LatestClassPoint>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct SeriesVisitor;
+
+        impl<'de> Visitor<'de> for SeriesVisitor {
+            type Value = Option<LatestClassPoint>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("array of [timestamp, count] pairs")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut best: Option<LatestClassPoint> = None;
+                while let Some(pair) = seq.next_element::<StreamStatPair>()? {
+                    let Some(count) = pair.1 else { continue };
+                    let ts = pair.0;
+                    let replace = match best {
+                        None => true,
+                        Some(cur) => ts > cur.as_of_ms,
+                    };
+                    if replace {
+                        best = Some(LatestClassPoint {
+                            as_of_ms: ts,
+                            count,
+                        });
+                    }
+                }
+                Ok(best)
+            }
+        }
+
+        deserializer.deserialize_any(SeriesVisitor)
+    }
+}
+
+fn de_user_stats_latest<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, LatestClassPoint>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StatsMapVisitor;
+
+    impl<'de> Visitor<'de> for StatsMapVisitor {
+        type Value = HashMap<String, LatestClassPoint>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("map of BTN class to [ts, count] series")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(HashMap::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(HashMap::new())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = HashMap::new();
+            while let Some(class) = map.next_key::<String>()? {
+                if let Some(latest) = map.next_value_seed(LatestSeriesSeed)? {
+                    out.insert(class, latest);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StatsMapVisitor)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -529,8 +677,8 @@ pub struct BtnClassStat {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawBtnUserStatsResult {
-    #[serde(default, deserialize_with = "de_map_or_empty")]
-    results: HashMap<String, Vec<Vec<serde_json::Value>>>,
+    #[serde(default, deserialize_with = "de_user_stats_latest")]
+    results: HashMap<String, LatestClassPoint>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -636,11 +784,9 @@ struct JsonRpc10Error {
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonRpc10Response {
-    result: Option<serde_json::Value>,
+struct JsonRpc10TypedResponse<T> {
+    result: Option<T>,
     error: Option<JsonRpc10Error>,
-    #[allow(dead_code)]
-    id: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -700,6 +846,8 @@ pub struct BtnJsonRpcClient {
     next_id: AtomicU64,
     cache_ttl: Duration,
     cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
+    intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
+    intel_lock: Arc<tokio::sync::Mutex<()>>,
     budget: BtnHourlyBudget,
 }
 
@@ -730,6 +878,8 @@ impl BtnJsonRpcClient {
             next_id: AtomicU64::new(1),
             cache_ttl: Duration::from_secs(BTN_DEFAULT_TTL_SECS),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            intel_cache: Arc::new(RwLock::new(None)),
+            intel_lock: Arc::new(tokio::sync::Mutex::new(())),
             budget: BtnHourlyBudget::new(cap, reserve),
         })
     }
@@ -739,31 +889,24 @@ impl BtnJsonRpcClient {
         self
     }
 
-    /// Execute a raw JSON-RPC 1.0 request against BTN (`method`, `params` array, non-empty `id`,
-    /// no `"jsonrpc"` key). Responses are cached in-memory up to `cache_ttl`.
-    pub async fn call_raw(
+    fn should_cache_raw_method(method: &str) -> bool {
+        !matches!(
+            method,
+            "getUserStats" | "getNews" | "getTVNews" | "getBlog" | "getUserSnatchlist" | "getInbox"
+        )
+    }
+
+    async fn call_typed<T: DeserializeOwned>(
         &self,
         method: &str,
         params: Vec<serde_json::Value>,
         intent: IndexerSearchIntent,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<T> {
         if self.api_key.is_empty() {
             return Err(MonarrError::Config(format!(
                 "BTN indexer '{}' requires a non-empty api_key",
                 self.indexer_id
             )));
-        }
-        let cache_key = format!(
-            "{method}:{}",
-            serde_json::to_string(&params).unwrap_or_default()
-        );
-        if !self.cache_ttl.is_zero() {
-            let guard = self.cache.read().await;
-            if let Some((cached_at, val)) = guard.get(&cache_key) {
-                if cached_at.elapsed() < self.cache_ttl {
-                    return Ok(val.clone());
-                }
-            }
         }
 
         self.budget
@@ -810,10 +953,16 @@ impl BtnJsonRpcClient {
             });
         }
 
-        let rpc_resp: JsonRpc10Response = resp.json().await.map_err(|e| MonarrError::Indexer {
+        let body_bytes = resp.bytes().await.map_err(|e| MonarrError::Indexer {
             indexer: self.indexer_id.clone(),
-            message: format!("invalid BTN JSON-RPC response: {e}"),
+            message: format!("failed to read BTN JSON-RPC response: {e}"),
         })?;
+
+        let rpc_resp: JsonRpc10TypedResponse<T> =
+            serde_json::from_slice(&body_bytes).map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("invalid BTN JSON-RPC {method} response: {e}"),
+            })?;
 
         if let Some(err) = rpc_resp.error {
             return Err(match err.code {
@@ -839,13 +988,44 @@ impl BtnJsonRpcClient {
             });
         }
 
-        let result = rpc_resp.result.ok_or_else(|| MonarrError::Indexer {
+        rpc_resp.result.ok_or_else(|| MonarrError::Indexer {
             indexer: self.indexer_id.clone(),
             message: "BTN JSON-RPC response missing both result and error".into(),
-        })?;
+        })
+    }
 
-        if !self.cache_ttl.is_zero() {
+    /// Execute a raw JSON-RPC 1.0 request against BTN (`method`, `params` array, non-empty `id`,
+    /// no `"jsonrpc"` key). Small query responses are cached in-memory up to `cache_ttl`.
+    pub async fn call_raw(
+        &self,
+        method: &str,
+        params: Vec<serde_json::Value>,
+        intent: IndexerSearchIntent,
+    ) -> Result<serde_json::Value> {
+        let cacheable = Self::should_cache_raw_method(method) && !self.cache_ttl.is_zero();
+        let cache_key = if cacheable {
+            format!(
+                "{method}:{}",
+                serde_json::to_string(&params).unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        if cacheable {
+            let guard = self.cache.read().await;
+            if let Some((cached_at, val)) = guard.get(&cache_key) {
+                if cached_at.elapsed() < self.cache_ttl {
+                    return Ok(val.clone());
+                }
+            }
+        }
+
+        let result: serde_json::Value = self.call_typed(method, params, intent).await?;
+
+        if cacheable {
             let mut guard = self.cache.write().await;
+            let ttl = self.cache_ttl;
+            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
             if guard.len() >= BTN_MAX_CACHE_ENTRIES {
                 guard.clear();
             }
@@ -1000,17 +1180,9 @@ impl BtnJsonRpcClient {
     }
 
     async fn fetch_post_feed(&self, method: &str) -> Result<Vec<BtnPostRecord>> {
-        let raw = self
-            .call_raw(method, Vec::new(), IndexerSearchIntent::BacklogHunt)
+        let map: HashMap<String, RawBtnPostRecord> = self
+            .call_typed_or_empty_map(method, Vec::new(), IndexerSearchIntent::BacklogHunt)
             .await?;
-        let map: HashMap<String, RawBtnPostRecord> = match raw {
-            serde_json::Value::Null => HashMap::new(),
-            serde_json::Value::Array(arr) if arr.is_empty() => HashMap::new(),
-            other => serde_json::from_value(other).map_err(|e| MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!("failed to decode BTN {method} payload: {e}"),
-            })?,
-        };
         let mut posts: Vec<BtnPostRecord> = map
             .into_iter()
             .map(|(id, p)| BtnPostRecord {
@@ -1034,6 +1206,21 @@ impl BtnJsonRpcClient {
         Ok(posts)
     }
 
+    async fn call_typed_or_empty_map<V: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Vec<serde_json::Value>,
+        intent: IndexerSearchIntent,
+    ) -> Result<HashMap<String, V>> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct EmptyOrMap<V: DeserializeOwned>(
+            #[serde(deserialize_with = "de_map_or_empty")] HashMap<String, V>,
+        );
+        let wrapped: EmptyOrMap<V> = self.call_typed(method, params, intent).await?;
+        Ok(wrapped.0)
+    }
+
     pub async fn get_news(&self) -> Result<Vec<BtnPostRecord>> {
         self.fetch_post_feed("getNews").await
     }
@@ -1047,34 +1234,16 @@ impl BtnJsonRpcClient {
     }
 
     pub async fn get_user_stats(&self) -> Result<Vec<BtnClassStat>> {
-        let raw = self
-            .call_raw("getUserStats", Vec::new(), IndexerSearchIntent::BacklogHunt)
+        let parsed: RawBtnUserStatsResult = self
+            .call_typed("getUserStats", Vec::new(), IndexerSearchIntent::BacklogHunt)
             .await?;
-        let parsed: RawBtnUserStatsResult =
-            serde_json::from_value(raw).map_err(|e| MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!("failed to decode BTN getUserStats payload: {e}"),
-            })?;
         let mut stats: Vec<BtnClassStat> = parsed
             .results
             .into_iter()
-            .filter_map(|(class, series)| {
-                let latest = series
-                    .into_iter()
-                    .filter_map(|pair| {
-                        let ts = pair
-                            .first()
-                            .and_then(parse_value_u64)
-                            .and_then(|u| i64::try_from(u).ok());
-                        let cnt = pair.get(1).and_then(parse_value_u64)?;
-                        Some((ts, cnt))
-                    })
-                    .max_by_key(|(ts, _)| *ts);
-                latest.map(|(as_of_ms, count)| BtnClassStat {
-                    class,
-                    count,
-                    as_of_ms,
-                })
+            .map(|(class, latest)| BtnClassStat {
+                class,
+                count: latest.count,
+                as_of_ms: latest.as_of_ms,
             })
             .collect();
         stats.sort_by(|a, b| a.class.cmp(&b.class));
@@ -1084,18 +1253,13 @@ impl BtnJsonRpcClient {
     /// Read-only list of inbox headers (`getInbox`); never fetches conversation bodies (`getInboxConversation`)
     /// or sends messages (`sendInboxConversation`), and strips `Username`/`UserID` PII before returning.
     pub async fn get_inbox(&self, page: u32) -> Result<BtnInboxResult> {
-        let raw = self
-            .call_raw(
+        let parsed: RawBtnInboxResult = self
+            .call_typed(
                 "getInbox",
                 vec![serde_json::json!(page.max(1))],
                 IndexerSearchIntent::BacklogHunt,
             )
             .await?;
-        let parsed: RawBtnInboxResult =
-            serde_json::from_value(raw).map_err(|e| MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!("failed to decode BTN getInbox payload: {e}"),
-            })?;
         let conversations: Vec<BtnInboxConversation> = parsed
             .results
             .into_iter()
@@ -1133,7 +1297,27 @@ impl BtnJsonRpcClient {
 
     /// Aggregate read-only BTN site feeds (`getNews`, `getTVNews`, `getBlog`, `getUserStats`, `getInbox`),
     /// isolating individual method errors so healthy feeds still return.
+    /// Single-flight and cached for 10 minutes (`BTN_INTEL_CACHE_TTL_SECS`) so concurrent callers stay O(KB).
     pub async fn fetch_intel_snapshot(&self) -> BtnIntelSnapshot {
+        let intel_ttl = Duration::from_secs(BTN_INTEL_CACHE_TTL_SECS);
+        {
+            let guard = self.intel_cache.read().await;
+            if let Some((cached_at, snap)) = guard.as_ref() {
+                if cached_at.elapsed() < intel_ttl {
+                    return snap.clone();
+                }
+            }
+        }
+        let _sf = self.intel_lock.lock().await;
+        {
+            let guard = self.intel_cache.read().await;
+            if let Some((cached_at, snap)) = guard.as_ref() {
+                if cached_at.elapsed() < intel_ttl {
+                    return snap.clone();
+                }
+            }
+        }
+
         let mut errors = BTreeMap::new();
         let news = match self.get_news().await {
             Ok(v) => v,
@@ -1170,7 +1354,7 @@ impl BtnJsonRpcClient {
                 BtnInboxResult::default()
             }
         };
-        BtnIntelSnapshot {
+        let snap = BtnIntelSnapshot {
             news,
             tv_news,
             blog,
@@ -1178,7 +1362,9 @@ impl BtnJsonRpcClient {
             inbox,
             errors,
             fetched_at: Utc::now(),
-        }
+        };
+        *self.intel_cache.write().await = Some((Instant::now(), snap.clone()));
+        snap
     }
 
     fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
