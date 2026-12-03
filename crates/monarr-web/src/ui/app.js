@@ -1,4032 +1,6749 @@
 (() => {
-  'use strict';
-
-  const TOKEN_KEY = 'monarr_token';
-  const LEGACY_TOKEN_KEY = 'monarr_bearer';
-  const TAB_TITLES = {
-    overview: 'Overview',
-    tv: 'TV Shows',
-    movies: 'Movies & Collections',
-    calendar: 'Release Calendar',
-    horizon: 'Horizon Release Radar',
-    wanted: 'Wanted & Activity',
-    transfers: 'Transfers',
-    indexers: 'Indexers & Scorer Lab',
-    guardian: 'HnR Guardian',
-    automation: 'Automation & Ops',
-    rules: 'Rules & Naming',
-    modules: 'Modules & *arr Port',
-    config: 'Config & MCP',
-  };
-
-  const CAL_PREFS_KEY = 'monarr_cal_prefs';
-
-  function localTodayKey() {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+ 'use strict';
+ const TOKEN_KEY = 'monarr_token';
+ const LEGACY_TOKEN_KEY = 'monarr_bearer';
+ const THEME_KEY = 'monarr_theme';
+ const UI_SCALE_KEY = 'monarr_ui_scale';
+ const UI_SCALE_STEPS = [0.85, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.65, 1.8];
+ const MEDIA_VIEW_KEY = 'monarr_media_views';
+ const TAB_TITLES = {
+  overview: 'System Status',
+  tv: 'Series',
+  movies: 'Movies & Collections',
+  youtube: 'YouTube & yt-dlp',
+  calendar: 'Calendar',
+  wanted: 'Wanted & Activity',
+  transfers: 'Transfers',
+  indexers: 'Indexers & Scorer',
+  guardian: 'HnR Guardian',
+  automation: 'Automation & Ops',
+  rules: 'Profiles & Naming',
+  modules: 'Modules & *arr Port',
+  config: 'Config & MCP',
+ };
+ const WANTED_SUB_TITLES = {
+  missing: 'Wanted — Missing (Released)',
+  cutoff: 'Wanted — Cutoff Unmet',
+  unreleased: 'Wanted — Unreleased',
+  queue: 'Activity — Queue',
+  history: 'Activity — History',
+  blocklist: 'Activity — Blocklist',
+ };
+ const TAB_GROUPS = {
+  transfers: 'activity',
+  rules: 'settings',
+  indexers: 'settings',
+  guardian: 'settings',
+  automation: 'settings',
+  overview: 'system',
+  modules: 'system',
+  config: 'system',
+ };
+ const CAL_PREFS_KEY = 'monarr_cal_prefs';
+ function loadSavedTheme() {
+  try {
+   const t = localStorage.getItem(THEME_KEY);
+   return t === 'light' ? 'light' : 'dark';
+  } catch (_) {
+   return 'dark';
   }
-
-  function loadCalendarPrefs() {
-    try {
-      const raw = localStorage.getItem(CAL_PREFS_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch (_) {
-      return {};
-    }
+ }
+ function applyTheme(theme) {
+  const resolved = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = resolved;
+  const lbl = document.getElementById('theme-toggle-label');
+  if (lbl) lbl.textContent = resolved === 'light' ? 'Dark' : 'Light';
+  try {
+   localStorage.setItem(THEME_KEY, resolved);
+  } catch (_) {}
+ }
+ window.toggleTheme = () => {
+  const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  applyTheme(current === 'light' ? 'dark' : 'light');
+ };
+ function nearestUiScale(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 1;
+  let best = UI_SCALE_STEPS[0];
+  let bestDiff = Math.abs(num - best);
+  for (const step of UI_SCALE_STEPS) {
+   const diff = Math.abs(num - step);
+   if (diff < bestDiff) {
+    best = step;
+    bestDiff = diff;
+   }
   }
-
-  function saveCalendarPrefs() {
-    try {
-      localStorage.setItem(CAL_PREFS_KEY, JSON.stringify({
-        view: state.calendar.view,
-        weekStart: state.calendar.weekStart,
-        includeUnmonitored: state.calendar.includeUnmonitored,
-      }));
-    } catch (_) {}
+  return best;
+ }
+ function loadSavedUiScale() {
+  try {
+   const raw = localStorage.getItem(UI_SCALE_KEY);
+   return raw == null ? 1 : nearestUiScale(raw);
+  } catch (_) {
+   return 1;
   }
-
-  const savedCalPrefs = loadCalendarPrefs();
-  const initialToday = localTodayKey();
-
-  const state = {
-    activeTab: 'overview',
-    unlocked: false,
-    mutationsLocked: false,
-    ws: null,
-    wsRetryMs: 1500,
-    events: [],
-    overview: { modules: [], filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting' },
-    tv: { q: '', monitored: '', offset: 0, limit: 48, total: 0, view: 'grid' },
-    movies: { sub: 'movies', q: '', status: '', offset: 0, limit: 48, total: 0, view: 'grid', collections: null },
-    wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
-    calendar: {
-      view: ['month', 'week', 'agenda', 'forecast'].includes(savedCalPrefs.view) ? savedCalPrefs.view : 'month',
-      weekStart: savedCalPrefs.weekStart === 0 ? 0 : 1,
-      anchorDate: initialToday,
-      selectedDate: initialToday,
-      statusFilter: 'all',
-      kind: '',
-      milestone: '',
-      q: '',
-      includeUnmonitored: Boolean(savedCalPrefs.includeUnmonitored),
-      items: [],
-      loadedRange: null,
-    },
-    horizon: {
-      sub: 'premieres',
-      month: new Date().toISOString().slice(0, 7),
-      kind: '',
-      milestone: '',
-      network: '',
-      genre: '',
-      sort: 'date',
-      inLibrary: false,
-      hideInLibrary: false,
-      q: '',
-    },
-    transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
-    guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
-    rules: { kind: 'tv', cfs: [] },
-    modules: { list: [], eco: null, arch: 'all' },
-    drawer: { kind: null, itemId: null, sub: 'main', data: null },
-    isearch: { itemId: null, report: null, filter: 'all' },
-    cmd: { items: [], sel: 0 },
-  };
-
-  const timers = {};
-
-  function el(tag, props, ...children) {
-    const node = document.createElement(tag);
-    if (props) {
-      for (const [k, v] of Object.entries(props)) {
-        if (v == null) continue;
-        if (k === 'class') node.className = v;
-        else if (k === 'text') node.textContent = String(v);
-        else if (k === 'title' || k === 'id' || k === 'type' || k === 'placeholder' || k === 'value') {
-          node[k] = v;
-        } else if (k.startsWith('on') && typeof v === 'function') {
-          node.addEventListener(k.slice(2).toLowerCase(), v);
-        } else if (k === 'style' && typeof v === 'string') {
-          node.style.cssText = v;
-        } else if (k === 'disabled' || k === 'checked' || k === 'open') {
-          node[k] = Boolean(v);
-        } else {
-          node.setAttribute(k, String(v));
-        }
-      }
-    }
-    for (const c of children) {
-      if (c == null || c === false) continue;
-      node.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
-    }
-    return node;
+ }
+ function applyUiScale(scale) {
+  const resolved = nearestUiScale(scale);
+  document.documentElement.style.setProperty('--ui-scale', String(resolved));
+  document.documentElement.style.zoom = String(resolved);
+  const lbl = document.getElementById('ui-scale-label');
+  if (lbl) lbl.textContent = `${Math.round(resolved * 100)}%`;
+  const idx = UI_SCALE_STEPS.indexOf(resolved);
+  const dec = document.getElementById('scale-dec-btn');
+  const inc = document.getElementById('scale-inc-btn');
+  if (dec) dec.disabled = idx <= 0;
+  if (inc) inc.disabled = idx >= UI_SCALE_STEPS.length - 1;
+  try {
+   localStorage.setItem(UI_SCALE_KEY, String(resolved));
+  } catch (_) {}
+  return resolved;
+ }
+ window.stepUiScale = (delta) => {
+  const cur = loadSavedUiScale();
+  const curIdx = Math.max(0, UI_SCALE_STEPS.indexOf(cur));
+  const nextIdx = Math.max(0, Math.min(UI_SCALE_STEPS.length - 1, curIdx + (delta > 0 ? 1 : -1)));
+  applyUiScale(UI_SCALE_STEPS[nextIdx]);
+ };
+ window.resetUiScale = () => {
+  applyUiScale(1);
+ };
+ function loadMediaViews() {
+  try {
+   const raw = localStorage.getItem(MEDIA_VIEW_KEY);
+   if (!raw) return {};
+   const parsed = JSON.parse(raw);
+   return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+   return {};
   }
-
-  function pill(text, tone = 'muted') {
-    return el('span', { class: 'pill ' + tone, text });
+ }
+ function saveMediaViews() {
+  try {
+   localStorage.setItem(MEDIA_VIEW_KEY, JSON.stringify({
+    tv: state.tv.view,
+    movies: state.movies.view,
+   }));
+  } catch (_) {}
+ }
+ function localTodayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+ }
+ function loadCalendarPrefs() {
+  try {
+   const raw = localStorage.getItem(CAL_PREFS_KEY);
+   if (!raw) return {};
+   const parsed = JSON.parse(raw);
+   return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+   return {};
   }
-
-  function toast(msg, tone = 'info') {
-    const stack = document.getElementById('toast-stack');
-    const item = el('div', { class: 'toast ' + tone, text: msg });
-    stack.appendChild(item);
-    setTimeout(() => item.remove(), 4200);
-  }
-
-  function fmtBytes(bytes) {
-    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '-';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let idx = 0;
-    let val = bytes;
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024;
-      idx++;
-    }
-    return (idx >= 2 ? val.toFixed(1) : Math.round(val)) + ' ' + units[idx];
-  }
-
-  function fmtDate(iso) {
-    if (!iso) return '-';
-    return String(iso).slice(0, 10);
-  }
-
-  function fmtLocalTime(iso) {
-    if (!iso) return '--:--:--';
-    const dt = new Date(iso);
-    if (Number.isNaN(dt.getTime())) return String(iso).slice(11, 19) || '--:--:--';
-    return dt.toLocaleTimeString([], { hour12: false });
-  }
-
-  const SLUG_LABELS = {
-    planned_copy_on_write: 'Copy-on-write required (hardlink/HnR)',
-    blocked_hardlink_or_hnr: 'Blocked by hardlink / HnR lock',
-    planned_in_place_dry_run: 'In-place plan (dry-run)',
-    queued_in_place: 'Queued for in-place transcode',
-    copy_on_write_required: 'Copy-on-write required',
-    safe_in_place: 'Safe for in-place transcode',
-  };
-
-  function humanizeSlug(s) {
-    if (!s) return '';
-    const key = String(s).trim();
-    if (SLUG_LABELS[key]) return SLUG_LABELS[key];
-    return /^[a-z0-9_]+$/.test(key) ? key.replace(/_/g, ' ') : key;
-  }
-
-  function fmtRelative(iso) {
-    if (!iso) return 'TBA';
-    const ms = Date.parse(iso);
-    if (!Number.isFinite(ms)) return 'TBA';
-    const days = Math.round((ms - Date.now()) / 86400000);
-    if (days === 0) return 'Today';
-    if (days > 0) {
-      if (days < 30) return `in ${days}d`;
-      if (days < 365) return `in ${Math.round(days / 30)}mo`;
-      return `in ${(days / 365).toFixed(1).replace(/\.0$/, '')}y`;
-    }
-    const ago = Math.abs(days);
-    if (ago < 30) return `${ago}d ago`;
-    if (ago < 365) return `${Math.round(ago / 30)}mo ago`;
-    return `${(ago / 365).toFixed(1).replace(/\.0$/, '')}y ago`;
-  }
-
-  function availabilityBadge(availState, opts) {
-    switch (availState) {
-      case 'on_disk':
-        return pill('On Disk', 'ok');
-      case 'missing_released':
-        return pill('Released · Missing', 'warn');
-      case 'in_cinemas':
-        return pill('In Cinemas', 'violet');
-      case 'upcoming':
-        return pill(opts?.countdown ? `Upcoming · ${opts.countdown}` : 'Upcoming', 'info');
-      case 'tba':
-        return pill('TBA · Unscheduled', 'muted');
-      case 'unmonitored':
-        return pill('Unmonitored', 'muted');
-      default:
-        return pill(availState || 'Unknown', 'muted');
-    }
-  }
-
-  function bannerGradient(seedText) {
-    let h = 2166136261;
-    for (let i = 0; i < seedText.length; i++) {
-      h ^= seedText.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    const hue1 = Math.abs(h) % 360;
-    const hue2 = (hue1 + 42) % 360;
-    return `linear-gradient(135deg, hsla(${hue1}, 55%, 24%, 0.92), hsla(${hue2}, 48%, 14%, 0.96)), radial-gradient(circle at 85% 20%, hsla(${hue2}, 70%, 42%, 0.25), transparent 60%)`;
-  }
-
-  function getStoredToken() {
-    return (
-      localStorage.getItem(TOKEN_KEY) ||
-      sessionStorage.getItem(TOKEN_KEY) ||
-      localStorage.getItem(LEGACY_TOKEN_KEY) ||
-      sessionStorage.getItem(LEGACY_TOKEN_KEY) ||
-      ''
-    );
-  }
-
-  function setStoredToken(tok, remember) {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(LEGACY_TOKEN_KEY);
-    sessionStorage.removeItem(TOKEN_KEY);
-    sessionStorage.removeItem(LEGACY_TOKEN_KEY);
-    if (!tok) return;
-    if (remember) {
-      localStorage.setItem(TOKEN_KEY, tok);
-      localStorage.setItem(LEGACY_TOKEN_KEY, tok);
+ }
+ function saveCalendarPrefs() {
+  try {
+   localStorage.setItem(CAL_PREFS_KEY, JSON.stringify({
+    view: state.calendar.view,
+    weekStart: state.calendar.weekStart,
+    includeUnmonitored: state.calendar.includeUnmonitored,
+    horizonMode: state.calendar.horizonMode,
+    showNewSeries: state.calendar.showNewSeries,
+    showSeasonPremieres: state.calendar.showSeasonPremieres,
+    showHorizonMovies: state.calendar.showHorizonMovies,
+    hotOnly: state.calendar.hotOnly,
+    hideRealityTalk: state.calendar.hideRealityTalk,
+   }));
+  } catch (_) {}
+ }
+ const savedCalPrefs = loadCalendarPrefs();
+ const savedMediaViews = loadMediaViews();
+ const initialToday = localTodayKey();
+ applyTheme(loadSavedTheme());
+ applyUiScale(loadSavedUiScale());
+ const state = {
+  activeTab: 'overview',
+  navExpanded: { activity: false, wanted: false, settings: false, system: true },
+  unlocked: false,
+  mutationsLocked: false,
+  ws: null,
+  wsRetryMs: 1500,
+  events: [],
+  overview: { modules: [], filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting' },
+  tv: {
+   q: '',
+   monitored: '',
+   offset: 0,
+   limit: 48,
+   total: 0,
+   view: ['grid', 'overview', 'table'].includes(savedMediaViews.tv) ? savedMediaViews.tv : 'grid',
+  },
+  movies: {
+   sub: 'movies',
+   q: '',
+   status: '',
+   offset: 0,
+   limit: 48,
+   total: 0,
+   view: ['grid', 'overview', 'table'].includes(savedMediaViews.movies) ? savedMediaViews.movies : 'grid',
+   collections: null,
+  },
+  youtube: {
+   subtab: 'channels',
+   q: '',
+   filter: 'all',
+   vq: '',
+   vstatus: '',
+   vchannel: '',
+   selected: new Set(),
+   oauthOpen: null,
+   devicePollTimer: null,
+   deviceCode: '',
+   status: null,
+   channels: [],
+   videos: [],
+  },
+  wanted: { sub: 'missing', stage: '', q: '', kind: '', offset: 0, limit: 50, total: 0 },
+  calendar: {
+   view: ['month', 'week', 'agenda', 'forecast'].includes(savedCalPrefs.view) ? savedCalPrefs.view : 'month',
+   weekStart: savedCalPrefs.weekStart === 0 ? 0 : 1,
+   anchorDate: initialToday,
+   selectedDate: initialToday,
+   statusFilter: 'all',
+   kind: '',
+   milestone: '',
+   q: '',
+   includeUnmonitored: Boolean(savedCalPrefs.includeUnmonitored),
+   horizonMode: ['off', 'premieres', 'all'].includes(savedCalPrefs.horizonMode) ? savedCalPrefs.horizonMode : 'premieres',
+   showNewSeries: savedCalPrefs.showNewSeries !== false,
+   showSeasonPremieres: savedCalPrefs.showSeasonPremieres !== false,
+   showHorizonMovies: savedCalPrefs.showHorizonMovies !== false,
+   hotOnly: Boolean(savedCalPrefs.hotOnly),
+   hideRealityTalk: savedCalPrefs.hideRealityTalk !== false,
+   horizonStats: null,
+   items: [],
+   loadedRange: null,
+  },
+  horizon: {
+   sub: 'recent',
+   open: false,
+   month: new Date().toISOString().slice(0, 7),
+   kind: '',
+   milestone: '',
+   network: '',
+   genre: '',
+   sort: 'popularity',
+   inLibrary: false,
+   hideInLibrary: false,
+   q: '',
+  },
+  transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
+  guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
+  rules: { kind: 'tv', cfs: [] },
+  modules: { list: [], eco: null, arch: 'all' },
+  drawer: { kind: null, itemId: null, sub: 'main', data: null },
+  isearch: { itemId: null, report: null, filter: 'all' },
+  cmd: { items: [], sel: 0 },
+  assistant: { ctx: null, status: null, busy: false, tvAlerts: [] },
+ };
+ const timers = {};
+ function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+   for (const [k, v] of Object.entries(props)) {
+    if (v == null) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'text') node.textContent = String(v);
+    else if (k === 'title' || k === 'id' || k === 'type' || k === 'placeholder' || k === 'value') {
+     node[k] = v;
+    } else if (k.startsWith('on') && typeof v === 'function') {
+     node.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (k === 'style' && typeof v === 'string') {
+     node.style.cssText = v;
+    } else if (k === 'disabled' || k === 'checked' || k === 'open') {
+     node[k] = Boolean(v);
     } else {
-      sessionStorage.setItem(TOKEN_KEY, tok);
-      sessionStorage.setItem(LEGACY_TOKEN_KEY, tok);
+     node.setAttribute(k, String(v));
     }
+   }
   }
-
-  async function apiFetch(url, opts = {}) {
-    const headers = Object.assign({}, opts.headers || {});
-    const tok = getStoredToken();
-    if (tok) headers['Authorization'] = 'Bearer ' + tok;
-    const r = await fetch(url, Object.assign({}, opts, { headers }));
-    if (r.status === 401 && state.unlocked) {
-      showGate('Session expired or invalid token.');
-    }
-    return r;
+  for (const c of children) {
+   if (c == null || c === false) continue;
+   node.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
   }
-
-  async function apiJson(url, opts = {}) {
-    const r = await apiFetch(url, opts);
-    let body = null;
-    try {
-      body = await r.json();
-    } catch (_) {}
-    if (!r.ok) {
-      const msg = (body && (body.error || body.message)) || `HTTP ${r.status}`;
-      if (r.status === 403) toast('Blocked by Shadow Read-Only Lock: ' + msg, 'warn');
-      else if (r.status !== 401) toast(msg, 'bad');
-      throw new Error(msg);
-    }
-    return body;
+  return node;
+ }
+ function pill(text, tone = 'muted') {
+  return el('span', { class: 'pill ' + tone, text });
+ }
+ function solidPill(text, tone = 'muted') {
+  return el('span', { class: 'pill solid-' + tone, text });
+ }
+ const SVG_PATHS = {
+  tv: [['rect', { x: 2, y: 7, width: 20, height: 15, rx: 2 }], ['polyline', { points: '17 2 12 7 7 2' }]],
+  movie: [['rect', { x: 2, y: 4, width: 20, height: 16, rx: 2 }], ['path', { d: 'M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5' }]],
+  cal: [['rect', { x: 3, y: 4, width: 18, height: 18, rx: 2 }], ['line', { x1: 16, y1: 2, x2: 16, y2: 6 }], ['line', { x1: 8, y1: 2, x2: 8, y2: 6 }], ['line', { x1: 3, y1: 10, x2: 21, y2: 10 }]],
+  radar: [['circle', { cx: 12, cy: 12, r: 9 }], ['circle', { cx: 12, cy: 12, r: 4.5 }], ['line', { x1: 12, y1: 12, x2: 18.5, y2: 5.5 }]],
+  activity: [['circle', { cx: 12, cy: 12, r: 10 }], ['polyline', { points: '12 6 12 12 16 14' }]],
+  wanted: [['path', { d: 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z' }], ['line', { x1: 12, y1: 9, x2: 12, y2: 13 }], ['line', { x1: 12, y1: 17, x2: 12.01, y2: 17 }]],
+  settings: [['circle', { cx: 12, cy: 12, r: 3 }], ['path', { d: 'M12 1v3m0 16v3M4.22 4.22l2.12 2.12m11.32 11.32 2.12 2.12M1 12h3m16 0h3M4.22 19.78l2.12-2.12m11.32-11.32 2.12-2.12' }]],
+  system: [['rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }], ['line', { x1: 8, y1: 21, x2: 16, y2: 21 }], ['line', { x1: 12, y1: 17, x2: 12, y2: 21 }]],
+  chevron: [['polyline', { points: '9 18 15 12 9 6' }]],
+  search: [['circle', { cx: 11, cy: 11, r: 8 }], ['path', { d: 'm21 21-4.3-4.3' }]],
+  refresh: [['polyline', { points: '23 4 23 10 17 10' }], ['path', { d: 'M20.49 15a9 9 0 1 1-2.12-9.36L23 10' }]],
+  plus: [['line', { x1: 12, y1: 5, x2: 12, y2: 19 }], ['line', { x1: 5, y1: 12, x2: 19, y2: 12 }]],
+  folder: [['path', { d: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z' }]],
+  grid: [['rect', { x: 3, y: 3, width: 7, height: 7 }], ['rect', { x: 14, y: 3, width: 7, height: 7 }], ['rect', { x: 14, y: 14, width: 7, height: 7 }], ['rect', { x: 3, y: 14, width: 7, height: 7 }]],
+  list: [['line', { x1: 8, y1: 6, x2: 21, y2: 6 }], ['line', { x1: 8, y1: 12, x2: 21, y2: 12 }], ['line', { x1: 8, y1: 18, x2: 21, y2: 18 }], ['circle', { cx: 3, cy: 6, r: 1 }], ['circle', { cx: 3, cy: 12, r: 1 }], ['circle', { cx: 3, cy: 18, r: 1 }]],
+  table: [['rect', { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ['line', { x1: 3, y1: 9, x2: 21, y2: 9 }], ['line', { x1: 3, y1: 15, x2: 21, y2: 15 }], ['line', { x1: 9, y1: 3, x2: 9, y2: 21 }]],
+  sync: [['path', { d: 'M21 2v6h-6' }], ['path', { d: 'M3 12a9 9 0 0 1 15-6.7L21 8' }], ['path', { d: 'M3 22v-6h6' }], ['path', { d: 'M21 12a9 9 0 0 1-15 6.7L3 16' }]],
+  shield: [['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }]],
+  bolt: [['polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' }]],
+  check: [['polyline', { points: '20 6 9 17 4 12' }]],
+  subs: [['rect', { x: 2, y: 5, width: 20, height: 14, rx: 2 }], ['line', { x1: 6, y1: 15, x2: 18, y2: 15 }]],
+  play: [['polygon', { points: '5 3 19 12 5 21 5 3' }]],
+  save: [['path', { d: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z' }], ['polyline', { points: '17 21 17 13 7 13 7 21' }]],
+  download: [['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }], ['polyline', { points: '7 10 12 15 17 10' }], ['line', { x1: 12, y1: 15, x2: 12, y2: 3 }]],
+  copy: [['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]],
+  brand: [['path', { d: 'M7 23V9l5.5 7.5L18 9v14' }], ['circle', { cx: 24, cy: 16, r: 3 }]],
+ };
+ function svgIcon(name, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', name === 'brand' ? '0 0 32 32' : '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', name === 'brand' ? '2.7' : '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (name === 'bookmarkOn' || name === 'bookmarkOff') {
+   const p = document.createElementNS(ns, 'path');
+   p.setAttribute('d', 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z');
+   svg.setAttribute('fill', name === 'bookmarkOn' ? 'var(--accent)' : 'none');
+   svg.setAttribute('stroke', name === 'bookmarkOn' ? 'var(--accent)' : 'var(--muted)');
+   svg.appendChild(p);
+   return svg;
   }
-
-  function debounce(key, fn, ms = 180) {
-    clearTimeout(timers[key]);
-    timers[key] = setTimeout(fn, ms);
+  if (name === 'chevron') svg.classList.add('nav-chevron');
+  if (name === 'brand') svg.style.color = '#35c5f4';
+  for (const [tag, attrs] of (SVG_PATHS[name] || [])) {
+   const node = document.createElementNS(ns, tag);
+   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+   svg.appendChild(node);
   }
-
-  function showGate(errMsg) {
-    state.unlocked = false;
-    document.getElementById('app-shell').classList.add('hidden');
-    document.getElementById('auth-gate').classList.remove('hidden');
-    const errEl = document.getElementById('gate-error');
-    if (errMsg) {
-      errEl.textContent = errMsg;
-      errEl.classList.remove('hidden');
-    } else {
-      errEl.classList.add('hidden');
-    }
-    setTimeout(() => document.getElementById('gate-token-input')?.focus(), 40);
+  return svg;
+ }
+ function hydrateIcons() {
+  document.querySelectorAll('[data-ico]').forEach(host => {
+   const name = host.dataset.ico;
+   const size = Number(host.dataset.icoSize || 15);
+   if (name) host.replaceChildren(svgIcon(name, size));
+  });
+ }
+ function toast(msg, tone = 'info') {
+  const stack = document.getElementById('toast-stack');
+  const item = el('div', { class: 'toast ' + tone, text: msg });
+  stack.appendChild(item);
+  setTimeout(() => item.remove(), 4200);
+ }
+ function fmtBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '-';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+   val /= 1024;
+   idx++;
   }
-
-  function showApp() {
-    state.unlocked = true;
-    document.getElementById('auth-gate').classList.add('hidden');
-    document.getElementById('app-shell').classList.remove('hidden');
-    const lockBtn = document.getElementById('lock-btn');
-    if (lockBtn) lockBtn.classList.toggle('hidden', !getStoredToken());
+  return (idx >= 2 ? val.toFixed(1) : Math.round(val)) + ' ' + units[idx];
+ }
+ function fmtDate(iso) {
+  if (!iso) return '-';
+  return String(iso).slice(0, 10);
+ }
+ function fmtLocalTime(iso) {
+  if (!iso) return '--:--:--';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso).slice(11, 19) || '--:--:--';
+  return dt.toLocaleTimeString([], { hour12: false });
+ }
+ const SLUG_LABELS = {
+  planned_copy_on_write: 'Copy-on-write required (hardlink/HnR)',
+  blocked_hardlink_or_hnr: 'Blocked by hardlink / HnR lock',
+  planned_in_place_dry_run: 'In-place plan (dry-run)',
+  queued_in_place: 'Queued for in-place transcode',
+  copy_on_write_required: 'Copy-on-write required',
+  safe_in_place: 'Safe for in-place transcode',
+ };
+ function humanizeSlug(s) {
+  if (!s) return '';
+  const key = String(s).trim();
+  if (SLUG_LABELS[key]) return SLUG_LABELS[key];
+  return /^[a-z0-9_]+$/.test(key) ? key.replace(/_/g, ' ') : key;
+ }
+ function fmtRelative(iso) {
+  if (!iso) return 'TBA';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 'TBA';
+  const days = Math.round((ms - Date.now()) / 86400000);
+  if (days === 0) return 'Today';
+  if (days > 0) {
+   if (days < 30) return `in ${days}d`;
+   if (days < 365) return `in ${Math.round(days / 30)}mo`;
+   return `in ${(days / 365).toFixed(1).replace(/\.0$/, '')}y`;
   }
-
-  async function attemptUnlock(token, remember) {
-    setStoredToken(token.trim(), remember);
-    try {
-      const status = await apiJson('/api/v1/status');
-      applyStatusHeader(status);
-      showApp();
-      connectWs();
-      loadOverview();
-      refreshBadges();
-    } catch (e) {
-      setStoredToken('', false);
-      showGate('Authentication failed: check your Bearer token.');
-    }
+  const ago = Math.abs(days);
+  if (ago < 30) return `${ago}d ago`;
+  if (ago < 365) return `${Math.round(ago / 30)}mo ago`;
+  return `${(ago / 365).toFixed(1).replace(/\.0$/, '')}y ago`;
+ }
+ function availabilityBadge(availState, opts) {
+  switch (availState) {
+   case 'on_disk':
+    return pill('On Disk', 'ok');
+   case 'missing_released':
+    return pill('Released · Missing', 'warn');
+   case 'in_cinemas':
+    return pill('In Cinemas', 'violet');
+   case 'upcoming':
+    return pill(opts?.countdown ? `Upcoming · ${opts.countdown}` : 'Upcoming', 'info');
+   case 'tba':
+    return pill('TBA · Unscheduled', 'muted');
+   case 'unmonitored':
+    return pill('Unmonitored', 'muted');
+   default:
+    return pill(availState || 'Unknown', 'muted');
   }
-
-  window.lockSession = () => {
-    setStoredToken('', false);
-    if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
-      state.ws = null;
-    }
-    showGate('');
-  };
-
-  window.toggleMobileSidebar = (open) => {
-    const sb = document.getElementById('sidebar');
-    const bd = document.getElementById('sidebar-backdrop');
-    sb.classList.toggle('open', open);
-    bd.classList.toggle('hidden', !open);
-  };
-
-  function applyStatusHeader(s) {
-    state.mutationsLocked = Boolean(s.runtime_mutations_locked);
-    document.getElementById('sb-instance').textContent = s.instance_name || 'monarr';
-    document.getElementById('status-pill').textContent = `${s.running_modules}/${s.compiled_modules} modules`;
-    document.getElementById('shadow-pill').classList.toggle('hidden', !state.mutationsLocked);
-
-    const cb = document.getElementById('client-badges');
-    const items = (s.clients || []).map(c => {
-      const lbl = `${c.client_name || c.backend} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
-      return pill(lbl, c.reachable ? 'ok' : 'bad');
-    });
-    cb.replaceChildren(...items);
+ }
+ function bannerGradient(seedText) {
+  let h = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+   h ^= seedText.charCodeAt(i);
+   h = Math.imul(h, 16777619);
   }
-
-  function updateWsStatusUi() {
-    const dot = document.getElementById('ws-dot');
-    const lbl = document.getElementById('ws-label');
-    const ovPill = document.getElementById('overview-ws-pill');
-    const mode = state.overview.wsState;
-    if (dot && lbl) {
-      if (mode === 'live') {
-        dot.className = 'dot ok';
-        lbl.textContent = 'Live WS';
-      } else if (mode === 'reconnecting') {
-        dot.className = 'dot warn';
-        lbl.textContent = 'WS reconnecting';
-      } else {
-        dot.className = 'dot';
-        lbl.textContent = 'Connecting...';
-      }
-    }
-    if (ovPill) {
-      if (state.overview.paused) {
-        const pendingCount = state.overview.pending.length;
-        ovPill.className = 'pill warn';
-        ovPill.textContent = pendingCount > 0 ? `Paused (+${pendingCount})` : 'Paused';
-      } else if (mode === 'live') {
-        ovPill.className = 'pill ok';
-        ovPill.textContent = 'Live';
-      } else if (mode === 'reconnecting') {
-        ovPill.className = 'pill warn';
-        ovPill.textContent = 'Reconnecting';
-      } else {
-        ovPill.className = 'pill muted';
-        ovPill.textContent = 'Connecting';
-      }
-    }
+  const hue1 = Math.abs(h) % 360;
+  const hue2 = (hue1 + 42) % 360;
+  return `linear-gradient(135deg, hsla(${hue1}, 55%, 24%, 0.92), hsla(${hue2}, 48%, 14%, 0.96)), radial-gradient(circle at 85% 20%, hsla(${hue2}, 70%, 42%, 0.25), transparent 60%)`;
+ }
+ function getStoredToken() {
+  return (
+   localStorage.getItem(TOKEN_KEY) ||
+   sessionStorage.getItem(TOKEN_KEY) ||
+   localStorage.getItem(LEGACY_TOKEN_KEY) ||
+   sessionStorage.getItem(LEGACY_TOKEN_KEY) ||
+   ''
+  );
+ }
+ function setStoredToken(tok, remember) {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
+  sessionStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+  if (!tok) return;
+  if (remember) {
+   localStorage.setItem(TOKEN_KEY, tok);
+   localStorage.setItem(LEGACY_TOKEN_KEY, tok);
+  } else {
+   sessionStorage.setItem(TOKEN_KEY, tok);
+   sessionStorage.setItem(LEGACY_TOKEN_KEY, tok);
   }
-
-  function makeEventRecord(parsed) {
-    const atIso = parsed?.at || new Date().toISOString();
-    return { id: `${atIso}:${JSON.stringify(parsed)}`, atIso, data: parsed };
+ }
+ async function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const tok = getStoredToken();
+  if (tok) headers['Authorization'] = 'Bearer ' + tok;
+  const r = await fetch(url, Object.assign({}, opts, { headers }));
+  if (r.status === 401 && state.unlocked) {
+   showGate('Session expired or invalid token.');
   }
-
-  function connectWs() {
-    if (state.ws || !state.unlocked) return;
-    state.overview.wsState = 'connecting';
+  return r;
+ }
+ async function apiJson(url, opts = {}) {
+  const r = await apiFetch(url, opts);
+  let body = null;
+  try {
+   body = await r.json();
+  } catch (_) {}
+  if (!r.ok) {
+   const msg = (body && (body.error || body.message)) || `HTTP ${r.status}`;
+   if (r.status === 403) toast('Blocked by Shadow Read-Only Lock: ' + msg, 'warn');
+   else if (r.status !== 401) toast(msg, 'bad');
+   throw new Error(msg);
+  }
+  return body;
+ }
+ function debounce(key, fn, ms = 180) {
+  clearTimeout(timers[key]);
+  timers[key] = setTimeout(fn, ms);
+ }
+ function showGate(errMsg) {
+  state.unlocked = false;
+  document.getElementById('app-shell').classList.add('hidden');
+  document.getElementById('auth-gate').classList.remove('hidden');
+  const errEl = document.getElementById('gate-error');
+  if (errMsg) {
+   errEl.textContent = errMsg;
+   errEl.classList.remove('hidden');
+  } else {
+   errEl.classList.add('hidden');
+  }
+  setTimeout(() => document.getElementById('gate-token-input')?.focus(), 40);
+ }
+ function showApp() {
+  state.unlocked = true;
+  document.getElementById('auth-gate').classList.add('hidden');
+  document.getElementById('app-shell').classList.remove('hidden');
+  const lockBtn = document.getElementById('lock-btn');
+  if (lockBtn) lockBtn.classList.toggle('hidden', !getStoredToken());
+ }
+ async function attemptUnlock(token, remember) {
+  setStoredToken(token.trim(), remember);
+  try {
+   const status = await apiJson('/api/v1/status');
+   applyStatusHeader(status);
+   showApp();
+   connectWs();
+   loadOverview();
+   refreshBadges();
+  } catch (e) {
+   setStoredToken('', false);
+   showGate('Authentication failed: check your Bearer token.');
+  }
+ }
+ window.lockSession = () => {
+  setStoredToken('', false);
+  if (state.ws) {
+   try { state.ws.close(); } catch (_) {}
+   state.ws = null;
+  }
+  showGate('');
+ };
+ window.toggleMobileSidebar = (open) => {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('sidebar-backdrop');
+  sb.classList.toggle('open', open);
+  bd.classList.toggle('hidden', !open);
+ };
+ function applyStatusHeader(s) {
+  state.mutationsLocked = Boolean(s.runtime_mutations_locked);
+  document.getElementById('sb-instance').textContent = s.instance_name || 'monarr';
+  document.getElementById('status-pill').textContent = `${s.running_modules}/${s.compiled_modules} modules`;
+  document.getElementById('shadow-pill').classList.toggle('hidden', !state.mutationsLocked);
+  const cb = document.getElementById('client-badges');
+  const items = (s.clients || []).map(c => {
+   const lbl = `${c.client_name || c.backend} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
+   return pill(lbl, c.reachable ? 'ok' : 'bad');
+  });
+  cb.replaceChildren(...items);
+ }
+ function updateWsStatusUi() {
+  const dot = document.getElementById('ws-dot');
+  const lbl = document.getElementById('ws-label');
+  const ovPill = document.getElementById('overview-ws-pill');
+  const mode = state.overview.wsState;
+  if (dot && lbl) {
+   if (mode === 'live') {
+    dot.className = 'dot ok';
+    lbl.textContent = 'Live WS';
+   } else if (mode === 'reconnecting') {
+    dot.className = 'dot warn';
+    lbl.textContent = 'WS reconnecting';
+   } else {
+    dot.className = 'dot';
+    lbl.textContent = 'Connecting...';
+   }
+  }
+  if (ovPill) {
+   if (state.overview.paused) {
+    const pendingCount = state.overview.pending.length;
+    ovPill.className = 'pill warn';
+    ovPill.textContent = pendingCount > 0 ? `Paused (+${pendingCount})` : 'Paused';
+   } else if (mode === 'live') {
+    ovPill.className = 'pill ok';
+    ovPill.textContent = 'Live';
+   } else if (mode === 'reconnecting') {
+    ovPill.className = 'pill warn';
+    ovPill.textContent = 'Reconnecting';
+   } else {
+    ovPill.className = 'pill muted';
+    ovPill.textContent = 'Connecting';
+   }
+  }
+ }
+ function makeEventRecord(parsed) {
+  const atIso = parsed?.at || new Date().toISOString();
+  return { id: `${atIso}:${JSON.stringify(parsed)}`, atIso, data: parsed };
+ }
+ function connectWs() {
+  if (state.ws || !state.unlocked) return;
+  state.overview.wsState = 'connecting';
+  updateWsStatusUi();
+  const tok = getStoredToken();
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = proto + location.host + '/ws/events' + (tok ? '?token=' + encodeURIComponent(tok) : '');
+  try {
+   const ws = new WebSocket(url);
+   state.ws = ws;
+   ws.onopen = () => {
+    state.wsRetryMs = 1500;
+    state.overview.wsState = 'live';
     updateWsStatusUi();
-    const tok = getStoredToken();
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const url = proto + location.host + '/ws/events' + (tok ? '?token=' + encodeURIComponent(tok) : '');
+   };
+   ws.onmessage = (ev) => {
     try {
-      const ws = new WebSocket(url);
-      state.ws = ws;
-      ws.onopen = () => {
-        state.wsRetryMs = 1500;
-        state.overview.wsState = 'live';
-        updateWsStatusUi();
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(ev.data);
-          const rec = makeEventRecord(parsed);
-          if (state.overview.paused) {
-            state.overview.pending.unshift(rec);
-            if (state.overview.pending.length > 100) state.overview.pending.length = 100;
-            updateWsStatusUi();
-            if (state.activeTab === 'overview') renderOverviewEventsToolbar();
-            return;
-          }
-          state.events.unshift(rec);
-          if (state.events.length > 100) state.events.length = 100;
-          if (state.activeTab === 'overview') renderOverviewEvents();
-        } catch (_) {}
-      };
-      ws.onclose = () => {
-        state.ws = null;
-        state.overview.wsState = 'reconnecting';
-        updateWsStatusUi();
-        if (state.unlocked) {
-          setTimeout(connectWs, state.wsRetryMs);
-          state.wsRetryMs = Math.min(state.wsRetryMs * 1.8, 15000);
-        }
-      };
-    } catch (_) {}
-  }
-
-  async function refreshBadges() {
-    try {
-      const [tv, mv, tr, wm, wc, cal, dop] = await Promise.all([
-        apiJson('/api/v1/library?kind=tv&limit=1').catch(() => null),
-        apiJson('/api/v1/library?kind=movie&limit=1').catch(() => null),
-        apiJson('/api/v1/transfers?limit=1').catch(() => null),
-        apiJson('/api/v1/wanted/missing?limit=1&offset=0').catch(() => null),
-        apiJson('/api/v1/wanted/cutoff?limit=1&offset=0').catch(() => null),
-        apiJson('/api/v1/calendar').catch(() => null),
-        apiJson('/api/v1/horizon/status').catch(() => null),
-      ]);
-      const setB = (id, val) => {
-        const node = document.getElementById(id);
-        if (!node || val == null) return;
-        node.textContent = String(val);
-        node.classList.remove('hidden');
-      };
-      if (tv) setB('nav-badge-tv', tv.total ?? 0);
-      if (mv) setB('nav-badge-movies', mv.total ?? 0);
-      if (tr) setB('nav-badge-transfers', tr.total ?? 0);
-      if (wm && wc) setB('nav-badge-wanted', (wm.total ?? wm.count ?? 0) + (wc.total ?? wc.count ?? 0));
-      if (cal) setB('nav-badge-calendar', cal.count ?? (cal.items || []).length);
-      if (dop && dop.stats && dop.stats.open_conflicts > 0) {
-        setB('nav-badge-horizon', dop.stats.open_conflicts);
-      } else {
-        const b = document.getElementById('nav-badge-horizon');
-        if (b) b.classList.add('hidden');
-      }
-    } catch (_) {}
-  }
-
-  window.showTab = (tab, btn) => {
-    state.activeTab = tab;
-    window.toggleMobileSidebar(false);
-    document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
-    const mainContent = document.querySelector('main.content');
-    if (mainContent) mainContent.classList.toggle('cal-wide', tab === 'calendar');
-    const target = document.getElementById('tab-' + tab);
-    if (target) target.classList.remove('hidden');
-    document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.tab === tab));
-    if (btn) btn.classList.add('active');
-    document.getElementById('topbar-title').textContent = TAB_TITLES[tab] || tab;
-    window.refreshActiveTab();
-  };
-
-  window.refreshActiveTab = (includeBadges = false) => {
-    if (includeBadges) refreshBadges();
-    const t = state.activeTab;
-    if (t === 'overview') loadOverview();
-    if (t === 'tv') loadTv();
-    if (t === 'movies') loadMovies();
-    if (t === 'calendar') loadCalendar();
-    if (t === 'horizon') loadHorizon();
-    if (t === 'wanted') loadWanted();
-    if (t === 'transfers') loadTransfers();
-    if (t === 'indexers') loadIndexers();
-    if (t === 'guardian') loadGuardian();
-    if (t === 'automation') loadAutomationOps();
-    if (t === 'rules') loadRulesTab();
-    if (t === 'modules') loadModulesTab();
-    if (t === 'config') loadConfig();
-  };
-
-  // ---- OVERVIEW ----
-  async function loadOverview() {
-    const kpiBox = document.getElementById('overview-kpis');
-    const upBox = document.getElementById('overview-upcoming');
-    try {
-      const shouldHydrate = !state.overview.hydrated || state.events.length === 0;
-      const [status, tv, mv, tr, wm, wu, wc, cal, idx, mods, recent] = await Promise.all([
-        apiJson('/api/v1/status'),
-        apiJson('/api/v1/library?kind=tv&limit=1'),
-        apiJson('/api/v1/library?kind=movie&limit=1'),
-        apiJson('/api/v1/transfers?limit=1'),
-        apiJson('/api/v1/wanted/missing?limit=1&offset=0'),
-        apiJson('/api/v1/wanted/unreleased?limit=1&offset=0').catch(() => null),
-        apiJson('/api/v1/wanted/cutoff?limit=1&offset=0'),
-        apiJson('/api/v1/calendar'),
-        apiJson('/api/v1/indexers'),
-        apiJson('/api/v1/modules').catch(() => null),
-        shouldHydrate ? apiJson('/api/v1/events/recent?limit=50').catch(() => null) : Promise.resolve(null),
-      ]);
-      applyStatusHeader(status);
-      if (mods && Array.isArray(mods.modules)) {
-        state.overview.modules = mods.modules;
-      }
-      if (recent && Array.isArray(recent.events)) {
-        const seen = new Set(state.events.map(e => e.id));
-        const hydrated = recent.events.map(makeEventRecord).filter(r => !seen.has(r.id));
-        state.events = state.events.concat(hydrated).slice(0, 100);
-        state.overview.hydrated = true;
-      }
-      const idxs = idx.indexers || [];
-      const openCircuits = idxs.filter(i => i.circuit_open_until).length;
-      const missingCount = wm.total ?? wm.count ?? 0;
-      const unreleasedCount = wu?.stage_counts?.total ?? wu?.total ?? wu?.count ?? 0;
-      const cutoffCount = wc.total ?? wc.count ?? 0;
-
-      const inodeStats = status.inode_stats || {};
-      const totalInodes = inodeStats.total_files ?? status.indexed_inodes ?? 0;
-      const diskSub = totalInodes > 0
-        ? `${fmtBytes(inodeStats.unique_bytes)} unique · ${Number(inodeStats.shared_hardlink_files || 0).toLocaleString()} hardlinked (${fmtBytes(inodeStats.saved_bytes)} saved)`
-        : 'No disk roots scanned yet';
-
-      const kpis = [
-        { label: 'TV Series (Sonarr)', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
-        { label: 'Movies (Radarr)', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
-        { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
-        { label: 'Missing (Released)', val: Number(missingCount).toLocaleString(), sub: `${Number(cutoffCount).toLocaleString()} cutoff upgrades · ${Number(unreleasedCount).toLocaleString()} unreleased`, tab: 'wanted' },
-        { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
-        { label: 'Indexers Healthy', val: `${idxs.length - openCircuits}/${idxs.length}`, sub: openCircuits ? `${openCircuits} circuit open` : 'All rate budgets nominal', tab: 'indexers' },
-        { label: 'Release Calendar', val: cal.count ?? 0, sub: 'Windowed episode & movie dates', tab: 'calendar' },
-      ];
-      kpiBox.replaceChildren(...kpis.map(k =>
-        el('div', { class: 'kpi-card', onclick: () => window.showTab(k.tab) },
-          el('div', { class: 'kpi-label', text: k.label }),
-          el('div', { class: 'kpi-val', text: k.val }),
-          el('div', { class: 'kpi-sub', text: k.sub })
-        )
-      ));
-
-      const todayKey = localTodayKey();
-      const allCalItems = cal.items || [];
-      const upcomingCal = allCalItems.filter(it => !it.release_date || String(it.release_date).slice(0, 10) >= todayKey);
-      const calItems = (upcomingCal.length > 0 ? upcomingCal : allCalItems.slice(-7)).slice(0, 7);
-      if (calItems.length === 0) {
-        upBox.replaceChildren(el('div', { class: 'empty-state', text: 'No upcoming calendar events in window.' }));
-      } else {
-        upBox.replaceChildren(...calItems.map(c => renderCalendarRow(c)));
-      }
-      document.getElementById('overview-runtime-meta').textContent =
-        `v${status.version} · SQLite ${String(status.db_journal_mode || 'unknown').toUpperCase()} · ${status.running_modules}/${status.compiled_modules} active`;
+     const parsed = JSON.parse(ev.data);
+     const rec = makeEventRecord(parsed);
+     if (state.overview.paused) {
+      state.overview.pending.unshift(rec);
+      if (state.overview.pending.length > 100) state.overview.pending.length = 100;
       updateWsStatusUi();
-      renderActiveStack();
-      renderOverviewEvents();
-    } catch (_) {}
-  }
-
-  const MODULE_TAB_MAP = {
-    indexers: 'indexers',
-    'bt-external': 'transfers',
-    'bt-native': 'transfers',
-    usenet: 'transfers',
-    'media-tv': 'tv',
-    'media-movies': 'movies',
-    guardian: 'guardian',
-    web: 'config',
-    mcp: 'config',
-  };
-
-  function renderActiveStack() {
-    const box = document.getElementById('overview-stack');
-    if (!box) return;
-    const mods = state.overview.modules || [];
-    if (mods.length === 0) {
-      box.replaceChildren(el('span', { class: 'small muted', text: 'Loading module stack...' }));
+      if (state.activeTab === 'overview') renderOverviewEventsToolbar();
       return;
-    }
-    const failed = mods.filter(m => m.state === 'failed');
-    const running = mods.filter(m => m.state === 'running');
-    const disabledCount = mods.filter(m => m.state !== 'running' && m.state !== 'failed').length;
-    const nodes = [];
-    for (const m of failed) {
-      nodes.push(el('button', {
-        type: 'button',
-        class: 'stack-chip failed',
-        title: m.last_error ? `${m.id} failed: ${m.last_error}` : `${m.id} failed`,
-        onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
-      },
-        el('span', { class: 'dot bad' }),
-        el('span', { text: `${m.display_name || m.id} (Fault)` })
-      ));
-    }
-    for (const m of running) {
-      nodes.push(el('button', {
-        type: 'button',
-        class: 'stack-chip',
-        title: `${m.id}: ${m.description || 'Running'}`,
-        onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
-      },
-        el('span', { class: 'dot ok' }),
-        el('span', { text: m.display_name || m.id })
-      ));
-    }
-    if (disabledCount > 0) {
-      nodes.push(el('button', {
-        type: 'button',
-        class: 'stack-chip muted',
-        title: 'View all modules in Modules & *arr Port',
-        onclick: () => window.showTab('modules'),
-      }, el('span', { text: `+${disabledCount} disabled` })));
-    }
-    box.replaceChildren(...nodes);
-  }
-
-  function formatEvent(d) {
-    if (!d || typeof d !== 'object') {
-      return { category: 'system', tone: 'muted', badge: 'Event', headline: 'Raw event', detail: String(d ?? ''), catalogId: null, dryRun: false, groupKey: 'raw' };
-    }
-    const t = d.type || 'unknown';
-    const dryRun = Boolean(d.dry_run);
-    switch (t) {
-      case 'post_process_completed': {
-        const mod = String(d.module || 'postops');
-        const isRollup = d.catalog_item_id === 'library';
-        const sum = humanizeSlug(d.summary || '');
-        if (mod === 'integrity') {
-          const allHealthy = isRollup && /\b0 failed\b/i.test(String(d.summary || ''));
-          return {
-            category: 'postops',
-            secondaryWarn: !allHealthy,
-            tone: allHealthy ? 'ok' : 'warn',
-            badge: allHealthy ? 'Integrity OK' : 'Integrity Issue',
-            headline: isRollup ? 'Library integrity scan completed' : 'Container header check failed',
-            detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
-            catalogId: isRollup ? null : d.catalog_item_id || null,
-            dryRun,
-            groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
-          };
-        }
-        if (mod === 'transcode') {
-          const blocked = String(d.summary || '').includes('blocked');
-          return {
-            category: 'postops',
-            secondaryWarn: blocked,
-            tone: blocked ? 'warn' : 'info',
-            badge: 'Transcode Plan',
-            headline: isRollup ? 'Library transcode plan generated' : 'Transcode job planned',
-            detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
-            catalogId: isRollup ? null : d.catalog_item_id || null,
-            dryRun,
-            groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
-          };
-        }
-        return {
-          category: 'postops',
-          tone: 'info',
-          badge: `Post-Op · ${mod}`,
-          headline: `${mod} completed`,
-          detail: `${d.media_file_id || ''} ${sum}`.trim(),
-          catalogId: isRollup ? null : d.catalog_item_id || null,
-          dryRun,
-          groupKey: `post:${mod}:${d.catalog_item_id || ''}:${d.summary || ''}`,
-        };
-      }
-      case 'module_state_changed': {
-        const st = String(d.state || 'unknown');
-        const isFailed = st === 'failed';
-        return {
-          category: 'system',
-          secondaryWarn: isFailed,
-          tone: isFailed ? 'bad' : (st === 'running' ? 'ok' : 'muted'),
-          badge: isFailed ? 'Module Fault' : 'Module State',
-          headline: `${d.module || 'module'} → ${st}`,
-          detail: d.detail || '',
-          catalogId: null,
-          dryRun: false,
-          groupKey: `mod:${d.module}:${st}`,
-        };
-      }
-      case 'indexer_health_changed': {
-        const healthy = Boolean(d.healthy);
-        return {
-          category: 'system',
-          secondaryWarn: !healthy,
-          tone: healthy ? 'ok' : 'bad',
-          badge: healthy ? 'Indexer Healthy' : 'Indexer Down',
-          headline: d.indexer_id || 'Indexer',
-          detail: d.reason || (healthy ? 'Recovered and accepting queries' : 'Circuit opened'),
-          catalogId: null,
-          dryRun: false,
-          groupKey: `idx:${d.indexer_id}:${healthy}`,
-        };
-      }
-      case 'file_imported':
-        return {
-          category: 'activity',
-          tone: 'ok',
-          badge: d.hardlinked ? 'Imported · Hardlink' : 'Imported · Copy',
-          headline: `Imported ${d.kind || 'media'}`,
-          detail: d.dest_path || d.source_path || '',
-          catalogId: d.catalog_item_id || null,
-          dryRun: false,
-          groupKey: `imp:${d.catalog_item_id || ''}`,
-        };
-      case 'transfer_added':
-        return {
-          category: 'activity',
-          tone: 'info',
-          badge: 'Transfer Added',
-          headline: d.name || d.info_hash || 'Transfer',
-          detail: `${d.backend || ''} (${String(d.info_hash || '').slice(0, 8)})`.trim(),
-          catalogId: null,
-          dryRun: false,
-          groupKey: `txadd:${d.info_hash || ''}`,
-        };
-      case 'transfer_completed':
-        return {
-          category: 'activity',
-          tone: 'ok',
-          badge: 'Transfer Complete',
-          headline: d.name || d.info_hash || 'Transfer',
-          detail: d.save_path || '',
-          catalogId: null,
-          dryRun: false,
-          groupKey: `txdone:${d.info_hash || ''}`,
-        };
-      case 'transfer_bound':
-        return {
-          category: 'activity',
-          tone: 'info',
-          badge: 'Transfer Bound',
-          headline: `Bound ${String(d.info_hash || '').slice(0, 8)}`,
-          detail: `${d.state || ''}${d.indexer_id ? ' via ' + d.indexer_id : ''}`.trim(),
-          catalogId: d.catalog_item_id || null,
-          dryRun: false,
-          groupKey: `txbind:${d.catalog_item_id || ''}:${d.state || ''}`,
-        };
-      case 'release_announced':
-        return {
-          category: 'activity',
-          tone: d.is_freeleech ? 'ok' : 'info',
-          badge: d.is_freeleech ? 'Freeleech' : 'Release',
-          headline: d.title || 'Release announced',
-          detail: `${d.tracker || d.source || ''} · ${fmtBytes(d.size_bytes)}`,
-          catalogId: null,
-          dryRun: false,
-          groupKey: `rel:${d.tracker || ''}`,
-        };
-      case 'cross_seed_matched':
-        return {
-          category: 'activity',
-          tone: d.injected ? 'ok' : 'info',
-          badge: d.injected ? 'Cross-Seed Injected' : 'Cross-Seed Match',
-          headline: d.tracker || 'Cross-seed match',
-          detail: `${String(d.source_info_hash || '').slice(0, 8)} -> ${String(d.candidate_info_hash || '').slice(0, 8)}`,
-          catalogId: null,
-          dryRun: false,
-          groupKey: `xseed:${d.tracker || ''}:${Boolean(d.injected)}`,
-        };
-      case 'guardian_action':
-        return {
-          category: 'activity',
-          tone: 'warn',
-          badge: `Guardian · ${d.action || 'Action'}`,
-          headline: String(d.info_hash || '').slice(0, 12),
-          detail: d.reason || '',
-          catalogId: null,
-          dryRun,
-          groupKey: `guard:${d.action || ''}:${d.reason || ''}`,
-        };
-      case 'release_blocklisted':
-        return {
-          category: 'warn',
-          secondaryWarn: true,
-          tone: 'bad',
-          badge: 'Blocklisted',
-          headline: d.release_title || String(d.info_hash || '').slice(0, 12),
-          detail: d.reason || '',
-          catalogId: d.catalog_item_id || null,
-          dryRun: false,
-          groupKey: `blk:${d.reason || ''}`,
-        };
-      case 'hunt_triggered':
-        return {
-          category: 'activity',
-          tone: 'violet',
-          badge: 'Backlog Hunt',
-          headline: `Searched ${d.indexer_count ?? 0} indexers`,
-          detail: d.module ? `Module: ${d.module}` : '',
-          catalogId: d.catalog_item_id || null,
-          dryRun: false,
-          groupKey: `hunt:${d.module || ''}`,
-        };
-      case 'media_requested':
-        return {
-          category: 'activity',
-          tone: 'violet',
-          badge: 'Requested',
-          headline: d.title || 'Media request',
-          detail: `By ${d.requested_by || 'user'} (${d.kind || 'media'})`,
-          catalogId: null,
-          dryRun: false,
-          groupKey: `req:${d.kind || ''}`,
-        };
-      case 'retention_evaluated':
-        return {
-          category: 'postops',
-          secondaryWarn: Boolean(d.blocked_by_safety),
-          tone: d.blocked_by_safety ? 'warn' : 'info',
-          badge: d.blocked_by_safety ? 'Retention Blocked' : 'Retention',
-          headline: d.blocked_by_safety ? 'Protected from deletion' : 'Retention evaluated',
-          detail: d.reason || '',
-          catalogId: d.catalog_item_id || null,
-          dryRun,
-          groupKey: `ret:${Boolean(d.blocked_by_safety)}:${d.reason || ''}`,
-        };
-      case 'watch_event_recorded':
-        return {
-          category: 'activity',
-          tone: d.completed ? 'ok' : 'info',
-          badge: d.completed ? 'Watched' : 'Playback',
-          headline: d.profile_name || 'Viewer',
-          detail: d.media_file_id || '',
-          catalogId: d.catalog_item_id || null,
-          dryRun: false,
-          groupKey: `watch:${d.catalog_item_id || ''}`,
-        };
-      case 'policy_bundle_synced':
-        return {
-          category: 'postops',
-          tone: 'info',
-          badge: 'Policy Sync',
-          headline: d.bundle_id || 'Policy bundle',
-          detail: `${d.changes ?? 0} changes`,
-          catalogId: null,
-          dryRun,
-          groupKey: `pol:${d.bundle_id || ''}`,
-        };
-      case 'notification_dispatched':
-        return {
-          category: 'system',
-          tone: 'muted',
-          badge: 'Notification',
-          headline: d.channel || 'Channel',
-          detail: d.event_kind || '',
-          catalogId: null,
-          dryRun,
-          groupKey: `notif:${d.channel || ''}:${d.event_kind || ''}`,
-        };
-      case 'stream_lagged':
-        return {
-          category: 'system',
-          secondaryWarn: true,
-          tone: 'warn',
-          badge: 'Stream Lagged',
-          headline: `Skipped ${d.skipped ?? 0} burst events`,
-          detail: 'Broadcast buffer overflowed during a high-volume burst; WebSocket stayed connected.',
-          catalogId: null,
-          dryRun: false,
-          groupKey: 'stream_lagged',
-        };
-      default:
-        return {
-          category: 'system',
-          tone: 'muted',
-          badge: humanizeSlug(t),
-          headline: d.summary || d.title || d.name || t,
-          detail: JSON.stringify(d),
-          catalogId: d.catalog_item_id || null,
-          dryRun,
-          groupKey: `other:${t}`,
-        };
-    }
-  }
-
-  function matchesEventFilter(meta, filter) {
-    if (filter === 'all') return true;
-    if (filter === 'warn') return meta.category === 'warn' || Boolean(meta.secondaryWarn);
-    return meta.category === filter;
-  }
-
-  function renderOverviewEventsToolbar() {
-    const bar = document.getElementById('overview-events-toolbar');
-    if (!bar) return;
-    const decorated = state.events.map(ev => ({ ev, meta: formatEvent(ev.data) }));
-    const counts = {
-      all: decorated.length,
-      warn: decorated.filter(x => matchesEventFilter(x.meta, 'warn')).length,
-      postops: decorated.filter(x => matchesEventFilter(x.meta, 'postops')).length,
-      activity: decorated.filter(x => matchesEventFilter(x.meta, 'activity')).length,
-      system: decorated.filter(x => matchesEventFilter(x.meta, 'system')).length,
-    };
-    const filters = [
-      ['all', 'All'],
-      ['warn', 'Warnings'],
-      ['postops', 'Post-Ops'],
-      ['activity', 'Activity'],
-      ['system', 'System'],
-    ];
-    const pendingN = state.overview.pending.length;
-    bar.replaceChildren(
-      el('div', { class: 'chip-bar' }, ...filters.map(([key, label]) =>
-        el('button', {
-          type: 'button',
-          class: 'chip' + (state.overview.filter === key ? ' active' : ''),
-          text: `${label} (${counts[key]})`,
-          onclick: () => {
-            state.overview.filter = key;
-            renderOverviewEvents();
-          },
-        })
-      )),
-      el('div', { class: 'flex' },
-        el('button', {
-          type: 'button',
-          class: state.overview.paused ? 'btn sm primary' : 'btn sm',
-          text: state.overview.paused
-            ? (pendingN > 0 ? `Resume (+${pendingN})` : 'Resume')
-            : 'Pause',
-          onclick: () => {
-            state.overview.paused = !state.overview.paused;
-            if (!state.overview.paused && state.overview.pending.length > 0) {
-              state.events = state.overview.pending.concat(state.events).slice(0, 100);
-              state.overview.pending = [];
-            }
-            updateWsStatusUi();
-            renderOverviewEvents();
-          },
-        }),
-        state.events.length > 0
-          ? el('button', {
-              type: 'button',
-              class: 'btn sm',
-              text: 'Clear',
-              onclick: () => {
-                state.events = [];
-                state.overview.pending = [];
-                updateWsStatusUi();
-                renderOverviewEvents();
-              },
-            })
-          : null
-      )
-    );
-  }
-
-  function renderCatalogLink(catalogId) {
-    if (!catalogId || catalogId === 'library') return null;
-    if (catalogId.startsWith('sonarr:')) {
-      return el('button', {
-        type: 'button',
-        class: 'event-link',
-        title: 'Open TV series detail',
-        text: catalogId,
-        onclick: (e) => { e.stopPropagation(); openItemDrawer('tv', catalogId); },
-      });
-    }
-    if (catalogId.startsWith('radarr:')) {
-      return el('button', {
-        type: 'button',
-        class: 'event-link',
-        title: 'Open movie detail',
-        text: catalogId,
-        onclick: (e) => { e.stopPropagation(); openItemDrawer('movie', catalogId); },
-      });
-    }
-    return el('span', { class: 'mono small muted', text: catalogId });
-  }
-
-  function renderOverviewEvents() {
-    renderOverviewEventsToolbar();
-    const box = document.getElementById('overview-events');
-    if (!box) return;
-    const filtered = state.events
-      .map(ev => ({ ev, meta: formatEvent(ev.data) }))
-      .filter(x => matchesEventFilter(x.meta, state.overview.filter));
-
-    if (filtered.length === 0) {
-      const msg = state.events.length === 0
-        ? 'Live stream ready — waiting for daemon activity (imports, grabs, guardian audits, post-ops)...'
-        : 'No matching events in the current filter.';
-      box.replaceChildren(el('div', { class: 'small muted', style: 'padding:10px 2px;', text: msg }));
-      return;
-    }
-
-    const groups = [];
-    for (const item of filtered) {
-      const prev = groups[groups.length - 1];
-      if (prev && prev.meta.groupKey === item.meta.groupKey) {
-        prev.items.push(item.ev);
-      } else {
-        groups.push({ primary: item.ev, meta: item.meta, items: [item.ev] });
-      }
-    }
-
-    box.replaceChildren(...groups.slice(0, 30).map(group => {
-      const { primary, meta, items } = group;
-      const detailNode = el('div', { class: 'event-detail hidden' },
-        el('pre', {
-          class: 'code-out',
-          text: JSON.stringify(items.length > 1 ? items.map(i => i.data) : primary.data, null, 2),
-        })
-      );
-      const expandBtn = el('button', {
-        type: 'button',
-        class: 'event-expand-btn',
-        'aria-expanded': 'false',
-        title: 'Inspect raw event JSON',
-        text: '▸',
-      });
-      const toggle = (e) => {
-        if (e) e.stopPropagation();
-        const isHidden = detailNode.classList.toggle('hidden');
-        expandBtn.textContent = isHidden ? '▸' : '▾';
-        expandBtn.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
-      };
-      expandBtn.addEventListener('click', toggle);
-
-      return el('div', { class: `event-item tone-${meta.tone}` },
-        el('div', { class: 'event-row', onclick: toggle },
-          el('div', { class: 'event-main' },
-            pill(meta.badge, meta.tone),
-            meta.dryRun ? pill('Dry-Run', 'muted') : null,
-            items.length > 1 ? pill(`×${items.length}`, 'info') : null,
-            el('span', { class: 'event-headline', text: meta.headline }),
-            renderCatalogLink(meta.catalogId),
-            meta.detail ? el('span', { class: 'event-detail-text', text: meta.detail }) : null
-          ),
-          el('div', { class: 'event-meta' },
-            el('span', { class: 'mono small muted', title: primary.atIso, text: fmtLocalTime(primary.atIso) }),
-            expandBtn
-          )
-        ),
-        detailNode
-      );
-    }));
-  }
-
-  window.runOverviewScorer = async () => {
-    const title = document.getElementById('ov-scorer-input').value.trim();
-    if (!title) return;
-    const out = document.getElementById('ov-scorer-result');
-    try {
-      const d = await apiJson('/api/v1/scoring/explain?title=' + encodeURIComponent(title));
-      out.replaceChildren(renderScoreExplanationCard(d));
+     }
+     state.events.unshift(rec);
+     if (state.events.length > 100) state.events.length = 100;
+     if (state.activeTab === 'overview') renderOverviewEvents();
     } catch (_) {}
-  };
-
-  function renderScoreExplanationCard(d) {
-    const sp = d.sonarr_parse || {};
-    const mp = d.radarr_parse || {};
-    const epTag = sp.episode_numbers?.length ? `S${String(sp.season_number ?? 0).padStart(2, '0')}E${sp.episode_numbers.map(n => String(n).padStart(2, '0')).join('E')}` : null;
-    return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-      el('div', { class: 'row' },
-        el('div', { class: 'flex' },
-          pill(d.accepted ? 'ACCEPTED' : 'REJECTED', d.accepted ? 'ok' : 'bad'),
-          pill(`Score ${d.total_score ?? 0}`, 'info'),
-          d.parsed?.quality_label ? pill(d.parsed.quality_label, 'violet') : null
-        ),
-        d.parsed?.release_group ? el('span', { class: 'mono small muted', text: 'Group: ' + d.parsed.release_group }) : null
-      ),
-      el('div', { class: 'two-col', style: 'gap:8px;' },
-        el('div', { class: 'small' },
-          el('strong', { text: 'Sonarr Parse: ' }),
-          el('span', { class: 'soft', text: `${sp.series_title || '-'} ${epTag || (sp.full_season ? 'Season ' + (sp.season_number ?? '') : '')} · ${sp.quality?.quality || '-'}` })
-        ),
-        el('div', { class: 'small' },
-          el('strong', { text: 'Radarr Parse: ' }),
-          el('span', { class: 'soft', text: `${mp.movie_title || '-'} ${mp.year ? '(' + mp.year + ')' : ''} ${mp.edition || ''} · ${mp.quality?.quality || '-'}` })
-        )
-      ),
-      (d.reject_reasons || []).length > 0
-        ? el('div', { class: 'small', style: 'color:#fca5a5;', text: 'Rejections: ' + d.reject_reasons.join('; ') })
-        : null
-    );
+   };
+   ws.onclose = () => {
+    state.ws = null;
+    state.overview.wsState = 'reconnecting';
+    updateWsStatusUi();
+    if (state.unlocked) {
+     setTimeout(connectWs, state.wsRetryMs);
+     state.wsRetryMs = Math.min(state.wsRetryMs * 1.8, 15000);
+    }
+   };
+  } catch (_) {}
+ }
+ async function refreshBadges() {
+  try {
+   const [tv, mv, tr, wm, wc, aq, cal, dop, yt] = await Promise.all([
+    apiJson('/api/v1/library?kind=tv&limit=1').catch(() => null),
+    apiJson('/api/v1/library?kind=movie&limit=1').catch(() => null),
+    apiJson('/api/v1/transfers?limit=1').catch(() => null),
+    apiJson('/api/v1/wanted/missing?limit=1&offset=0').catch(() => null),
+    apiJson('/api/v1/wanted/cutoff?limit=1&offset=0').catch(() => null),
+    apiJson('/api/v1/activity/queue').catch(() => null),
+    apiJson('/api/v1/calendar').catch(() => null),
+    apiJson('/api/v1/horizon/status').catch(() => null),
+    apiJson('/api/v1/youtube/status').catch(() => null),
+   ]);
+   const setB = (id, val, hideZero = false) => {
+    const node = document.getElementById(id);
+    if (!node || val == null) return;
+    node.textContent = String(val);
+    node.classList.toggle('hidden', hideZero && Number(val) === 0);
+   };
+   if (tv) setB('nav-badge-tv', tv.total ?? 0);
+   if (mv) setB('nav-badge-movies', mv.total ?? 0);
+   if (yt && yt.stats) {
+    const ytActive = (yt.stats.videos_queued || 0) + (yt.stats.videos_downloading || 0);
+    setB('nav-badge-youtube', ytActive, true);
+   }
+   const trCount = tr ? (tr.total ?? 0) : null;
+   if (trCount != null) setB('nav-badge-transfers', trCount);
+   const qCount = aq ? (aq.total ?? (aq.items || []).length) : null;
+   if (qCount != null) setB('nav-badge-queue', qCount, true);
+   if (qCount != null || trCount != null) {
+    setB('nav-badge-activity', (qCount ?? 0) + (trCount ?? 0), true);
+   }
+   const missN = wm ? (wm.total ?? wm.count ?? 0) : null;
+   const cutN = wc ? (wc.total ?? wc.count ?? 0) : null;
+   if (missN != null) setB('nav-badge-missing', missN, true);
+   if (cutN != null) setB('nav-badge-cutoff', cutN, true);
+   if (wm && wc) setB('nav-badge-wanted', (missN ?? 0) + (cutN ?? 0), true);
+   if (cal) setB('nav-badge-calendar', cal.count ?? (cal.items || []).length);
+   const radarBadge = document.getElementById('cal-radar-ops-badge');
+   if (radarBadge) {
+    const openConf = dop && dop.stats ? (dop.stats.open_conflicts || 0) : 0;
+    radarBadge.textContent = String(openConf);
+    radarBadge.classList.toggle('hidden', openConf <= 0);
+   }
+  } catch (_) {}
+ }
+ function activeNavGroup() {
+  if (state.activeTab === 'wanted') {
+   return ['queue', 'history', 'blocklist'].includes(state.wanted.sub) ? 'activity' : 'wanted';
   }
-
-  // ---- TV & MOVIES ----
-  window.onTvFilterChange = () => debounce('tv', () => {
-    state.tv.q = document.getElementById('tv-search').value.trim();
-    state.tv.monitored = document.getElementById('tv-monitored-filter').value;
-    state.tv.offset = 0;
-    loadTv();
+  return TAB_GROUPS[state.activeTab] || null;
+ }
+ function syncNavTree() {
+  const ownerGroup = activeNavGroup();
+  if (ownerGroup) state.navExpanded[ownerGroup] = true;
+  for (const grp of ['activity', 'wanted', 'settings', 'system']) {
+   const node = document.getElementById('nav-group-' + grp);
+   if (!node) continue;
+   node.classList.toggle('open', Boolean(state.navExpanded[grp]));
+   node.classList.toggle('has-active', ownerGroup === grp);
+  }
+  document.querySelectorAll('.nav-item[data-tab]').forEach(n => {
+   n.classList.toggle('active', n.dataset.tab === state.activeTab);
   });
-
-  window.onMoviesFilterChange = () => debounce('movies', () => {
-    state.movies.q = document.getElementById('movies-search').value.trim();
-    state.movies.status = document.getElementById('movies-status-filter').value;
-    state.movies.offset = 0;
-    loadMovies();
+  document.querySelectorAll('.nav-subitem').forEach(n => {
+   const isWantedSub = n.dataset.tab === 'wanted' && n.dataset.wsub;
+   const active = isWantedSub
+    ? (state.activeTab === 'wanted' && n.dataset.wsub === state.wanted.sub)
+    : (n.dataset.tab === state.activeTab);
+   n.classList.toggle('active', active);
   });
-
-  window.setMediaView = (kind, view) => {
-    state[kind].view = view;
-    const prefix = kind === 'tv' ? 'tv' : 'mv';
-    document.getElementById(`${prefix}-view-grid`).classList.toggle('active', view === 'grid');
-    document.getElementById(`${prefix}-view-table`).classList.toggle('active', view === 'table');
-    if (kind === 'tv') loadTv();
-    else loadMovies();
-  };
-
-  window.setMoviesSub = (sub) => {
-    state.movies.sub = sub;
-    state.movies.offset = 0;
-    document.getElementById('mv-sub-movies').classList.toggle('active', sub === 'movies');
-    document.getElementById('mv-sub-collections').classList.toggle('active', sub === 'collections');
-    document.getElementById('movies-status-filter').classList.toggle('hidden', sub !== 'movies');
-    document.getElementById('mv-view-switch').classList.toggle('hidden', sub !== 'movies');
-    loadMovies();
-  };
-
-  async function loadTv() {
-    const box = document.getElementById('tv-container');
-    const pager = document.getElementById('tv-pager');
-    try {
-      const url = `/api/v1/library?kind=tv&offset=${state.tv.offset}&limit=${state.tv.limit}` +
-        (state.tv.q ? '&q=' + encodeURIComponent(state.tv.q) : '');
-      const d = await apiJson(url);
-      let items = d.items || [];
-      if (state.tv.monitored === 'true') items = items.filter(i => i.monitored);
-      if (state.tv.monitored === 'false') items = items.filter(i => !i.monitored);
-      state.tv.total = d.total ?? items.length;
-      document.getElementById('tv-summary').textContent = `TV (Sonarr) · ${state.tv.total} tracked series`;
-
-      if (items.length === 0) {
-        box.replaceChildren(el('div', { class: 'empty-state', text: 'No TV series match current filter.' }));
-      } else if (state.tv.view === 'grid') {
-        box.replaceChildren(el('div', { class: 'media-grid' }, ...items.map(renderTvCard)));
-      } else {
-        box.replaceChildren(renderMediaTable(items, 'tv'));
-      }
-      renderPager(pager, state.tv.offset, state.tv.limit, state.tv.total, (off) => {
-        state.tv.offset = off;
-        loadTv();
-      });
-    } catch (_) {}
+ }
+ window.toggleNavGroup = (group, defaultTab, defaultSub) => {
+  const isOpen = Boolean(state.navExpanded[group]);
+  const owner = activeNavGroup();
+  if (isOpen && owner === group) {
+   state.navExpanded[group] = false;
+   syncNavTree();
+   return;
   }
-
-  function renderTvCard(item) {
-    const m = item.metadata_json || {};
-    const have = m.episode_file_count ?? 0;
-    const total = m.episode_count ?? 0;
-    const pct = total > 0 ? Math.min(100, Math.round((have / total) * 100)) : 0;
-    const fillCls = pct === 100 ? '' : (pct > 0 ? 'info' : 'warn');
-
-    return el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
-      el('div', { class: 'media-banner', style: `background:${bannerGradient(item.title || item.id)};` },
-        el('div', { class: 'row' },
-          pill(m.series_type || 'standard', 'info'),
-          pill(item.monitored ? 'Monitored' : 'Unmonitored', item.monitored ? 'ok' : 'muted')
-        ),
-        el('div', { class: 'media-banner-title', text: item.title })
-      ),
-      el('div', { class: 'media-body' },
-        el('div', { class: 'row' },
-          el('span', { class: 'small muted trunc', text: [item.year, m.network, m.certification].filter(Boolean).join(' · ') || 'TV Series' }),
-          el('span', { class: 'mono small soft', text: `${have}/${total}` })
-        ),
-        el('div', { class: 'progress-track' }, el('div', { class: `progress-fill ${fillCls}`, style: `width:${pct}%;` })),
-        el('div', { class: 'row' },
-          el('span', { class: 'small muted trunc', text: item.quality_profile || 'default' }),
-          el('span', { class: 'mono small muted', text: fmtBytes(m.size_on_disk) })
-        )
-      )
-    );
+  state.navExpanded[group] = !isOpen;
+  if (state.navExpanded[group] && owner !== group && defaultTab) {
+   if (defaultTab === 'wanted' && defaultSub) {
+    window.showWantedSub(defaultSub);
+    return;
+   }
+   window.showTab(defaultTab);
+   return;
   }
-
-  async function loadMovies() {
-    const box = document.getElementById('movies-container');
-    const pager = document.getElementById('movies-pager');
-    if (state.movies.sub === 'collections') {
-      try {
-        if (!state.movies.collections) {
-          state.movies.collections = await apiJson('/api/v1/movies/collections');
-        }
-        const q = state.movies.q.toLowerCase();
-        const filtered = (state.movies.collections || []).filter(c =>
-          !q || (c.title || '').toLowerCase().includes(q)
-        );
-        const slice = filtered.slice(state.movies.offset, state.movies.offset + state.movies.limit);
-        document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${filtered.length} TMDb collections`;
-        if (slice.length === 0) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: 'No collections match filter.' }));
-        } else {
-          box.replaceChildren(el('div', { class: 'table-wrap' },
-            el('table', {},
-              el('thead', {}, el('tr', {},
-                el('th', { text: 'Collection' }), el('th', { text: 'TMDb ID' }),
-                el('th', { text: 'Monitored' }), el('th', { text: 'Profile' }), el('th', { text: 'Root Path' })
-              )),
-              el('tbody', {}, ...slice.map(c => el('tr', {},
-                el('td', { text: c.title || '-' }),
-                el('td', { class: 'mono', text: c.tmdb_id ?? '-' }),
-                el('td', {}, pill(c.monitored ? 'Monitored' : 'Unmonitored', c.monitored ? 'ok' : 'muted')),
-                el('td', { text: c.quality_profile || '-' }),
-                el('td', { class: 'mono small muted', text: c.root_path || '-' })
-              )))
-            )
-          ));
-        }
-        renderPager(pager, state.movies.offset, state.movies.limit, filtered.length, (off) => {
-          state.movies.offset = off;
-          loadMovies();
-        });
-      } catch (_) {}
-      return;
+  syncNavTree();
+ };
+ window.showWantedSub = (sub) => {
+  state.wanted.sub = sub;
+  state.wanted.stage = '';
+  state.wanted.offset = 0;
+  state.activeTab = 'wanted';
+  window.toggleMobileSidebar(false);
+  document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
+  const mainContent = document.querySelector('main.content');
+  if (mainContent) mainContent.classList.remove('cal-wide');
+  const target = document.getElementById('tab-wanted');
+  if (target) target.classList.remove('hidden');
+  const heading = document.getElementById('wanted-heading');
+  if (heading) heading.textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
+  document.getElementById('topbar-title').textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
+  syncNavTree();
+  attachHelpBubbles();
+  window.setWantedSub(sub);
+ };
+ window.showTab = (tab) => {
+  if (tab === 'horizon') {
+   window.showTab('calendar');
+   window.openHorizonDrawer('recent');
+   return;
+  }
+  state.activeTab = tab;
+  window.toggleMobileSidebar(false);
+  document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
+  const mainContent = document.querySelector('main.content');
+  if (mainContent) mainContent.classList.toggle('cal-wide', tab === 'calendar');
+  const target = document.getElementById('tab-' + tab);
+  if (target) target.classList.remove('hidden');
+  syncNavTree();
+  attachHelpBubbles();
+  const title = tab === 'wanted'
+   ? (WANTED_SUB_TITLES[state.wanted.sub] || TAB_TITLES.wanted)
+   : (TAB_TITLES[tab] || tab);
+  document.getElementById('topbar-title').textContent = title;
+  window.refreshActiveTab();
+ };
+ window.refreshActiveTab = (includeBadges = false) => {
+  if (includeBadges) refreshBadges();
+  const t = state.activeTab;
+  if (t === 'overview') loadOverview();
+  if (t === 'tv') loadTv();
+  if (t === 'movies') loadMovies();
+  if (t === 'youtube') loadYoutube();
+  if (t === 'calendar') loadCalendar(includeBadges);
+  if (t === 'wanted') loadWanted();
+  if (t === 'transfers') loadTransfers();
+  if (t === 'indexers') loadIndexers();
+  if (t === 'guardian') loadGuardian();
+  if (t === 'automation') loadAutomationOps();
+  if (t === 'rules') loadRulesTab();
+  if (t === 'modules') loadModulesTab();
+  if (t === 'config') loadConfig();
+ };
+ // ---- OVERVIEW ----
+ async function loadOverview() {
+  const kpiBox = document.getElementById('overview-kpis');
+  const upBox = document.getElementById('overview-upcoming');
+  try {
+   const shouldHydrate = !state.overview.hydrated || state.events.length === 0;
+   const [status, tv, mv, tr, wm, wu, wc, cal, idx, mods, recent] = await Promise.all([
+    apiJson('/api/v1/status'),
+    apiJson('/api/v1/library?kind=tv&limit=1'),
+    apiJson('/api/v1/library?kind=movie&limit=1'),
+    apiJson('/api/v1/transfers?limit=1'),
+    apiJson('/api/v1/wanted/missing?limit=1&offset=0'),
+    apiJson('/api/v1/wanted/unreleased?limit=1&offset=0').catch(() => null),
+    apiJson('/api/v1/wanted/cutoff?limit=1&offset=0'),
+    apiJson('/api/v1/calendar'),
+    apiJson('/api/v1/indexers'),
+    apiJson('/api/v1/modules').catch(() => null),
+    shouldHydrate ? apiJson('/api/v1/events/recent?limit=50').catch(() => null) : Promise.resolve(null),
+   ]);
+   applyStatusHeader(status);
+   if (mods && Array.isArray(mods.modules)) {
+    state.overview.modules = mods.modules;
+   }
+   if (recent && Array.isArray(recent.events)) {
+    const seen = new Set(state.events.map(e => e.id));
+    const hydrated = recent.events.map(makeEventRecord).filter(r => !seen.has(r.id));
+    state.events = state.events.concat(hydrated).slice(0, 100);
+    state.overview.hydrated = true;
+   }
+   const idxs = idx.indexers || [];
+   const openCircuits = idxs.filter(i => i.circuit_open_until).length;
+   const missingCount = wm.total ?? wm.count ?? 0;
+   const unreleasedCount = wu?.stage_counts?.total ?? wu?.total ?? wu?.count ?? 0;
+   const cutoffCount = wc.total ?? wc.count ?? 0;
+   const inodeStats = status.inode_stats || {};
+   const totalInodes = inodeStats.total_files ?? status.indexed_inodes ?? 0;
+   const diskSub = totalInodes > 0
+    ? `${fmtBytes(inodeStats.unique_bytes)} unique · ${Number(inodeStats.shared_hardlink_files || 0).toLocaleString()} hardlinked (${fmtBytes(inodeStats.saved_bytes)} saved)`
+    : 'No disk roots scanned yet';
+   const kpis = [
+    { label: 'TV Series (Sonarr)', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
+    { label: 'Movies (Radarr)', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
+    { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
+    { label: 'Missing (Released)', val: Number(missingCount).toLocaleString(), sub: `${Number(cutoffCount).toLocaleString()} cutoff upgrades · ${Number(unreleasedCount).toLocaleString()} unreleased`, tab: 'wanted' },
+    { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
+    { label: 'Indexers Healthy', val: `${idxs.length - openCircuits}/${idxs.length}`, sub: openCircuits ? `${openCircuits} circuit open` : 'All rate budgets nominal', tab: 'indexers' },
+    { label: 'Release Calendar', val: cal.count ?? 0, sub: 'Windowed episode & movie dates', tab: 'calendar' },
+   ];
+   kpiBox.replaceChildren(...kpis.map(k =>
+    el('div', { class: 'kpi-card', onclick: () => window.showTab(k.tab) },
+     makeHelpBtn(`kpi:${k.tab}`, k.label, `${k.val} — ${k.sub}`),
+     el('div', { class: 'kpi-label', text: k.label }),
+     el('div', { class: 'kpi-val', text: k.val }),
+     el('div', { class: 'kpi-sub', text: k.sub })
+    )
+   ));
+   const todayKey = localTodayKey();
+   const allCalItems = cal.items || [];
+   const upcomingCal = allCalItems.filter(it => !it.release_date || String(it.release_date).slice(0, 10) >= todayKey);
+   const calItems = (upcomingCal.length > 0 ? upcomingCal : allCalItems.slice(-7)).slice(0, 7);
+   if (calItems.length === 0) {
+    upBox.replaceChildren(el('div', { class: 'empty-state', text: 'No upcoming calendar events in window.' }));
+   } else {
+    upBox.replaceChildren(...calItems.map(c => renderCalendarRow(c)));
+   }
+   document.getElementById('overview-runtime-meta').textContent =
+    `v${status.version} · SQLite ${String(status.db_journal_mode || 'unknown').toUpperCase()} · ${status.running_modules}/${status.compiled_modules} active`;
+   updateWsStatusUi();
+   renderActiveStack();
+   renderOverviewEvents();
+   attachHelpBubbles();
+   loadOverviewOnboardingBanner();
+  } catch (_) {}
+ }
+ const MODULE_TAB_MAP = {
+  indexers: 'indexers',
+  'bt-external': 'transfers',
+  'bt-native': 'transfers',
+  usenet: 'transfers',
+  'media-tv': 'tv',
+  'media-movies': 'movies',
+  'media-feeds': 'youtube',
+  guardian: 'guardian',
+  web: 'config',
+  mcp: 'config',
+ };
+ function renderActiveStack() {
+  const box = document.getElementById('overview-stack');
+  if (!box) return;
+  const mods = state.overview.modules || [];
+  if (mods.length === 0) {
+   box.replaceChildren(el('span', { class: 'small muted', text: 'Loading module stack...' }));
+   return;
+  }
+  const failed = mods.filter(m => m.state === 'failed');
+  const running = mods.filter(m => m.state === 'running');
+  const disabledCount = mods.filter(m => m.state !== 'running' && m.state !== 'failed').length;
+  const nodes = [];
+  for (const m of failed) {
+   nodes.push(el('button', {
+    type: 'button',
+    class: 'stack-chip failed',
+    title: m.last_error ? `${m.id} failed: ${m.last_error}` : `${m.id} failed`,
+    onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
+   },
+    el('span', { class: 'dot bad' }),
+    el('span', { text: `${m.display_name || m.id} (Fault)` })
+   ));
+  }
+  for (const m of running) {
+   nodes.push(el('button', {
+    type: 'button',
+    class: 'stack-chip',
+    title: `${m.id}: ${m.description || 'Running'}`,
+    onclick: () => window.showTab(MODULE_TAB_MAP[m.id] || 'modules'),
+   },
+    el('span', { class: 'dot ok' }),
+    el('span', { text: m.display_name || m.id })
+   ));
+  }
+  if (disabledCount > 0) {
+   nodes.push(el('button', {
+    type: 'button',
+    class: 'stack-chip muted',
+    title: 'View all modules in Modules & *arr Port',
+    onclick: () => window.showTab('modules'),
+   }, el('span', { text: `+${disabledCount} disabled` })));
+  }
+  box.replaceChildren(...nodes);
+ }
+ function formatEvent(d) {
+  if (!d || typeof d !== 'object') {
+   return { category: 'system', tone: 'muted', badge: 'Event', headline: 'Raw event', detail: String(d ?? ''), catalogId: null, dryRun: false, groupKey: 'raw' };
+  }
+  const t = d.type || 'unknown';
+  const dryRun = Boolean(d.dry_run);
+  switch (t) {
+   case 'post_process_completed': {
+    const mod = String(d.module || 'postops');
+    const isRollup = d.catalog_item_id === 'library';
+    const sum = humanizeSlug(d.summary || '');
+    if (mod === 'integrity') {
+     const allHealthy = isRollup && /\b0 failed\b/i.test(String(d.summary || ''));
+     return {
+      category: 'postops',
+      secondaryWarn: !allHealthy,
+      tone: allHealthy ? 'ok' : 'warn',
+      badge: allHealthy ? 'Integrity OK' : 'Integrity Issue',
+      headline: isRollup ? 'Library integrity scan completed' : 'Container header check failed',
+      detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
+      catalogId: isRollup ? null : d.catalog_item_id || null,
+      dryRun,
+      groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
+     };
     }
-
-    try {
-      const url = `/api/v1/library?kind=movie&offset=${state.movies.offset}&limit=${state.movies.limit}` +
-        (state.movies.q ? '&q=' + encodeURIComponent(state.movies.q) : '') +
-        (state.movies.status ? '&availability=' + encodeURIComponent(state.movies.status) : '');
-      const d = await apiJson(url);
-      const items = d.items || [];
-      state.movies.total = d.total ?? items.length;
-      document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${state.movies.total} tracked films`;
-
-      if (items.length === 0) {
-        box.replaceChildren(el('div', { class: 'empty-state', text: 'No movies match current filter.' }));
-      } else if (state.movies.view === 'grid') {
-        box.replaceChildren(el('div', { class: 'media-grid' }, ...items.map(renderMovieCard)));
-      } else {
-        box.replaceChildren(renderMediaTable(items, 'movie'));
-      }
-      renderPager(pager, state.movies.offset, state.movies.limit, state.movies.total, (off) => {
-        state.movies.offset = off;
-        loadMovies();
-      });
-    } catch (_) {}
-  }
-
-  function renderMovieCard(item) {
-    const m = item.metadata_json || {};
-    const onDisk = item.status === 'available';
-    const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
-    const countdown = availState === 'upcoming' && item.effective_release_date ? fmtRelative(item.effective_release_date) : null;
-    const subLeft = availState === 'in_cinemas'
-      ? ((m.digital_release || m.physical_release) ? `Digital ${fmtDate(m.digital_release || m.physical_release)}` : `In Cinemas ${fmtDate(m.in_cinemas)}`)
-      : ([item.year, m.studio, availState === 'upcoming' ? fmtDate(item.effective_release_date) : m.minimum_availability].filter(Boolean).join(' · ') || 'Movie');
-    return el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
-      el('div', { class: 'media-banner', style: `background:${bannerGradient(item.title || item.id)};` },
-        el('div', { class: 'row' },
-          availabilityBadge(availState, { countdown }),
-          pill(item.monitored ? 'Monitored' : 'Unmonitored', item.monitored ? 'info' : 'muted')
-        ),
-        el('div', { class: 'media-banner-title', text: item.title })
-      ),
-      el('div', { class: 'media-body' },
-        el('div', { class: 'row' },
-          el('span', { class: 'small muted trunc', text: subLeft }),
-          el('span', { class: 'mono small soft', text: fmtBytes(m.size_on_disk) })
-        ),
-        el('div', { class: 'row' },
-          el('span', { class: 'small muted trunc', text: item.quality_profile || 'default' }),
-          m.collection_title ? pill(m.collection_title, 'violet') : null
-        )
-      )
-    );
-  }
-
-  function renderMediaTable(items, kind) {
-    return el('div', { class: 'table-wrap' },
-      el('table', {},
-        el('thead', {}, el('tr', {},
-          el('th', { text: 'Title' }), el('th', { text: 'Year' }),
-          el('th', { text: kind === 'tv' ? 'Episodes' : 'Status' }),
-          el('th', { text: 'Profile' }), el('th', { text: 'Disk' }), el('th', { text: 'Monitoring' })
-        )),
-        el('tbody', {}, ...items.map(it => {
-          const m = it.metadata_json || {};
-          const availState = it.availability_state || (it.status === 'available' ? 'on_disk' : (it.monitored ? 'missing_released' : 'unmonitored'));
-          const statusCell = kind === 'tv'
-            ? el('td', { class: 'mono', text: `${m.episode_file_count ?? 0}/${m.episode_count ?? 0}` })
-            : el('td', {},
-                el('div', { class: 'flex' },
-                  availabilityBadge(availState, { countdown: availState === 'upcoming' && it.effective_release_date ? fmtRelative(it.effective_release_date) : null }),
-                  (availState === 'in_cinemas' || availState === 'upcoming') && it.effective_release_date
-                    ? el('span', { class: 'mono small muted', text: fmtDate(it.effective_release_date) })
-                    : null
-                )
-              );
-          return el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
-            el('td', {}, el('strong', { text: it.title })),
-            el('td', { class: 'mono', text: it.year ?? '-' }),
-            statusCell,
-            el('td', { text: it.quality_profile || '-' }),
-            el('td', { class: 'mono', text: fmtBytes(m.size_on_disk) }),
-            el('td', {}, pill(it.monitored ? 'Monitored' : 'Unmonitored', it.monitored ? 'ok' : 'muted'))
-          );
-        }))
-      )
-    );
-  }
-
-  function renderPager(container, offset, limit, total, onPage) {
-    const start = total === 0 ? 0 : offset + 1;
-    const end = Math.min(offset + limit, total);
-    const hasPrev = offset > 0;
-    const hasNext = offset + limit < total;
-    container.replaceChildren(
-      el('span', { class: 'mono', text: `Showing ${start}–${end} of ${total}` }),
-      el('div', { class: 'flex' },
-        el('button', { class: 'btn sm', disabled: !hasPrev, onclick: () => onPage(Math.max(0, offset - limit)) }, 'Previous'),
-        el('button', { class: 'btn sm', disabled: !hasNext, onclick: () => onPage(offset + limit) }, 'Next')
-      )
-    );
-  }
-
-  // ---- DETAIL DRAWER (TV / MOVIE + PROVENANCE + RENAME) ----
-  async function openItemDrawer(kind, itemId) {
-    state.drawer = { kind, itemId, sub: 'main', data: null };
-    document.getElementById('detail-drawer').classList.remove('hidden');
-    document.getElementById('drawer-title').textContent = 'Loading...';
-    document.getElementById('drawer-subtitle').textContent = itemId;
-    document.getElementById('drawer-actions').replaceChildren();
-    document.getElementById('drawer-tabs').replaceChildren();
-    document.getElementById('drawer-body').replaceChildren(el('div', { class: 'muted', text: 'Fetching catalog detail...' }));
-    await loadDrawerData();
-  }
-
-  window.closeDrawer = () => {
-    document.getElementById('detail-drawer').classList.add('hidden');
-  };
-
-  async function loadDrawerData() {
-    const { kind, itemId } = state.drawer;
-    try {
-      const url = kind === 'tv' ? `/api/v1/tv/${encodeURIComponent(itemId)}` : `/api/v1/movies/${encodeURIComponent(itemId)}`;
-      const data = await apiJson(url);
-      state.drawer.data = data;
-      const item = data.item || {};
-      const meta = (kind === 'tv' ? data.series_meta : data.movie_meta) || {};
-      document.getElementById('drawer-title').textContent = `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}`;
-      document.getElementById('drawer-subtitle').textContent = [
-        kind === 'tv' ? meta.series_type : meta.studio,
-        meta.network || meta.collection_title,
-        item.quality_profile,
-        item.root_path,
-      ].filter(Boolean).join(' · ');
-
-      document.getElementById('drawer-actions').replaceChildren(
-        el('button', { class: 'btn primary sm', onclick: () => window.openInteractiveSearch(itemId, {}) }, 'Interactive Search')
-      );
-
-      const tabs = [
-        { id: 'main', label: kind === 'tv' ? 'Seasons & Episodes' : 'Movie & Availability' },
-        { id: 'rename', label: 'Organizer Rename' },
-        { id: 'provenance', label: 'Provenance & Inodes' },
-      ];
-      document.getElementById('drawer-tabs').replaceChildren(...tabs.map(t =>
-        el('button', {
-          class: 'chip' + (state.drawer.sub === t.id ? ' active' : ''),
-          text: t.label,
-          onclick: () => {
-            state.drawer.sub = t.id;
-            document.querySelectorAll('#drawer-tabs .chip').forEach(c => c.classList.toggle('active', c.textContent === t.label));
-            renderDrawerBody();
-          },
-        })
-      ));
-      renderDrawerBody();
-    } catch (_) {}
-  }
-
-  async function renderDrawerBody() {
-    const body = document.getElementById('drawer-body');
-    const { kind, itemId, sub, data } = state.drawer;
-    if (!data) return;
-
-    if (sub === 'rename') {
-      body.replaceChildren(el('div', { class: 'muted', text: 'Computing Organizer rename plan...' }));
-      try {
-        const rep = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/rename-preview`);
-        const items = rep.items || [];
-        body.replaceChildren(
-          el('div', { class: 'row' },
-            el('strong', { text: `${items.length} file(s) inspected` }),
-            el('div', { class: 'flex' },
-              el('button', { class: 'btn sm', onclick: () => applyRenameFromDrawer(itemId, true) }, 'Dry-Run'),
-              el('button', {
-                class: 'btn primary sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-                onclick: () => applyRenameFromDrawer(itemId, false),
-              }, 'Apply Safe Renames')
-            )
-          ),
-          items.length === 0
-            ? el('div', { class: 'empty-state', text: 'No media files mapped yet for rename.' })
-            : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...items.map(it =>
-              el('div', { class: 'subbox view-stack', style: 'gap:5px;' },
-                el('div', { class: 'flex' },
-                  pill(it.safe_to_rename ? 'SAFE (nlink <= 1)' : 'BLOCKED: ' + (it.block_reason || 'inode/HnR'), it.safe_to_rename ? 'ok' : 'bad')
-                ),
-                el('div', { class: 'mono small muted', text: 'From: ' + (it.current_path || '-') }),
-                el('div', { class: 'mono small soft', text: 'To:   ' + (it.proposed_path || '-') })
-              )
-            ))
-        );
-      } catch (_) {}
-      return;
+    if (mod === 'transcode') {
+     const blocked = String(d.summary || '').includes('blocked');
+     return {
+      category: 'postops',
+      secondaryWarn: blocked,
+      tone: blocked ? 'warn' : 'info',
+      badge: 'Transcode Plan',
+      headline: isRollup ? 'Library transcode plan generated' : 'Transcode job planned',
+      detail: isRollup ? sum : `${d.media_file_id || ''} — ${sum}`.trim(),
+      catalogId: isRollup ? null : d.catalog_item_id || null,
+      dryRun,
+      groupKey: `post:${mod}:${isRollup ? 'lib' : d.catalog_item_id || ''}:${d.summary || ''}`,
+     };
     }
-
-    if (sub === 'provenance') {
-      body.replaceChildren(el('div', { class: 'muted', text: 'Inspecting Catalog <-> Indexer <-> Transfer <-> Inode provenance...' }));
-      try {
-        const pv = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/provenance`);
-        const ov = pv.overall_safety || {};
-        body.replaceChildren(
-          el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-            el('div', { class: 'flex' },
-              pill(ov.safe_to_delete_file ? 'Safe Delete' : 'Protected Inode/HnR', ov.safe_to_delete_file ? 'ok' : 'bad'),
-              pill(ov.safe_to_transcode_in_place ? 'Safe Transcode' : 'No In-Place Mutate', ov.safe_to_transcode_in_place ? 'ok' : 'warn'),
-              ov.hnr_locked ? pill('HnR Locked', 'warn') : null
-            ),
-            el('div', { class: 'small soft', text: pv.explain_summary || (ov.reasons || []).join('; ') || '-' }),
-            el('div', { class: 'flex' }, ...(pv.external_ids || []).map(x => pill(`${x.scheme}: ${x.value}`, 'info')))
-          ),
-          el('div', { class: 'subbox' },
-            el('div', { style: 'font-weight:600;margin-bottom:6px;', text: `Disk Files (${(pv.files || []).length})` }),
-            ...(pv.files || []).length === 0
-              ? [el('div', { class: 'small muted', text: 'No tracked files.' })]
-              : (pv.files || []).map(f => el('div', { class: 'small mono', style: 'margin-bottom:4px;' },
-                `${f.file?.path || f.path || '-'} [nlink=${f.nlink ?? '?'}]`
-              ))
-          ),
-          el('div', { class: 'subbox' },
-            el('div', { style: 'font-weight:600;margin-bottom:6px;', text: `Transfers (${(pv.transfers || []).length})` }),
-            ...(pv.transfers || []).length === 0
-              ? [el('div', { class: 'small muted', text: 'No linked transfers.' })]
-              : (pv.transfers || []).map(t => el('div', { class: 'small mono', style: 'margin-bottom:4px;' },
-                `${t.binding?.release_title || '-'} [${t.binding?.state || '-'}]`
-              ))
-          )
-        );
-      } catch (_) {}
-      return;
-    }
-
-    if (kind === 'tv') {
-      const sm = data.series_meta || {};
-      const st = data.stats || {};
-      const presetSel = el('select', { id: 'drawer-tv-preset' },
-        ...['all', 'future', 'missing', 'existing', 'firstSeason', 'latestSeason', 'pilot', 'recent', 'monitorSpecials', 'unmonitorSpecials', 'none']
-          .map(p => el('option', { value: p, text: 'Preset: ' + p }))
-      );
-      const seasons = data.seasons || [];
-      body.replaceChildren(
-        el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-          el('div', { class: 'flex' },
-            pill(`Files: ${st.episode_file_count ?? 0}/${st.episode_count ?? 0}`, 'info'),
-            pill(`Monitored: ${st.monitored_count ?? 0}`, 'ok'),
-            pill(`Disk: ${fmtBytes(st.total_size_bytes)}`, 'muted'),
-            ...(data.tags || []).map(t => pill('#' + t, 'violet'))
-          ),
-          sm.overview ? el('div', { class: 'small soft', text: sm.overview }) : null,
-          el('div', { class: 'row', style: 'flex-wrap:wrap;padding-top:4px;' },
-            el('div', { class: 'flex' },
-              presetSel,
-              el('button', {
-                class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-                onclick: async () => {
-                  await apiJson(`/api/v1/tv/${encodeURIComponent(itemId)}/monitor`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ monitor_type: presetSel.value }),
-                  });
-                  toast('Updated monitoring preset: ' + presetSel.value, 'ok');
-                  loadDrawerData();
-                },
-              }, 'Apply Monitor')
-            )
-          )
-        ),
-        ...seasons.map((s, idx) => {
-          const sn = s.season_number ?? 0;
-          const ss = s.stats || {};
-          const eps = s.episodes || [];
-          return el('details', { class: 'season-box', open: idx === seasons.length - 1 || seasons.length <= 2 },
-            el('summary', {},
-              el('span', { text: (sn === 0 ? 'Specials' : `Season ${sn}`) + ` (${ss.available_count ?? 0}/${ss.episode_count ?? eps.length})` }),
-              el('button', {
-                class: 'btn sm',
-                onclick: (ev) => {
-                  ev.preventDefault();
-                  ev.stopPropagation();
-                  window.openInteractiveSearch(itemId, { season: sn });
-                },
-              }, 'Search Season')
-            ),
-            el('div', { class: 'table-wrap', style: 'border:none;border-radius:0;' },
-              el('table', {},
-                el('thead', {}, el('tr', {},
-                  el('th', { text: '#' }), el('th', { text: 'Episode' }), el('th', { text: 'Air Date' }),
-                  el('th', { text: 'Quality' }), el('th', { text: 'Monitor' }), el('th', { text: '' })
-                )),
-                el('tbody', {}, ...eps.map(e => {
-                  const ep = e.node || {};
-                  const det = e.details;
-                  const f = e.file;
-                  const qLabel = f ? (det?.quality_json?.quality || f.quality_label || 'file') : null;
-                  const airMs = ep.air_or_release_at ? Date.parse(ep.air_or_release_at) : NaN;
-                  const isFuture = Number.isFinite(airMs) && airMs > Date.now();
-                  const isTba = !ep.air_or_release_at;
-                  let epPill;
-                  let searchBtn;
-                  if (f) {
-                    epPill = pill(`${qLabel}${ep.cutoff_met ? ' ✓' : ' (upgrade)'}`, ep.cutoff_met ? 'ok' : 'warn');
-                    searchBtn = el('button', { class: 'btn sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
-                  } else if (!ep.monitored) {
-                    epPill = pill('Unmonitored', 'muted');
-                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.65;', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
-                  } else if (isTba) {
-                    epPill = pill('TBA', 'muted');
-                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
-                  } else if (isFuture) {
-                    epPill = pill(`Airs ${fmtRelative(ep.air_or_release_at)}`, 'info');
-                    searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
-                  } else {
-                    epPill = pill('Released · Missing', 'warn');
-                    searchBtn = el('button', { class: 'btn primary sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
-                  }
-                  return el('tr', {},
-                    el('td', { class: 'mono', text: 'E' + String(ep.secondary_index ?? 0).padStart(2, '0') }),
-                    el('td', { text: ep.title || '-' }),
-                    el('td', { class: 'mono small', text: ep.air_or_release_at ? `${fmtDate(ep.air_or_release_at)} (${fmtRelative(ep.air_or_release_at)})` : 'TBA' }),
-                    el('td', {}, epPill),
-                    el('td', {}, el('button', {
-                      class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-                      onclick: async () => {
-                        await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/nodes/${encodeURIComponent(ep.id)}`, {
-                          method: 'PATCH',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ monitored: !ep.monitored }),
-                        });
-                        loadDrawerData();
-                      },
-                    }, ep.monitored ? 'Yes' : 'No')),
-                    el('td', {}, searchBtn)
-                  );
-                }))
-              )
-            )
-          );
-        })
-      );
-      return;
-    }
-
-    // Movie drawer
-    const mm = data.movie_meta || {};
-    const stages = [
-      { key: 'announced', label: 'Announced', date: null, reached: true },
-      { key: 'in_cinemas', label: 'In Cinemas', date: mm.in_cinemas, reached: Boolean(mm.in_cinemas && new Date(mm.in_cinemas) <= new Date()) },
-      { key: 'digital', label: 'Digital', date: mm.digital_release, reached: Boolean(mm.digital_release && new Date(mm.digital_release) <= new Date()) },
-      { key: 'physical', label: 'Physical', date: mm.physical_release, reached: Boolean(mm.physical_release && new Date(mm.physical_release) <= new Date()) },
-    ];
-    body.replaceChildren(
-      el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-        el('div', { class: 'flex' },
-          pill(data.available_now ? 'Availability Met' : 'Waiting Window', data.available_now ? 'ok' : 'warn'),
-          pill('MinAvail: ' + (mm.minimum_availability || 'released'), 'info'),
-          mm.collection_title ? pill(mm.collection_title, 'violet') : null,
-          ...(data.tags || []).map(t => pill('#' + t, 'muted'))
-        ),
-        mm.overview ? el('div', { class: 'small soft', text: mm.overview }) : null
-      ),
-      el('div', { class: 'avail-stepper' }, ...stages.map(st =>
-        el('div', { class: 'avail-step' + (st.reached ? ' reached' : '') },
-          el('span', { class: 'step-dot' }),
-          el('strong', { class: 'small', text: st.label }),
-          el('span', { class: 'mono small muted', text: fmtDate(st.date) })
-        )
-      )),
-      el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
-        el('strong', { class: 'small', text: `Tracked Files (${(data.files || []).length})` }),
-        ...(data.files || []).length === 0
-          ? [el('div', { class: 'small muted', text: 'No movie file on disk yet.' })]
-          : (data.files || []).map(f => el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
-            el('div', { class: 'mono small soft trunc', text: f.path || '-' }),
-            el('div', { class: 'flex' }, pill(f.quality_label || '-', 'info'), pill(fmtBytes(f.size_bytes), 'muted'))
-          ))
-      )
-    );
-  }
-
-  async function applyRenameFromDrawer(itemId, dryRun) {
-    try {
-      const res = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/rename-apply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: dryRun }),
-      });
-      toast(`${dryRun ? 'Dry-run' : 'Applied'}: ${(res.renamed || []).length} renamed, ${(res.skipped || []).length} skipped`, 'ok');
-      renderDrawerBody();
-    } catch (_) {}
-  }
-
-  // ---- CALENDAR (HUMAN-FACTORS MULTI-VIEW WORKSPACE) ----
-  function parseDateKey(ymd) {
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').slice(0, 10));
-    if (!m) return null;
-    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  }
-  window.loadCalendar = loadCalendar;
-
-  function toDateKey(d) {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }
-
-  function addDays(ymd, delta) {
-    const d = parseDateKey(ymd) || new Date();
-    d.setDate(d.getDate() + delta);
-    return toDateKey(d);
-  }
-
-  function startOfMonth(ymd) {
-    const d = parseDateKey(ymd) || new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
-  }
-
-  function addMonths(ymd, delta) {
-    const d = parseDateKey(ymd) || new Date();
-    const day = d.getDate();
-    const target = new Date(d.getFullYear(), d.getMonth() + delta, 1);
-    const maxDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-    target.setDate(Math.min(day, maxDay));
-    return toDateKey(target);
-  }
-
-  function startOfWeek(ymd, weekStart) {
-    const d = parseDateKey(ymd) || new Date();
-    const dow = d.getDay();
-    const diff = (dow - weekStart + 7) % 7;
-    d.setDate(d.getDate() - diff);
-    return toDateKey(d);
-  }
-
-  function daysBetween(aYmd, bYmd) {
-    const ma = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(aYmd || ''));
-    const mb = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(bYmd || ''));
-    if (!ma || !mb) return 0;
-    const ua = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
-    const ub = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
-    return Math.round((ub - ua) / 86400000);
-  }
-
-  function formatRelativeDay(ymd, todayKey) {
-    const diff = daysBetween(todayKey, ymd);
-    if (diff === 0) return 'Today';
-    if (diff === 1) return 'Tomorrow';
-    if (diff === -1) return 'Yesterday';
-    if (diff > 1) return `in ${diff}d`;
-    return `${Math.abs(diff)}d ago`;
-  }
-
-  function formatHumanDay(ymd, includeWeekday = true) {
-    const d = parseDateKey(ymd);
-    if (!d) return ymd || '-';
-    return d.toLocaleDateString(undefined, includeWeekday
-      ? { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' }
-      : { month: 'short', day: 'numeric', year: 'numeric' });
-  }
-
-  function extractAirTimeLocal(item) {
-    const raw = item.air_date_utc || item.release_time_utc;
-    if (!raw) return null;
-    const s = String(raw);
-    const dt = new Date(s);
-    if (Number.isNaN(dt.getTime())) return null;
-    const isUtcMidnight = dt.getUTCHours() === 0 && dt.getUTCMinutes() === 0 && dt.getUTCSeconds() === 0;
-    if (item.has_exact_time === false || (item.has_exact_time == null && isUtcMidnight)) return null;
-    return dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  }
-
-  function classifyCalendarItem(item, todayKey) {
-    const dateKey = String(item.release_date || item.air_date_utc || item.release_time_utc || '').slice(0, 10);
-    const kind = item.kind === 'movie' ? 'movie' : 'tv';
-    const evType = item.event_type || item.milestone || (kind === 'tv' ? 'episode_air' : 'digital_release');
-
-    let milestoneGroup = 'episode';
-    let shortBadge = 'EP';
-    let badgeText = 'Episode';
-    if (kind === 'tv' && (evType === 'episode_air' || item.season != null || item.episode != null)) {
-      milestoneGroup = 'episode';
-      const s = String(item.season ?? 0).padStart(2, '0');
-      const e = String(item.episode ?? 0).padStart(2, '0');
-      shortBadge = item.season != null && item.episode != null ? `S${s}E${e}` : 'TV';
-      badgeText = shortBadge;
-    } else if (evType === 'in_cinemas' || evType === 'theatrical') {
-      milestoneGroup = 'cinema';
-      shortBadge = 'Cinema';
-      badgeText = 'In Cinemas';
-    } else if (evType === 'digital_release' || evType === 'digital') {
-      milestoneGroup = 'digital';
-      shortBadge = 'Digital';
-      badgeText = 'Digital / VOD';
-    } else if (evType === 'physical_release' || evType === 'physical_bluray' || evType === 'physical_4k') {
-      milestoneGroup = 'physical';
-      shortBadge = evType === 'physical_4k' ? '4K UHD' : 'Disc';
-      badgeText = evType === 'physical_4k' ? '4K UHD' : 'Physical / Disc';
-    } else if (evType === 'streaming') {
-      milestoneGroup = 'streaming';
-      shortBadge = 'Stream';
-      badgeText = 'Streaming';
-    } else if (kind === 'movie') {
-      milestoneGroup = 'digital';
-      shortBadge = 'Movie';
-      badgeText = 'Movie Release';
-    }
-
-    const monitored = item.monitored !== false;
-    let stateKey = 'upcoming';
-    let label = 'Upcoming';
-    let tone = kind === 'movie' ? 'violet' : 'info';
-    let rail = kind === 'movie' ? 'cal-rail-upcoming-movie' : 'cal-rail-upcoming-tv';
-
-    if (!monitored) {
-      stateKey = 'unmonitored';
-      label = 'Unmonitored';
-      tone = 'muted';
-      rail = 'cal-rail-unmonitored';
-    } else if (item.has_file) {
-      stateKey = 'downloaded';
-      if (item.cutoff_met === false) {
-        label = 'Upgradeable';
-        tone = 'info';
-        rail = 'cal-rail-upgrade';
-      } else {
-        label = 'Downloaded';
-        tone = 'ok';
-        rail = 'cal-rail-downloaded';
-      }
-    } else if (dateKey && dateKey === todayKey) {
-      stateKey = 'today';
-      label = kind === 'tv' ? 'Airs Today' : 'Releases Today';
-      tone = 'warn';
-      rail = 'cal-rail-today';
-    } else if (dateKey && dateKey < todayKey) {
-      stateKey = 'missing';
-      label = 'Missing';
-      tone = 'bad';
-      rail = 'cal-rail-missing';
-    }
-
-    const primaryTitle = kind === 'tv'
-      ? (item.series_title || item.title || 'Untitled Series')
-      : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`;
-    const secondaryTitle = kind === 'tv'
-      ? (item.series_title && item.title && item.title !== item.series_title ? item.title : '')
-      : [badgeText, item.certification].filter(Boolean).join(' · ');
-    const airTimeLocal = extractAirTimeLocal(item);
-    const metaParts = [
-      item.network || item.studio,
-      airTimeLocal,
-      item.runtime ? `${item.runtime}m` : null,
-      item.quality_profile,
-    ].filter(Boolean);
-
     return {
-      dateKey,
-      kind,
-      monitored,
-      stateKey,
-      label,
-      tone,
-      rail,
-      milestoneGroup,
-      shortBadge,
-      badgeText,
-      airTimeLocal,
-      primaryTitle,
-      secondaryTitle,
-      metaText: metaParts.join(' · '),
+     category: 'postops',
+     tone: 'info',
+     badge: `Post-Op · ${mod}`,
+     headline: `${mod} completed`,
+     detail: `${d.media_file_id || ''} ${sum}`.trim(),
+     catalogId: isRollup ? null : d.catalog_item_id || null,
+     dryRun,
+     groupKey: `post:${mod}:${d.catalog_item_id || ''}:${d.summary || ''}`,
+    };
+   }
+   case 'module_state_changed': {
+    const st = String(d.state || 'unknown');
+    const isFailed = st === 'failed';
+    return {
+     category: 'system',
+     secondaryWarn: isFailed,
+     tone: isFailed ? 'bad' : (st === 'running' ? 'ok' : 'muted'),
+     badge: isFailed ? 'Module Fault' : 'Module State',
+     headline: `${d.module || 'module'} → ${st}`,
+     detail: d.detail || '',
+     catalogId: null,
+     dryRun: false,
+     groupKey: `mod:${d.module}:${st}`,
+    };
+   }
+   case 'indexer_health_changed': {
+    const healthy = Boolean(d.healthy);
+    return {
+     category: 'system',
+     secondaryWarn: !healthy,
+     tone: healthy ? 'ok' : 'bad',
+     badge: healthy ? 'Indexer Healthy' : 'Indexer Down',
+     headline: d.indexer_id || 'Indexer',
+     detail: d.reason || (healthy ? 'Recovered and accepting queries' : 'Circuit opened'),
+     catalogId: null,
+     dryRun: false,
+     groupKey: `idx:${d.indexer_id}:${healthy}`,
+    };
+   }
+   case 'file_imported':
+    return {
+     category: 'activity',
+     tone: 'ok',
+     badge: d.hardlinked ? 'Imported · Hardlink' : 'Imported · Copy',
+     headline: `Imported ${d.kind || 'media'}`,
+     detail: d.dest_path || d.source_path || '',
+     catalogId: d.catalog_item_id || null,
+     dryRun: false,
+     groupKey: `imp:${d.catalog_item_id || ''}`,
+    };
+   case 'transfer_added':
+    return {
+     category: 'activity',
+     tone: 'info',
+     badge: 'Transfer Added',
+     headline: d.name || d.info_hash || 'Transfer',
+     detail: `${d.backend || ''} (${String(d.info_hash || '').slice(0, 8)})`.trim(),
+     catalogId: null,
+     dryRun: false,
+     groupKey: `txadd:${d.info_hash || ''}`,
+    };
+   case 'transfer_completed':
+    return {
+     category: 'activity',
+     tone: 'ok',
+     badge: 'Transfer Complete',
+     headline: d.name || d.info_hash || 'Transfer',
+     detail: d.save_path || '',
+     catalogId: null,
+     dryRun: false,
+     groupKey: `txdone:${d.info_hash || ''}`,
+    };
+   case 'transfer_bound':
+    return {
+     category: 'activity',
+     tone: 'info',
+     badge: 'Transfer Bound',
+     headline: `Bound ${String(d.info_hash || '').slice(0, 8)}`,
+     detail: `${d.state || ''}${d.indexer_id ? ' via ' + d.indexer_id : ''}`.trim(),
+     catalogId: d.catalog_item_id || null,
+     dryRun: false,
+     groupKey: `txbind:${d.catalog_item_id || ''}:${d.state || ''}`,
+    };
+   case 'release_announced':
+    return {
+     category: 'activity',
+     tone: d.is_freeleech ? 'ok' : 'info',
+     badge: d.is_freeleech ? 'Freeleech' : 'Release',
+     headline: d.title || 'Release announced',
+     detail: `${d.tracker || d.source || ''} · ${fmtBytes(d.size_bytes)}`,
+     catalogId: null,
+     dryRun: false,
+     groupKey: `rel:${d.tracker || ''}`,
+    };
+   case 'cross_seed_matched':
+    return {
+     category: 'activity',
+     tone: d.injected ? 'ok' : 'info',
+     badge: d.injected ? 'Cross-Seed Injected' : 'Cross-Seed Match',
+     headline: d.tracker || 'Cross-seed match',
+     detail: `${String(d.source_info_hash || '').slice(0, 8)} -> ${String(d.candidate_info_hash || '').slice(0, 8)}`,
+     catalogId: null,
+     dryRun: false,
+     groupKey: `xseed:${d.tracker || ''}:${Boolean(d.injected)}`,
+    };
+   case 'guardian_action':
+    return {
+     category: 'activity',
+     tone: 'warn',
+     badge: `Guardian · ${d.action || 'Action'}`,
+     headline: String(d.info_hash || '').slice(0, 12),
+     detail: d.reason || '',
+     catalogId: null,
+     dryRun,
+     groupKey: `guard:${d.action || ''}:${d.reason || ''}`,
+    };
+   case 'release_blocklisted':
+    return {
+     category: 'warn',
+     secondaryWarn: true,
+     tone: 'bad',
+     badge: 'Blocklisted',
+     headline: d.release_title || String(d.info_hash || '').slice(0, 12),
+     detail: d.reason || '',
+     catalogId: d.catalog_item_id || null,
+     dryRun: false,
+     groupKey: `blk:${d.reason || ''}`,
+    };
+   case 'hunt_triggered':
+    return {
+     category: 'activity',
+     tone: 'violet',
+     badge: 'Backlog Hunt',
+     headline: `Searched ${d.indexer_count ?? 0} indexers`,
+     detail: d.module ? `Module: ${d.module}` : '',
+     catalogId: d.catalog_item_id || null,
+     dryRun: false,
+     groupKey: `hunt:${d.module || ''}`,
+    };
+   case 'media_requested':
+    return {
+     category: 'activity',
+     tone: 'violet',
+     badge: 'Requested',
+     headline: d.title || 'Media request',
+     detail: `By ${d.requested_by || 'user'} (${d.kind || 'media'})`,
+     catalogId: null,
+     dryRun: false,
+     groupKey: `req:${d.kind || ''}`,
+    };
+   case 'retention_evaluated':
+    return {
+     category: 'postops',
+     secondaryWarn: Boolean(d.blocked_by_safety),
+     tone: d.blocked_by_safety ? 'warn' : 'info',
+     badge: d.blocked_by_safety ? 'Retention Blocked' : 'Retention',
+     headline: d.blocked_by_safety ? 'Protected from deletion' : 'Retention evaluated',
+     detail: d.reason || '',
+     catalogId: d.catalog_item_id || null,
+     dryRun,
+     groupKey: `ret:${Boolean(d.blocked_by_safety)}:${d.reason || ''}`,
+    };
+   case 'watch_event_recorded':
+    return {
+     category: 'activity',
+     tone: d.completed ? 'ok' : 'info',
+     badge: d.completed ? 'Watched' : 'Playback',
+     headline: d.profile_name || 'Viewer',
+     detail: d.media_file_id || '',
+     catalogId: d.catalog_item_id || null,
+     dryRun: false,
+     groupKey: `watch:${d.catalog_item_id || ''}`,
+    };
+   case 'policy_bundle_synced':
+    return {
+     category: 'postops',
+     tone: 'info',
+     badge: 'Policy Sync',
+     headline: d.bundle_id || 'Policy bundle',
+     detail: `${d.changes ?? 0} changes`,
+     catalogId: null,
+     dryRun,
+     groupKey: `pol:${d.bundle_id || ''}`,
+    };
+   case 'notification_dispatched':
+    return {
+     category: 'system',
+     tone: 'muted',
+     badge: 'Notification',
+     headline: d.channel || 'Channel',
+     detail: d.event_kind || '',
+     catalogId: null,
+     dryRun,
+     groupKey: `notif:${d.channel || ''}:${d.event_kind || ''}`,
+    };
+   case 'stream_lagged':
+    return {
+     category: 'system',
+     secondaryWarn: true,
+     tone: 'warn',
+     badge: 'Stream Lagged',
+     headline: `Skipped ${d.skipped ?? 0} burst events`,
+     detail: 'Broadcast buffer overflowed during a high-volume burst; WebSocket stayed connected.',
+     catalogId: null,
+     dryRun: false,
+     groupKey: 'stream_lagged',
+    };
+   default:
+    return {
+     category: 'system',
+     tone: 'muted',
+     badge: humanizeSlug(t),
+     headline: d.summary || d.title || d.name || t,
+     detail: JSON.stringify(d),
+     catalogId: d.catalog_item_id || null,
+     dryRun,
+     groupKey: `other:${t}`,
     };
   }
-
-  function computeCalendarWindow(view, anchorDate, weekStart) {
-    if (view === 'month') {
-      const firstOfMonth = startOfMonth(anchorDate);
-      const d = parseDateKey(firstOfMonth);
-      const lastOfMonth = toDateKey(new Date(d.getFullYear(), d.getMonth() + 1, 0));
-      const gridStart = startOfWeek(firstOfMonth, weekStart);
-      const endWeekStart = startOfWeek(lastOfMonth, weekStart);
-      const gridEnd = addDays(endWeekStart, 6);
-      return { start: gridStart, end: gridEnd, firstOfMonth, lastOfMonth };
-    }
-    if (view === 'week') {
-      const ws = startOfWeek(anchorDate, weekStart);
-      return { start: ws, end: addDays(ws, 6) };
-    }
-    return { start: addDays(anchorDate, -14), end: addDays(anchorDate, 45) };
-  }
-
-  function formatCalendarPeriodTitle(view, anchorDate, win) {
-    if (view === 'month') {
-      const d = parseDateKey(startOfMonth(anchorDate));
-      return d ? d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : anchorDate;
-    }
-    if (view === 'week') {
-      const s = parseDateKey(win.start);
-      const e = parseDateKey(win.end);
-      if (!s || !e) return `${win.start} – ${win.end}`;
-      const sameMonth = s.getMonth() === e.getMonth() && s.getFullYear() === e.getFullYear();
-      const sStr = s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-      const eStr = e.toLocaleDateString(undefined, sameMonth
-        ? { day: 'numeric', year: 'numeric' }
-        : { month: 'short', day: 'numeric', year: 'numeric' });
-      return `${sStr} – ${eStr}`;
-    }
-    if (view === 'agenda') return 'Release Agenda';
-    return 'Release Forecast & Triage';
-  }
-
-  function syncCalendarControls() {
-    const cal = state.calendar;
-    document.querySelectorAll('#cal-view-switch .seg-btn').forEach(b => {
-      b.classList.toggle('active', b.dataset.calView === cal.view);
-    });
-    document.querySelectorAll('#cal-kind-switch .seg-btn').forEach(b => {
-      b.classList.toggle('active', (b.dataset.calKind || '') === cal.kind);
-    });
-    const wkBtn = document.getElementById('cal-week-start-btn');
-    if (wkBtn) {
-      wkBtn.classList.toggle('hidden', cal.view !== 'month' && cal.view !== 'week');
-      wkBtn.textContent = cal.weekStart === 1 ? 'Mon Start' : 'Sun Start';
-    }
-    const msSel = document.getElementById('cal-milestone-filter');
-    if (msSel) msSel.value = cal.milestone;
-    const searchInp = document.getElementById('cal-search');
-    if (searchInp && searchInp.value !== cal.q) searchInp.value = cal.q;
-    const unmon = document.getElementById('cal-include-unmonitored');
-    if (unmon) unmon.checked = cal.includeUnmonitored;
-    const dateInp = document.getElementById('cal-date-jump');
-    if (dateInp) dateInp.value = cal.selectedDate || cal.anchorDate;
-  }
-
-  window.setCalendarView = (view) => {
-    if (!['month', 'week', 'agenda', 'forecast'].includes(view)) return;
-    state.calendar.view = view;
-    saveCalendarPrefs();
-    loadCalendar(false);
+ }
+ function matchesEventFilter(meta, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'warn') return meta.category === 'warn' || Boolean(meta.secondaryWarn);
+  return meta.category === filter;
+ }
+ function renderOverviewEventsToolbar() {
+  const bar = document.getElementById('overview-events-toolbar');
+  if (!bar) return;
+  const decorated = state.events.map(ev => ({ ev, meta: formatEvent(ev.data) }));
+  const counts = {
+   all: decorated.length,
+   warn: decorated.filter(x => matchesEventFilter(x.meta, 'warn')).length,
+   postops: decorated.filter(x => matchesEventFilter(x.meta, 'postops')).length,
+   activity: decorated.filter(x => matchesEventFilter(x.meta, 'activity')).length,
+   system: decorated.filter(x => matchesEventFilter(x.meta, 'system')).length,
   };
-
-  window.setCalendarKind = (kind) => {
-    state.calendar.kind = kind || '';
-    renderCalendar();
-  };
-
-  window.setCalendarStatusFilter = (status) => {
-    state.calendar.statusFilter = status || 'all';
-    renderCalendar();
-  };
-
-  window.onCalendarFilterChange = () => {
-    state.calendar.milestone = document.getElementById('cal-milestone-filter')?.value || '';
-    renderCalendar();
-  };
-
-  window.onCalendarSearchInput = () => debounce('cal-search', () => {
-    state.calendar.q = document.getElementById('cal-search')?.value.trim() || '';
-    renderCalendar();
-  }, 120);
-
-  window.onCalendarUnmonitoredChange = () => {
-    state.calendar.includeUnmonitored = Boolean(document.getElementById('cal-include-unmonitored')?.checked);
-    saveCalendarPrefs();
-    loadCalendar(true);
-  };
-
-  window.toggleCalendarWeekStart = () => {
-    state.calendar.weekStart = state.calendar.weekStart === 1 ? 0 : 1;
-    saveCalendarPrefs();
-    loadCalendar(false);
-  };
-
-  window.stepCalendarPeriod = (delta) => {
-    const cal = state.calendar;
-    if (cal.view === 'month') cal.anchorDate = addMonths(cal.anchorDate, delta);
-    else if (cal.view === 'week') cal.anchorDate = addDays(cal.anchorDate, delta * 7);
-    else cal.anchorDate = addDays(cal.anchorDate, delta * 14);
-    cal.selectedDate = cal.anchorDate;
-    loadCalendar(false);
-  };
-
-  window.jumpCalendarToday = () => {
-    const today = localTodayKey();
-    state.calendar.anchorDate = today;
-    state.calendar.selectedDate = today;
-    loadCalendar(false);
-  };
-
-  window.jumpCalendarToDate = (ymd) => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd || '')) return;
-    state.calendar.anchorDate = ymd;
-    state.calendar.selectedDate = ymd;
-    loadCalendar(false);
-  };
-
-  window.selectCalendarDay = (ymd) => {
-    if (!ymd) return;
-    state.calendar.selectedDate = ymd;
-    if (state.calendar.view === 'month') {
-      const mAnchor = startOfMonth(state.calendar.anchorDate).slice(0, 7);
-      if (ymd.slice(0, 7) !== mAnchor) {
-        state.calendar.anchorDate = ymd;
-        loadCalendar(false);
-        return;
+  const filters = [
+   ['all', 'All'],
+   ['warn', 'Warnings'],
+   ['postops', 'Post-Ops'],
+   ['activity', 'Activity'],
+   ['system', 'System'],
+  ];
+  const pendingN = state.overview.pending.length;
+  bar.replaceChildren(
+   el('div', { class: 'chip-bar' }, ...filters.map(([key, label]) =>
+    el('button', {
+     type: 'button',
+     class: 'chip' + (state.overview.filter === key ? ' active' : ''),
+     text: `${label} (${counts[key]})`,
+     onclick: () => {
+      state.overview.filter = key;
+      renderOverviewEvents();
+     },
+    })
+   )),
+   el('div', { class: 'flex' },
+    el('button', {
+     type: 'button',
+     class: state.overview.paused ? 'btn sm primary' : 'btn sm',
+     text: state.overview.paused
+      ? (pendingN > 0 ? `Resume (+${pendingN})` : 'Resume')
+      : 'Pause',
+     onclick: () => {
+      state.overview.paused = !state.overview.paused;
+      if (!state.overview.paused && state.overview.pending.length > 0) {
+       state.events = state.overview.pending.concat(state.events).slice(0, 100);
+       state.overview.pending = [];
       }
-    }
-    renderCalendar();
-  };
-
-  async function loadCalendar(force = false) {
-    syncCalendarControls();
-    const cal = state.calendar;
-    const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
-    const covered = !force
-      && cal.loadedRange
-      && cal.loadedRange.includeUnmonitored === cal.includeUnmonitored
-      && cal.loadedRange.start <= win.start
-      && cal.loadedRange.end >= win.end;
-
-    if (!covered) {
-      const stage = document.getElementById('cal-stage');
-      if (stage && cal.items.length === 0) {
-        stage.replaceChildren(el('div', { class: 'empty-state', text: 'Loading calendar releases...' }));
-      }
-      try {
-        const fetchStart = cal.view === 'month' ? addDays(win.start, -7) : win.start;
-        const fetchEnd = cal.view === 'month' ? addDays(win.end, 7) : win.end;
-        const url = `/api/v1/calendar?start=${encodeURIComponent(fetchStart + 'T00:00:00Z')}`
-          + `&end=${encodeURIComponent(fetchEnd + 'T23:59:59Z')}`
-          + `&include_unmonitored=${cal.includeUnmonitored ? 'true' : 'false'}`;
-        const d = await apiJson(url);
-        cal.items = d.items || [];
-        cal.loadedRange = { start: fetchStart, end: fetchEnd, includeUnmonitored: cal.includeUnmonitored };
-        const badge = document.getElementById('nav-badge-calendar');
-        if (badge) {
-          badge.textContent = String(cal.items.length);
-          badge.classList.remove('hidden');
-        }
-      } catch (_) {
-        return;
-      }
-    }
-    renderCalendar();
-  }
-
-  function getFilteredCalendarItems() {
-    const cal = state.calendar;
-    const todayKey = localTodayKey();
-    const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
-    const qNeedle = cal.q.toLowerCase();
-
-    const inWindow = [];
-    for (const raw of cal.items) {
-      const meta = classifyCalendarItem(raw, todayKey);
-      if (!meta.dateKey) continue;
-      if (meta.dateKey < win.start || meta.dateKey > win.end) continue;
-      if (cal.kind && meta.kind !== cal.kind) continue;
-      if (cal.milestone && meta.milestoneGroup !== cal.milestone) continue;
-      if (qNeedle) {
-        const hay = `${meta.primaryTitle} ${meta.secondaryTitle} ${meta.metaText} ${meta.badgeText}`.toLowerCase();
-        if (!hay.includes(qNeedle)) continue;
-      }
-      inWindow.push({ raw, meta });
-    }
-
-    const counts = { all: inWindow.length, missing: 0, today: 0, upcoming: 0, downloaded: 0 };
-    for (const entry of inWindow) {
-      if (entry.meta.stateKey === 'missing') counts.missing++;
-      else if (entry.meta.stateKey === 'today') counts.today++;
-      else if (entry.meta.stateKey === 'upcoming') counts.upcoming++;
-      else if (entry.meta.stateKey === 'downloaded') counts.downloaded++;
-    }
-
-    const visible = cal.statusFilter === 'all'
-      ? inWindow
-      : inWindow.filter(entry => entry.meta.stateKey === cal.statusFilter);
-
-    return { win, todayKey, counts, visible };
-  }
-
-  function renderCalendarStatusChips(counts) {
-    const box = document.getElementById('cal-status-chips');
-    if (!box) return;
-    const defs = [
-      { id: 'all', label: 'All', dot: 'all', count: counts.all },
-      { id: 'missing', label: 'Missing', dot: 'missing', count: counts.missing },
-      { id: 'today', label: 'Today', dot: 'today', count: counts.today },
-      { id: 'upcoming', label: 'Upcoming', dot: 'upcoming', count: counts.upcoming },
-      { id: 'downloaded', label: 'Downloaded', dot: 'downloaded', count: counts.downloaded },
-    ];
-    box.replaceChildren(...defs.map(d =>
-      el('button', {
-        class: 'cal-pulse-chip' + (state.calendar.statusFilter === d.id ? ' active' : ''),
-        type: 'button',
-        onclick: () => window.setCalendarStatusFilter(d.id),
-      },
-        el('span', { class: 'cal-dot ' + d.dot }),
-        el('span', { text: d.label }),
-        el('span', { class: 'cal-pulse-count', text: d.count })
-      )
-    ));
-  }
-
-  function renderCalendarCard(entry, opts = {}) {
-    const { raw, meta } = entry;
-    const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
-    const showDatePill = Boolean(opts.showDate);
-    const todayKey = opts.todayKey || localTodayKey();
-
-    return el('article', {
-      class: `cal-card ${meta.rail}`,
-      onclick: () => catId && openItemDrawer(meta.kind, catId),
-    },
-      el('div', { class: 'cal-card-top' },
-        el('div', { style: 'min-width:0;display:flex;flex-direction:column;gap:3px;' },
-          el('div', { class: 'flex', style: 'gap:6px;' },
-            pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
-            showDatePill ? pill(`${meta.dateKey} (${formatRelativeDay(meta.dateKey, todayKey)})`, 'muted') : null
-          ),
-          el('div', { class: 'cal-card-title', text: meta.primaryTitle }),
-          meta.secondaryTitle ? el('div', { class: 'cal-card-sub', text: meta.secondaryTitle }) : null
-        ),
-        pill(meta.label, meta.tone)
-      ),
-      el('div', { class: 'cal-card-meta' },
-        el('span', { class: 'small muted trunc', text: meta.metaText || (meta.kind === 'tv' ? 'TV Series' : 'Movie') }),
-        catId ? el('div', { class: 'flex', style: 'gap:6px;' },
-          el('button', {
-            class: 'btn sm',
-            type: 'button',
-            onclick: (ev) => {
-              ev.stopPropagation();
-              window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
-            },
-          }, 'Search')
-        ) : null
-      )
-    );
-  }
-
-  function renderCalendar() {
-    syncCalendarControls();
-    const cal = state.calendar;
-    const { win, todayKey, counts, visible } = getFilteredCalendarItems();
-
-    const titleEl = document.getElementById('cal-period-title');
-    if (titleEl) titleEl.textContent = formatCalendarPeriodTitle(cal.view, cal.anchorDate, win);
-
-    const summaryEl = document.getElementById('cal-summary');
-    if (summaryEl) {
-      summaryEl.textContent = `${visible.length} of ${counts.all} event(s) · ${win.start} to ${win.end}`;
-    }
-
-    renderCalendarStatusChips(counts);
-
-    const stage = document.getElementById('cal-stage');
-    if (!stage) return;
-
-    if (cal.view === 'month') renderCalendarMonth(stage, win, todayKey, visible);
-    else if (cal.view === 'week') renderCalendarWeek(stage, win, todayKey, visible);
-    else if (cal.view === 'agenda') renderCalendarAgenda(stage, todayKey, visible);
-    else renderCalendarForecast(stage, todayKey, visible);
-  }
-
-  function renderCalendarMonth(stage, win, todayKey, visible) {
-    const cal = state.calendar;
-    if (cal.selectedDate < win.start || cal.selectedDate > win.end) {
-      cal.selectedDate = (todayKey >= win.start && todayKey <= win.end)
-        ? todayKey
-        : (win.firstOfMonth || win.start);
-    }
-
-    const byDate = new Map();
-    for (const entry of visible) {
-      if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
-      byDate.get(entry.meta.dateKey).push(entry);
-    }
-
-    const weekdayNames = cal.weekStart === 1
-      ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-      : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-    const headRow = el('div', { class: 'cal-weekday-row' },
-      ...weekdayNames.map((name, idx) => {
-        const dow = (cal.weekStart + idx) % 7;
-        const isWknd = dow === 0 || dow === 6;
-        return el('div', { class: 'cal-weekday-head' + (isWknd ? ' is-weekend' : ''), text: name });
+      updateWsStatusUi();
+      renderOverviewEvents();
+     },
+    }),
+    state.events.length > 0
+     ? el('button', {
+       type: 'button',
+       class: 'btn sm',
+       text: 'Clear',
+       onclick: () => {
+        state.events = [];
+        state.overview.pending = [];
+        updateWsStatusUi();
+        renderOverviewEvents();
+       },
       })
-    );
-
-    const cells = [];
-    const totalDays = daysBetween(win.start, win.end) + 1;
-    const monthPrefix = (win.firstOfMonth || cal.anchorDate).slice(0, 7);
-
-    for (let i = 0; i < totalDays; i++) {
-      const ymd = addDays(win.start, i);
-      const d = parseDateKey(ymd);
-      const dow = d.getDay();
-      const isWknd = dow === 0 || dow === 6;
-      const isOutside = ymd.slice(0, 7) !== monthPrefix;
-      const isToday = ymd === todayKey;
-      const isSelected = ymd === cal.selectedDate;
-      const dayEntries = byDate.get(ymd) || [];
-
-      const dotStates = [];
-      if (dayEntries.some(e => e.meta.stateKey === 'missing')) dotStates.push('missing');
-      if (dayEntries.some(e => e.meta.stateKey === 'today')) dotStates.push('today');
-      if (dayEntries.some(e => e.meta.stateKey === 'upcoming')) dotStates.push('upcoming');
-      if (dayEntries.some(e => e.meta.stateKey === 'downloaded')) dotStates.push('downloaded');
-
-      const maxShown = 3;
-      const shown = dayEntries.slice(0, maxShown);
-      const overflow = dayEntries.length - shown.length;
-
-      cells.push(el('div', {
-        class: 'cal-day-cell'
-          + (isWknd ? ' is-weekend' : '')
-          + (isOutside ? ' is-outside' : '')
-          + (isToday ? ' is-today' : '')
-          + (isSelected ? ' is-selected' : ''),
-        onclick: () => window.selectCalendarDay(ymd),
-      },
-        el('div', { class: 'cal-day-head' },
-          el('span', { class: 'cal-day-num', text: d.getDate() }),
-          el('div', { class: 'cal-day-dots' },
-            ...dotStates.slice(0, 3).map(st => el('span', { class: 'cal-dot ' + st })),
-            dayEntries.length > 0 ? el('span', { class: 'cal-micro-count', text: dayEntries.length }) : null
-          )
-        ),
-        el('div', { class: 'cal-cell-events' },
-          ...shown.map(({ raw, meta }) => {
-            const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
-            return el('button', {
-              class: `cal-cell-ev ${meta.rail}`,
-              type: 'button',
-              title: `${meta.primaryTitle}${meta.secondaryTitle ? ' — ' + meta.secondaryTitle : ''} (${meta.label})`,
-              onclick: (ev) => {
-                ev.stopPropagation();
-                state.calendar.selectedDate = ymd;
-                if (catId) openItemDrawer(meta.kind, catId);
-                else renderCalendar();
-              },
-            },
-              el('span', { class: 'cal-cell-tag', text: meta.shortBadge }),
-              el('span', { class: 'cal-cell-title', text: meta.primaryTitle })
-            );
-          }),
-          overflow > 0 ? el('button', {
-            class: 'cal-cell-more',
-            type: 'button',
-            text: `+${overflow} more`,
-            onclick: (ev) => {
-              ev.stopPropagation();
-              window.selectCalendarDay(ymd);
-            },
-          }) : null
-        )
-      ));
-    }
-
-    const selectedEntries = byDate.get(cal.selectedDate) || [];
-    const inspector = el('aside', { class: 'cal-inspector', 'aria-label': 'Selected day inspector' },
-      el('div', { class: 'cal-inspector-head' },
-        el('div', { style: 'min-width:0;' },
-          el('div', { class: 'flex', style: 'gap:6px;' },
-            el('strong', { text: formatHumanDay(cal.selectedDate, true) }),
-            pill(formatRelativeDay(cal.selectedDate, todayKey), cal.selectedDate === todayKey ? 'warn' : 'muted')
-          ),
-          el('div', { class: 'small muted', text: `${selectedEntries.length} release(s) scheduled` })
-        ),
-        el('div', { class: 'flex', style: 'gap:4px;' },
-          el('button', {
-            class: 'btn sm',
-            type: 'button',
-            title: 'Previous day',
-            onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, -1)),
-          }, '‹'),
-          el('button', {
-            class: 'btn sm',
-            type: 'button',
-            title: 'Next day',
-            onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, 1)),
-          }, '›')
-        )
+     : null
+   )
+  );
+ }
+ function renderCatalogLink(catalogId) {
+  if (!catalogId || catalogId === 'library') return null;
+  if (catalogId.startsWith('sonarr:')) {
+   return el('button', {
+    type: 'button',
+    class: 'event-link',
+    title: 'Open TV series detail',
+    text: catalogId,
+    onclick: (e) => { e.stopPropagation(); openItemDrawer('tv', catalogId); },
+   });
+  }
+  if (catalogId.startsWith('radarr:')) {
+   return el('button', {
+    type: 'button',
+    class: 'event-link',
+    title: 'Open movie detail',
+    text: catalogId,
+    onclick: (e) => { e.stopPropagation(); openItemDrawer('movie', catalogId); },
+   });
+  }
+  return el('span', { class: 'mono small muted', text: catalogId });
+ }
+ function renderOverviewEvents() {
+  renderOverviewEventsToolbar();
+  const box = document.getElementById('overview-events');
+  if (!box) return;
+  const filtered = state.events
+   .map(ev => ({ ev, meta: formatEvent(ev.data) }))
+   .filter(x => matchesEventFilter(x.meta, state.overview.filter));
+  if (filtered.length === 0) {
+   const msg = state.events.length === 0
+    ? 'Live stream ready — waiting for daemon activity (imports, grabs, guardian audits, post-ops)...'
+    : 'No matching events in the current filter.';
+   box.replaceChildren(el('div', { class: 'small muted', style: 'padding:10px 2px;', text: msg }));
+   return;
+  }
+  const groups = [];
+  for (const item of filtered) {
+   const prev = groups[groups.length - 1];
+   if (prev && prev.meta.groupKey === item.meta.groupKey) {
+    prev.items.push(item.ev);
+   } else {
+    groups.push({ primary: item.ev, meta: item.meta, items: [item.ev] });
+   }
+  }
+  box.replaceChildren(...groups.slice(0, 30).map(group => {
+   const { primary, meta, items } = group;
+   const detailNode = el('div', { class: 'event-detail hidden' },
+    el('pre', {
+     class: 'code-out',
+     text: JSON.stringify(items.length > 1 ? items.map(i => i.data) : primary.data, null, 2),
+    })
+   );
+   const expandBtn = el('button', {
+    type: 'button',
+    class: 'event-expand-btn',
+    'aria-expanded': 'false',
+    title: 'Inspect raw event JSON',
+    text: '▸',
+   });
+   const toggle = (e) => {
+    if (e) e.stopPropagation();
+    const isHidden = detailNode.classList.toggle('hidden');
+    expandBtn.textContent = isHidden ? '▸' : '▾';
+    expandBtn.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
+   };
+   expandBtn.addEventListener('click', toggle);
+   return el('div', { class: `event-item tone-${meta.tone}` },
+    el('div', { class: 'event-row', onclick: toggle },
+     el('div', { class: 'event-main' },
+      pill(meta.badge, meta.tone),
+      meta.dryRun ? pill('Dry-Run', 'muted') : null,
+      items.length > 1 ? pill(`×${items.length}`, 'info') : null,
+      el('span', { class: 'event-headline', text: meta.headline }),
+      renderCatalogLink(meta.catalogId),
+      meta.detail ? el('span', { class: 'event-detail-text', text: meta.detail }) : null
+     ),
+     el('div', { class: 'event-meta' },
+      makeHelpBtn(
+       'event:live',
+       meta.headline,
+       JSON.stringify(items.length > 1 ? items[0].data : primary.data, null, 2),
+       meta.tone === 'bad' || meta.tone === 'warn' ? meta.tone : ''
       ),
-      el('div', { class: 'cal-inspector-list' },
-        ...(selectedEntries.length === 0
-          ? [el('div', { class: 'empty-state', style: 'padding:24px 12px;', text: 'No releases match filters for this day.' })]
-          : selectedEntries.map(entry => renderCalendarCard(entry, { todayKey })))
-      )
-    );
-
-    stage.replaceChildren(
-      el('div', { class: 'cal-month-layout' },
-        el('div', { class: 'cal-month-surface' }, headRow, el('div', { class: 'cal-month-grid' }, ...cells)),
-        inspector
-      )
-    );
+      el('span', { class: 'mono small muted', title: primary.atIso, text: fmtLocalTime(primary.atIso) }),
+      expandBtn
+     )
+    ),
+    detailNode
+   );
+  }));
+ }
+ window.runOverviewScorer = async () => {
+  const title = document.getElementById('ov-scorer-input').value.trim();
+  if (!title) return;
+  const out = document.getElementById('ov-scorer-result');
+  try {
+   const d = await apiJson('/api/v1/scoring/explain?title=' + encodeURIComponent(title));
+   out.replaceChildren(renderScoreExplanationCard(d));
+  } catch (_) {}
+ };
+ function renderScoreExplanationCard(d) {
+  const sp = d.sonarr_parse || {};
+  const mp = d.radarr_parse || {};
+  const epTag = sp.episode_numbers?.length ? `S${String(sp.season_number ?? 0).padStart(2, '0')}E${sp.episode_numbers.map(n => String(n).padStart(2, '0')).join('E')}` : null;
+  return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+   el('div', { class: 'row' },
+    el('div', { class: 'flex' },
+     pill(d.accepted ? 'ACCEPTED' : 'REJECTED', d.accepted ? 'ok' : 'bad'),
+     pill(`Score ${d.total_score ?? 0}`, 'info'),
+     d.parsed?.quality_label ? pill(d.parsed.quality_label, 'violet') : null
+    ),
+    d.parsed?.release_group ? el('span', { class: 'mono small muted', text: 'Group: ' + d.parsed.release_group }) : null
+   ),
+   el('div', { class: 'two-col', style: 'gap:8px;' },
+    el('div', { class: 'small' },
+     el('strong', { text: 'Sonarr Parse: ' }),
+     el('span', { class: 'soft', text: `${sp.series_title || '-'} ${epTag || (sp.full_season ? 'Season ' + (sp.season_number ?? '') : '')} · ${sp.quality?.quality || '-'}` })
+    ),
+    el('div', { class: 'small' },
+     el('strong', { text: 'Radarr Parse: ' }),
+     el('span', { class: 'soft', text: `${mp.movie_title || '-'} ${mp.year ? '(' + mp.year + ')' : ''} ${mp.edition || ''} · ${mp.quality?.quality || '-'}` })
+    )
+   ),
+   (d.reject_reasons || []).length > 0
+    ? el('div', { class: 'small', style: 'color:var(--bad-fg);', text: 'Rejections: ' + d.reject_reasons.join('; ') })
+    : null
+  );
+ }
+ // ---- TV & MOVIES ----
+ window.onTvFilterChange = () => debounce('tv', () => {
+  state.tv.q = document.getElementById('tv-search').value.trim();
+  state.tv.monitored = document.getElementById('tv-monitored-filter').value;
+  state.tv.offset = 0;
+  loadTv();
+ });
+ window.onMoviesFilterChange = () => debounce('movies', () => {
+  state.movies.q = document.getElementById('movies-search').value.trim();
+  state.movies.status = document.getElementById('movies-status-filter').value;
+  state.movies.offset = 0;
+  loadMovies();
+ });
+ function syncMediaViewButtons(kind) {
+  const prefix = kind === 'tv' ? 'tv' : 'mv';
+  const view = state[kind].view;
+  document.getElementById(`${prefix}-view-grid`)?.classList.toggle('active', view === 'grid');
+  document.getElementById(`${prefix}-view-overview`)?.classList.toggle('active', view === 'overview');
+  document.getElementById(`${prefix}-view-table`)?.classList.toggle('active', view === 'table');
+ }
+ window.setMediaView = (kind, view) => {
+  state[kind].view = view;
+  saveMediaViews();
+  syncMediaViewButtons(kind);
+  if (kind === 'tv') loadTv();
+  else loadMovies();
+ };
+ window.setMoviesSub = (sub) => {
+  state.movies.sub = sub;
+  state.movies.offset = 0;
+  document.getElementById('mv-sub-movies').classList.toggle('active', sub === 'movies');
+  document.getElementById('mv-sub-collections').classList.toggle('active', sub === 'collections');
+  document.getElementById('movies-status-filter').classList.toggle('hidden', sub !== 'movies');
+  document.getElementById('mv-view-switch').classList.toggle('hidden', sub !== 'movies');
+  loadMovies();
+ };
+ function tvStatusTone(item) {
+  const m = item.metadata_json || {};
+  const have = m.episode_file_count ?? 0;
+  const total = m.episode_count ?? 0;
+  if (!item.monitored) return 'muted';
+  if (total === 0) return 'muted';
+  if (have >= total) {
+   return String(m.series_status || '').toLowerCase() === 'ended' ? 'ok' : 'info';
   }
-
-  function renderCalendarWeek(stage, win, todayKey, visible) {
-    const byDate = new Map();
-    for (const entry of visible) {
-      if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
-      byDate.get(entry.meta.dateKey).push(entry);
-    }
-
-    const cols = [];
-    for (let i = 0; i < 7; i++) {
-      const ymd = addDays(win.start, i);
-      const d = parseDateKey(ymd);
-      const isToday = ymd === todayKey;
-      const dayEntries = byDate.get(ymd) || [];
-      const wkLabel = d.toLocaleDateString(undefined, { weekday: 'short' });
-      const dateLabel = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-
-      cols.push(el('div', { class: 'cal-week-col' + (isToday ? ' is-today' : '') },
-        el('div', { class: 'cal-week-col-head' },
-          el('div', {},
-            el('div', { class: 'cal-week-dayname', text: wkLabel }),
-            el('div', { class: 'cal-week-daydate', text: dateLabel })
-          ),
-          isToday ? pill('TODAY', 'warn') : pill(String(dayEntries.length), 'muted')
-        ),
-        el('div', { class: 'cal-week-col-body' },
-          ...(dayEntries.length === 0
-            ? [el('div', { class: 'cal-week-empty', text: 'Quiet day' })]
-            : dayEntries.map(({ raw, meta }) => {
-              const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
-              return el('article', {
-                class: `cal-week-card ${meta.rail}`,
-                onclick: () => catId && openItemDrawer(meta.kind, catId),
-              },
-                el('div', { class: 'row', style: 'gap:4px;' },
-                  pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
-                  pill(meta.label, meta.tone)
-                ),
-                el('div', { class: 'cal-week-card-title', text: meta.primaryTitle }),
-                meta.secondaryTitle ? el('div', { class: 'small muted trunc', text: meta.secondaryTitle }) : null,
-                el('div', { class: 'row', style: 'margin-top:auto;padding-top:4px;' },
-                  el('span', { class: 'small muted trunc', text: meta.airTimeLocal || meta.metaText || '' }),
-                  catId ? el('button', {
-                    class: 'btn sm',
-                    type: 'button',
-                    onclick: (ev) => {
-                      ev.stopPropagation();
-                      window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
-                    },
-                  }, 'Search') : null
-                )
-              );
-            }))
-        )
-      ));
-    }
-
-    stage.replaceChildren(el('div', { class: 'cal-week-board' }, ...cols));
+  return 'bad';
+ }
+ function movieStatusTone(availState) {
+  switch (availState) {
+   case 'on_disk': return 'ok';
+   case 'missing_released': return 'bad';
+   case 'in_cinemas': return 'violet';
+   case 'upcoming': return 'info';
+   default: return 'muted';
   }
-
-  function renderAgendaDayBlock(dateStr, rows, todayKey) {
-    const d = parseDateKey(dateStr);
-    const mon = d ? d.toLocaleDateString(undefined, { month: 'short' }) : '-';
-    const dayNum = d ? String(d.getDate()).padStart(2, '0') : '--';
-    const isToday = dateStr === todayKey;
-    const rel = formatRelativeDay(dateStr, todayKey);
-    const dlCount = rows.filter(r => r.meta.stateKey === 'downloaded').length;
-    const missCount = rows.filter(r => r.meta.stateKey === 'missing').length;
-
-    return el('div', { class: 'cal-agenda-day' + (isToday ? ' is-today' : '') },
-      el('div', { class: 'cal-agenda-day-head' },
-        el('div', { class: 'flex', style: 'gap:10px;' },
-          el('div', { class: 'cal-date-badge' },
-            el('span', { class: 'cal-date-badge-mon', text: mon }),
-            el('span', { class: 'cal-date-badge-num', text: dayNum })
-          ),
-          el('div', {},
-            el('div', { class: 'flex', style: 'gap:8px;' },
-              el('strong', { text: formatHumanDay(dateStr, true) }),
-              pill(rel, isToday ? 'warn' : (dateStr < todayKey ? 'muted' : 'info'))
-            ),
-            el('div', { class: 'small muted', text: `${rows.length} release(s)` })
-          )
-        ),
-        el('div', { class: 'flex', style: 'gap:6px;' },
-          missCount > 0 ? pill(`${missCount} missing`, 'bad') : null,
-          dlCount > 0 ? pill(`${dlCount} downloaded`, 'ok') : null
-        )
-      ),
-      el('div', { class: 'cal-cards-grid' }, ...rows.map(r => renderCalendarCard(r, { todayKey })))
-    );
+ }
+ function movieStatusText(item, availState) {
+  const countdown = availState === 'upcoming' && item.effective_release_date ? fmtRelative(item.effective_release_date) : null;
+  switch (availState) {
+   case 'on_disk': return 'On Disk';
+   case 'missing_released': return 'Released · Missing';
+   case 'in_cinemas': return 'In Cinemas';
+   case 'upcoming': return countdown ? `Upcoming · ${countdown}` : 'Upcoming';
+   case 'tba': return 'TBA';
+   case 'unmonitored': return 'Unmonitored';
+   default: return availState || 'Unknown';
   }
-
-  function renderCalendarAgenda(stage, todayKey, visible) {
-    if (visible.length === 0) {
-      stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
-      return;
-    }
-
-    const groups = new Map();
-    for (const entry of visible) {
-      if (!groups.has(entry.meta.dateKey)) groups.set(entry.meta.dateKey, []);
-      groups.get(entry.meta.dateKey).push(entry);
-    }
-
-    const pastDays = [];
-    const currentAndFutureDays = [];
-    for (const [dateStr, rows] of groups.entries()) {
-      if (dateStr < todayKey) pastDays.push([dateStr, rows]);
-      else currentAndFutureDays.push([dateStr, rows]);
-    }
-
-    const nodes = [];
-    if (pastDays.length > 0) {
-      const expandPastByDefault = currentAndFutureDays.length === 0
-        || state.calendar.statusFilter === 'missing'
-        || state.calendar.statusFilter === 'downloaded';
-      const pastEventsCount = pastDays.reduce((acc, [, r]) => acc + r.length, 0);
-      const pastMissing = pastDays.reduce((acc, [, r]) => acc + r.filter(x => x.meta.stateKey === 'missing').length, 0);
-      nodes.push(
-        el('details', { class: 'cal-collapse-group', open: expandPastByDefault },
-          el('summary', {},
-            el('div', { class: 'flex', style: 'gap:8px;' },
-              el('span', { text: `Earlier in Window (${pastDays.length} days · ${pastEventsCount} releases)` }),
-              pastMissing > 0 ? pill(`${pastMissing} missing`, 'bad') : null
-            ),
-            el('span', { class: 'small muted', text: 'Click to toggle history' })
-          ),
-          el('div', { class: 'cal-collapse-body' }, ...pastDays.map(([dt, rows]) => renderAgendaDayBlock(dt, rows, todayKey)))
-        )
-      );
-    }
-
-    for (const [dt, rows] of currentAndFutureDays) {
-      nodes.push(renderAgendaDayBlock(dt, rows, todayKey));
-    }
-
-    stage.replaceChildren(el('div', { class: 'cal-agenda-wrap' }, ...nodes));
+ }
+ function buildPosterMedia(title, year, eyebrow, monitored, posterUrl, seedText, cls = 'media-poster') {
+  const box = el('div', { class: cls, style: `background:${bannerGradient(seedText)};` });
+  const safeUrl = safeHttpsUrl(posterUrl);
+  if (safeUrl) {
+   const img = el('img', {
+    class: 'media-poster-img',
+    src: safeUrl,
+    alt: title || 'Poster',
+    loading: 'lazy',
+    onerror: () => img.remove(),
+   });
+   box.appendChild(img);
   }
-
-  function renderCalendarForecast(stage, todayKey, visible) {
-    if (visible.length === 0) {
-      stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
-      return;
-    }
-
-    const weekHorizon = addDays(todayKey, 7);
-    const missing = [];
-    const todayItems = [];
-    const next7 = [];
-    const later = [];
-    const acquired = [];
-
-    for (const entry of visible) {
-      const { dateKey, stateKey } = entry.meta;
-      if (stateKey === 'missing') missing.push(entry);
-      else if (stateKey === 'downloaded') acquired.push(entry);
-      else if (dateKey === todayKey) todayItems.push(entry);
-      else if (dateKey > todayKey && dateKey <= weekHorizon) next7.push(entry);
-      else if (dateKey > weekHorizon) later.push(entry);
-      else acquired.push(entry);
-    }
-
-    // Newest missing releases first for immediate triage
-    missing.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
-    acquired.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
-
-    const makeSection = (title, tone, entries, extraCls = '') => {
-      if (entries.length === 0) return null;
-      return el('section', { class: `cal-forecast-section ${extraCls}` },
-        el('div', { class: 'cal-forecast-head' },
-          el('div', { class: 'flex', style: 'gap:8px;' },
-            el('strong', { text: title }),
-            pill(String(entries.length), tone)
-          )
-        ),
-        el('div', { class: 'cal-cards-grid' }, ...entries.map(e => renderCalendarCard(e, { showDate: true, todayKey })))
-      );
-    };
-
-    const sections = [
-      makeSection('Needs Attention — Aired & Missing', 'bad', missing, 'is-urgent'),
-      makeSection('Dropping Today', 'warn', todayItems, 'is-today'),
-      makeSection('Next 7 Days', 'info', next7),
-      makeSection('Later in Window', 'muted', later),
-    ].filter(Boolean);
-
-    if (acquired.length > 0) {
-      sections.push(
-        el('details', { class: 'cal-collapse-group', open: sections.length === 0 || state.calendar.statusFilter === 'downloaded' },
-          el('summary', {},
-            el('div', { class: 'flex', style: 'gap:8px;' },
-              el('span', { text: 'Completed & Past Unmonitored' }),
-              pill(String(acquired.length), 'ok')
-            ),
-            el('span', { class: 'small muted', text: 'Click to toggle' })
-          ),
-          el('div', { class: 'cal-collapse-body' },
-            el('div', { class: 'cal-cards-grid' }, ...acquired.map(e => renderCalendarCard(e, { showDate: true, todayKey })))
-          )
-        )
-      );
-    }
-
-    stage.replaceChildren(el('div', { class: 'cal-forecast-wrap' }, ...sections));
+  if (cls === 'media-poster') {
+   box.appendChild(
+    el('div', { class: 'media-poster-top' },
+     el('span', { title: monitored ? 'Monitored' : 'Unmonitored' }, svgIcon(monitored ? 'bookmarkOn' : 'bookmarkOff', 14)),
+     year ? el('span', { class: 'media-poster-year', text: String(year) }) : null
+    )
+   );
+   box.appendChild(
+    el('div', {},
+     eyebrow ? el('div', { class: 'media-poster-eyebrow', text: eyebrow }) : null,
+     el('div', { class: 'media-poster-title', text: title })
+    )
+   );
+  } else {
+   box.appendChild(el('span', { text: title || '-' }));
   }
-
-  window.exportCalendarIcs = () => {
-    const { visible } = getFilteredCalendarItems();
-    if (!visible.length) {
-      toast('No visible calendar events to export.', 'warn');
-      return;
-    }
-    const escIcs = (s) => String(s || '')
-      .replace(/\\/g, '\\\\')
-      .replace(/;/g, '\\;')
-      .replace(/,/g, '\\,')
-      .replace(/\r?\n/g, '\\n');
-    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    const lines = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'PRODID:-//Monarr//Release Calendar//EN',
-      'CALSCALE:GREGORIAN',
-      'X-WR-CALNAME:Monarr Release Calendar',
+  return box;
+ }
+ function renderMediaLegend(kind) {
+  const defs = kind === 'tv'
+   ? [
+     ['var(--info)', 'Continuing (All Aired)'],
+     ['var(--ok)', 'Ended (Complete)'],
+     ['var(--bad)', 'Missing Episodes (Monitored)'],
+     ['var(--unmon)', 'Unmonitored / TBA'],
+    ]
+   : [
+     ['var(--ok)', 'On Disk'],
+     ['var(--bad)', 'Released · Missing'],
+     ['var(--violet)', 'In Cinemas'],
+     ['var(--info)', 'Upcoming'],
+     ['var(--unmon)', 'Unmonitored / TBA'],
     ];
-    visible.forEach(({ raw, meta }, idx) => {
-      const dCompact = meta.dateKey.replace(/-/g, '');
-      const nextCompact = addDays(meta.dateKey, 1).replace(/-/g, '');
-      const uid = `${raw.node_id || raw.catalog_item_id || raw.id || idx}-${dCompact}@monarr.local`;
-      const summary = meta.secondaryTitle
-        ? `${meta.primaryTitle} (${meta.shortBadge}) - ${meta.secondaryTitle}`
-        : `${meta.primaryTitle} (${meta.shortBadge})`;
-      const desc = [meta.badgeText, meta.label, meta.metaText].filter(Boolean).join(' | ');
-      lines.push(
-        'BEGIN:VEVENT',
-        `UID:${escIcs(uid)}`,
-        `DTSTAMP:${stamp}`,
-        `DTSTART;VALUE=DATE:${dCompact}`,
-        `DTEND;VALUE=DATE:${nextCompact}`,
-        `SUMMARY:${escIcs(summary)}`,
-        `DESCRIPTION:${escIcs(desc)}`,
-        'END:VEVENT'
-      );
-    });
-    lines.push('END:VCALENDAR');
-    const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `monarr-calendar-${state.calendar.anchorDate}.ics`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast(`Exported ${visible.length} event(s) to .ics`, 'ok');
-  };
-
-  function renderCalendarRow(item) {
-    const todayKey = localTodayKey();
-    const meta = classifyCalendarItem(item, todayKey);
-    const id = item.catalog_item_id || (item.source !== 'horizon' ? item.id : null);
-    return el('div', {
-      class: `row ${meta.rail}`,
-      style: 'padding:8px 11px;border-radius:6px;background:var(--panel);border:1px solid var(--border);cursor:pointer;',
-      onclick: () => id && openItemDrawer(meta.kind, id),
-    },
+  return el('div', { class: 'arr-legend' },
+   el('div', { class: 'arr-legend-items' },
+    ...defs.map(([color, label]) =>
+     el('span', { class: 'arr-legend-item' },
+      el('span', { class: 'arr-legend-swatch', style: `background:${color};` }),
+      el('span', { text: label })
+     )
+    )
+   ),
+   el('span', { class: 'small muted', text: 'Click any item to open Hero Detail, Seasons & Provenance' })
+  );
+ }
+ async function loadTv() {
+  syncMediaViewButtons('tv');
+  const box = document.getElementById('tv-container');
+  const pager = document.getElementById('tv-pager');
+  try {
+   const url = `/api/v1/library?kind=tv&offset=${state.tv.offset}&limit=${state.tv.limit}` +
+    (state.tv.q ? '&q=' + encodeURIComponent(state.tv.q) : '');
+   const d = await apiJson(url);
+   let items = d.items || [];
+   if (state.tv.monitored === 'true') items = items.filter(i => i.monitored);
+   if (state.tv.monitored === 'false') items = items.filter(i => !i.monitored);
+   state.tv.total = d.total ?? items.length;
+   document.getElementById('tv-summary').textContent = `TV Series (Sonarr) · ${state.tv.total} tracked`;
+   if (items.length === 0) {
+    box.replaceChildren(el('div', { class: 'empty-state', text: 'No TV series match current filter.' }));
+   } else if (state.tv.view === 'grid') {
+    box.replaceChildren(
+     el('div', { class: 'media-grid' }, ...items.map(renderTvCard)),
+     renderMediaLegend('tv')
+    );
+   } else if (state.tv.view === 'overview') {
+    box.replaceChildren(
+     renderTvOverview(items),
+     renderMediaLegend('tv')
+    );
+   } else {
+    box.replaceChildren(renderMediaTable(items, 'tv'));
+   }
+   renderPager(pager, state.tv.offset, state.tv.limit, state.tv.total, (off) => {
+    state.tv.offset = off;
+    loadTv();
+   });
+  } catch (_) {}
+ }
+ function renderTvCard(item) {
+  const m = item.metadata_json || {};
+  const have = m.episode_file_count ?? 0;
+  const total = m.episode_count ?? 0;
+  const pct = total > 0 ? Math.min(100, Math.round((have / total) * 100)) : 0;
+  const tone = tvStatusTone(item);
+  const eyebrow = [m.network, m.certification].filter(Boolean).join(' · ') || 'TV Series';
+  return el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
+   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster'),
+   el('div', { class: 'poster-progress' },
+    el('div', { class: `poster-progress-fill ${tone}`, style: `width:${pct}%;` })
+   ),
+   el('div', { class: 'media-body' },
+    el('div', { class: 'media-title trunc', text: item.title }),
+    el('div', { class: 'media-meta-line' },
+     solidPill(`${have} / ${total}`, tone),
+     el('span', { class: 'trunc', text: item.quality_profile || 'default' })
+    )
+   )
+  );
+ }
+ function renderTvOverview(items) {
+  return el('div', { class: 'arr-overview-list' }, ...items.map(item => {
+   const m = item.metadata_json || {};
+   const have = m.episode_file_count ?? 0;
+   const total = m.episode_count ?? 0;
+   const tone = tvStatusTone(item);
+   return el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('tv', item.id) },
+    buildPosterMedia(item.title, item.year, m.network, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
+    el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
+     el('div', { class: 'row' },
       el('div', { class: 'flex', style: 'min-width:0;' },
-        el('span', { class: 'mono small muted', text: meta.dateKey || '-' }),
-        pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
-        el('span', {
-          class: 'soft trunc',
-          text: meta.secondaryTitle ? `${meta.primaryTitle} — ${meta.secondaryTitle}` : meta.primaryTitle,
-        })
+       svgIcon(item.monitored ? 'bookmarkOn' : 'bookmarkOff', 14),
+       el('strong', { style: 'font-size:15px;', text: item.title }),
+       item.year ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
       ),
-      el('div', { class: 'flex' },
-        meta.metaText ? el('span', { class: 'small muted', text: meta.metaText }) : null,
-        pill(meta.label, meta.tone)
-      )
+      solidPill(`${have} / ${total} Episodes`, tone)
+     ),
+     m.overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: m.overview }) : null,
+     el('div', { class: 'flex', style: 'margin-top:auto;' },
+      m.network ? pill(m.network, 'muted') : null,
+      pill(item.quality_profile || 'default', 'info'),
+      m.series_status ? pill(m.series_status, 'muted') : null,
+      pill(fmtBytes(m.size_on_disk), 'muted')
+     )
+    )
+   );
+  }));
+ }
+ async function loadMovies() {
+  syncMediaViewButtons('movies');
+  const box = document.getElementById('movies-container');
+  const pager = document.getElementById('movies-pager');
+  if (state.movies.sub === 'collections') {
+   try {
+    if (!state.movies.collections) {
+     state.movies.collections = await apiJson('/api/v1/movies/collections');
+    }
+    const q = state.movies.q.toLowerCase();
+    const filtered = (state.movies.collections || []).filter(c =>
+     !q || (c.title || '').toLowerCase().includes(q)
     );
-  }
-
-  // ---- HORIZON ----
-  function syncHorizonControls() {
-    const sub = state.horizon.sub;
-    document.querySelectorAll('#horizon-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.dsub === sub));
-    const showFilters = sub === 'premieres' || sub === 'recent' || sub === 'next';
-    document.getElementById('horizon-month-bar').classList.toggle('hidden', sub !== 'premieres');
-    document.getElementById('horizon-filter-bar').classList.toggle('hidden', !showFilters);
-    document.getElementById('horizon-milestone').classList.toggle('hidden', sub !== 'premieres' && sub !== 'next');
-    document.getElementById('horizon-network').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
-    document.getElementById('horizon-genre').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
-    document.getElementById('horizon-sort').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
-    document.getElementById('horizon-hide-in-library-wrap').classList.toggle('hidden', sub !== 'premieres' && sub !== 'recent');
-    document.getElementById('horizon-in-library-wrap').classList.toggle('hidden', sub !== 'next');
-    const monthInput = document.getElementById('horizon-month-input');
-    if (monthInput && state.horizon.month) monthInput.value = state.horizon.month;
-  }
-
-  function populateHorizonSelect(selectId, values, currentVal, allLabel) {
-    const sel = document.getElementById(selectId);
-    if (!sel) return;
-    const opts = [el('option', { value: '', text: allLabel })];
-    const seen = new Set();
-    for (const val of (values || [])) {
-      if (!val || seen.has(val)) continue;
-      seen.add(val);
-      opts.push(el('option', { value: val, text: val }));
+    const slice = filtered.slice(state.movies.offset, state.movies.offset + state.movies.limit);
+    document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${filtered.length} TMDb collections`;
+    if (slice.length === 0) {
+     box.replaceChildren(el('div', { class: 'empty-state', text: 'No collections match filter.' }));
+    } else {
+     box.replaceChildren(el('div', { class: 'table-wrap' },
+      el('table', {},
+       el('thead', {}, el('tr', {},
+        el('th', { text: 'Collection' }), el('th', { text: 'TMDb ID' }),
+        el('th', { text: 'Monitored' }), el('th', { text: 'Profile' }), el('th', { text: 'Root Path' })
+       )),
+       el('tbody', {}, ...slice.map(c => el('tr', {},
+        el('td', { text: c.title || '-' }),
+        el('td', { class: 'mono', text: c.tmdb_id ?? '-' }),
+        el('td', {}, pill(c.monitored ? 'Monitored' : 'Unmonitored', c.monitored ? 'ok' : 'muted')),
+        el('td', { text: c.quality_profile || '-' }),
+        el('td', { class: 'mono small muted', text: c.root_path || '-' })
+       )))
+      )
+     ));
     }
-    if (currentVal && !seen.has(currentVal)) {
-      opts.push(el('option', { value: currentVal, text: currentVal }));
-    }
-    sel.replaceChildren(...opts);
-    sel.value = currentVal || '';
-  }
-
-  window.setHorizonSub = (sub) => {
-    state.horizon.sub = sub;
-    syncHorizonControls();
-    loadHorizon();
-  };
-
-  window.onHorizonFilterChange = () => {
-    state.horizon.kind = document.getElementById('horizon-kind').value;
-    state.horizon.milestone = document.getElementById('horizon-milestone').value;
-    state.horizon.network = document.getElementById('horizon-network').value;
-    state.horizon.genre = document.getElementById('horizon-genre').value;
-    state.horizon.sort = document.getElementById('horizon-sort').value || 'date';
-    state.horizon.inLibrary = document.getElementById('horizon-in-library').checked;
-    state.horizon.hideInLibrary = document.getElementById('horizon-hide-in-library').checked;
-    state.horizon.q = document.getElementById('horizon-search').value;
-    debounce('horizon', loadHorizon, 180);
-  };
-
-  window.stepHorizonMonth = (delta) => {
-    const m = /^(\d{4})-(\d{2})$/.exec(state.horizon.month || '');
-    const now = new Date();
-    const y = m ? Number(m[1]) : now.getUTCFullYear();
-    const mo = m ? Number(m[2]) - 1 : now.getUTCMonth();
-    const shifted = new Date(Date.UTC(y, mo + delta, 1));
-    const ym = shifted.getUTCFullYear() + '-' + String(shifted.getUTCMonth() + 1).padStart(2, '0');
-    state.horizon.month = ym;
-    const inp = document.getElementById('horizon-month-input');
-    if (inp) inp.value = ym;
-    loadHorizon();
-  };
-
-  window.setHorizonMonth = (ym) => {
-    if (!/^\d{4}-\d{2}$/.test(ym || '')) return;
-    state.horizon.month = ym;
-    loadHorizon();
-  };
-
-  window.trackHorizonTitle = async (titleId) => {
-    try {
-      await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/track`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      toast('Added title to Monarr tracking', 'ok');
-      refreshBadges();
-      loadHorizon();
-    } catch (_) {}
-  };
-
-  window.hideHorizonTitle = async (titleId) => {
-    try {
-      await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/state`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ curation_state: 'ignored' }),
-      });
-      toast('Hidden from Horizon views', 'ok');
-      loadHorizon();
-    } catch (_) {}
-  };
-
-  function fmtCountdown(isoUtc, hasExact) {
-    if (!isoUtc) return '-';
-    const diffMs = new Date(isoUtc).getTime() - Date.now();
-    if (!Number.isFinite(diffMs)) return '-';
-    if (!hasExact) {
-      const days = Math.ceil(diffMs / 86400000);
-      if (days === 0) return 'Today';
-      if (days === 1) return 'Tomorrow';
-      if (days < 0) return `${Math.abs(days)}d ago`;
-      return `in ${days}d`;
-    }
-    const mins = Math.round(diffMs / 60000);
-    if (mins <= 0) return `${Math.abs(mins)}m ago`;
-    const d = Math.floor(mins / 1440);
-    const h = Math.floor((mins % 1440) / 60);
-    const m = mins % 60;
-    if (d > 0) return `${d}d ${h}h`;
-    return `${h}h ${m}m`;
-  }
-
-  function milestoneLabel(m) {
-    const map = {
-      episode_air: ['Air', 'info'],
-      theatrical: ['Theatrical', 'violet'],
-      digital: ['Digital / VOD', 'ok'],
-      streaming: ['Streaming', 'info'],
-      physical_bluray: ['Blu-ray', 'muted'],
-      physical_4k: ['4K UHD', 'warn'],
-    };
-    return map[m] || [m || '-', 'muted'];
-  }
-
-  function safeHttpsUrl(url) {
-    return typeof url === 'string' && url.startsWith('https://') ? url : null;
-  }
-
-  function makeBackdropFallback(card) {
-    return el('div', {
-      class: 'horizon-backdrop-fallback',
-      style: `background:${bannerGradient(card.title || card.title_id || 'horizon')};`,
-      text: card.network || (card.kind === 'movie' ? 'Movie' : 'TV Series'),
+    renderPager(pager, state.movies.offset, state.movies.limit, filtered.length, (off) => {
+     state.movies.offset = off;
+     loadMovies();
     });
+   } catch (_) {}
+   return;
+  }
+  try {
+   const url = `/api/v1/library?kind=movie&offset=${state.movies.offset}&limit=${state.movies.limit}` +
+    (state.movies.q ? '&q=' + encodeURIComponent(state.movies.q) : '') +
+    (state.movies.status ? '&availability=' + encodeURIComponent(state.movies.status) : '');
+   const d = await apiJson(url);
+   const items = d.items || [];
+   state.movies.total = d.total ?? items.length;
+   document.getElementById('movies-summary').textContent = `Movies (Radarr) · ${state.movies.total} tracked films`;
+   if (items.length === 0) {
+    box.replaceChildren(el('div', { class: 'empty-state', text: 'No movies match current filter.' }));
+   } else if (state.movies.view === 'grid') {
+    box.replaceChildren(
+     el('div', { class: 'media-grid' }, ...items.map(renderMovieCard)),
+     renderMediaLegend('movie')
+    );
+   } else if (state.movies.view === 'overview') {
+    box.replaceChildren(
+     renderMovieOverview(items),
+     renderMediaLegend('movie')
+    );
+   } else {
+    box.replaceChildren(renderMediaTable(items, 'movie'));
+   }
+   renderPager(pager, state.movies.offset, state.movies.limit, state.movies.total, (off) => {
+    state.movies.offset = off;
+    loadMovies();
+   });
+  } catch (_) {}
+ }
+ function renderMovieCard(item) {
+  const m = item.metadata_json || {};
+  const onDisk = item.status === 'available';
+  const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
+  const tone = movieStatusTone(availState);
+  const statusText = movieStatusText(item, availState);
+  const eyebrow = m.studio || m.collection_title || 'Movie';
+  return el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
+   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster'),
+   el('div', { class: 'poster-progress' },
+    el('div', { class: `poster-progress-fill ${tone}`, style: 'width:100%;' })
+   ),
+   el('div', { class: 'media-body' },
+    el('div', { class: 'media-title trunc', text: item.title }),
+    el('div', { class: 'media-meta-line' },
+     solidPill(statusText, tone),
+     el('span', { class: 'trunc', text: item.quality_profile || 'default' })
+    )
+   )
+  );
+ }
+ function renderMovieOverview(items) {
+  return el('div', { class: 'arr-overview-list' }, ...items.map(item => {
+   const m = item.metadata_json || {};
+   const onDisk = item.status === 'available';
+   const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
+   const tone = movieStatusTone(availState);
+   const statusText = movieStatusText(item, availState);
+   return el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('movie', item.id) },
+    buildPosterMedia(item.title, item.year, m.studio, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
+    el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
+     el('div', { class: 'row' },
+      el('div', { class: 'flex', style: 'min-width:0;' },
+       svgIcon(item.monitored ? 'bookmarkOn' : 'bookmarkOff', 14),
+       el('strong', { style: 'font-size:15px;', text: item.title }),
+       item.year ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
+      ),
+      solidPill(statusText, tone)
+     ),
+     m.overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: m.overview }) : null,
+     el('div', { class: 'flex', style: 'margin-top:auto;' },
+      m.studio ? pill(m.studio, 'muted') : null,
+      pill(item.quality_profile || 'default', 'info'),
+      m.collection_title ? pill(m.collection_title, 'violet') : null,
+      pill(fmtBytes(m.size_on_disk), 'muted')
+     )
+    )
+   );
+  }));
+ }
+ function renderMediaTable(items, kind) {
+  return el('div', { class: 'table-wrap' },
+   el('table', {},
+    el('thead', {}, el('tr', {},
+     el('th', { style: 'width:34px;', text: '' }),
+     el('th', { text: 'Title' }),
+     el('th', { text: kind === 'tv' ? 'Network' : 'Studio' }),
+     el('th', { text: 'Profile' }),
+     el('th', { text: kind === 'tv' ? 'Episodes' : 'Status' }),
+     el('th', { text: 'Size on Disk' })
+    )),
+    el('tbody', {}, ...items.map(it => {
+     const m = it.metadata_json || {};
+     const availState = it.availability_state || (it.status === 'available' ? 'on_disk' : (it.monitored ? 'missing_released' : 'unmonitored'));
+     const statusCell = kind === 'tv'
+      ? el('td', {}, solidPill(`${m.episode_file_count ?? 0} / ${m.episode_count ?? 0}`, tvStatusTone(it)))
+      : el('td', {},
+        el('div', { class: 'flex' },
+         solidPill(movieStatusText(it, availState), movieStatusTone(availState)),
+         (availState === 'in_cinemas' || availState === 'upcoming') && it.effective_release_date
+          ? el('span', { class: 'mono small muted', text: fmtDate(it.effective_release_date) })
+          : null
+        )
+       );
+     return el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
+      el('td', {}, svgIcon(it.monitored ? 'bookmarkOn' : 'bookmarkOff', 14)),
+      el('td', {},
+       el('strong', { text: it.title }),
+       it.year ? el('span', { class: 'small muted', text: ` (${it.year})` }) : null
+      ),
+      el('td', { class: 'small soft', text: (kind === 'tv' ? m.network : m.studio) || '-' }),
+      el('td', {}, pill(it.quality_profile || 'default', 'muted')),
+      statusCell,
+      el('td', { class: 'mono', text: fmtBytes(m.size_on_disk) })
+     );
+    }))
+   )
+  );
+ }
+ function renderPager(container, offset, limit, total, onPage) {
+  const start = total === 0 ? 0 : offset + 1;
+  const end = Math.min(offset + limit, total);
+  const hasPrev = offset > 0;
+  const hasNext = offset + limit < total;
+  container.replaceChildren(
+   el('span', { class: 'mono', text: `Showing ${start}–${end} of ${total}` }),
+   el('div', { class: 'flex' },
+    el('button', { class: 'btn sm', disabled: !hasPrev, onclick: () => onPage(Math.max(0, offset - limit)) }, 'Previous'),
+    el('button', { class: 'btn sm', disabled: !hasNext, onclick: () => onPage(offset + limit) }, 'Next')
+   )
+  );
+ }
+ // ---- DETAIL DRAWER (TV / MOVIE + PROVENANCE + RENAME) ----
+ async function openItemDrawer(kind, itemId) {
+  state.drawer = { kind, itemId, sub: 'main', data: null };
+  document.getElementById('detail-drawer').classList.remove('hidden');
+  document.getElementById('drawer-title').textContent = 'Loading...';
+  document.getElementById('drawer-subtitle').textContent = itemId;
+  document.getElementById('drawer-actions').replaceChildren();
+  document.getElementById('drawer-tabs').replaceChildren();
+  document.getElementById('drawer-body').replaceChildren(el('div', { class: 'muted', text: 'Fetching catalog detail...' }));
+  await loadDrawerData();
+ }
+ window.closeDrawer = () => {
+  document.getElementById('detail-drawer').classList.add('hidden');
+ };
+ async function loadDrawerData() {
+  const { kind, itemId } = state.drawer;
+  try {
+   const url = kind === 'tv' ? `/api/v1/tv/${encodeURIComponent(itemId)}` : `/api/v1/movies/${encodeURIComponent(itemId)}`;
+   const data = await apiJson(url);
+   state.drawer.data = data;
+   const item = data.item || {};
+   const meta = (kind === 'tv' ? data.series_meta : data.movie_meta) || {};
+   document.getElementById('drawer-title').textContent = `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}`;
+   document.getElementById('drawer-subtitle').textContent = [
+    kind === 'tv' ? meta.series_type : meta.studio,
+    meta.network || meta.collection_title,
+    item.quality_profile,
+    item.root_path,
+   ].filter(Boolean).join(' · ');
+   document.getElementById('drawer-actions').replaceChildren(
+    el('button', { class: 'btn primary sm', onclick: () => window.openInteractiveSearch(itemId, {}) }, 'Interactive Search')
+   );
+   const tabs = [
+    { id: 'main', label: kind === 'tv' ? 'Seasons & Episodes' : 'Movie & Availability' },
+    { id: 'rename', label: 'Organizer Rename' },
+    { id: 'provenance', label: 'Provenance & Inodes' },
+   ];
+   document.getElementById('drawer-tabs').replaceChildren(...tabs.map(t =>
+    el('button', {
+     class: 'chip' + (state.drawer.sub === t.id ? ' active' : ''),
+     text: t.label,
+     onclick: () => {
+      state.drawer.sub = t.id;
+      document.querySelectorAll('#drawer-tabs .chip').forEach(c => c.classList.toggle('active', c.textContent === t.label));
+      renderDrawerBody();
+     },
+    })
+   ));
+   renderDrawerBody();
+  } catch (_) {}
+ }
+ async function renderDrawerBody() {
+  const body = document.getElementById('drawer-body');
+  const { kind, itemId, sub, data } = state.drawer;
+  if (!data) return;
+  if (sub === 'rename') {
+   body.replaceChildren(el('div', { class: 'muted', text: 'Computing Organizer rename plan...' }));
+   try {
+    const rep = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/rename-preview`);
+    const items = rep.items || [];
+    body.replaceChildren(
+     el('div', { class: 'row' },
+      el('strong', { text: `${items.length} file(s) inspected` }),
+      el('div', { class: 'flex' },
+       el('button', { class: 'btn sm', onclick: () => applyRenameFromDrawer(itemId, true) }, 'Dry-Run'),
+       el('button', {
+        class: 'btn primary sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+        onclick: () => applyRenameFromDrawer(itemId, false),
+       }, 'Apply Safe Renames')
+      )
+     ),
+     items.length === 0
+      ? el('div', { class: 'empty-state', text: 'No media files mapped yet for rename.' })
+      : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...items.map(it =>
+       el('div', { class: 'subbox view-stack', style: 'gap:5px;' },
+        el('div', { class: 'flex' },
+         pill(it.safe_to_rename ? 'SAFE (nlink <= 1)' : 'BLOCKED: ' + (it.block_reason || 'inode/HnR'), it.safe_to_rename ? 'ok' : 'bad')
+        ),
+        el('div', { class: 'mono small muted', text: 'From: ' + (it.current_path || '-') }),
+        el('div', { class: 'mono small soft', text: 'To:   ' + (it.proposed_path || '-') })
+       )
+      ))
+    );
+   } catch (_) {}
+   return;
+  }
+  if (sub === 'provenance') {
+   body.replaceChildren(el('div', { class: 'muted', text: 'Inspecting Catalog <-> Indexer <-> Transfer <-> Inode provenance...' }));
+   try {
+    const pv = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/provenance`);
+    const ov = pv.overall_safety || {};
+    body.replaceChildren(
+     el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+      el('div', { class: 'flex' },
+       pill(ov.safe_to_delete_file ? 'Safe Delete' : 'Protected Inode/HnR', ov.safe_to_delete_file ? 'ok' : 'bad'),
+       pill(ov.safe_to_transcode_in_place ? 'Safe Transcode' : 'No In-Place Mutate', ov.safe_to_transcode_in_place ? 'ok' : 'warn'),
+       ov.hnr_locked ? pill('HnR Locked', 'warn') : null
+      ),
+      el('div', { class: 'small soft', text: pv.explain_summary || (ov.reasons || []).join('; ') || '-' }),
+      el('div', { class: 'flex' }, ...(pv.external_ids || []).map(x => pill(`${x.scheme}: ${x.value}`, 'info')))
+     ),
+     el('div', { class: 'subbox' },
+      el('div', { style: 'font-weight:600;margin-bottom:6px;', text: `Disk Files (${(pv.files || []).length})` }),
+      ...(pv.files || []).length === 0
+       ? [el('div', { class: 'small muted', text: 'No tracked files.' })]
+       : (pv.files || []).map(f => el('div', { class: 'small mono', style: 'margin-bottom:4px;' },
+        `${f.file?.path || f.path || '-'} [nlink=${f.nlink ?? '?'}]`
+       ))
+     ),
+     el('div', { class: 'subbox' },
+      el('div', { style: 'font-weight:600;margin-bottom:6px;', text: `Transfers (${(pv.transfers || []).length})` }),
+      ...(pv.transfers || []).length === 0
+       ? [el('div', { class: 'small muted', text: 'No linked transfers.' })]
+       : (pv.transfers || []).map(t => el('div', { class: 'small mono', style: 'margin-bottom:4px;' },
+        `${t.binding?.release_title || '-'} [${t.binding?.state || '-'}]`
+       ))
+     )
+    );
+   } catch (_) {}
+   return;
+  }
+  if (kind === 'tv') {
+   const item = data.item || {};
+   const sm = data.series_meta || {};
+   const st = data.stats || {};
+   const presetSel = el('select', { id: 'drawer-tv-preset' },
+    ...['all', 'future', 'missing', 'existing', 'firstSeason', 'latestSeason', 'pilot', 'recent', 'monitorSpecials', 'unmonitorSpecials', 'none']
+     .map(p => el('option', { value: p, text: 'Preset: ' + p }))
+   );
+   const seasons = data.seasons || [];
+   const heroPoster = buildPosterMedia(item.title || itemId, item.year, sm.network, item.monitored, sm.poster_url, item.title || itemId, 'arr-hero-poster');
+   const hero = el('div', { class: 'arr-hero', style: `background:${bannerGradient(item.title || itemId)};` },
+    heroPoster,
+    el('div', { style: 'flex:1;min-width:0;' },
+     el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;' },
+      el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
+      solidPill(sm.series_status || 'continuing', String(sm.series_status || '').toLowerCase() === 'ended' ? 'ok' : 'info')
+     ),
+     el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;' },
+      sm.network ? solidPill(sm.network, 'muted') : null,
+      solidPill(item.quality_profile || 'default', 'muted'),
+      solidPill(`${st.episode_file_count ?? 0}/${st.episode_count ?? 0} Episodes`, (st.episode_file_count ?? 0) >= (st.episode_count ?? 0) ? 'ok' : 'bad'),
+      solidPill(fmtBytes(st.total_size_bytes), 'muted'),
+      ...(data.tags || []).map(t => solidPill('#' + t, 'violet'))
+     ),
+     sm.overview ? el('p', { class: 'arr-hero-overview', text: sm.overview }) : null
+    )
+   );
+   body.replaceChildren(
+    hero,
+    el('div', { class: 'subbox row', style: 'flex-wrap:wrap;' },
+     el('div', { class: 'flex' },
+      pill(`Monitored: ${st.monitored_count ?? 0}`, 'ok'),
+      item.root_path ? el('span', { class: 'mono small muted', text: item.root_path }) : null
+     ),
+     el('div', { class: 'flex' },
+      presetSel,
+      el('button', {
+       class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+       onclick: async () => {
+        await apiJson(`/api/v1/tv/${encodeURIComponent(itemId)}/monitor`, {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ monitor_type: presetSel.value }),
+        });
+        toast('Updated monitoring preset: ' + presetSel.value, 'ok');
+        loadDrawerData();
+       },
+      }, 'Apply Monitor')
+     )
+    ),
+    ...seasons.map((s, idx) => {
+     const sn = s.season_number ?? 0;
+     const ss = s.stats || {};
+     const eps = s.episodes || [];
+     const sAvail = ss.available_count ?? 0;
+     const sTotal = ss.episode_count ?? eps.length;
+     return el('details', { class: 'season-box', open: idx === seasons.length - 1 || seasons.length <= 2 },
+      el('summary', {},
+       el('span', { class: 'flex' },
+        svgIcon(s.monitored !== false ? 'bookmarkOn' : 'bookmarkOff', 13),
+        el('span', { text: sn === 0 ? 'Specials' : `Season ${sn}` }),
+        solidPill(`${sAvail}/${sTotal}`, sAvail >= sTotal && sTotal > 0 ? 'ok' : (sAvail > 0 ? 'warn' : 'bad'))
+       ),
+       el('button', {
+        class: 'btn sm',
+        onclick: (ev) => {
+         ev.preventDefault();
+         ev.stopPropagation();
+         window.openInteractiveSearch(itemId, { season: sn });
+        },
+       }, 'Search Season')
+      ),
+      el('div', { class: 'table-wrap', style: 'border:none;border-radius:0;' },
+       el('table', {},
+        el('thead', {}, el('tr', {},
+         el('th', { text: '#' }), el('th', { text: 'Episode' }), el('th', { text: 'Air Date' }),
+         el('th', { text: 'Quality' }), el('th', { text: 'Monitor' }), el('th', { text: '' })
+        )),
+        el('tbody', {}, ...eps.map(e => {
+         const ep = e.node || {};
+         const det = e.details;
+         const f = e.file;
+         const qLabel = f ? (det?.quality_json?.quality || f.quality_label || 'file') : null;
+         const airMs = ep.air_or_release_at ? Date.parse(ep.air_or_release_at) : NaN;
+         const isFuture = Number.isFinite(airMs) && airMs > Date.now();
+         const isTba = !ep.air_or_release_at;
+         let epPill;
+         let searchBtn;
+         if (f) {
+          epPill = pill(`${qLabel}${ep.cutoff_met ? ' ✓' : ' (upgrade)'}`, ep.cutoff_met ? 'ok' : 'warn');
+          searchBtn = el('button', { class: 'btn sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+         } else if (!ep.monitored) {
+          epPill = pill('Unmonitored', 'muted');
+          searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.65;', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+         } else if (isTba) {
+          epPill = pill('TBA', 'muted');
+          searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+         } else if (isFuture) {
+          epPill = pill(`Airs ${fmtRelative(ep.air_or_release_at)}`, 'info');
+          searchBtn = el('button', { class: 'btn sm', style: 'opacity:0.55;', title: 'Not released yet — click to force interactive search', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+         } else {
+          epPill = pill('Released · Missing', 'warn');
+          searchBtn = el('button', { class: 'btn primary sm', onclick: () => window.openInteractiveSearch(itemId, { node_id: ep.id }) }, 'Search');
+         }
+         return el('tr', {},
+          el('td', { class: 'mono', text: 'E' + String(ep.secondary_index ?? 0).padStart(2, '0') }),
+          el('td', { text: ep.title || '-' }),
+          el('td', { class: 'mono small', text: ep.air_or_release_at ? `${fmtDate(ep.air_or_release_at)} (${fmtRelative(ep.air_or_release_at)})` : 'TBA' }),
+          el('td', {}, epPill),
+          el('td', {}, el('button', {
+           class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+           onclick: async () => {
+            await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/nodes/${encodeURIComponent(ep.id)}`, {
+             method: 'PATCH',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ monitored: !ep.monitored }),
+            });
+            loadDrawerData();
+           },
+          }, svgIcon(ep.monitored ? 'bookmarkOn' : 'bookmarkOff', 12), ep.monitored ? 'Yes' : 'No')),
+          el('td', {}, searchBtn)
+         );
+        }))
+       )
+      )
+     );
+    })
+   );
+   return;
+  }
+  // Movie drawer
+  const item = data.item || {};
+  const mm = data.movie_meta || {};
+  const stages = [
+   { key: 'announced', label: 'Announced', date: null, reached: true },
+   { key: 'in_cinemas', label: 'In Cinemas', date: mm.in_cinemas, reached: Boolean(mm.in_cinemas && new Date(mm.in_cinemas) <= new Date()) },
+   { key: 'digital', label: 'Digital', date: mm.digital_release, reached: Boolean(mm.digital_release && new Date(mm.digital_release) <= new Date()) },
+   { key: 'physical', label: 'Physical', date: mm.physical_release, reached: Boolean(mm.physical_release && new Date(mm.physical_release) <= new Date()) },
+  ];
+  const movieHeroPoster = buildPosterMedia(item.title || itemId, item.year, mm.studio, item.monitored, mm.poster_url, item.title || itemId, 'arr-hero-poster');
+  const movieHero = el('div', { class: 'arr-hero', style: `background:${bannerGradient(item.title || itemId)};` },
+   movieHeroPoster,
+   el('div', { style: 'flex:1;min-width:0;' },
+    el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;' },
+     el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
+     solidPill(data.available_now ? 'Availability Met' : 'Waiting Window', data.available_now ? 'ok' : 'warn')
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;' },
+     mm.studio ? solidPill(mm.studio, 'muted') : null,
+     solidPill(item.quality_profile || 'default', 'muted'),
+     solidPill('MinAvail: ' + (mm.minimum_availability || 'released'), 'info'),
+     mm.collection_title ? solidPill(mm.collection_title, 'violet') : null,
+     ...(data.tags || []).map(t => solidPill('#' + t, 'muted'))
+    ),
+    mm.overview ? el('p', { class: 'arr-hero-overview', text: mm.overview }) : null
+   )
+  );
+  body.replaceChildren(
+   movieHero,
+   el('div', { class: 'avail-stepper' }, ...stages.map(st =>
+    el('div', { class: 'avail-step' + (st.reached ? ' reached' : '') },
+     el('span', { class: 'step-dot' }),
+     el('strong', { class: 'small', text: st.label }),
+     el('span', { class: 'mono small muted', text: fmtDate(st.date) })
+    )
+   )),
+   el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+    el('strong', { class: 'small', text: `Tracked Files (${(data.files || []).length})` }),
+    ...(data.files || []).length === 0
+     ? [el('div', { class: 'small muted', text: 'No movie file on disk yet.' })]
+     : (data.files || []).map(f => el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
+      el('div', { class: 'mono small soft trunc', text: f.path || '-' }),
+      el('div', { class: 'flex' }, pill(f.quality_label || '-', 'info'), pill(fmtBytes(f.size_bytes), 'muted'))
+     ))
+   )
+  );
+ }
+ async function applyRenameFromDrawer(itemId, dryRun) {
+  try {
+   const res = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/rename-apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: dryRun }),
+   });
+   toast(`${dryRun ? 'Dry-run' : 'Applied'}: ${(res.renamed || []).length} renamed, ${(res.skipped || []).length} skipped`, 'ok');
+   renderDrawerBody();
+  } catch (_) {}
+ }
+ // ---- CALENDAR (HUMAN-FACTORS MULTI-VIEW WORKSPACE) ----
+ function parseDateKey(ymd) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').slice(0, 10));
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+ }
+ window.loadCalendar = loadCalendar;
+ function toDateKey(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+ }
+ function addDays(ymd, delta) {
+  const d = parseDateKey(ymd) || new Date();
+  d.setDate(d.getDate() + delta);
+  return toDateKey(d);
+ }
+ function startOfMonth(ymd) {
+  const d = parseDateKey(ymd) || new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+ }
+ function addMonths(ymd, delta) {
+  const d = parseDateKey(ymd) || new Date();
+  const day = d.getDate();
+  const target = new Date(d.getFullYear(), d.getMonth() + delta, 1);
+  const maxDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(day, maxDay));
+  return toDateKey(target);
+ }
+ function startOfWeek(ymd, weekStart) {
+  const d = parseDateKey(ymd) || new Date();
+  const dow = d.getDay();
+  const diff = (dow - weekStart + 7) % 7;
+  d.setDate(d.getDate() - diff);
+  return toDateKey(d);
+ }
+ function daysBetween(aYmd, bYmd) {
+  const ma = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(aYmd || ''));
+  const mb = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(bYmd || ''));
+  if (!ma || !mb) return 0;
+  const ua = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+  const ub = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+  return Math.round((ub - ua) / 86400000);
+ }
+ function formatRelativeDay(ymd, todayKey) {
+  const diff = daysBetween(todayKey, ymd);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  if (diff === -1) return 'Yesterday';
+  if (diff > 1) return `in ${diff}d`;
+  return `${Math.abs(diff)}d ago`;
+ }
+ function formatHumanDay(ymd, includeWeekday = true) {
+  const d = parseDateKey(ymd);
+  if (!d) return ymd || '-';
+  return d.toLocaleDateString(undefined, includeWeekday
+   ? { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' }
+   : { month: 'short', day: 'numeric', year: 'numeric' });
+ }
+ function extractAirTimeLocal(item) {
+  const raw = item.air_date_utc || item.release_time_utc;
+  if (!raw) return null;
+  const s = String(raw);
+  const dt = new Date(s);
+  if (Number.isNaN(dt.getTime())) return null;
+  const isUtcMidnight = dt.getUTCHours() === 0 && dt.getUTCMinutes() === 0 && dt.getUTCSeconds() === 0;
+  if (item.has_exact_time === false || (item.has_exact_time == null && isUtcMidnight)) return null;
+  return dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+ }
+ function formatHeatBreakdown(heatScore, heatSignals, rating) {
+  const parts = [];
+  const sig = heatSignals && typeof heatSignals === 'object' ? heatSignals : {};
+  if (heatScore > 0) parts.push(`Heat ${heatScore}/100`);
+  if (sig.tvmaze_weight > 0) parts.push(`TVMaze ${sig.tvmaze_weight}`);
+  if (sig.pogdesign_users > 0) parts.push(`${Number(sig.pogdesign_users).toLocaleString()} followers`);
+  if (sig.tmdb_trending_rank > 0) parts.push(`TMDb #${sig.tmdb_trending_rank}`);
+  else if (sig.tmdb_popularity > 0) parts.push(`TMDb pop ${Math.round(sig.tmdb_popularity)}`);
+  if (sig.reddit_mentions > 0) parts.push(`${sig.reddit_mentions} Reddit thread${sig.reddit_mentions === 1 ? '' : 's'}`);
+  if (typeof rating === 'number' && rating > 0) parts.push(`\u2605 ${rating.toFixed(1)}`);
+  return parts.join(' \u00b7 ');
+ }
+ function renderHeatMeter(heatScore, heatSignals, rating, opts = {}) {
+  const score = Number(heatScore || 0);
+  if (score <= 0 && !opts.alwaysShow) return null;
+  if (opts.compact && score < 30) return null;
+  const tier = score >= 80 ? 'blazing' : (score >= 55 ? 'hot' : (score >= 30 ? 'warm' : 'quiet'));
+  const barsOn = score >= 80 ? 4 : (score >= 55 ? 3 : (score >= 30 ? 2 : 1));
+  const heights = [4, 6, 8, 10];
+  const tip = formatHeatBreakdown(score, heatSignals, rating) || `Heat ${score}/100`;
+  return el('span', { class: `cal-heat-meter ${tier}`, title: tip },
+   score >= 80 ? el('span', { text: '\uD83D\uDD25' }) : null,
+   el('span', { class: 'cal-heat-bars', 'aria-hidden': 'true' },
+    ...heights.map((h, idx) => el('span', {
+     class: 'cal-heat-bar' + (idx < barsOn ? ' on' : ''),
+     style: `height:${h}px;`,
+    }))
+   ),
+   opts.compact ? null : el('span', { text: score })
+  );
+ }
+ function shortLanguageCode(lang) {
+  if (!lang) return null;
+  const l = String(lang).trim();
+  if (!l || l.toLowerCase() === 'english' || l.toLowerCase() === 'en') return null;
+  const map = {
+   japanese: 'JA', korean: 'KO', spanish: 'ES', french: 'FR', german: 'DE',
+   italian: 'IT', portuguese: 'PT', chinese: 'ZH', mandarin: 'ZH', cantonese: 'ZH',
+   hindi: 'HI', turkish: 'TR', danish: 'DA', swedish: 'SV', norwegian: 'NO',
+   polish: 'PL', dutch: 'NL', russian: 'RU', thai: 'TH', arabic: 'AR',
+  };
+  return map[l.toLowerCase()] || l.slice(0, 2).toUpperCase();
+ }
+ function classifyCalendarItem(item, todayKey) {
+  const dateKey = String(item.release_date || item.air_date_utc || item.release_time_utc || '').slice(0, 10);
+  const kind = item.kind === 'movie' ? 'movie' : 'tv';
+  const evType = item.event_type || item.milestone || (kind === 'tv' ? 'episode_air' : 'digital_release');
+  const isOverlay = item.source === 'horizon' && !item.catalog_item_id;
+  let milestoneGroup = 'episode';
+  let shortBadge = 'EP';
+  let badgeText = 'Episode';
+  if (kind === 'tv' && (evType === 'episode_air' || item.season != null || item.episode != null)) {
+   milestoneGroup = 'episode';
+   const s = String(item.season ?? 0).padStart(2, '0');
+   const e = String(item.episode ?? 0).padStart(2, '0');
+   shortBadge = item.season != null && item.episode != null ? `S${s}E${e}` : 'TV';
+   badgeText = shortBadge;
+  } else if (evType === 'in_cinemas' || evType === 'theatrical') {
+   milestoneGroup = 'cinema';
+   shortBadge = 'Cinema';
+   badgeText = 'In Cinemas';
+  } else if (evType === 'digital_release' || evType === 'digital') {
+   milestoneGroup = 'digital';
+   shortBadge = 'Digital';
+   badgeText = 'Digital / VOD';
+  } else if (evType === 'physical_release' || evType === 'physical_bluray' || evType === 'physical_4k') {
+   milestoneGroup = 'physical';
+   shortBadge = evType === 'physical_4k' ? '4K UHD' : 'Disc';
+   badgeText = evType === 'physical_4k' ? '4K UHD' : 'Physical / Disc';
+  } else if (evType === 'streaming') {
+   milestoneGroup = 'streaming';
+   shortBadge = 'Stream';
+   badgeText = 'Streaming';
+  } else if (kind === 'movie') {
+   milestoneGroup = 'digital';
+   shortBadge = 'Movie';
+   badgeText = 'Movie Release';
+  }
+  const rawFlags = new Set(Array.isArray(item.flags) ? item.flags : []);
+  const isNewSeries = Boolean(
+   item.is_new_series
+   || item.premiere_kind === 'new_series'
+   || rawFlags.has('new_series')
+   || (kind === 'tv' && item.season === 1 && item.episode === 1)
+  );
+  const isSeasonPremiere = !isNewSeries && kind === 'tv' && Boolean(
+   item.premiere_kind === 'returning_season'
+   || rawFlags.has('returning_season')
+   || (item.season > 1 && item.episode === 1)
+  );
+  if (isNewSeries) rawFlags.add('new_series');
+  else if (isSeasonPremiere) rawFlags.add('season_premiere');
+  if (kind === 'tv' && item.season === 0) rawFlags.add('special');
+  if (item.show_type && String(item.show_type).toLowerCase() === 'mini-series') rawFlags.add('limited');
+  if (item.is_streaming) rawFlags.add('streaming');
+  const langCode = shortLanguageCode(item.language);
+  const showType = item.show_type || '';
+  const isNoiseShowType = ['reality', 'talk show', 'news', 'variety', 'game show'].includes(String(showType).toLowerCase());
+  const heatScore = Number(item.heat_score || 0);
+  const heatSignals = item.heat_signals || {};
+  const rating = typeof item.rating === 'number' ? item.rating : null;
+
+  const monitored = item.monitored !== false;
+  let stateKey = 'upcoming';
+  let label = 'Upcoming';
+  let tone = kind === 'movie' ? 'violet' : 'info';
+  let rail = kind === 'movie' ? 'cal-rail-upcoming-movie' : 'cal-rail-upcoming-tv';
+  if (isOverlay) {
+   stateKey = 'radar';
+   if (kind === 'movie') {
+    label = 'Radar Movie';
+    tone = 'violet';
+    rail = 'cal-radar-movie';
+   } else if (isNewSeries) {
+    label = 'New Series';
+    tone = 'ok';
+    rail = 'cal-radar-new';
+   } else if (isSeasonPremiere) {
+    label = 'Premiere';
+    tone = 'info';
+    rail = 'cal-radar-returning';
+   } else {
+    label = 'Horizon';
+    tone = 'info';
+    rail = 'cal-radar-returning';
+   }
+  } else if (!monitored) {
+   stateKey = 'unmonitored';
+   label = 'Unmonitored';
+   tone = 'muted';
+   rail = 'cal-rail-unmonitored';
+  } else if (item.has_file) {
+   stateKey = 'downloaded';
+   if (item.cutoff_met === false) {
+    label = 'Upgradeable';
+    tone = 'info';
+    rail = 'cal-rail-upgrade';
+   } else {
+    label = 'Downloaded';
+    tone = 'ok';
+    rail = 'cal-rail-downloaded';
+   }
+  } else if (dateKey && dateKey === todayKey) {
+   stateKey = 'today';
+   label = kind === 'tv' ? 'Airs Today' : 'Releases Today';
+   tone = 'warn';
+   rail = 'cal-rail-today';
+  } else if (dateKey && dateKey < todayKey) {
+   stateKey = 'missing';
+   label = 'Missing';
+   tone = 'bad';
+   rail = 'cal-rail-missing';
+  }
+  const primaryTitle = kind === 'tv'
+   ? (item.series_title || item.title || 'Untitled Series')
+   : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`;
+  const secondaryTitle = kind === 'tv'
+   ? (item.series_title && item.title && item.title !== item.series_title ? item.title : '')
+   : [badgeText, item.certification].filter(Boolean).join(' · ');
+  const airTimeLocal = extractAirTimeLocal(item);
+  const metaParts = [
+   item.network || item.studio,
+   airTimeLocal,
+   item.runtime ? `${item.runtime}m` : null,
+   item.quality_profile,
+  ].filter(Boolean);
+  return {
+   dateKey,
+   kind,
+   monitored,
+   isOverlay,
+   isNewSeries,
+   isSeasonPremiere,
+   flags: Array.from(rawFlags),
+   langCode,
+   showType,
+   isNoiseShowType,
+   heatScore,
+   heatSignals,
+   rating,
+   stateKey,
+   label,
+   tone,
+   rail,
+   milestoneGroup,
+   shortBadge,
+   badgeText,
+   airTimeLocal,
+   primaryTitle,
+   secondaryTitle,
+   metaText: metaParts.join(' · '),
+  };
+ }
+ function collapseBingeDrops(entries) {
+  const groups = new Map();
+  const order = [];
+  for (const entry of entries) {
+   const { raw, meta } = entry;
+   if (meta.kind === 'tv' && meta.milestoneGroup === 'episode' && raw.season != null && raw.episode != null) {
+    const showKey = raw.catalog_item_id || raw.title_id || meta.primaryTitle.toLowerCase();
+    const gKey = `${meta.dateKey}|${showKey}|s${raw.season}`;
+    if (!groups.has(gKey)) {
+     groups.set(gKey, []);
+     order.push({ type: 'group', key: gKey });
+    }
+    groups.get(gKey).push(entry);
+   } else {
+    order.push({ type: 'single', entry });
+   }
+  }
+  const out = [];
+  for (const item of order) {
+   if (item.type === 'single') {
+    out.push(item.entry);
+    continue;
+   }
+   const list = groups.get(item.key) || [];
+   if (list.length < 3) {
+    out.push(...list);
+    continue;
+   }
+   const sorted = list.slice().sort((a, b) => (a.raw.episode ?? 0) - (b.raw.episode ?? 0));
+   const first = sorted[0];
+   const last = sorted[sorted.length - 1];
+   const sNum = String(first.raw.season ?? 0).padStart(2, '0');
+   const eMin = String(first.raw.episode ?? 1).padStart(2, '0');
+   const eMax = String(last.raw.episode ?? sorted.length).padStart(2, '0');
+   const dlCount = sorted.filter(x => x.raw.has_file).length;
+   const anyOverlay = sorted.every(x => x.meta.isOverlay);
+   const maxHeat = sorted.reduce((m, x) => Math.max(m, x.meta.heatScore || 0), 0);
+   const flagSet = new Set(['binge_drop']);
+   for (const x of sorted) {
+    for (const f of (x.meta.flags || [])) {
+     if (f !== 'special') flagSet.add(f);
+    }
+   }
+   const baseMeta = Object.assign({}, first.meta);
+   baseMeta.isBingeDrop = true;
+   baseMeta.bingeEpisodes = sorted;
+   baseMeta.shortBadge = `S${sNum}E${eMin}\u2013E${eMax}`;
+   baseMeta.badgeText = `${sorted.length} Episodes (Binge Drop)`;
+   baseMeta.secondaryTitle = `${sorted.length} episodes dropping${dlCount > 0 && !anyOverlay ? ` \u00b7 ${dlCount}/${sorted.length} on disk` : ''}`;
+   baseMeta.heatScore = maxHeat;
+   baseMeta.flags = Array.from(flagSet);
+   if (!anyOverlay) {
+    if (dlCount === sorted.length) {
+     baseMeta.stateKey = 'downloaded';
+     baseMeta.label = `${dlCount}/${sorted.length} Downloaded`;
+     baseMeta.tone = 'ok';
+     baseMeta.rail = 'cal-rail-downloaded';
+    } else if (first.meta.stateKey === 'missing') {
+     baseMeta.label = `${sorted.length - dlCount} Missing`;
+    } else if (dlCount > 0) {
+     baseMeta.label = `${dlCount}/${sorted.length} Ready`;
+     baseMeta.tone = 'info';
+    }
+   }
+   out.push({ raw: first.raw, meta: baseMeta });
+  }
+  return out;
+ }
+ function computeCalendarWindow(view, anchorDate, weekStart) {
+  if (view === 'month') {
+   const firstOfMonth = startOfMonth(anchorDate);
+   const d = parseDateKey(firstOfMonth);
+   const lastOfMonth = toDateKey(new Date(d.getFullYear(), d.getMonth() + 1, 0));
+   const gridStart = startOfWeek(firstOfMonth, weekStart);
+   const endWeekStart = startOfWeek(lastOfMonth, weekStart);
+   const gridEnd = addDays(endWeekStart, 6);
+   return { start: gridStart, end: gridEnd, firstOfMonth, lastOfMonth };
+  }
+  if (view === 'week') {
+   const ws = startOfWeek(anchorDate, weekStart);
+   return { start: ws, end: addDays(ws, 6) };
+  }
+  return { start: addDays(anchorDate, -14), end: addDays(anchorDate, 45) };
+ }
+ function formatCalendarPeriodTitle(view, anchorDate, win) {
+  if (view === 'month') {
+   const d = parseDateKey(startOfMonth(anchorDate));
+   return d ? d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : anchorDate;
+  }
+  if (view === 'week') {
+   const s = parseDateKey(win.start);
+   const e = parseDateKey(win.end);
+   if (!s || !e) return `${win.start} – ${win.end}`;
+   const sameMonth = s.getMonth() === e.getMonth() && s.getFullYear() === e.getFullYear();
+   const sStr = s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+   const eStr = e.toLocaleDateString(undefined, sameMonth
+    ? { day: 'numeric', year: 'numeric' }
+    : { month: 'short', day: 'numeric', year: 'numeric' });
+   return `${sStr} – ${eStr}`;
+  }
+  if (view === 'agenda') return 'Release Agenda';
+  return 'Release Forecast & Triage';
+ }
+ function syncCalendarControls() {
+  const cal = state.calendar;
+  document.querySelectorAll('#cal-view-switch .seg-btn').forEach(b => {
+   b.classList.toggle('active', b.dataset.calView === cal.view);
+  });
+  document.querySelectorAll('#cal-kind-switch .seg-btn').forEach(b => {
+   b.classList.toggle('active', (b.dataset.calKind || '') === cal.kind);
+  });
+  const wkBtn = document.getElementById('cal-week-start-btn');
+  if (wkBtn) {
+   wkBtn.classList.toggle('hidden', cal.view !== 'month' && cal.view !== 'week');
+   wkBtn.textContent = cal.weekStart === 1 ? 'Mon Start' : 'Sun Start';
+  }
+  const msSel = document.getElementById('cal-milestone-filter');
+  if (msSel) msSel.value = cal.milestone;
+  const searchInp = document.getElementById('cal-search');
+  if (searchInp && searchInp.value !== cal.q) searchInp.value = cal.q;
+  const unmon = document.getElementById('cal-include-unmonitored');
+  if (unmon) unmon.checked = cal.includeUnmonitored;
+  const dateInp = document.getElementById('cal-date-jump');
+  if (dateInp) dateInp.value = cal.selectedDate || cal.anchorDate;
+  document.querySelectorAll('#cal-horizon-mode .seg-btn').forEach(b => {
+   b.classList.toggle('active', b.dataset.hmode === cal.horizonMode);
+  });
+  const layersBox = document.getElementById('cal-horizon-layers');
+  if (layersBox) {
+   layersBox.classList.toggle('hidden', cal.horizonMode === 'off');
+   const activeMap = {
+    new_series: cal.showNewSeries,
+    season_premiere: cal.showSeasonPremieres,
+    movies: cal.showHorizonMovies,
+    hot_only: cal.hotOnly,
+    hide_reality: cal.hideRealityTalk,
+   };
+   layersBox.querySelectorAll('.cal-layer-pill').forEach(btn => {
+    btn.classList.toggle('active', Boolean(activeMap[btn.dataset.hlayer]));
+   });
+  }
+  const emptyBanner = document.getElementById('cal-horizon-empty-banner');
+  if (emptyBanner) {
+   const titlesTotal = cal.horizonStats ? Number(cal.horizonStats.titles_total || 0) : null;
+   emptyBanner.classList.toggle('hidden', cal.horizonMode === 'off' || titlesTotal == null || titlesTotal > 0);
+  }
+ }
+ window.setCalendarHorizonMode = (mode) => {
+  if (!['off', 'premieres', 'all'].includes(mode)) return;
+  state.calendar.horizonMode = mode;
+  saveCalendarPrefs();
+  loadCalendar(true);
+ };
+ window.toggleHorizonLayer = (layer) => {
+  const cal = state.calendar;
+  if (layer === 'new_series') cal.showNewSeries = !cal.showNewSeries;
+  else if (layer === 'season_premiere') cal.showSeasonPremieres = !cal.showSeasonPremieres;
+  else if (layer === 'movies') cal.showHorizonMovies = !cal.showHorizonMovies;
+  else if (layer === 'hot_only') cal.hotOnly = !cal.hotOnly;
+  else if (layer === 'hide_reality') cal.hideRealityTalk = !cal.hideRealityTalk;
+  saveCalendarPrefs();
+  renderCalendar();
+ };
+ window.setCalendarView = (view) => {
+  if (!['month', 'week', 'agenda', 'forecast'].includes(view)) return;
+  state.calendar.view = view;
+  saveCalendarPrefs();
+  loadCalendar(false);
+ };
+ window.setCalendarKind = (kind) => {
+  state.calendar.kind = kind || '';
+  renderCalendar();
+ };
+ window.setCalendarStatusFilter = (status) => {
+  state.calendar.statusFilter = status || 'all';
+  renderCalendar();
+ };
+ window.onCalendarFilterChange = () => {
+  state.calendar.milestone = document.getElementById('cal-milestone-filter')?.value || '';
+  renderCalendar();
+ };
+ window.onCalendarSearchInput = () => debounce('cal-search', () => {
+  state.calendar.q = document.getElementById('cal-search')?.value.trim() || '';
+  renderCalendar();
+ }, 120);
+ window.onCalendarUnmonitoredChange = () => {
+  state.calendar.includeUnmonitored = Boolean(document.getElementById('cal-include-unmonitored')?.checked);
+  saveCalendarPrefs();
+  loadCalendar(true);
+ };
+ window.toggleCalendarWeekStart = () => {
+  state.calendar.weekStart = state.calendar.weekStart === 1 ? 0 : 1;
+  saveCalendarPrefs();
+  loadCalendar(false);
+ };
+ window.stepCalendarPeriod = (delta) => {
+  const cal = state.calendar;
+  if (cal.view === 'month') cal.anchorDate = addMonths(cal.anchorDate, delta);
+  else if (cal.view === 'week') cal.anchorDate = addDays(cal.anchorDate, delta * 7);
+  else cal.anchorDate = addDays(cal.anchorDate, delta * 14);
+  cal.selectedDate = cal.anchorDate;
+  loadCalendar(false);
+ };
+ window.jumpCalendarToday = () => {
+  const today = localTodayKey();
+  state.calendar.anchorDate = today;
+  state.calendar.selectedDate = today;
+  loadCalendar(false);
+ };
+ window.jumpCalendarToDate = (ymd) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd || '')) return;
+  state.calendar.anchorDate = ymd;
+  state.calendar.selectedDate = ymd;
+  loadCalendar(false);
+ };
+ window.selectCalendarDay = (ymd) => {
+  if (!ymd) return;
+  state.calendar.selectedDate = ymd;
+  if (state.calendar.view === 'month') {
+   const mAnchor = startOfMonth(state.calendar.anchorDate).slice(0, 7);
+   if (ymd.slice(0, 7) !== mAnchor) {
+    state.calendar.anchorDate = ymd;
+    loadCalendar(false);
+    return;
+   }
+  }
+  renderCalendar();
+ };
+ // ---- YOUTUBE & YT-DLP ----
+ function clearYoutubeDevicePoll() {
+  if (state.youtube.devicePollTimer) {
+   clearInterval(state.youtube.devicePollTimer);
+   state.youtube.devicePollTimer = null;
+  }
+ }
+ async function loadYoutube() {
+  try {
+   const [st, chData, vidData] = await Promise.all([
+    apiJson('/api/v1/youtube/status'),
+    apiJson('/api/v1/youtube/channels?limit=500'),
+    apiJson(buildYoutubeVideosUrl()),
+   ]);
+   state.youtube.status = st;
+   state.youtube.channels = chData.items || [];
+   state.youtube.videos = vidData.items || [];
+   renderYoutubeHeader(st, chData.total ?? state.youtube.channels.length, vidData.total ?? state.youtube.videos.length);
+   populateYoutubeChannelSelect(state.youtube.channels);
+   if (state.youtube.subtab === 'channels') renderYoutubeChannels();
+   else renderYoutubeVideos();
+  } catch (e) {
+   toast('YouTube load error: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+ function buildYoutubeVideosUrl() {
+  const p = new URLSearchParams();
+  p.set('limit', '200');
+  if (state.youtube.vstatus) p.set('status', state.youtube.vstatus);
+  if (state.youtube.vchannel) p.set('channel_id', state.youtube.vchannel);
+  if (state.youtube.vq) p.set('q', state.youtube.vq);
+  return '/api/v1/youtube/videos?' + p.toString();
+ }
+ function renderYoutubeHeader(st, chTotal, vidTotal) {
+  const pills = document.getElementById('yt-health-pills');
+  const modBanner = document.getElementById('yt-module-banner');
+  const oauthPanel = document.getElementById('yt-oauth-panel');
+  const acctBadge = document.getElementById('yt-account-badge');
+  const discBtn = document.getElementById('yt-disconnect-btn');
+  const cidInput = document.getElementById('yt-client-id');
+  const ruriInput = document.getElementById('yt-redirect-uri');
+  const statsBox = document.getElementById('yt-stats-summary');
+  const chCountEl = document.getElementById('yt-count-channels');
+  const vidCountEl = document.getElementById('yt-count-videos');
+  const ytBin = st?.binaries?.yt_dlp;
+  const ffBin = st?.binaries?.ffmpeg;
+  const accounts = st?.oauth?.accounts || [];
+  const connected = accounts.find(a => a.status === 'connected') || accounts[0] || null;
+  if (pills) {
+   pills.replaceChildren(
+    pill(ytBin && ytBin.available ? `yt-dlp ${ytBin.version || 'ok'}` : 'yt-dlp missing', ytBin && ytBin.available ? 'ok' : 'bad'),
+    pill(ffBin && ffBin.available ? 'ffmpeg ok' : 'ffmpeg missing', ffBin && ffBin.available ? 'ok' : 'warn'),
+    pill(connected ? `OAuth: ${connected.account_label}` : 'OAuth: Not Connected', connected && connected.status === 'connected' ? 'ok' : 'muted')
+   );
+  }
+  if (modBanner) modBanner.classList.toggle('hidden', st?.module_enabled !== false);
+  if (cidInput && st?.oauth?.client_id && !cidInput.value) cidInput.value = st.oauth.client_id;
+  if (ruriInput && st?.oauth?.redirect_uri && !ruriInput.value) ruriInput.value = st.oauth.redirect_uri;
+  if (discBtn) discBtn.classList.toggle('hidden', !connected);
+  if (acctBadge) {
+   if (connected) {
+    acctBadge.replaceChildren(
+     connected.thumbnail_url ? el('img', { class: 'yt-avatar', src: connected.thumbnail_url, alt: '' }) : null,
+     el('span', { class: 'small', text: connected.account_label }),
+     pill(connected.status, connected.status === 'connected' ? 'ok' : 'warn')
+    );
+   } else {
+    acctBadge.replaceChildren(pill('Not Linked', 'muted'));
+   }
+  }
+  if (state.youtube.oauthOpen === null) {
+   state.youtube.oauthOpen = !connected;
+  }
+  if (oauthPanel) oauthPanel.classList.toggle('hidden', !state.youtube.oauthOpen);
+  if (chCountEl) chCountEl.textContent = String(chTotal);
+  if (vidCountEl) vidCountEl.textContent = String(vidTotal);
+  if (statsBox && st?.stats) {
+   const s = st.stats;
+   statsBox.textContent = `${s.channels_enabled}/${s.channels_total} channels enabled · ${s.videos_queued} queued · ${s.videos_downloading} active · ${s.videos_downloaded} downloaded`;
+  }
+ }
+ function populateYoutubeChannelSelect(channels) {
+  const sel = document.getElementById('yt-vid-channel');
+  if (!sel) return;
+  const cur = state.youtube.vchannel || '';
+  const opts = [el('option', { value: '', text: 'All Channels' })];
+  for (const ch of channels) {
+   opts.push(el('option', { value: ch.channel_id, text: ch.title }));
+  }
+  sel.replaceChildren(...opts);
+  sel.value = cur;
+ }
+ function filteredYoutubeChannels() {
+  const q = (state.youtube.q || '').trim().toLowerCase();
+  const f = state.youtube.filter || 'all';
+  return (state.youtube.channels || []).filter(ch => {
+   if (q) {
+    const hay = `${ch.title || ''} ${ch.handle || ''} ${ch.channel_id || ''}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+   }
+   if (f === 'enabled' && !ch.download_enabled) return false;
+   if (f === 'disabled' && ch.download_enabled) return false;
+   if (f === 'oauth' && ch.source !== 'oauth_subscription') return false;
+   if (f === 'manual' && ch.source !== 'manual') return false;
+   return true;
+  });
+ }
+ function renderYoutubeChannels() {
+  const box = document.getElementById('yt-channels-container');
+  if (!box) return;
+  const rows = filteredYoutubeChannels();
+  if (rows.length === 0) {
+   box.replaceChildren(el('div', { class: 'panel empty-state', text: 'No YouTube channels match this filter. Connect OAuth and click Sync Subscriptions, or add a channel by @handle/URL.' }));
+   return;
+  }
+  const tbody = el('tbody', {}, ...rows.map(ch => {
+   const isSel = state.youtube.selected.has(ch.channel_id);
+   const cb = el('input', {
+    type: 'checkbox',
+    checked: isSel,
+    onchange: (ev) => {
+     if (ev.target.checked) state.youtube.selected.add(ch.channel_id);
+     else state.youtube.selected.delete(ch.channel_id);
+    },
+   });
+   const toggleBtn = el('button', {
+    type: 'button',
+    class: 'yt-toggle-pill' + (ch.download_enabled ? ' on' : ''),
+    onclick: () => toggleYoutubeChannelDownload(ch.channel_id, !ch.download_enabled),
+    text: ch.download_enabled ? 'ON' : 'OFF',
+   });
+   const badges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;margin-top:3px;' },
+    pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
+    !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
+    ch.quality_override ? pill(ch.quality_override, 'muted') : null,
+    ch.last_error ? pill('Error', 'bad') : null
+   );
+   return el('tr', {},
+    el('td', { style: 'width:32px;' }, cb),
+    el('td', {},
+     el('div', { class: 'flex', style: 'gap:10px;align-items:center;' },
+      ch.thumbnail_url ? el('img', { class: 'yt-avatar', src: ch.thumbnail_url, alt: '' }) : null,
+      el('div', { style: 'min-width:0;' },
+       el('div', { style: 'font-weight:600;' }, ch.title || ch.channel_id),
+       el('div', { class: 'small muted mono trunc' }, ch.handle || ch.channel_id),
+       badges
+      )
+     )
+    ),
+    el('td', {}, toggleBtn),
+    el('td', { class: 'mono small' }, `${ch.downloaded_count || 0} / ${ch.queued_count || 0}`),
+    el('td', { class: 'small muted' }, ch.last_polled_at ? fmtTime(ch.last_polled_at) : 'never'),
+    el('td', {},
+     el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' },
+      el('button', { class: 'btn sm', type: 'button', onclick: () => pollSingleYoutubeChannel(ch.channel_id, null) }, 'Poll'),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => pollSingleYoutubeChannel(ch.channel_id, 10) }, 'Backfill 10'),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => openYoutubeChannelModal(ch) }, 'Settings'),
+      el('button', { class: 'btn sm danger', type: 'button', onclick: () => deleteYoutubeChannel(ch.channel_id) }, 'Remove')
+     )
+    )
+   );
+  }));
+  const allChecked = rows.length > 0 && rows.every(r => state.youtube.selected.has(r.channel_id));
+  const selectAll = el('input', {
+   type: 'checkbox',
+   checked: allChecked,
+   onchange: (ev) => {
+    for (const r of rows) {
+     if (ev.target.checked) state.youtube.selected.add(r.channel_id);
+     else state.youtube.selected.delete(r.channel_id);
+    }
+    renderYoutubeChannels();
+   },
+  });
+  box.replaceChildren(
+   el('div', { class: 'panel', style: 'padding:0;overflow-x:auto;' },
+    el('table', {},
+     el('thead', {},
+      el('tr', {},
+       el('th', { style: 'width:32px;' }, selectAll),
+       el('th', {}, 'Channel'),
+       el('th', {}, 'Auto-Download'),
+       el('th', {}, 'Saved / Queued'),
+       el('th', {}, 'Last Polled'),
+       el('th', {}, 'Actions')
+      )
+     ),
+     tbody
+    )
+   )
+  );
+ }
+ function renderYoutubeVideos() {
+  const box = document.getElementById('yt-videos-container');
+  if (!box) return;
+  const rows = state.youtube.videos || [];
+  if (rows.length === 0) {
+   box.replaceChildren(el('div', { class: 'panel empty-state', text: 'No YouTube videos in this view yet. Poll an enabled channel or paste a URL above.' }));
+   return;
+  }
+  const statusTone = (st) => {
+   if (st === 'downloaded') return 'ok';
+   if (st === 'queued' || st === 'downloading') return 'info';
+   if (st === 'failed') return 'bad';
+   if (st === 'skipped') return 'warn';
+   return 'muted';
+  };
+  const tbody = el('tbody', {}, ...rows.map(v => {
+   const actions = [];
+   if (v.status !== 'downloaded' && v.status !== 'downloading') {
+    actions.push(el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     onclick: () => runYoutubeVideoAction(v.video_id, 'download'),
+    }, v.status === 'failed' ? 'Retry' : 'Download'));
+   }
+   if (v.status === 'queued' || v.status === 'discovered') {
+    actions.push(el('button', {
+     class: 'btn sm',
+     type: 'button',
+     onclick: () => runYoutubeVideoAction(v.video_id, 'skip'),
+    }, 'Skip'));
+   }
+   if (v.status === 'downloaded' && v.file_path) {
+    actions.push(el('button', {
+     class: 'btn sm danger',
+     type: 'button',
+     onclick: () => runYoutubeVideoAction(v.video_id, 'delete_file'),
+    }, 'Delete File'));
+   }
+   return el('tr', {},
+    el('td', {},
+     el('div', { class: 'flex', style: 'gap:10px;align-items:center;' },
+      v.thumbnail_url ? el('img', { class: 'yt-vthumb', src: v.thumbnail_url, alt: '' }) : null,
+      el('div', { style: 'min-width:0;' },
+       el('div', { style: 'font-weight:600;' }, v.title || v.video_id),
+       el('div', { class: 'small muted' }, `${v.channel_title || v.extractor} · ${v.video_id}`),
+       v.error_message ? el('div', { class: 'small', style: 'color:var(--bad-fg);' }, v.error_message) : null,
+       v.skip_reason ? el('div', { class: 'small muted' }, `Skip: ${v.skip_reason}`) : null
+      )
+     )
+    ),
+    el('td', {}, pill(v.status, statusTone(v.status))),
+    el('td', { class: 'small mono' }, v.quality_label || '-'),
+    el('td', { class: 'small mono' }, v.file_size_bytes ? fmtBytes(v.file_size_bytes) : '-'),
+    el('td', { class: 'small muted' }, v.published_at ? fmtTime(v.published_at) : '-'),
+    el('td', {}, el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' }, ...actions))
+   );
+  }));
+  box.replaceChildren(
+   el('div', { class: 'panel', style: 'padding:0;overflow-x:auto;' },
+    el('table', {},
+     el('thead', {},
+      el('tr', {},
+       el('th', {}, 'Video'),
+       el('th', {}, 'Status'),
+       el('th', {}, 'Quality'),
+       el('th', {}, 'Size'),
+       el('th', {}, 'Published'),
+       el('th', {}, 'Actions')
+      )
+     ),
+     tbody
+    )
+   )
+  );
+ }
+ async function toggleYoutubeChannelDownload(channelId, enabled) {
+  try {
+   await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ download_enabled: enabled }),
+   });
+   toast(`Channel auto-download ${enabled ? 'enabled' : 'disabled'}`, 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Update failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+ async function pollSingleYoutubeChannel(channelId, backfillLimit) {
+  try {
+   const body = backfillLimit ? { backfill_limit: backfillLimit } : {};
+   const res = await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}/poll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+   });
+   toast(`Polled: ${res.queued || 0} queued, ${res.discovered_new || 0} new`, 'ok');
+   loadYoutube();
+   refreshBadges();
+  } catch (e) {
+   toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+ async function deleteYoutubeChannel(channelId) {
+  try {
+   await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(channelId)}`, { method: 'DELETE' });
+   state.youtube.selected.delete(channelId);
+   toast('Channel removed', 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Delete failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+ async function runYoutubeVideoAction(videoId, action) {
+  try {
+   await apiJson(`/api/v1/youtube/videos/${encodeURIComponent(videoId)}/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+   });
+   toast(`Video action '${action}' applied`, 'ok');
+   loadYoutube();
+   refreshBadges();
+  } catch (e) {
+   toast('Action failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+ function openYoutubeChannelModal(ch) {
+  document.getElementById('add-modal-title').textContent = `Channel Settings — ${ch.title || ch.channel_id}`;
+  const qSel = el('select', {},
+   el('option', { value: '', text: 'Global Default' }),
+   el('option', { value: '2160p', text: '2160p (4K)' }),
+   el('option', { value: '1440p', text: '1440p' }),
+   el('option', { value: '1080p', text: '1080p' }),
+   el('option', { value: '720p', text: '720p' }),
+   el('option', { value: 'best', text: 'Best' }),
+   el('option', { value: 'audio', text: 'Audio Only (MP3)' })
+  );
+  qSel.value = ch.quality_override || '';
+  const shortsSel = el('select', {},
+   el('option', { value: '', text: 'Global Default' }),
+   el('option', { value: 'true', text: 'Skip Shorts' }),
+   el('option', { value: 'false', text: 'Include Shorts' })
+  );
+  shortsSel.value = ch.skip_shorts == null ? '' : String(ch.skip_shorts);
+  const minDur = el('input', { type: 'number', value: ch.min_duration_secs != null ? String(ch.min_duration_secs) : '', placeholder: 'Global default (e.g. 65)' });
+  const maxDur = el('input', { type: 'number', value: ch.max_duration_secs != null ? String(ch.max_duration_secs) : '', placeholder: 'No limit' });
+  const incRe = el('input', { type: 'text', value: ch.title_include_regex || '', placeholder: 'Optional include regex' });
+  const excRe = el('input', { type: 'text', value: ch.title_exclude_regex || '', placeholder: 'Optional exclude regex' });
+  const retDays = el('input', { type: 'number', value: ch.retention_days != null ? String(ch.retention_days) : '', placeholder: 'Global default' });
+  const maxKeep = el('input', { type: 'number', value: ch.max_videos_keep != null ? String(ch.max_videos_keep) : '', placeholder: 'Unlimited' });
+  const clearCutoff = el('input', { type: 'checkbox' });
+  document.getElementById('add-modal-body').replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:10px;' },
+    el('label', { class: 'small soft' }, 'Quality Override'), qSel,
+    el('label', { class: 'small soft' }, 'YouTube Shorts'), shortsSel,
+    el('label', { class: 'small soft' }, 'Min Duration (seconds)'), minDur,
+    el('label', { class: 'small soft' }, 'Max Duration (seconds)'), maxDur,
+    el('label', { class: 'small soft' }, 'Title Include Regex'), incRe,
+    el('label', { class: 'small soft' }, 'Title Exclude Regex'), excRe,
+    el('label', { class: 'small soft' }, 'Retention Days (0 = keep forever)'), retDays,
+    el('label', { class: 'small soft' }, 'Max Videos to Keep'), maxKeep,
+    el('label', { class: 'check-label' }, clearCutoff, 'Clear download_after cutoff (allow full history)'),
+    el('div', { class: 'flex', style: 'justify-content:flex-end;gap:8px;margin-top:6px;' },
+     el('button', { class: 'btn', type: 'button', onclick: () => window.closeAddModal() }, 'Cancel'),
+     el('button', {
+      class: 'btn primary',
+      type: 'button',
+      onclick: async () => {
+       const patch = {
+        quality_override: qSel.value ? qSel.value : null,
+        skip_shorts: shortsSel.value === '' ? null : shortsSel.value === 'true',
+        min_duration_secs: minDur.value.trim() === '' ? null : Number(minDur.value),
+        max_duration_secs: maxDur.value.trim() === '' ? null : Number(maxDur.value),
+        title_include_regex: incRe.value.trim() === '' ? null : incRe.value.trim(),
+        title_exclude_regex: excRe.value.trim() === '' ? null : excRe.value.trim(),
+        retention_days: retDays.value.trim() === '' ? null : Number(retDays.value),
+        max_videos_keep: maxKeep.value.trim() === '' ? null : Number(maxKeep.value),
+       };
+       if (clearCutoff.checked) patch.download_after = null;
+       await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+       });
+       window.closeAddModal();
+       toast('Channel settings saved', 'ok');
+       loadYoutube();
+      },
+     }, 'Save Settings')
+    )
+   )
+  );
+  document.getElementById('add-modal').classList.remove('hidden');
+ }
+ window.toggleYoutubeOAuthPanel = () => {
+  state.youtube.oauthOpen = !state.youtube.oauthOpen;
+  const panel = document.getElementById('yt-oauth-panel');
+  if (panel) panel.classList.toggle('hidden', !state.youtube.oauthOpen);
+ };
+ window.enableMediaFeedsModule = async () => {
+  try {
+   await apiJson('/api/v1/modules/media-feeds/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true }),
+   });
+   toast('media-feeds module enabled', 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Enable failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.saveYoutubeOAuthConfig = async () => {
+  const clientId = (document.getElementById('yt-client-id')?.value || '').trim();
+  const clientSecret = (document.getElementById('yt-client-secret')?.value || '').trim();
+  const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
+  if (!clientId) { toast('Enter a Google OAuth Client ID first', 'warn'); return; }
+  try {
+   await apiJson('/api/v1/youtube/oauth/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     client_id: clientId,
+     client_secret: clientSecret || null,
+     redirect_uri: redirectUri || null,
+    }),
+   });
+   toast('OAuth credentials saved', 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Save failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.startYoutubeDeviceAuth = async () => {
+  clearYoutubeDevicePoll();
+  try {
+   const res = await apiJson('/api/v1/youtube/oauth/device/start', { method: 'POST' });
+   const box = document.getElementById('yt-device-box');
+   const codeEl = document.getElementById('yt-device-code');
+   const linkEl = document.getElementById('yt-device-link');
+   const statusEl = document.getElementById('yt-device-status');
+   state.youtube.deviceCode = res.user_code || '';
+   if (codeEl) codeEl.textContent = res.user_code || '----';
+   if (linkEl && res.verification_url) linkEl.href = res.verification_url;
+   if (statusEl) statusEl.textContent = 'Waiting for Google authorization...';
+   if (box) box.classList.remove('hidden');
+   const intervalMs = Math.max(5000, Number(res.interval || 5) * 1000);
+   state.youtube.devicePollTimer = setInterval(async () => {
+    try {
+     const poll = await apiJson('/api/v1/youtube/oauth/device/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_code: res.device_code }),
+     });
+     if (poll.status === 'connected') {
+      clearYoutubeDevicePoll();
+      if (box) box.classList.add('hidden');
+      toast('YouTube OAuth connected! Syncing subscriptions...', 'ok');
+      await window.syncYoutubeSubscriptions();
+     } else if (poll.status === 'expired' || poll.status === 'denied') {
+      clearYoutubeDevicePoll();
+      if (statusEl) statusEl.textContent = poll.error || poll.status;
+     }
+    } catch (_) {}
+   }, intervalMs);
+  } catch (e) {
+   toast('Device sign-in failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.copyYoutubeDeviceCode = async () => {
+  const code = state.youtube.deviceCode || '';
+  if (!code) return;
+  try {
+   await navigator.clipboard.writeText(code);
+   toast('Device code copied', 'ok');
+  } catch (_) {}
+ };
+ window.startYoutubeWebAuth = async () => {
+  try {
+   const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
+   const res = await apiJson('/api/v1/youtube/oauth/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ redirect_uri: redirectUri || null }),
+   });
+   if (res.auth_url) {
+    window.open(res.auth_url, '_blank', 'noopener');
+    toast('Complete Google sign-in in the opened tab, then click Sync Subscriptions', 'info');
+   }
+  } catch (e) {
+   toast('Web OAuth start failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.disconnectYoutubeOAuth = async () => {
+  clearYoutubeDevicePoll();
+  try {
+   await apiJson('/api/v1/youtube/oauth/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+   toast('YouTube account disconnected', 'ok');
+   state.youtube.oauthOpen = true;
+   loadYoutube();
+  } catch (e) {
+   toast('Disconnect failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.syncYoutubeSubscriptions = async () => {
+  try {
+   const res = await apiJson('/api/v1/youtube/subscriptions/sync', { method: 'POST' });
+   const s = res.summary || {};
+   toast(`Synced ${s.total_fetched || 0} subscriptions (${s.added || 0} new)`, 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Sync failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.pollYoutubeChannels = async () => {
+  try {
+   const res = await apiJson('/api/v1/youtube/poll', { method: 'POST' });
+   toast(`Polled ${res.channels_polled || 0} enabled channels (${res.videos_queued || 0} queued)`, 'ok');
+   loadYoutube();
+   refreshBadges();
+  } catch (e) {
+   toast('Poll failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.runYoutubeQueue = async () => {
+  try {
+   const res = await apiJson('/api/v1/youtube/queue/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+   toast(`Queue run: ${res.succeeded || 0} downloaded, ${res.failed || 0} failed`, res.failed ? 'warn' : 'ok');
+   loadYoutube();
+   refreshBadges();
+  } catch (e) {
+   toast('Queue run failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.grabYoutubeUrl = async () => {
+  const inp = document.getElementById('yt-grab-url');
+  const qSel = document.getElementById('yt-grab-quality');
+  const url = (inp?.value || '').trim();
+  if (!url) { toast('Paste a URL to download', 'warn'); return; }
+  try {
+   await apiJson('/api/v1/youtube/grab', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, quality: qSel?.value || null }),
+   });
+   if (inp) inp.value = '';
+   toast('Added to yt-dlp download queue', 'ok');
+   window.setYoutubeSubtab('videos');
+   refreshBadges();
+  } catch (e) {
+   toast('Grab failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.setYoutubeSubtab = (sub) => {
+  state.youtube.subtab = sub === 'videos' ? 'videos' : 'channels';
+  document.getElementById('yt-subtab-channels')?.classList.toggle('active', state.youtube.subtab === 'channels');
+  document.getElementById('yt-subtab-videos')?.classList.toggle('active', state.youtube.subtab === 'videos');
+  document.getElementById('yt-view-channels')?.classList.toggle('hidden', state.youtube.subtab !== 'channels');
+  document.getElementById('yt-view-videos')?.classList.toggle('hidden', state.youtube.subtab !== 'videos');
+  loadYoutube();
+ };
+ window.onYoutubeChannelFilterChange = () => {
+  state.youtube.q = document.getElementById('yt-ch-search')?.value || '';
+  state.youtube.filter = document.getElementById('yt-ch-filter')?.value || 'all';
+  renderYoutubeChannels();
+ };
+ window.bulkSelectYoutubeChannels = async (enabled) => {
+  const ids = Array.from(state.youtube.selected);
+  if (ids.length === 0) { toast('Select at least one channel checkbox first', 'warn'); return; }
+  try {
+   const res = await apiJson('/api/v1/youtube/channels/bulk-select', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel_ids: ids, download_enabled: enabled, set_cutoff_if_empty: true }),
+   });
+   toast(`${enabled ? 'Enabled' : 'Disabled'} ${res.updated || 0} channels`, 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Bulk select failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.addYoutubeChannel = async () => {
+  const inp = document.getElementById('yt-add-channel-input');
+  const raw = (inp?.value || '').trim();
+  if (!raw) { toast('Enter a @handle, URL, or UC... channel ID', 'warn'); return; }
+  try {
+   await apiJson('/api/v1/youtube/channels', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input: raw, download_enabled: true }),
+   });
+   if (inp) inp.value = '';
+   toast('Channel added & enabled', 'ok');
+   loadYoutube();
+  } catch (e) {
+   toast('Add channel failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ };
+ window.onYoutubeVideoFilterChange = () => {
+  state.youtube.vq = document.getElementById('yt-vid-search')?.value || '';
+  state.youtube.vstatus = document.getElementById('yt-vid-status')?.value || '';
+  state.youtube.vchannel = document.getElementById('yt-vid-channel')?.value || '';
+  loadYoutube();
+ };
+ window.addEventListener('message', (ev) => {
+  if (ev.origin === window.location.origin && ev.data && ev.data.type === 'monarr-youtube-oauth' && ev.data.ok) {
+   toast('YouTube OAuth connected!', 'ok');
+   if (state.activeTab === 'youtube') loadYoutube();
+  }
+ });
+ async function loadCalendar(force = false) {
+  syncCalendarControls();
+  const cal = state.calendar;
+  const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
+  const covered = !force
+   && cal.loadedRange
+   && cal.loadedRange.includeUnmonitored === cal.includeUnmonitored
+   && cal.loadedRange.horizonMode === cal.horizonMode
+   && cal.loadedRange.start <= win.start
+   && cal.loadedRange.end >= win.end;
+  if (!covered) {
+   const stage = document.getElementById('cal-stage');
+   if (stage && cal.items.length === 0) {
+    stage.replaceChildren(el('div', { class: 'empty-state', text: 'Loading calendar releases...' }));
+   }
+   try {
+    const fetchStart = cal.view === 'month' ? addDays(win.start, -7) : win.start;
+    const fetchEnd = cal.view === 'month' ? addDays(win.end, 7) : win.end;
+    const url = `/api/v1/calendar?start=${encodeURIComponent(fetchStart + 'T00:00:00Z')}`
+     + `&end=${encodeURIComponent(fetchEnd + 'T23:59:59Z')}`
+     + `&include_unmonitored=${cal.includeUnmonitored ? 'true' : 'false'}`
+     + `&horizon_overlay=${encodeURIComponent(cal.horizonMode)}`;
+    const d = await apiJson(url);
+    cal.items = d.items || [];
+    cal.horizonStats = d.horizon_stats || null;
+    cal.loadedRange = {
+     start: fetchStart,
+     end: fetchEnd,
+     includeUnmonitored: cal.includeUnmonitored,
+     horizonMode: cal.horizonMode,
+    };
+    const badge = document.getElementById('nav-badge-calendar');
+    if (badge) {
+     badge.textContent = String(cal.items.length);
+     badge.classList.remove('hidden');
+    }
+    const radarBadge = document.getElementById('cal-radar-ops-badge');
+    if (radarBadge && cal.horizonStats) {
+     const openConf = cal.horizonStats.open_conflicts || 0;
+     radarBadge.textContent = String(openConf);
+     radarBadge.classList.toggle('hidden', openConf <= 0);
+    }
+   } catch (_) {
+    return;
+   }
+  }
+  renderCalendar();
+ }
+ function getFilteredCalendarItems() {
+  const cal = state.calendar;
+  const todayKey = localTodayKey();
+  const win = computeCalendarWindow(cal.view, cal.anchorDate, cal.weekStart);
+  const qNeedle = cal.q.toLowerCase();
+  const inWindow = [];
+  for (const raw of cal.items) {
+   const meta = classifyCalendarItem(raw, todayKey);
+   if (!meta.dateKey) continue;
+   if (meta.dateKey < win.start || meta.dateKey > win.end) continue;
+   if (cal.kind && meta.kind !== cal.kind) continue;
+   if (cal.milestone && meta.milestoneGroup !== cal.milestone) continue;
+   if (cal.hideRealityTalk && meta.isNoiseShowType) continue;
+   if (cal.hotOnly && meta.heatScore < 55) continue;
+   if (meta.isOverlay) {
+    if (cal.horizonMode === 'off') continue;
+    if (meta.kind === 'movie' && !cal.showHorizonMovies) continue;
+    if (meta.kind === 'tv') {
+     if (meta.isNewSeries && !cal.showNewSeries) continue;
+     if (meta.isSeasonPremiere && !cal.showSeasonPremieres) continue;
+     if (!meta.isNewSeries && !meta.isSeasonPremiere && cal.horizonMode === 'premieres') continue;
+    }
+   }
+   if (qNeedle) {
+    const hay = `${meta.primaryTitle} ${meta.secondaryTitle} ${meta.metaText} ${meta.badgeText} ${meta.flags.join(' ')}`.toLowerCase();
+    if (!hay.includes(qNeedle)) continue;
+   }
+   inWindow.push({ raw, meta });
+  }
+  const counts = { all: inWindow.length, missing: 0, today: 0, upcoming: 0, downloaded: 0, radar: 0 };
+  for (const entry of inWindow) {
+   if (entry.meta.stateKey === 'missing') counts.missing++;
+   else if (entry.meta.stateKey === 'today') counts.today++;
+   else if (entry.meta.stateKey === 'upcoming') counts.upcoming++;
+   else if (entry.meta.stateKey === 'downloaded') counts.downloaded++;
+   else if (entry.meta.stateKey === 'radar') counts.radar++;
+  }
+  const visible = cal.statusFilter === 'all'
+   ? inWindow
+   : inWindow.filter(entry => entry.meta.stateKey === cal.statusFilter);
+  return { win, todayKey, counts, visible };
+ }
+ function renderCalendarStatusChips(counts) {
+  const box = document.getElementById('cal-status-chips');
+  if (!box) return;
+  const defs = [
+   { id: 'all', label: 'All', dot: 'all', count: counts.all },
+   { id: 'missing', label: 'Missing', dot: 'missing', count: counts.missing },
+   { id: 'today', label: 'Today', dot: 'today', count: counts.today },
+   { id: 'upcoming', label: 'Upcoming', dot: 'upcoming', count: counts.upcoming },
+   { id: 'downloaded', label: 'Downloaded', dot: 'downloaded', count: counts.downloaded },
+  ];
+  if (counts.radar > 0 || state.calendar.statusFilter === 'radar') {
+   defs.push({ id: 'radar', label: 'Horizon Radar', dot: 'radar', count: counts.radar });
+  }
+  box.replaceChildren(...defs.map(d =>
+   el('button', {
+    class: 'cal-pulse-chip' + (state.calendar.statusFilter === d.id ? ' active' : ''),
+    type: 'button',
+    onclick: () => window.setCalendarStatusFilter(d.id),
+   },
+    el('span', { class: 'cal-dot ' + d.dot }),
+    el('span', { text: d.label }),
+    el('span', { class: 'cal-pulse-count', text: d.count })
+   )
+  ));
+ }
+ function renderCalendarFlags(meta, maxFlags = 3) {
+  const badges = [];
+  const fset = new Set(meta.flags || []);
+  if (meta.isBingeDrop) badges.push(el('span', { class: 'cal-flag cal-flag-binge', text: 'Binge Drop' }));
+  if (meta.isNewSeries) badges.push(el('span', { class: 'cal-flag cal-flag-new', text: 'New Series' }));
+  else if (meta.isSeasonPremiere) {
+   const sLbl = meta.shortBadge && meta.shortBadge.startsWith('S') ? `${meta.shortBadge.slice(0, 3)} Premiere` : 'Premiere';
+   badges.push(el('span', { class: 'cal-flag cal-flag-premiere', text: sLbl }));
+  }
+  if (fset.has('finale')) badges.push(el('span', { class: 'cal-flag cal-flag-finale', text: 'Finale' }));
+  if (fset.has('limited')) badges.push(el('span', { class: 'cal-flag cal-flag-limited', text: 'Limited' }));
+  if (fset.has('special')) badges.push(el('span', { class: 'cal-flag cal-flag-limited', text: 'Special' }));
+  if (meta.langCode) badges.push(el('span', { class: 'cal-flag cal-flag-lang', text: meta.langCode }));
+  if (fset.has('streaming')) badges.push(el('span', { class: 'cal-flag cal-flag-stream', text: 'Streaming' }));
+  const shown = badges.slice(0, maxFlags);
+  return shown.length > 0 ? el('div', { class: 'cal-flags-row' }, ...shown) : null;
+ }
+ function renderCalendarCard(entry, opts = {}) {
+  const { raw, meta } = entry;
+  const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+  const showDatePill = Boolean(opts.showDate);
+  const todayKey = opts.todayKey || localTodayKey();
+  const heatEl = renderHeatMeter(meta.heatScore, meta.heatSignals, meta.rating, { compact: false });
+  const breakdown = opts.showBreakdown ? formatHeatBreakdown(meta.heatScore, meta.heatSignals, meta.rating) : '';
+
+  const actionBtns = [];
+  if (catId) {
+   actionBtns.push(el('button', {
+    class: 'btn sm',
+    type: 'button',
+    onclick: (ev) => {
+     ev.stopPropagation();
+     window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
+    },
+   }, 'Search'));
+  } else if (meta.isOverlay && raw.title_id) {
+   actionBtns.push(el('button', {
+    class: 'btn sm primary',
+    type: 'button',
+    onclick: (ev) => {
+     ev.stopPropagation();
+     window.trackHorizonTitle(raw.title_id);
+    },
+   }, '+ Track'));
+   if (raw.imdb_id && /^tt\d+$/.test(raw.imdb_id)) {
+    actionBtns.push(el('a', {
+     class: 'btn sm',
+     href: `https://www.imdb.com/title/${encodeURIComponent(raw.imdb_id)}/`,
+     target: '_blank',
+     rel: 'noopener noreferrer',
+     onclick: (ev) => ev.stopPropagation(),
+     text: 'IMDb',
+    }));
+   }
+   actionBtns.push(el('button', {
+    class: 'btn sm',
+    type: 'button',
+    onclick: (ev) => {
+     ev.stopPropagation();
+     window.hideHorizonTitle(raw.title_id);
+    },
+   }, 'Hide'));
   }
 
-  function renderHorizonCard(card) {
-    const imgUrl = safeHttpsUrl(card.backdrop_url) || safeHttpsUrl(card.poster_url);
-    const backdropEl = el('div', { class: 'horizon-backdrop' });
-    if (imgUrl) {
-      const img = el('img', {
-        src: imgUrl,
-        alt: card.title || 'Backdrop',
-        loading: 'lazy',
-        onerror: () => {
-          img.replaceWith(makeBackdropFallback(card));
-        },
-      });
-      backdropEl.appendChild(img);
-    } else {
-      backdropEl.appendChild(makeBackdropFallback(card));
-    }
+  let bingeDetails = null;
+  if (meta.isBingeDrop && Array.isArray(meta.bingeEpisodes)) {
+   bingeDetails = el('details', {
+    class: 'cal-binge-details',
+    onclick: (ev) => ev.stopPropagation(),
+   },
+    el('summary', { text: `View ${meta.bingeEpisodes.length} episodes` }),
+    el('div', { class: 'cal-binge-ep-list' },
+     ...meta.bingeEpisodes.map(ep => el('div', { class: 'cal-binge-ep-row' },
+      el('span', { class: 'mono small', text: `${ep.meta.shortBadge} ${ep.meta.secondaryTitle || ''}`.trim() }),
+      pill(ep.meta.label, ep.meta.tone)
+     ))
+    )
+   );
+  }
 
-    const leftBadges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' });
-    if (card.kind === 'movie') {
-      leftBadges.appendChild(pill('MOVIE', 'violet'));
-      if (card.milestone) {
-        const [mLbl, mTone] = milestoneLabel(card.milestone);
-        leftBadges.appendChild(pill(mLbl, mTone));
-      }
-    } else if (card.premiere_kind === 'new_series' || card.is_new_series) {
-      leftBadges.appendChild(pill('NEW!', 'ok'));
-    } else if (card.premiere_kind === 'returning_season') {
-      const retLbl = card.season != null ? `RETURNING S${String(card.season).padStart(2, '0')}` : 'RETURNING';
-      leftBadges.appendChild(pill(retLbl, 'info'));
-    } else {
-      leftBadges.appendChild(pill('TV', 'info'));
-    }
-
-    const rightBadges = el('div', { class: 'flex', style: 'gap:4px;' });
-    if (card.popularity_users != null && card.popularity_users > 0) {
-      rightBadges.appendChild(pill(`\u2605 ${Number(card.popularity_users).toLocaleString()} users`, 'warn'));
-    }
-
-    backdropEl.appendChild(el('div', { class: 'horizon-badges-top' }, leftBadges, rightBadges));
-
-    const titleLine = `${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`;
-    const subLine = [card.network, card.genre].filter(Boolean).join(' // ');
-    backdropEl.appendChild(
-      el('div', { class: 'horizon-backdrop-overlay' },
-        el('strong', { style: 'color:#fff;font-size:14.5px;line-height:1.25;', text: titleLine }),
-        subLine ? el('span', { class: 'small', style: 'color:rgba(255,255,255,.78);', text: subLine }) : null
-      )
-    );
-
-    const epTag = card.kind === 'tv' && card.season != null && card.episode != null
-      ? `S${String(card.season).padStart(2, '0')}E${String(card.episode).padStart(2, '0')}`
-      : null;
-    const schedText = card.air_schedule
-      || (card.release_time_utc
-        ? `${fmtDate(card.release_time_utc)}${epTag ? ' \u2022 ' + epTag : ''}${card.episode_title ? ' \u2014 ' + card.episode_title : ''}`
-        : 'Schedule TBA');
-
-    const schedRow = el('div', { class: 'row', style: 'gap:6px;' },
-      el('span', { class: 'small soft trunc', text: schedText }),
-      card.release_time_utc ? pill(fmtCountdown(card.release_time_utc, card.has_exact_time), card.has_exact_time ? 'info' : 'muted') : null
-    );
-
-    const chips = el('div', { class: 'horizon-chips' });
-    for (const ms of (card.milestones || [])) {
-      const [mLbl, mTone] = milestoneLabel(ms.milestone);
-      const dt = ms.release_time_utc ? ` ${fmtDate(ms.release_time_utc)}` : '';
-      chips.appendChild(pill(`${mLbl}${dt}`, mTone));
-    }
-    if (card.primary_source) {
-      chips.appendChild(pill(`${card.primary_source} (${card.source_count || 1}x)`, (card.confidence || 0) >= 0.85 ? 'ok' : 'warn'));
-    }
-
-    const synEl = card.overview
-      ? el('div', {
-          class: 'horizon-syn',
-          text: card.overview,
-          title: 'Click to expand synopsis',
-          onclick: (ev) => ev.currentTarget.classList.toggle('expanded'),
-        })
-      : el('div', { class: 'small muted', text: 'No synopsis available yet.' });
-
-    const leftAction = card.in_library && card.catalog_item_id
-      ? el('button', {
-          class: 'btn sm',
-          type: 'button',
-          text: 'In Library',
-          onclick: () => openItemDrawer(card.kind === 'movie' ? 'movie' : 'tv', card.catalog_item_id),
-        })
-      : el('button', {
-          class: 'btn sm primary',
-          type: 'button',
-          text: '+ Track in Monarr',
-          onclick: () => trackHorizonTitle(card.title_id),
-        });
-
-    const rightAction = el('div', { class: 'flex', style: 'gap:6px;' });
-    if (card.imdb_id && /^tt\d+$/.test(card.imdb_id)) {
-      rightAction.appendChild(el('a', {
-        class: 'btn sm',
-        href: `https://www.imdb.com/title/${encodeURIComponent(card.imdb_id)}/`,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        text: 'IMDb',
-      }));
-    }
-    rightAction.appendChild(el('button', {
+  return el('article', {
+   class: `cal-card ${meta.rail}`,
+   onclick: () => catId && openItemDrawer(meta.kind, catId),
+  },
+   el('div', { class: 'cal-card-top' },
+    el('div', { style: 'min-width:0;display:flex;flex-direction:column;gap:4px;' },
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+      heatEl,
+      meta.rating ? pill(`\u2605 ${meta.rating.toFixed(1)}`, 'muted') : null,
+      showDatePill ? pill(`${meta.dateKey} (${formatRelativeDay(meta.dateKey, todayKey)})`, 'muted') : null
+     ),
+     el('div', { class: 'cal-card-title', text: meta.primaryTitle }),
+     meta.secondaryTitle ? el('div', { class: 'cal-card-sub', text: meta.secondaryTitle }) : null,
+     renderCalendarFlags(meta, 3),
+     opts.showOverview && raw.overview ? el('div', { class: 'small muted', text: raw.overview }) : null,
+     breakdown ? el('div', { class: 'cal-heat-breakdown', text: breakdown }) : null
+    ),
+    pill(meta.label, meta.tone)
+   ),
+   bingeDetails,
+   el('div', { class: 'cal-card-meta' },
+    el('span', { class: 'small muted trunc', text: meta.metaText || (meta.kind === 'tv' ? 'TV Series' : 'Movie') }),
+    actionBtns.length > 0 ? el('div', { class: 'flex', style: 'gap:6px;' }, ...actionBtns) : null
+   )
+  );
+ }
+ function renderCalendar() {
+  syncCalendarControls();
+  const cal = state.calendar;
+  const { win, todayKey, counts, visible } = getFilteredCalendarItems();
+  const collapsed = collapseBingeDrops(visible);
+  const titleEl = document.getElementById('cal-period-title');
+  if (titleEl) titleEl.textContent = formatCalendarPeriodTitle(cal.view, cal.anchorDate, win);
+  const summaryEl = document.getElementById('cal-summary');
+  if (summaryEl) {
+   summaryEl.textContent = `${visible.length} of ${counts.all} event(s) · ${win.start} to ${win.end}`;
+  }
+  renderCalendarStatusChips(counts);
+  const stage = document.getElementById('cal-stage');
+  if (!stage) return;
+  if (cal.view === 'month') renderCalendarMonth(stage, win, todayKey, collapsed);
+  else if (cal.view === 'week') renderCalendarWeek(stage, win, todayKey, collapsed);
+  else if (cal.view === 'agenda') renderCalendarAgenda(stage, todayKey, collapsed);
+  else renderCalendarForecast(stage, todayKey, collapsed);
+ }
+ function renderCalendarMonth(stage, win, todayKey, visible) {
+  const cal = state.calendar;
+  if (cal.selectedDate < win.start || cal.selectedDate > win.end) {
+   cal.selectedDate = (todayKey >= win.start && todayKey <= win.end)
+    ? todayKey
+    : (win.firstOfMonth || win.start);
+  }
+  const byDate = new Map();
+  for (const entry of visible) {
+   if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
+   byDate.get(entry.meta.dateKey).push(entry);
+  }
+  const weekdayNames = cal.weekStart === 1
+   ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+   : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const headRow = el('div', { class: 'cal-weekday-row' },
+   ...weekdayNames.map((name, idx) => {
+    const dow = (cal.weekStart + idx) % 7;
+    const isWknd = dow === 0 || dow === 6;
+    return el('div', { class: 'cal-weekday-head' + (isWknd ? ' is-weekend' : ''), text: name });
+   })
+  );
+  const cells = [];
+  const totalDays = daysBetween(win.start, win.end) + 1;
+  const monthPrefix = (win.firstOfMonth || cal.anchorDate).slice(0, 7);
+  for (let i = 0; i < totalDays; i++) {
+   const ymd = addDays(win.start, i);
+   const d = parseDateKey(ymd);
+   const dow = d.getDay();
+   const isWknd = dow === 0 || dow === 6;
+   const isOutside = ymd.slice(0, 7) !== monthPrefix;
+   const isToday = ymd === todayKey;
+   const isSelected = ymd === cal.selectedDate;
+   const dayEntries = byDate.get(ymd) || [];
+   const dotStates = [];
+   if (dayEntries.some(e => e.meta.stateKey === 'missing')) dotStates.push('missing');
+   if (dayEntries.some(e => e.meta.stateKey === 'today')) dotStates.push('today');
+   if (dayEntries.some(e => e.meta.stateKey === 'upcoming')) dotStates.push('upcoming');
+   if (dayEntries.some(e => e.meta.stateKey === 'radar')) dotStates.push('radar');
+   if (dayEntries.some(e => e.meta.stateKey === 'downloaded')) dotStates.push('downloaded');
+   const maxShown = 3;
+   const shown = dayEntries.slice(0, maxShown);
+   const overflow = dayEntries.length - shown.length;
+   cells.push(el('div', {
+    class: 'cal-day-cell'
+     + (isWknd ? ' is-weekend' : '')
+     + (isOutside ? ' is-outside' : '')
+     + (isToday ? ' is-today' : '')
+     + (isSelected ? ' is-selected' : ''),
+    onclick: () => window.selectCalendarDay(ymd),
+   },
+    el('div', { class: 'cal-day-head' },
+     el('span', { class: 'cal-day-num', text: d.getDate() }),
+     el('div', { class: 'cal-day-dots' },
+      ...dotStates.slice(0, 4).map(st => el('span', { class: 'cal-dot ' + st })),
+      dayEntries.length > 0 ? el('span', { class: 'cal-micro-count', text: dayEntries.length }) : null
+     )
+    ),
+    el('div', { class: 'cal-cell-events' },
+     ...shown.map(({ raw, meta }) => {
+      const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+      const compactHeat = meta.heatScore > 0
+       ? renderHeatMeter(meta.heatScore, meta.heatSignals, meta.rating, { compact: true })
+       : null;
+      return el('button', {
+       class: `cal-cell-ev ${meta.rail}`,
+       type: 'button',
+       title: `${meta.primaryTitle}${meta.secondaryTitle ? ' — ' + meta.secondaryTitle : ''} (${meta.label}${meta.heatScore > 0 ? ' · Heat ' + meta.heatScore : ''})`,
+       onclick: (ev) => {
+        ev.stopPropagation();
+        state.calendar.selectedDate = ymd;
+        if (catId) openItemDrawer(meta.kind, catId);
+        else renderCalendar();
+       },
+      },
+       el('span', { class: 'cal-cell-tag', text: meta.shortBadge }),
+       el('span', { class: 'cal-cell-title', text: meta.primaryTitle }),
+       compactHeat
+      );
+     }),
+     overflow > 0 ? el('button', {
+      class: 'cal-cell-more',
+      type: 'button',
+      text: `+${overflow} more`,
+      onclick: (ev) => {
+       ev.stopPropagation();
+       window.selectCalendarDay(ymd);
+      },
+     }) : null
+    )
+   ));
+  }
+  const selectedEntries = byDate.get(cal.selectedDate) || [];
+  const inspector = el('aside', { class: 'cal-inspector', 'aria-label': 'Selected day inspector' },
+   el('div', { class: 'cal-inspector-head' },
+    el('div', { style: 'min-width:0;' },
+     el('div', { class: 'flex', style: 'gap:6px;' },
+      el('strong', { text: formatHumanDay(cal.selectedDate, true) }),
+      pill(formatRelativeDay(cal.selectedDate, todayKey), cal.selectedDate === todayKey ? 'warn' : 'muted')
+     ),
+     el('div', { class: 'small muted', text: `${selectedEntries.length} release(s) scheduled` })
+    ),
+    el('div', { class: 'flex', style: 'gap:4px;' },
+     el('button', {
       class: 'btn sm',
       type: 'button',
-      text: 'Hide',
-      onclick: () => hideHorizonTitle(card.title_id),
-    }));
-
-    return el('article', { class: 'horizon-card' },
-      backdropEl,
-      el('div', { class: 'horizon-card-body' },
-        schedRow,
-        chips,
-        synEl,
-        el('div', { class: 'horizon-card-foot' }, leftAction, rightAction)
-      )
-    );
+      title: 'Previous day',
+      onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, -1)),
+     }, '‹'),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      title: 'Next day',
+      onclick: () => window.selectCalendarDay(addDays(cal.selectedDate, 1)),
+     }, '›')
+    )
+   ),
+   el('div', { class: 'cal-inspector-list' },
+    ...(selectedEntries.length === 0
+     ? [el('div', { class: 'empty-state', style: 'padding:24px 12px;', text: 'No releases match filters for this day.' })]
+     : selectedEntries.map(entry => renderCalendarCard(entry, { todayKey, showBreakdown: true, showOverview: true })))
+   )
+  );
+  stage.replaceChildren(
+   el('div', { class: 'cal-month-layout' },
+    el('div', { class: 'cal-month-surface' }, headRow, el('div', { class: 'cal-month-grid' }, ...cells)),
+    inspector
+   )
+  );
+ }
+ function renderCalendarWeek(stage, win, todayKey, visible) {
+  const byDate = new Map();
+  for (const entry of visible) {
+   if (!byDate.has(entry.meta.dateKey)) byDate.set(entry.meta.dateKey, []);
+   byDate.get(entry.meta.dateKey).push(entry);
   }
-
-  function renderHorizonSection(heading, cards) {
-    if (!cards || !cards.length) return null;
-    return el('div', { class: 'view-stack', style: 'gap:8px;margin-bottom:8px;' },
-      el('div', { class: 'horizon-section-head' },
-        el('strong', { text: heading }),
-        pill(String(cards.length), 'muted')
+  const cols = [];
+  for (let i = 0; i < 7; i++) {
+   const ymd = addDays(win.start, i);
+   const d = parseDateKey(ymd);
+   const isToday = ymd === todayKey;
+   const dayEntries = byDate.get(ymd) || [];
+   const wkLabel = d.toLocaleDateString(undefined, { weekday: 'short' });
+   const dateLabel = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+   cols.push(el('div', { class: 'cal-week-col' + (isToday ? ' is-today' : '') },
+    el('div', { class: 'cal-week-col-head' },
+     el('div', {},
+      el('div', { class: 'cal-week-dayname', text: wkLabel }),
+      el('div', { class: 'cal-week-daydate', text: dateLabel })
+     ),
+     isToday ? pill('TODAY', 'warn') : pill(String(dayEntries.length), 'muted')
+    ),
+    el('div', { class: 'cal-week-col-body' },
+     ...(dayEntries.length === 0
+      ? [el('div', { class: 'cal-week-empty', text: 'Quiet day' })]
+      : dayEntries.map(({ raw, meta }) => {
+       const catId = raw.catalog_item_id || (raw.source !== 'horizon' ? raw.id : null);
+       const heatCompact = meta.heatScore > 0
+        ? renderHeatMeter(meta.heatScore, meta.heatSignals, meta.rating, { compact: true })
+        : null;
+       let footAction = null;
+       if (catId) {
+        footAction = el('button', {
+         class: 'btn sm',
+         type: 'button',
+         onclick: (ev) => {
+          ev.stopPropagation();
+          window.openInteractiveSearch(catId, raw.node_id ? { node_id: raw.node_id } : {});
+         },
+        }, 'Search');
+       } else if (meta.isOverlay && raw.title_id) {
+        footAction = el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         onclick: (ev) => {
+          ev.stopPropagation();
+          window.trackHorizonTitle(raw.title_id);
+         },
+        }, '+ Track');
+       }
+       return el('article', {
+        class: `cal-week-card ${meta.rail}`,
+        onclick: () => catId && openItemDrawer(meta.kind, catId),
+       },
+        el('div', { class: 'row', style: 'gap:4px;flex-wrap:wrap;' },
+         el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' },
+          pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+          heatCompact
+         ),
+         pill(meta.label, meta.tone)
+        ),
+        el('div', { class: 'cal-week-card-title', text: meta.primaryTitle }),
+        meta.secondaryTitle ? el('div', { class: 'small muted trunc', text: meta.secondaryTitle }) : null,
+        renderCalendarFlags(meta, 2),
+        el('div', { class: 'row', style: 'margin-top:auto;padding-top:4px;' },
+         el('span', { class: 'small muted trunc', text: meta.airTimeLocal || meta.metaText || '' }),
+         footAction
+        )
+       );
+      }))
+    )
+   ));
+  }
+  stage.replaceChildren(el('div', { class: 'cal-week-board' }, ...cols));
+ }
+ function renderAgendaDayBlock(dateStr, rows, todayKey) {
+  const d = parseDateKey(dateStr);
+  const mon = d ? d.toLocaleDateString(undefined, { month: 'short' }) : '-';
+  const dayNum = d ? String(d.getDate()).padStart(2, '0') : '--';
+  const isToday = dateStr === todayKey;
+  const rel = formatRelativeDay(dateStr, todayKey);
+  const dlCount = rows.filter(r => r.meta.stateKey === 'downloaded').length;
+  const missCount = rows.filter(r => r.meta.stateKey === 'missing').length;
+  const radarCount = rows.filter(r => r.meta.stateKey === 'radar').length;
+  return el('div', { class: 'cal-agenda-day' + (isToday ? ' is-today' : '') },
+   el('div', { class: 'cal-agenda-day-head' },
+    el('div', { class: 'flex', style: 'gap:10px;' },
+     el('div', { class: 'cal-date-badge' },
+      el('span', { class: 'cal-date-badge-mon', text: mon }),
+      el('span', { class: 'cal-date-badge-num', text: dayNum })
+     ),
+     el('div', {},
+      el('div', { class: 'flex', style: 'gap:8px;' },
+       el('strong', { text: formatHumanDay(dateStr, true) }),
+       pill(rel, isToday ? 'warn' : (dateStr < todayKey ? 'muted' : 'info'))
       ),
-      el('div', { class: 'horizon-grid' }, ...cards.map(renderHorizonCard))
-    );
+      el('div', { class: 'small muted', text: `${rows.length} release(s)` })
+     )
+    ),
+    el('div', { class: 'flex', style: 'gap:6px;' },
+     missCount > 0 ? pill(`${missCount} missing`, 'bad') : null,
+     radarCount > 0 ? pill(`${radarCount} on radar`, 'info') : null,
+     dlCount > 0 ? pill(`${dlCount} downloaded`, 'ok') : null
+    )
+   ),
+   el('div', { class: 'cal-cards-grid' }, ...rows.map(r => renderCalendarCard(r, { todayKey, showBreakdown: true })))
+  );
+ }
+ function renderCalendarAgenda(stage, todayKey, visible) {
+  if (visible.length === 0) {
+   stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
+   return;
   }
-
-  async function loadHorizon() {
-    syncHorizonControls();
-    const box = document.getElementById('horizon-container');
-    const summary = document.getElementById('horizon-summary');
-    try {
-      if (state.horizon.sub === 'premieres') {
-        const params = new URLSearchParams();
-        if (state.horizon.month) params.set('month', state.horizon.month);
-        if (state.horizon.kind) params.set('kind', state.horizon.kind);
-        if (state.horizon.milestone) params.set('milestone', state.horizon.milestone);
-        if (state.horizon.network) params.set('network', state.horizon.network);
-        if (state.horizon.genre) params.set('genre', state.horizon.genre);
-        if (state.horizon.hideInLibrary) params.set('hide_in_library', 'true');
-        params.set('sort', state.horizon.sort || 'date');
-        if (state.horizon.q) params.set('q', state.horizon.q);
-        const d = await apiJson('/api/v1/horizon/premieres?' + params.toString());
-        if (d.month) {
-          state.horizon.month = d.month;
-          const inp = document.getElementById('horizon-month-input');
-          if (inp) inp.value = d.month;
-        }
-        const monthLbl = document.getElementById('horizon-month-label');
-        if (monthLbl) monthLbl.textContent = d.month_label || d.month || 'Current Month';
-        populateHorizonSelect('horizon-network', d.available_networks, state.horizon.network, 'All Networks');
-        populateHorizonSelect('horizon-genre', d.available_genres, state.horizon.genre, 'All Genres');
-        const newTv = d.new_tv || [];
-        const retTv = d.returning_tv || [];
-        const movies = d.movies || [];
-        const total = newTv.length + retTv.length + movies.length;
-        summary.textContent = `${d.month_label || d.month}: ${newTv.length} new TV, ${retTv.length} returning TV, ${movies.length} movie releases`;
-        if (!total) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: 'No premieres or movie releases found for this month & filter. Try another month or click "Sync Now".' }));
-          return;
-        }
-        const sections = [
-          renderHorizonSection('New TV Series', newTv),
-          renderHorizonSection('Returning TV Seasons', retTv),
-          renderHorizonSection('Movie Releases', movies),
-        ].filter(Boolean);
-        box.replaceChildren(...sections);
-      } else if (state.horizon.sub === 'recent') {
-        const params = new URLSearchParams();
-        if (state.horizon.kind) params.set('kind', state.horizon.kind);
-        if (state.horizon.network) params.set('network', state.horizon.network);
-        if (state.horizon.genre) params.set('genre', state.horizon.genre);
-        if (state.horizon.hideInLibrary) params.set('hide_in_library', 'true');
-        params.set('sort', state.horizon.sort === 'popularity' ? 'popularity' : 'recent');
-        if (state.horizon.q) params.set('q', state.horizon.q);
-        params.set('limit', '60');
-        const d = await apiJson('/api/v1/horizon/recent?' + params.toString());
-        populateHorizonSelect('horizon-network', d.available_networks, state.horizon.network, 'All Networks');
-        populateHorizonSelect('horizon-genre', d.available_genres, state.horizon.genre, 'All Genres');
-        const items = d.items || [];
-        summary.textContent = `${d.total ?? items.length} recently added TV & Movie titles`;
-        if (!items.length) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: 'No recent Horizon additions match the current filters. Click "Sync Now" to collect releases.' }));
-          return;
-        }
-        box.replaceChildren(el('div', { class: 'horizon-grid' }, ...items.map(renderHorizonCard)));
-      } else if (state.horizon.sub === 'next') {
-        const params = new URLSearchParams();
-        if (state.horizon.kind) params.set('kind', state.horizon.kind);
-        if (state.horizon.milestone) params.set('milestone', state.horizon.milestone);
-        if (state.horizon.inLibrary) params.set('in_library', 'true');
-        if (state.horizon.q) params.set('q', state.horizon.q);
-        params.set('limit', '120');
-        const d = await apiJson('/api/v1/horizon/next?' + params.toString());
-        const items = d.items || [];
-        summary.textContent = `${d.total ?? items.length} upcoming events tracked`;
-        if (!items.length) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: 'No upcoming Horizon events yet. Click "Sync Now" to collect TV & Movie schedules.' }));
-          return;
-        }
-        box.replaceChildren(...items.map(it => {
-          const [mLbl, mTone] = milestoneLabel(it.milestone);
-          const epTag = it.kind === 'tv' && it.season != null && it.episode != null
-            ? `S${String(it.season).padStart(2, '0')}E${String(it.episode).padStart(2, '0')}`
-            : null;
-          const titleText = epTag
-            ? `${it.title} (${epTag})${it.episode_title ? ' — ' + it.episode_title : ''}`
-            : `${it.title}${it.year ? ' (' + it.year + ')' : ''}`;
-          return el('div', {
-            class: 'row',
-            style: 'padding:8px 12px;border-radius:6px;background:var(--panel);border:1px solid var(--border);',
-          },
-            el('div', { class: 'flex', style: 'min-width:0;gap:8px;' },
-              el('span', { class: 'mono small muted', text: fmtDate(it.release_time_utc) }),
-              pill(fmtCountdown(it.release_time_utc, it.has_exact_time), it.has_exact_time ? 'info' : 'muted'),
-              pill(mLbl, mTone),
-              el('span', { class: 'soft trunc', text: titleText }),
-              it.network ? el('span', { class: 'small muted', text: it.network }) : null
-            ),
-            el('div', { class: 'flex', style: 'gap:6px;' },
-              it.in_library ? pill('In Library', 'ok') : null,
-              pill(`${it.primary_source} (${it.source_count}x)`, it.confidence >= 0.85 ? 'ok' : 'warn')
-            )
-          );
-        }));
-      } else if (state.horizon.sub === 'conflicts') {
-        const d = await apiJson('/api/v1/horizon/conflicts?status=open&limit=50');
-        const items = d.items || [];
-        summary.textContent = `${items.length} open conflict(s) needing review`;
-        if (!items.length) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: 'No open Horizon conflicts.' }));
-          return;
-        }
-        box.replaceChildren(...items.map(c =>
-          el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-            el('div', { class: 'row' },
-              el('div', { class: 'flex' },
-                pill(c.conflict_kind, 'warn'),
-                el('strong', { text: c.summary })
-              ),
-              el('button', {
-                class: 'btn sm',
-                type: 'button',
-                text: 'Dismiss',
-                onclick: () => resolveHorizonConflict(c.id, { decision: 'dismiss', reasoning: 'Dismissed in UI' }),
-              })
-            ),
-            ...(c.observations || []).map(obs =>
-              el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
-                el('div', { class: 'flex', style: 'min-width:0;gap:8px;' },
-                  pill(obs.source, 'info'),
-                  el('span', { class: 'mono small', text: fmtDate(obs.observed_time_utc) + (obs.has_exact_time ? ' ' + String(obs.observed_time_utc).slice(11, 16) + 'Z' : '') }),
-                  el('span', { class: 'soft trunc', text: obs.raw_title + (obs.episode_title ? ' — ' + obs.episode_title : '') })
-                ),
-                el('button', {
-                  class: 'btn sm primary',
-                  type: 'button',
-                  text: 'Pick This Source',
-                  onclick: () => resolveHorizonConflict(c.id, {
-                    decision: 'pick_observation',
-                    chosen_observation_id: obs.id,
-                    reasoning: 'Selected in UI',
-                  }),
-                })
-              )
-            ),
-            ...(c.candidates || []).map(cand =>
-              el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
-                el('div', { class: 'flex', style: 'gap:8px;' },
-                  pill(cand.kind, 'muted'),
-                  el('span', { text: `${cand.title}${cand.year ? ' (' + cand.year + ')' : ''}` }),
-                  el('span', { class: 'mono small muted', text: cand.id })
-                ),
-                cand.id !== c.title_id ? el('button', {
-                  class: 'btn sm primary',
-                  type: 'button',
-                  text: 'Merge Into This',
-                  onclick: () => resolveHorizonConflict(c.id, {
-                    decision: 'merge_entities',
-                    source_title_id: c.title_id,
-                    target_title_id: cand.id,
-                    reasoning: 'Merged in UI',
-                  }),
-                }) : pill('New Candidate', 'warn')
-              )
-            )
-          )
-        ));
-      } else {
-        const [st, aud] = await Promise.all([
-          apiJson('/api/v1/horizon/status'),
-          apiJson('/api/v1/horizon/audit?limit=30'),
-        ]);
-        const srcs = st.sources || [];
-        const logs = aud.items || [];
-        summary.textContent = `Titles: ${st.stats?.titles_total ?? 0} | Curator: ${st.curator_backend} (${st.curator_enabled ? 'enabled' : 'disabled'})`;
-        box.replaceChildren(
-          el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
-            el('strong', { text: 'Source Sync Health' }),
-            ...(srcs.length ? srcs.map(s =>
-              el('div', { class: 'row' },
-                el('div', { class: 'flex', style: 'gap:8px;' },
-                  pill(s.source, s.consecutive_failures > 0 ? 'err' : 'ok'),
-                  el('span', { class: 'small muted', text: `${s.last_item_count} items` }),
-                  s.last_error ? el('span', { class: 'small err', text: s.last_error }) : null
-                ),
-                el('span', { class: 'mono small muted', text: fmtDate(s.last_success_at || s.last_sync_at) })
-              )
-            ) : [el('div', { class: 'small muted', text: 'No sources synced yet.' })])
-          ),
-          el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
-            el('strong', { text: 'Curator & Resolution Audit Log' }),
-            ...(logs.length ? logs.map(l =>
-              el('div', { class: 'row' },
-                el('div', { class: 'flex', style: 'gap:8px;min-width:0;' },
-                  pill(l.actor, 'info'),
-                  pill(l.decision, 'muted'),
-                  pill(l.outcome, l.outcome === 'applied' ? 'ok' : (l.outcome === 'rejected_invalid_output' ? 'err' : 'warn')),
-                  el('span', { class: 'small trunc muted', text: l.reasoning || '' })
-                ),
-                el('span', { class: 'mono small muted', text: fmtDate(l.created_at) })
-              )
-            ) : [el('div', { class: 'small muted', text: 'No audit entries yet.' })])
-          )
-        );
-      }
-    } catch (_) {}
+  const groups = new Map();
+  for (const entry of visible) {
+   if (!groups.has(entry.meta.dateKey)) groups.set(entry.meta.dateKey, []);
+   groups.get(entry.meta.dateKey).push(entry);
   }
-
-  window.syncHorizonNow = async () => {
-    toast('Running Horizon multi-source sync...', 'info');
-    try {
-      const res = await apiJson('/api/v1/horizon/sync', { method: 'POST', body: '{}' });
-      toast(`Synced ${res.observations_upserted ?? 0} sightings (${res.events_upserted ?? 0} events, ${res.conflicts_opened ?? 0} conflicts)`, 'ok');
-      refreshBadges();
-      loadHorizon();
-    } catch (_) {}
+  const pastDays = [];
+  const currentAndFutureDays = [];
+  for (const [dateStr, rows] of groups.entries()) {
+   if (dateStr < todayKey) pastDays.push([dateStr, rows]);
+   else currentAndFutureDays.push([dateStr, rows]);
+  }
+  const nodes = [];
+  if (pastDays.length > 0) {
+   const expandPastByDefault = currentAndFutureDays.length === 0
+    || state.calendar.statusFilter === 'missing'
+    || state.calendar.statusFilter === 'downloaded';
+   const pastEventsCount = pastDays.reduce((acc, [, r]) => acc + r.length, 0);
+   const pastMissing = pastDays.reduce((acc, [, r]) => acc + r.filter(x => x.meta.stateKey === 'missing').length, 0);
+   nodes.push(
+    el('details', { class: 'cal-collapse-group', open: expandPastByDefault },
+     el('summary', {},
+      el('div', { class: 'flex', style: 'gap:8px;' },
+       el('span', { text: `Earlier in Window (${pastDays.length} days · ${pastEventsCount} releases)` }),
+       pastMissing > 0 ? pill(`${pastMissing} missing`, 'bad') : null
+      ),
+      el('span', { class: 'small muted', text: 'Click to toggle history' })
+     ),
+     el('div', { class: 'cal-collapse-body' }, ...pastDays.map(([dt, rows]) => renderAgendaDayBlock(dt, rows, todayKey)))
+    )
+   );
+  }
+  for (const [dt, rows] of currentAndFutureDays) {
+   nodes.push(renderAgendaDayBlock(dt, rows, todayKey));
+  }
+  stage.replaceChildren(el('div', { class: 'cal-agenda-wrap' }, ...nodes));
+ }
+ function renderCalendarForecast(stage, todayKey, visible) {
+  if (visible.length === 0) {
+   stage.replaceChildren(el('div', { class: 'empty-state', text: 'No releases match current filters in this window.' }));
+   return;
+  }
+  const weekHorizon = addDays(todayKey, 7);
+  const missing = [];
+  const todayItems = [];
+  const radar = [];
+  const next7 = [];
+  const later = [];
+  const acquired = [];
+  for (const entry of visible) {
+   const { dateKey, stateKey } = entry.meta;
+   // Hard invariant: untracked Horizon overlay items NEVER enter Needs Attention (missing).
+   if (stateKey === 'missing') missing.push(entry);
+   else if (stateKey === 'radar') radar.push(entry);
+   else if (stateKey === 'downloaded') acquired.push(entry);
+   else if (dateKey === todayKey) todayItems.push(entry);
+   else if (dateKey > todayKey && dateKey <= weekHorizon) next7.push(entry);
+   else if (dateKey > weekHorizon) later.push(entry);
+   else acquired.push(entry);
+  }
+  // Newest missing releases first for immediate triage; hottest radar premieres first
+  missing.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
+  radar.sort((a, b) => ((b.meta.heatScore || 0) - (a.meta.heatScore || 0)) || a.meta.dateKey.localeCompare(b.meta.dateKey));
+  acquired.sort((a, b) => b.meta.dateKey.localeCompare(a.meta.dateKey));
+  const makeSection = (title, tone, entries, extraCls = '') => {
+   if (entries.length === 0) return null;
+   return el('section', { class: `cal-forecast-section ${extraCls}` },
+    el('div', { class: 'cal-forecast-head' },
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      el('strong', { text: title }),
+      pill(String(entries.length), tone)
+     )
+    ),
+    el('div', { class: 'cal-cards-grid' }, ...entries.map(e => renderCalendarCard(e, { showDate: true, todayKey, showBreakdown: true })))
+   );
   };
-
-  window.curateHorizon = async (dryRun) => {
-    try {
-      const res = await apiJson('/api/v1/horizon/curate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: dryRun }),
-      });
-      toast(`Curator (${res.backend}, ${dryRun ? 'dry-run' : 'applied'}): ${res.applied} ok, ${res.deferred} deferred, ${res.rejected} rejected`, 'ok');
-      refreshBadges();
-      loadHorizon();
-    } catch (_) {}
-  };
-
-  window.resolveHorizonConflict = async (id, body) => {
-    try {
-      await apiJson(`/api/v1/horizon/conflicts/${encodeURIComponent(id)}/resolve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      toast('Conflict resolved', 'ok');
-      refreshBadges();
-      loadHorizon();
-    } catch (_) {}
-  };
-
-  // ---- WANTED & ACTIVITY ----
-  window.setWantedSub = (sub) => {
-    state.wanted.sub = sub;
-    state.wanted.stage = '';
-    state.wanted.offset = 0;
-    document.querySelectorAll('#wanted-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.wsub === sub));
-    document.getElementById('wanted-filter-bar').classList.toggle('hidden', sub !== 'missing' && sub !== 'unreleased' && sub !== 'cutoff');
-    const chipsBox = document.getElementById('wanted-stage-chips');
-    if (chipsBox) chipsBox.classList.toggle('hidden', sub !== 'unreleased');
-    loadWanted();
-  };
-
-  window.onWantedFilterChange = () => debounce('wanted', () => {
-    state.wanted.q = document.getElementById('wanted-search').value.trim();
-    state.wanted.kind = document.getElementById('wanted-kind').value;
-    state.wanted.offset = 0;
-    loadWanted();
+  const sections = [
+   makeSection('Needs Attention — Aired & Missing', 'bad', missing, 'is-urgent'),
+   makeSection('Dropping Today', 'warn', todayItems, 'is-today'),
+   makeSection('Hot Premieres & Returning Ahead', 'info', radar, 'is-radar'),
+   makeSection('Next 7 Days', 'info', next7),
+   makeSection('Later in Window', 'muted', later),
+  ].filter(Boolean);
+  if (acquired.length > 0) {
+   sections.push(
+    el('details', { class: 'cal-collapse-group', open: sections.length === 0 || state.calendar.statusFilter === 'downloaded' },
+     el('summary', {},
+      el('div', { class: 'flex', style: 'gap:8px;' },
+       el('span', { text: 'Completed & Past Unmonitored' }),
+       pill(String(acquired.length), 'ok')
+      ),
+      el('span', { class: 'small muted', text: 'Click to toggle' })
+     ),
+     el('div', { class: 'cal-collapse-body' },
+      el('div', { class: 'cal-cards-grid' }, ...acquired.map(e => renderCalendarCard(e, { showDate: true, todayKey, showBreakdown: true })))
+     )
+    )
+   );
+  }
+  stage.replaceChildren(el('div', { class: 'cal-forecast-wrap' }, ...sections));
+ }
+ window.exportCalendarIcs = () => {
+  const { visible } = getFilteredCalendarItems();
+  if (!visible.length) {
+   toast('No visible calendar events to export.', 'warn');
+   return;
+  }
+  const escIcs = (s) => String(s || '')
+   .replace(/\\/g, '\\\\')
+   .replace(/;/g, '\\;')
+   .replace(/,/g, '\\,')
+   .replace(/\r?\n/g, '\\n');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const lines = [
+   'BEGIN:VCALENDAR',
+   'VERSION:2.0',
+   'PRODID:-//Monarr//Release Calendar//EN',
+   'CALSCALE:GREGORIAN',
+   'X-WR-CALNAME:Monarr Release Calendar',
+  ];
+  visible.forEach(({ raw, meta }, idx) => {
+   const dCompact = meta.dateKey.replace(/-/g, '');
+   const nextCompact = addDays(meta.dateKey, 1).replace(/-/g, '');
+   const uid = `${raw.node_id || raw.catalog_item_id || raw.id || idx}-${dCompact}@monarr.local`;
+   const summary = meta.secondaryTitle
+    ? `${meta.primaryTitle} (${meta.shortBadge}) - ${meta.secondaryTitle}`
+    : `${meta.primaryTitle} (${meta.shortBadge})`;
+   const desc = [meta.badgeText, meta.label, meta.metaText].filter(Boolean).join(' | ');
+   lines.push(
+    'BEGIN:VEVENT',
+    `UID:${escIcs(uid)}`,
+    `DTSTAMP:${stamp}`,
+    `DTSTART;VALUE=DATE:${dCompact}`,
+    `DTEND;VALUE=DATE:${nextCompact}`,
+    `SUMMARY:${escIcs(summary)}`,
+    `DESCRIPTION:${escIcs(desc)}`,
+    'END:VEVENT'
+   );
   });
-
-  async function loadWanted() {
-    const box = document.getElementById('wanted-container');
-    const pager = document.getElementById('wanted-pager');
-    const chipsBox = document.getElementById('wanted-stage-chips');
-    const sub = state.wanted.sub;
-    pager.replaceChildren();
-    if (chipsBox && sub !== 'unreleased') chipsBox.replaceChildren();
-
-    try {
-      if (sub === 'missing' || sub === 'unreleased' || sub === 'cutoff') {
-        const url = `/api/v1/wanted/${sub}?offset=${state.wanted.offset}&limit=${state.wanted.limit}` +
-          (state.wanted.kind ? '&kind=' + encodeURIComponent(state.wanted.kind) : '') +
-          (sub === 'unreleased' && state.wanted.stage ? '&stage=' + encodeURIComponent(state.wanted.stage) : '') +
-          (state.wanted.q ? '&q=' + encodeURIComponent(state.wanted.q) : '');
-        const d = await apiJson(url);
-        const items = d.items || [];
-        state.wanted.total = d.total ?? d.count ?? items.length;
-        const summaryEl = document.getElementById('wanted-summary');
-        if (summaryEl) {
-          summaryEl.textContent = sub === 'unreleased'
-            ? `${Number(state.wanted.total).toLocaleString()} unreleased items (not yet downloadable) · soonest release first`
-            : sub === 'missing'
-              ? `${Number(state.wanted.total).toLocaleString()} released & missing items ready to search · newest first`
-              : `${Number(state.wanted.total).toLocaleString()} cutoff-unmet items · newest aired/released first`;
-        }
-
-        if (sub === 'unreleased' && chipsBox) {
-          const sc = d.stage_counts || {};
-          const stageDefs = [
-            { id: '', label: `All Unreleased (${Number(sc.total ?? state.wanted.total).toLocaleString()})` },
-            { id: 'in_cinemas', label: `In Cinemas (${Number(sc.in_cinemas ?? 0).toLocaleString()})` },
-            { id: 'upcoming', label: `Upcoming (${Number(sc.upcoming ?? 0).toLocaleString()})` },
-            { id: 'tba', label: `TBA (${Number(sc.tba ?? 0).toLocaleString()})` },
-          ];
-          chipsBox.replaceChildren(...stageDefs.map(sd =>
-            el('button', {
-              class: 'chip' + (state.wanted.stage === sd.id ? ' active' : ''),
-              text: sd.label,
-              onclick: () => { state.wanted.stage = sd.id; state.wanted.offset = 0; loadWanted(); },
-            })
-          ));
-        }
-
-        if (items.length === 0) {
-          box.replaceChildren(el('div', { class: 'empty-state', text: `No ${sub} items match filter.` }));
-        } else if (sub === 'unreleased') {
-          box.replaceChildren(el('div', { class: 'table-wrap' },
-            el('table', {},
-              el('thead', {}, el('tr', {},
-                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Stage' }), el('th', { text: 'Expected Release' }), el('th', { text: 'Actions' })
-              )),
-              el('tbody', {}, ...items.map(it => {
-                const ttl = it.kind === 'tv'
-                  ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
-                  : `${it.title || '-'} (${it.year || '-'})`;
-                const relIso = it.air_date || it.release_date || it.in_cinemas;
-                const relDateStr = fmtDate(relIso);
-                const relCountdown = fmtRelative(relIso);
-                let subDateNote = relDateStr !== '-' ? `${relCountdown} · ${relDateStr}` : 'TBA · No release date';
-                if (it.kind === 'movie' && it.availability_state === 'in_cinemas') {
-                  const cinStr = fmtDate(it.in_cinemas);
-                  const digStr = fmtDate(it.digital_release || it.physical_release);
-                  subDateNote = digStr !== '-'
-                    ? `In Cinemas ${cinStr} · Digital ${digStr} (${fmtRelative(it.digital_release || it.physical_release)})`
-                    : `In Cinemas ${cinStr} · No Digital date yet`;
-                }
-                return el('tr', {},
-                  el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
-                  el('td', {}, el('a', {
-                    href: '#', style: 'color:var(--text);text-decoration:none;font-weight:500;',
-                    onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
-                  }, ttl)),
-                  el('td', {},
-                    el('div', { class: 'flex' },
-                      availabilityBadge(it.availability_state, { countdown: it.availability_state === 'upcoming' ? relCountdown : null }),
-                      it.availability_state === 'in_cinemas' && it.availability_label
-                        ? el('span', { class: 'small muted', text: it.availability_label.replace('In Cinemas · ', '') })
-                        : null
-                    )
-                  ),
-                  el('td', { class: 'mono small soft', text: subDateNote }),
-                  el('td', {}, el('button', {
-                    class: 'btn sm',
-                    onclick: () => openItemDrawer(it.kind, it.catalog_item_id),
-                  }, 'Details'))
-                );
-              }))
-            )
-          ));
-        } else {
-          box.replaceChildren(el('div', { class: 'table-wrap' },
-            el('table', {},
-              el('thead', {}, el('tr', {},
-                el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: sub === 'cutoff' ? 'Current / Air Date' : 'Released / Status' }), el('th', { text: 'Actions' })
-              )),
-              el('tbody', {}, ...items.map(it => {
-                const ttl = it.kind === 'tv'
-                  ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
-                  : `${it.title || '-'} (${it.year || '-'})`;
-                const rawIso = it.air_date || it.air_date_utc || it.release_date;
-                const airVal = fmtDate(rawIso);
-                const relAge = airVal !== '-' ? `${fmtRelative(rawIso)} · ${airVal}` : (it.status || '-');
-                const statusCell = (sub === 'cutoff' && it.current_quality)
-                  ? el('td', {},
-                      el('div', { class: 'flex' },
-                        pill(it.current_quality, 'warn'),
-                        el('span', { class: 'mono small muted', text: airVal !== '-' ? airVal : '' })
-                      )
-                    )
-                  : el('td', { class: 'mono small muted', text: relAge });
-                return el('tr', {},
-                  el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
-                  el('td', {}, el('a', {
-                    href: '#', style: 'color:var(--text);text-decoration:none;font-weight:500;',
-                    onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
-                  }, ttl)),
-                  el('td', { class: 'small soft', text: it.quality_profile || '-' }),
-                  statusCell,
-                  el('td', {}, el('button', {
-                    class: 'btn primary sm',
-                    onclick: () => window.openInteractiveSearch(it.catalog_item_id, it.node_id ? { node_id: it.node_id } : {}),
-                  }, 'Search'))
-                );
-              }))
-            )
-          ));
-        }
-        renderPager(pager, state.wanted.offset, state.wanted.limit, state.wanted.total, (off) => {
-          state.wanted.offset = off;
-          loadWanted();
-        });
-        return;
-      }
-
-      if (sub === 'queue') {
-        const d = await apiJson('/api/v1/activity/queue');
-        const items = d.items || [];
-        box.replaceChildren(items.length === 0
-          ? el('div', { class: 'empty-state', text: 'Activity queue is empty.' })
-          : el('div', { class: 'table-wrap' }, el('table', {},
-            el('thead', {}, el('tr', {}, el('th', { text: 'Release' }), el('th', { text: 'Catalog' }), el('th', { text: 'Quality' }), el('th', { text: 'Progress' }), el('th', { text: 'Protection' }))),
-            el('tbody', {}, ...items.map(q => el('tr', {},
-              el('td', { class: 'small', text: q.name || q.info_hash || '-' }),
-              el('td', { text: q.catalog_item?.title || '-' }),
-              el('td', {}, pill(q.quality_label || '-', 'info')),
-              el('td', { class: 'mono', text: `${Math.round((q.progress || 0) * 100)}% · ${fmtBytes(q.size_bytes)}` }),
-              el('td', {}, pill(q.binding?.hnr_protected ? 'HnR Locked' : (q.backend || 'bt'), q.binding?.hnr_protected ? 'warn' : 'muted'))
-            )))
-          )));
-        return;
-      }
-
-      if (sub === 'history') {
-        const rows = await apiJson('/api/v1/activity/history?limit=100');
-        box.replaceChildren((rows || []).length === 0
-          ? el('div', { class: 'empty-state', text: 'No grab or import history recorded yet.' })
-          : el('div', { class: 'table-wrap' }, el('table', {},
-            el('thead', {}, el('tr', {}, el('th', { text: 'Release Title' }), el('th', { text: 'Indexer' }), el('th', { text: 'Outcome' }), el('th', { text: 'Score' }), el('th', { text: 'Date' }))),
-            el('tbody', {}, ...rows.map(h => el('tr', {},
-              el('td', { class: 'small', text: h.release_title || '-' }),
-              el('td', { class: 'small', text: h.indexer_id || '-' }),
-              el('td', {}, pill(h.outcome || '-', 'info')),
-              el('td', { class: 'mono', text: h.score ?? 0 }),
-              el('td', { class: 'mono small muted', text: fmtDate(h.created_at) })
-            )))
-          )));
-        return;
-      }
-
-      const rows = await apiJson('/api/v1/activity/blocklist');
-      box.replaceChildren((rows || []).length === 0
-        ? el('div', { class: 'empty-state', text: 'Blocklist is empty.' })
-        : el('div', { class: 'table-wrap' }, el('table', {},
-          el('thead', {}, el('tr', {}, el('th', { text: 'Source Title' }), el('th', { text: 'Protocol' }), el('th', { text: 'Reason' }), el('th', { text: 'Date' }), el('th', { text: '' }))),
-          el('tbody', {}, ...rows.map(b => el('tr', {},
-            el('td', { class: 'small', text: b.source_title || '-' }),
-            el('td', { text: b.protocol || '-' }),
-            el('td', { class: 'small muted', text: b.message || '-' }),
-            el('td', { class: 'mono small', text: fmtDate(b.created_at) }),
-            el('td', {}, el('button', {
-              class: 'btn sm',
-              onclick: async () => {
-                await apiJson(`/api/v1/activity/blocklist/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
-                loadWanted();
-              },
-            }, 'Remove'))
-          )))
-        )));
-    } catch (_) {}
-  }
-
-  // ---- TRANSFERS ----
-  window.onTransferFilterChange = () => debounce('transfers', () => {
-    state.transfers.q = document.getElementById('transfer-search').value.trim();
-    state.transfers.state = document.getElementById('transfer-state-filter').value;
-    state.transfers.offset = 0;
-    loadTransfers();
+  lines.push('END:VCALENDAR');
+  const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `monarr-calendar-${state.calendar.anchorDate}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  toast(`Exported ${visible.length} event(s) to .ics`, 'ok');
+ };
+ function renderCalendarRow(item) {
+  const todayKey = localTodayKey();
+  const meta = classifyCalendarItem(item, todayKey);
+  const id = item.catalog_item_id || (item.source !== 'horizon' ? item.id : null);
+  return el('div', {
+   class: `row ${meta.rail}`,
+   style: 'padding:8px 11px;border-radius:6px;background:var(--panel);border:1px solid var(--border);cursor:pointer;',
+   onclick: () => id && openItemDrawer(meta.kind, id),
+  },
+   el('div', { class: 'flex', style: 'min-width:0;' },
+    el('span', { class: 'mono small muted', text: meta.dateKey || '-' }),
+    pill(meta.shortBadge, meta.kind === 'tv' ? 'info' : 'violet'),
+    el('span', {
+     class: 'soft trunc',
+     text: meta.secondaryTitle ? `${meta.primaryTitle} — ${meta.secondaryTitle}` : meta.primaryTitle,
+    })
+   ),
+   el('div', { class: 'flex' },
+    meta.metaText ? el('span', { class: 'small muted', text: meta.metaText }) : null,
+    pill(meta.label, meta.tone)
+   )
+  );
+ }
+ // ---- HORIZON RADAR OPS DRAWER ----
+ function syncHorizonDrawerTabs() {
+  const sub = state.horizon.sub || 'recent';
+  document.querySelectorAll('#horizon-drawer-tabs .chip').forEach(b => {
+   b.classList.toggle('active', b.dataset.hsub === sub);
   });
-
-  async function loadTransfers() {
-    try {
-      let url = `/api/v1/transfers?offset=${state.transfers.offset}&limit=${state.transfers.limit}`;
-      if (state.transfers.q) url += '&q=' + encodeURIComponent(state.transfers.q);
-      if (state.transfers.state) url += '&state=' + encodeURIComponent(state.transfers.state);
-      const d = await apiJson(url);
-      const rows = d.transfers || [];
-      state.transfers.total = d.total ?? rows.length;
-      document.getElementById('transfers-summary').textContent = `${state.transfers.total} transfers synced`;
-      const tb = document.getElementById('transfers-body');
-      if (rows.length === 0) {
-        tb.replaceChildren(el('tr', {}, el('td', { colspan: '6' }, el('div', { class: 'empty-state', text: 'No transfers match filter.' }))));
-      } else {
-        tb.replaceChildren(...rows.map(t => {
-          const pct = Math.round((t.progress || 0) * 100);
-          const seedHrs = ((t.seed_time_secs || 0) / 3600).toFixed(1) + 'h';
-          const stTone = t.state === 'seeding' ? 'ok' : (t.state === 'downloading' ? 'info' : (t.state === 'error' ? 'bad' : 'muted'));
-          return el('tr', {},
-            el('td', { style: 'max-width:420px;' },
-              el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
-              el('div', { class: 'small muted trunc', text: `${t.tracker_domain || t.backend || '-'} · ${(t.info_hash || '').slice(0, 12)}` })
-            ),
-            el('td', {}, pill(t.state || '-', stTone)),
-            el('td', { style: 'min-width:110px;' },
-              el('div', { class: 'mono small', text: pct + '%' }),
-              el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill ' + (pct === 100 ? '' : 'info'), style: `width:${pct}%;` }))
-            ),
-            el('td', { class: 'mono', text: fmtBytes(t.total_bytes) }),
-            el('td', { class: 'mono small', text: `${Number(t.ratio || 0).toFixed(2)} · ${seedHrs}` }),
-            el('td', {},
-              t.category ? pill(t.category, 'violet') : null,
-              ' ',
-              ...(t.tags || []).slice(0, 3).map(tag => pill(tag, 'muted'))
-            )
-          );
-        }));
-      }
-      renderPager(document.getElementById('transfers-pager'), state.transfers.offset, state.transfers.limit, state.transfers.total, (off) => {
-        state.transfers.offset = off;
-        loadTransfers();
-      });
-    } catch (_) {}
+ }
+ window.openHorizonDrawer = (sub) => {
+  if (sub && ['recent', 'conflicts', 'sources'].includes(sub)) {
+   state.horizon.sub = sub;
   }
-
-  // ---- INDEXERS & SCORER LAB ----
-  async function loadIndexers() {
-    try {
-      const d = await apiJson('/api/v1/indexers');
-      const list = d.indexers || [];
-      document.getElementById('idx-summary').textContent = `${list.length} configured indexers`;
-      const grid = document.getElementById('indexers-cards');
-      grid.replaceChildren(...list.map(ix => {
-        const st = ix.stats || {};
-        return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
-          el('div', { class: 'row' },
-            el('strong', { text: ix.name || ix.id }),
-            pill(ix.circuit_open_until ? 'Circuit Open' : (ix.enabled ? 'Enabled' : 'Disabled'), ix.circuit_open_until ? 'bad' : (ix.enabled ? 'ok' : 'muted'))
-          ),
-          el('div', { class: 'flex' },
-            pill(ix.source_app || 'manual', 'info'),
-            pill(ix.privacy || 'private', ix.privacy === 'private' ? 'violet' : 'muted'),
-            pill('prio ' + (ix.priority ?? 25), 'muted')
-          ),
-          el('div', { class: 'mono small soft', text: `Queries: ${st.queries ?? 0} · Grabs: ${st.grabs ?? 0} · Failed: ${st.failedQueries ?? 0}` }),
-          el('div', { class: 'row' },
-            el('span', { class: 'mono small muted trunc', text: ix.redacted_url || '-' }),
-            el('button', {
-              class: 'btn sm',
-              onclick: async () => {
-                const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
-                toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
-              },
-            }, 'Test')
-          )
-        );
-      }));
-    } catch (_) {}
+  state.horizon.open = true;
+  document.getElementById('horizon-drawer')?.classList.remove('hidden');
+  syncHorizonDrawerTabs();
+  loadHorizonDrawer();
+ };
+ window.closeHorizonDrawer = () => {
+  state.horizon.open = false;
+  document.getElementById('horizon-drawer')?.classList.add('hidden');
+ };
+ window.setHorizonDrawerSub = (sub) => {
+  if (!['recent', 'conflicts', 'sources'].includes(sub)) return;
+  state.horizon.sub = sub;
+  syncHorizonDrawerTabs();
+  loadHorizonDrawer();
+ };
+ window.onHorizonDrawerFilterChange = () => {
+  debounce('horizon-drawer', loadHorizonDrawer, 180);
+ };
+ async function refreshHorizonSurface() {
+  refreshBadges();
+  if (state.activeTab === 'calendar' || state.calendar.loadedRange) {
+   await loadCalendar(true);
   }
-  window.loadIndexers = loadIndexers;
-
-  window.syncIndexers = async () => {
-    try {
-      const d = await apiJson('/api/v1/indexers/sync', { method: 'POST' });
-      toast(`Synced indexers (${d.synced ?? d.total ?? 'ok'})`, 'ok');
-      loadIndexers();
-    } catch (_) {}
+  const drawer = document.getElementById('horizon-drawer');
+  if (drawer && !drawer.classList.contains('hidden')) {
+   await loadHorizonDrawer();
+  }
+ }
+ window.trackHorizonTitle = async (titleId) => {
+  try {
+   await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/track`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+   });
+   toast('Added title to Monarr tracking', 'ok');
+   await refreshHorizonSurface();
+  } catch (_) {}
+ };
+ window.hideHorizonTitle = async (titleId) => {
+  try {
+   await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ curation_state: 'ignored' }),
+   });
+   toast('Hidden from Horizon radar', 'ok');
+   await refreshHorizonSurface();
+  } catch (_) {}
+ };
+ function fmtCountdown(isoUtc, hasExact) {
+  if (!isoUtc) return '-';
+  const diffMs = new Date(isoUtc).getTime() - Date.now();
+  if (!Number.isFinite(diffMs)) return '-';
+  if (!hasExact) {
+   const days = Math.ceil(diffMs / 86400000);
+   if (days === 0) return 'Today';
+   if (days === 1) return 'Tomorrow';
+   if (days < 0) return `${Math.abs(days)}d ago`;
+   return `in ${days}d`;
+  }
+  const mins = Math.round(diffMs / 60000);
+  if (mins <= 0) return `${Math.abs(mins)}m ago`;
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  return `${h}h ${m}m`;
+ }
+ function milestoneLabel(m) {
+  const map = {
+   episode_air: ['Air', 'info'],
+   theatrical: ['Theatrical', 'violet'],
+   digital: ['Digital / VOD', 'ok'],
+   streaming: ['Streaming', 'info'],
+   physical_bluray: ['Blu-ray', 'muted'],
+   physical_4k: ['4K UHD', 'warn'],
   };
-
-  window.runScorerLab = async () => {
-    const title = document.getElementById('lab-title').value.trim();
-    const prof = document.getElementById('lab-profile').value;
-    if (!title) return;
-    try {
-      const d = await apiJson(`/api/v1/scoring/explain?title=${encodeURIComponent(title)}&profile=${encodeURIComponent(prof)}`);
-      document.getElementById('lab-output').replaceChildren(
-        renderScoreExplanationCard(d),
-        el('details', { style: 'margin-top:8px;' },
-          el('summary', { class: 'small muted', style: 'cursor:pointer;', text: 'Raw Decision Payload' }),
-          el('pre', { class: 'code-out', style: 'margin-top:6px;', text: JSON.stringify(d, null, 2) })
-        )
-      );
-    } catch (_) {}
-  };
-
-  // ---- HNR GUARDIAN ----
-  async function loadGuardian() {
-    try {
-      const [d, stRep] = await Promise.all([
-        apiJson('/api/v1/guardian/audit'),
-        apiJson('/api/v1/storage/stats').catch(() => null),
-      ]);
-      state.guardian.summary = d;
-      state.guardian.entries = d.entries || [];
-      state.guardian.offset = 0;
-
-      const byCls = {};
-      for (const e of state.guardian.entries) {
-        byCls[e.classification] = (byCls[e.classification] || 0) + 1;
-      }
-      document.getElementById('nav-badge-guardian').textContent = String(d.eligible_prune_count ?? 0);
-      document.getElementById('nav-badge-guardian').classList.remove('hidden');
-
-      const st = stRep?.stats || {};
-      const hardlinkSub = st.total_files > 0
-        ? `${Number(st.total_files).toLocaleString()} files indexed · ${Number(st.shared_hardlink_files || 0).toLocaleString()} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
-        : 'Shared library inodes';
-
-      const kpis = [
-        { label: 'Total Audited', val: state.guardian.entries.length, sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
-        { label: 'Eligible Prune', val: d.eligible_prune_count ?? 0, sub: 'Dry-run safety default active', cls: 'eligible_prune' },
-        { label: 'Tag Protected', val: byCls.protected_tag || 0, sub: 'keep / cross-seed rules', cls: 'protected_tag' },
-        { label: 'Hardlink Protected', val: byCls.hardlink_protected || 0, sub: hardlinkSub, cls: 'hardlink_protected' },
-      ];
-      if (st.total_files !== undefined) {
-        kpis.push({
-          label: 'Disk Inodes Indexed',
-          val: Number(st.total_files).toLocaleString(),
-          sub: `${Number(st.unique_inodes || 0).toLocaleString()} unique · ${fmtBytes(st.unique_bytes)} on disk`,
-          cls: 'all',
-        });
-      }
-      document.getElementById('guardian-kpis').replaceChildren(...kpis.map(k =>
-        el('div', { class: 'kpi-card', onclick: () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); } },
-          el('div', { class: 'kpi-label', text: k.label }),
-          el('div', { class: 'kpi-val', text: k.val }),
-          el('div', { class: 'kpi-sub', text: k.sub })
-        )
-      ));
-      const chips = ['all', ...Object.keys(byCls).sort()];
-      document.getElementById('guardian-chips').replaceChildren(...chips.map(c =>
-        el('button', {
-          class: 'chip' + (state.guardian.filter === c ? ' active' : ''),
-          text: c === 'all' ? `All (${state.guardian.entries.length})` : `${c} (${byCls[c]})`,
-          onclick: () => { state.guardian.filter = c; state.guardian.offset = 0; renderGuardianTable(); },
-        })
-      ));
-      renderGuardianTable();
-    } catch (_) {}
+  return map[m] || [m || '-', 'muted'];
+ }
+ function safeHttpsUrl(url) {
+  return typeof url === 'string' && url.startsWith('https://') ? url : null;
+ }
+ function makeBackdropFallback(card) {
+  return el('div', {
+   class: 'horizon-backdrop-fallback',
+   style: `background:${bannerGradient(card.title || card.title_id || 'horizon')};`,
+   text: card.network || (card.kind === 'movie' ? 'Movie' : 'TV Series'),
+  });
+ }
+ function renderHorizonCard(card) {
+  const imgUrl = safeHttpsUrl(card.backdrop_url) || safeHttpsUrl(card.poster_url);
+  const backdropEl = el('div', { class: 'horizon-backdrop' });
+  if (imgUrl) {
+   const img = el('img', {
+    src: imgUrl,
+    alt: card.title || 'Backdrop',
+    loading: 'lazy',
+    onerror: () => {
+     img.replaceWith(makeBackdropFallback(card));
+    },
+   });
+   backdropEl.appendChild(img);
+  } else {
+   backdropEl.appendChild(makeBackdropFallback(card));
   }
-  window.loadGuardian = loadGuardian;
-
-  window.renderGuardianTable = () => {
-    const q = (document.getElementById('guard-search')?.value || '').trim().toLowerCase();
-    document.querySelectorAll('#guardian-chips .chip').forEach(c => {
-      c.classList.toggle('active', c.textContent.startsWith(state.guardian.filter === 'all' ? 'All (' : state.guardian.filter + ' ('));
+  const leftBadges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' });
+  if (card.kind === 'movie') {
+   leftBadges.appendChild(pill('MOVIE', 'violet'));
+   if (card.milestone) {
+    const [mLbl, mTone] = milestoneLabel(card.milestone);
+    leftBadges.appendChild(pill(mLbl, mTone));
+   }
+  } else if (card.premiere_kind === 'new_series' || card.is_new_series) {
+   leftBadges.appendChild(pill('NEW!', 'ok'));
+  } else if (card.premiere_kind === 'returning_season') {
+   const retLbl = card.season != null ? `RETURNING S${String(card.season).padStart(2, '0')}` : 'RETURNING';
+   leftBadges.appendChild(pill(retLbl, 'info'));
+  } else {
+   leftBadges.appendChild(pill('TV', 'info'));
+  }
+  const langCode = shortLanguageCode(card.language);
+  if (langCode) leftBadges.appendChild(pill(langCode, 'muted'));
+  const rightBadges = el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;align-items:center;' });
+  if (Number(card.heat_score || 0) > 0) {
+   rightBadges.appendChild(renderHeatMeter(card.heat_score, card.heat_signals, card.rating, { compact: false }));
+  }
+  if (card.rating != null && Number(card.rating) > 0) {
+   rightBadges.appendChild(pill(`\u2605 ${Number(card.rating).toFixed(1)}`, 'muted'));
+  }
+  if (card.popularity_users != null && card.popularity_users > 0) {
+   rightBadges.appendChild(pill(`${Number(card.popularity_users).toLocaleString()} users`, 'warn'));
+  }
+  backdropEl.appendChild(el('div', { class: 'horizon-badges-top' }, leftBadges, rightBadges));
+  const titleLine = `${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`;
+  const subLine = [card.network, card.genre, card.show_type].filter(Boolean).join(' // ');
+  backdropEl.appendChild(
+   el('div', { class: 'horizon-backdrop-overlay' },
+    el('strong', { style: 'color:#fff;font-size:14.5px;line-height:1.25;', text: titleLine }),
+    subLine ? el('span', { class: 'small', style: 'color:rgba(255,255,255,.78);', text: subLine }) : null
+   )
+  );
+  const epTag = card.kind === 'tv' && card.season != null && card.episode != null
+   ? `S${String(card.season).padStart(2, '0')}E${String(card.episode).padStart(2, '0')}`
+   : null;
+  const schedText = card.air_schedule
+   || (card.release_time_utc
+    ? `${fmtDate(card.release_time_utc)}${epTag ? ' \u2022 ' + epTag : ''}${card.episode_title ? ' \u2014 ' + card.episode_title : ''}`
+    : 'Schedule TBA');
+  const schedRow = el('div', { class: 'row', style: 'gap:6px;' },
+   el('span', { class: 'small soft trunc', text: schedText }),
+   card.release_time_utc ? pill(fmtCountdown(card.release_time_utc, card.has_exact_time), card.has_exact_time ? 'info' : 'muted') : null
+  );
+  const chips = el('div', { class: 'horizon-chips' });
+  for (const ms of (card.milestones || [])) {
+   const [mLbl, mTone] = milestoneLabel(ms.milestone);
+   const dt = ms.release_time_utc ? ` ${fmtDate(ms.release_time_utc)}` : '';
+   chips.appendChild(pill(`${mLbl}${dt}`, mTone));
+  }
+  if (card.primary_source) {
+   chips.appendChild(pill(`${card.primary_source} (${card.source_count || 1}x)`, (card.confidence || 0) >= 0.85 ? 'ok' : 'warn'));
+  }
+  const synEl = card.overview
+   ? el('div', {
+     class: 'horizon-syn',
+     text: card.overview,
+     title: 'Click to expand synopsis',
+     onclick: (ev) => ev.currentTarget.classList.toggle('expanded'),
+    })
+   : el('div', { class: 'small muted', text: 'No synopsis available yet.' });
+  const leftAction = card.in_library && card.catalog_item_id
+   ? el('button', {
+     class: 'btn sm',
+     type: 'button',
+     text: 'In Library',
+     onclick: () => openItemDrawer(card.kind === 'movie' ? 'movie' : 'tv', card.catalog_item_id),
+    })
+   : el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: '+ Track in Monarr',
+     onclick: () => trackHorizonTitle(card.title_id),
     });
-    const filtered = state.guardian.entries.filter(e =>
-      (state.guardian.filter === 'all' || e.classification === state.guardian.filter) &&
-      (!q || (e.name || '').toLowerCase().includes(q) || (e.tracker_domain || '').toLowerCase().includes(q))
-    );
-    const slice = filtered.slice(state.guardian.offset, state.guardian.offset + state.guardian.limit);
-    document.getElementById('guardian-body').replaceChildren(...slice.map(e => {
-      const clsTone = e.classification === 'eligible_prune' ? 'warn' : (e.classification?.includes('protected') ? 'ok' : 'info');
-      return el('tr', {},
-        el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
-        el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
-        el('td', {}, pill(e.classification || '-', clsTone)),
-        el('td', { class: 'mono small', text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
-        el('td', { class: 'mono', text: `nlink:${e.shared_hardlinks ?? '?'}` }),
-        el('td', { class: 'small soft', text: `${e.recommended_action || '-'} — ${e.reason || '-'}` })
-      );
-    }));
-    renderPager(document.getElementById('guardian-pager'), state.guardian.offset, state.guardian.limit, filtered.length, (off) => {
-      state.guardian.offset = off;
-      renderGuardianTable();
-    });
-  };
-
-  window.scanDiskInodes = async () => {
-    try {
-      toast('Scanning mounted storage roots...', 'info');
-      const rep = await apiJson('/api/v1/storage/scan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      toast(`Indexed ${Number(rep.files_indexed || 0).toLocaleString()} files in ${rep.duration_ms ?? 0}ms`, 'ok');
-      await Promise.all([loadGuardian(), loadOverview()]);
-    } catch (_) {}
-  };
-
-  window.runGuardianDryPrune = async () => {
-    try {
-      const res = await apiJson('/api/v1/guardian/prune', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: true }),
-      });
-      const box = document.getElementById('guardian-prune-box');
-      box.classList.remove('hidden');
-      box.replaceChildren(
-        el('div', { class: 'row', style: 'margin-bottom:6px;' },
-          el('strong', { text: `Dry-Run Prune Preview · Evaluated ${res.evaluated ?? 0}, Would Prune ${res.pruned ?? 0}` }),
-          el('button', { class: 'btn sm', onclick: () => box.classList.add('hidden') }, 'Dismiss')
-        ),
-        el('pre', { class: 'code-out', style: 'max-height:200px;', text: JSON.stringify(res, null, 2) })
-      );
-    } catch (_) {}
-  };
-
-  // ---- AUTOMATION & OPS ----
-  async function loadAutomationOps() {
-    loadPolicyBundles();
-    loadOpsTab();
+  const rightAction = el('div', { class: 'flex', style: 'gap:6px;' });
+  if (card.imdb_id && /^tt\d+$/.test(card.imdb_id)) {
+   rightAction.appendChild(el('a', {
+    class: 'btn sm',
+    href: `https://www.imdb.com/title/${encodeURIComponent(card.imdb_id)}/`,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    text: 'IMDb',
+   }));
   }
-
-  function summarizeAutoPreview(res) {
-    const capArray = (arr) => arr.length > 25
-      ? [...arr.slice(0, 25), `... (+${arr.length - 25} more omitted from preview)`]
-      : arr;
-    if (Array.isArray(res)) return capArray(res);
-    if (!res || typeof res !== 'object') return res;
-    const out = {};
-    for (const [k, v] of Object.entries(res)) {
-      if (Array.isArray(v)) out[k] = capArray(v);
-      else out[k] = v;
+  rightAction.appendChild(el('button', {
+   class: 'btn sm',
+   type: 'button',
+   text: 'Hide',
+   onclick: () => hideHorizonTitle(card.title_id),
+  }));
+  return el('article', { class: 'horizon-card' },
+   backdropEl,
+   el('div', { class: 'horizon-card-body' },
+    schedRow,
+    chips,
+    synEl,
+    el('div', { class: 'horizon-card-foot' }, leftAction, rightAction)
+   )
+  );
+ }
+ function makeSelectWithOptions(id, values, currentVal, allLabel, onchange) {
+  const opts = [el('option', { value: '', text: allLabel })];
+  const seen = new Set();
+  for (const val of (values || [])) {
+   if (!val || seen.has(val)) continue;
+   seen.add(val);
+   opts.push(el('option', { value: val, text: val, selected: val === currentVal }));
+  }
+  if (currentVal && !seen.has(currentVal)) {
+   opts.push(el('option', { value: currentVal, text: currentVal, selected: true }));
+  }
+  const sel = el('select', { id, onchange: (ev) => onchange(ev.target.value) }, ...opts);
+  sel.value = currentVal || '';
+  return sel;
+ }
+ async function loadHorizonDrawer() {
+  syncHorizonDrawerTabs();
+  const body = document.getElementById('horizon-drawer-body');
+  const subtitle = document.getElementById('horizon-drawer-subtitle');
+  if (!body) return;
+  try {
+   if (state.horizon.sub === 'recent') {
+    const params = new URLSearchParams();
+    if (state.horizon.kind) params.set('kind', state.horizon.kind);
+    if (state.horizon.network) params.set('network', state.horizon.network);
+    if (state.horizon.genre) params.set('genre', state.horizon.genre);
+    if (state.horizon.hideInLibrary) params.set('hide_in_library', 'true');
+    params.set('sort', state.horizon.sort === 'popularity' ? 'popularity' : 'recent');
+    if (state.horizon.q) params.set('q', state.horizon.q);
+    params.set('limit', '60');
+    const d = await apiJson('/api/v1/horizon/recent?' + params.toString());
+    const items = d.items || [];
+    if (subtitle) {
+     subtitle.textContent = `${d.total ?? items.length} recently added TV & Movie titles on radar`;
     }
-    return out;
-  }
-
-  window.runAutoAction = async (path, body, title) => {
-    try {
-      const res = await apiJson(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      document.getElementById('auto-out').replaceChildren(
-        el('div', { class: 'subbox' },
-          el('div', { class: 'row', style: 'margin-bottom:6px;' }, el('strong', { text: title }), pill('Dry-Run OK', 'ok')),
-          el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(summarizeAutoPreview(res), null, 2) })
-        )
-      );
-    } catch (_) {}
-  };
-
-  async function loadPolicyBundles() {
-    try {
-      const bundles = await apiJson('/api/v1/policy/bundles');
-      document.getElementById('policy-bundles-list').replaceChildren(...(bundles || []).map(b =>
-        el('div', { class: 'subbox row' },
-          el('div', {},
-            el('strong', { text: b.spec?.name || b.spec?.id || 'Bundle' }),
-            el('div', { class: 'small muted', text: b.spec?.description || '' })
-          ),
-          el('button', {
-            class: 'btn sm',
-            onclick: async () => {
-              const res = await apiJson('/api/v1/policy/sync', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ bundle_id: b.spec?.id, dry_run: true }),
-              });
-              toast('Synced bundle preview: ' + (res.matched_custom_formats ?? 'ok'), 'ok');
-            },
-          }, 'Preview Sync')
-        )
-      ));
-    } catch (_) {}
-  }
-  window.loadPolicyBundles = loadPolicyBundles;
-
-  async function loadOpsTab() {
-    try {
-      const [reqs, tel, notif, ch] = await Promise.all([
-        apiJson('/api/v1/requests').catch(() => []),
-        apiJson('/api/v1/telemetry').catch(() => ({})),
-        apiJson('/api/v1/notifications').catch(() => []),
-        apiJson('/api/v1/livetv/channels').catch(() => []),
-      ]);
-      const reqList = document.getElementById('requests-list');
-      reqList.replaceChildren(...((reqs || []).length === 0
-        ? [el('div', { class: 'small muted', text: 'No media requests yet.' })]
-        : reqs.slice(0, 12).map(r => el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
-          el('span', { text: `[${r.kind}] ${r.title} · by ${r.requested_by}` }),
-          pill(r.status || 'pending', r.status === 'approved' ? 'ok' : 'warn')
-        ))
-      ));
-      document.getElementById('ops-summary-box').replaceChildren(
-        el('div', { class: 'flex' },
-          pill(`Plays: ${tel.total_events ?? 0}`, 'info'),
-          pill(`Notifications: ${(notif || []).length}`, 'muted'),
-          pill(`Live TV Channels: ${(ch || []).length}`, 'violet')
-        )
-      );
-    } catch (_) {}
-  }
-  window.loadOpsTab = loadOpsTab;
-
-  window.submitMediaRequest = async () => {
-    const title = document.getElementById('req-title').value.trim();
-    if (!title) return;
-    try {
-      await apiJson('/api/v1/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: document.getElementById('req-kind').value,
-          title,
-          requested_by: document.getElementById('req-user').value.trim() || 'admin',
-        }),
-      });
-      document.getElementById('req-title').value = '';
-      toast('Request submitted', 'ok');
-      loadOpsTab();
-    } catch (_) {}
-  };
-
-  window.runRetentionDry = async () => {
-    try {
-      const res = await apiJson('/api/v1/retention/evaluate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: true }),
-      });
-      toast(`Retention evaluated (${(res.candidates || []).length} candidates, HnR-safe)`, 'ok');
-    } catch (_) {}
-  };
-
-  // ---- RULES & NAMING ----
-  window.setRulesKind = (k) => {
-    state.rules.kind = k;
-    document.getElementById('rules-kind-tv').classList.toggle('active', k === 'tv');
-    document.getElementById('rules-kind-movie').classList.toggle('active', k === 'movie');
-    loadRulesTab();
-  };
-
-  async function loadRulesTab() {
-    const k = state.rules.kind;
-    try {
-      const [qps, cfs, dps, rps, nm] = await Promise.all([
-        apiJson('/api/v1/profiles/quality?kind=' + k),
-        apiJson('/api/v1/profiles/custom-formats?kind=' + k),
-        apiJson('/api/v1/profiles/delay?kind=' + k),
-        apiJson('/api/v1/profiles/release?kind=' + k),
-        apiJson('/api/v1/naming/' + k),
-      ]);
-      state.rules.cfs = cfs || [];
-      document.getElementById('rules-summary').replaceChildren(
-        pill(`Quality Profiles: ${qps.length}`, 'info'),
-        pill(`Custom Formats: ${cfs.length}`, 'ok'),
-        pill(`Delay Profiles: ${dps.length}`, 'warn'),
-        pill(`Release Profiles: ${rps.length}`, 'violet')
-      );
-      document.getElementById('qp-count').textContent = `${qps.length} profile(s)`;
-      document.getElementById('rules-qp-cards').replaceChildren(...(qps.length === 0
-        ? [el('div', { class: 'small muted', text: 'Built-in presets active.' })]
-        : qps.map(p => {
-          const pj = p.profile_json || {};
-          return el('div', { class: 'subbox', style: 'background:var(--panel);padding:9px 12px;' },
-            el('div', { class: 'row' }, el('strong', { text: p.name }), pill(p.source_app || 'monarr', 'info')),
-            el('div', { class: 'mono small muted', text: `cutoff: ${pj.cutoff ?? '-'} · minCF: ${pj.min_format_score ?? pj.minFormatScore ?? 0} · upgrade: ${pj.upgrade_allowed ?? pj.upgradeAllowed ?? true}` })
-          );
-        })
-      ));
-      renderRulesCfList();
-      document.getElementById('rules-dr-cards').replaceChildren(...[...dps, ...rps].map(x =>
-        el('div', { class: 'subbox', style: 'background:var(--panel);padding:8px 11px;' },
-          el('div', { class: 'row' }, el('strong', { class: 'small', text: x.name }), pill('order ' + (x.order_index ?? 0), 'muted')),
-          el('div', { class: 'mono small muted trunc', text: JSON.stringify(x.profile_json || {}).slice(0, 120) })
-        )
-      ));
-      document.getElementById('naming-editor').value = JSON.stringify(nm || {}, null, 2);
-    } catch (_) {}
-  }
-  window.loadRulesTab = loadRulesTab;
-
-  window.renderRulesCfList = () => {
-    const q = (document.getElementById('cf-filter')?.value || '').trim().toLowerCase();
-    const list = state.rules.cfs.filter(c => !q || (c.name || '').toLowerCase().includes(q));
-    document.getElementById('rules-cf-cards').replaceChildren(...list.map(c =>
-      el('div', { class: 'row', style: 'padding:6px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--border);' },
-        el('span', { class: 'small', text: c.name }),
-        el('div', { class: 'flex' },
-          c.include_when_renaming ? pill('Rename', 'info') : null,
-          pill(`${Array.isArray(c.specs_json) ? c.specs_json.length : 0} specs`, 'muted')
-        )
-      )
-    ));
-  };
-
-  window.saveNamingConfig = async () => {
-    let parsed;
-    try { parsed = JSON.parse(document.getElementById('naming-editor').value); }
-    catch (e) { toast('Invalid JSON: ' + e.message, 'bad'); return; }
-    try {
-      await apiJson('/api/v1/naming/' + state.rules.kind, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsed),
-      });
-      toast('Saved Organizer naming config', 'ok');
-    } catch (_) {}
-  };
-
-  // ---- MODULES & ARR PORT ----
-  async function loadModulesTab() {
-    window.discoverLocalArr();
-    try {
-      const [mods, eco] = await Promise.all([apiJson('/api/v1/modules'), apiJson('/api/v1/ecosystem')]);
-      state.modules.list = mods.modules || [];
-      state.modules.eco = eco;
-      const archs = eco.archetypes || [];
-      document.getElementById('ecosystem-summary').textContent =
-        `${state.modules.list.length} active runtime modules · ${archs.length} architectural archetypes`;
-      document.getElementById('mod-archetypes').replaceChildren(
-        el('button', { class: 'chip' + (state.modules.arch === 'all' ? ' active' : ''), text: 'All', onclick: () => { state.modules.arch = 'all'; renderModulesGrid(); } }),
-        ...archs.map(a => el('button', {
-          class: 'chip' + (state.modules.arch === a.archetype ? ' active' : ''),
-          text: `${a.display_name} (${a.module_count})`,
-          onclick: () => { state.modules.arch = a.archetype; renderModulesGrid(); },
-        }))
-      );
-      renderModulesGrid();
-    } catch (_) {}
-  }
-
-  window.renderModulesGrid = () => {
-    const q = (document.getElementById('mod-search')?.value || '').trim().toLowerCase();
-    const archs = (state.modules.eco?.archetypes || []).filter(a => state.modules.arch === 'all' || a.archetype === state.modules.arch);
-    document.querySelectorAll('#mod-archetypes .chip').forEach(c => {
-      c.classList.toggle('active', c.textContent === 'All' ? state.modules.arch === 'all' : archs.length === 1 && c.textContent.startsWith(archs[0].display_name));
+    const kindSel = el('select', {
+     id: 'hdrawer-kind',
+     onchange: (ev) => { state.horizon.kind = ev.target.value; window.onHorizonDrawerFilterChange(); },
+    },
+     el('option', { value: '', text: 'All Media', selected: !state.horizon.kind }),
+     el('option', { value: 'tv', text: 'TV Series', selected: state.horizon.kind === 'tv' }),
+     el('option', { value: 'movie', text: 'Movies', selected: state.horizon.kind === 'movie' })
+    );
+    kindSel.value = state.horizon.kind || '';
+    const sortSel = el('select', {
+     id: 'hdrawer-sort',
+     onchange: (ev) => { state.horizon.sort = ev.target.value || 'popularity'; window.onHorizonDrawerFilterChange(); },
+    },
+     el('option', { value: 'popularity', text: 'Sort: Popularity', selected: state.horizon.sort !== 'recent' }),
+     el('option', { value: 'recent', text: 'Sort: Recent', selected: state.horizon.sort === 'recent' })
+    );
+    sortSel.value = state.horizon.sort === 'recent' ? 'recent' : 'popularity';
+    const hideCheck = el('input', {
+     id: 'hdrawer-hide-lib',
+     type: 'checkbox',
+     onchange: (ev) => { state.horizon.hideInLibrary = Boolean(ev.target.checked); window.onHorizonDrawerFilterChange(); },
     });
-    const grid = document.getElementById('modules-grid');
-    grid.replaceChildren(...archs.map(a => {
-      const mods = (a.modules || []).filter(m => !q || (m.display_name + ' ' + m.id).toLowerCase().includes(q));
-      if (mods.length === 0) return null;
-      return el('div', { class: 'subbox view-stack', style: 'gap:10px;' },
-        el('div', { class: 'row' }, el('strong', { text: a.display_name }), el('span', { class: 'small muted', text: a.description })),
-        el('div', { class: 'cards-grid' }, ...mods.map(m => el('div', { class: 'subbox view-stack', style: 'background:var(--panel);gap:8px;' },
-          el('div', { class: 'row' },
-            el('strong', { class: 'small', text: m.display_name }),
-            pill(m.enabled ? 'Enabled' : (m.compiled ? 'Compiled Off' : 'Not Compiled'), m.enabled ? 'ok' : 'muted')
-          ),
-          el('div', { class: 'small muted', text: m.shared_foundation || '' }),
-          el('div', { class: 'row' },
-            el('span', { class: 'mono small muted', text: m.id }),
-            el('button', {
-              class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-              onclick: async () => {
-                await apiJson(`/api/v1/modules/${encodeURIComponent(m.id)}/toggle`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ enabled: !m.enabled }),
-                });
-                loadModulesTab();
-              },
-            }, m.enabled ? 'Disable' : 'Enable')
-          )
-        )))
-      );
-    }).filter(Boolean));
-  };
-
-  window.discoverLocalArr = async () => {
-    try {
-      const d = await apiJson('/api/v1/arr/discover');
-      document.getElementById('arr-apps-grid').replaceChildren(...(d.apps || []).map(a =>
-        el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
-          el('div', { class: 'row' },
-            el('strong', { text: `${a.name} :${a.port}` }),
-            pill(a.reachable ? 'Reachable' : 'Offline', a.reachable ? 'ok' : 'muted')
-          ),
-          el('div', { class: 'flex' },
-            a.configured ? pill('Configured', 'info') : pill('Unconfigured', 'muted'),
-            ...(a.recommended_modules || []).map(rm => pill(rm, 'violet'))
-          )
-        )
-      ));
-    } catch (_) {}
-  };
-
-  window.portLocalArr = async () => {
-    const btn = document.getElementById('arr-port-btn');
-    btn.disabled = true;
-    btn.textContent = 'Porting...';
-    try {
-      const rep = await apiJson('/api/v1/arr/port', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: false, enable_matching_modules: false }),
-      });
-      const box = document.getElementById('arr-port-summary');
-      box.classList.remove('hidden');
-      box.replaceChildren(
-        el('div', { class: 'row', style: 'margin-bottom:6px;' },
-          el('strong', { text: `Read-Only Port Completed (${rep.library_discover?.total ?? 'ok'} items)` }),
-          pill('Zero Writes to *arr', 'ok')
+    hideCheck.checked = Boolean(state.horizon.hideInLibrary);
+    const searchInp = el('input', {
+     id: 'hdrawer-search',
+     type: 'text',
+     placeholder: 'Filter Horizon...',
+     value: state.horizon.q || '',
+     oninput: (ev) => { state.horizon.q = ev.target.value; window.onHorizonDrawerFilterChange(); },
+     style: 'min-width:150px;flex:1;',
+    });
+    const filterBar = el('div', { class: 'subbox flex', style: 'gap:8px;flex-wrap:wrap;padding:10px;' },
+     kindSel,
+     makeSelectWithOptions('hdrawer-network', d.available_networks, state.horizon.network, 'All Networks', (v) => {
+      state.horizon.network = v;
+      window.onHorizonDrawerFilterChange();
+     }),
+     makeSelectWithOptions('hdrawer-genre', d.available_genres, state.horizon.genre, 'All Genres', (v) => {
+      state.horizon.genre = v;
+      window.onHorizonDrawerFilterChange();
+     }),
+     sortSel,
+     el('label', { class: 'flex small soft', style: 'gap:4px;cursor:pointer;' }, hideCheck, el('span', { text: 'Hide In-Library' })),
+     searchInp
+    );
+    body.replaceChildren(
+     filterBar,
+     items.length === 0
+      ? el('div', { class: 'empty-state', text: 'No recent Horizon additions match these filters. Click "Sync Now" to collect releases.' })
+      : el('div', { class: 'horizon-grid' }, ...items.map(renderHorizonCard))
+    );
+   } else if (state.horizon.sub === 'conflicts') {
+    const d = await apiJson('/api/v1/horizon/conflicts?status=open&limit=50');
+    const items = d.items || [];
+    if (subtitle) subtitle.textContent = `${items.length} open conflict(s) needing review`;
+    if (!items.length) {
+     body.replaceChildren(el('div', { class: 'empty-state', text: 'No open Horizon conflicts.' }));
+     return;
+    }
+    body.replaceChildren(...items.map(c =>
+     el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+      el('div', { class: 'row' },
+       el('div', { class: 'flex' },
+        pill(c.conflict_kind, 'warn'),
+        el('strong', { text: c.summary })
+       ),
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Dismiss',
+        onclick: () => resolveHorizonConflict(c.id, { decision: 'dismiss', reasoning: 'Dismissed in UI' }),
+       })
+      ),
+      ...(c.observations || []).map(obs =>
+       el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
+        el('div', { class: 'flex', style: 'min-width:0;gap:8px;' },
+         pill(obs.source, 'info'),
+         el('span', { class: 'mono small', text: fmtDate(obs.observed_time_utc) + (obs.has_exact_time ? ' ' + String(obs.observed_time_utc).slice(11, 16) + 'Z' : '') }),
+         el('span', { class: 'soft trunc', text: obs.raw_title + (obs.episode_title ? ' — ' + obs.episode_title : '') })
         ),
-        el('pre', { class: 'code-out', style: 'max-height:220px;', text: JSON.stringify(rep, null, 2) })
-      );
-      toast('Full read-only *arr port completed', 'ok');
-      refreshBadges();
-    } catch (_) {}
-    btn.disabled = false;
-    btn.textContent = 'Port Everything (Read-Only)';
-  };
-
-  // ---- CONFIG ----
-  async function loadConfig() {
-    document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
-    try {
-      const d = await apiJson('/api/v1/config');
-      document.getElementById('config-out').textContent = JSON.stringify(d, null, 2);
-    } catch (_) {}
+        el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: 'Pick This Source',
+         onclick: () => resolveHorizonConflict(c.id, {
+          decision: 'pick_observation',
+          chosen_observation_id: obs.id,
+          reasoning: 'Selected in UI',
+         }),
+        })
+       )
+      ),
+      ...(c.candidates || []).map(cand =>
+       el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         pill(cand.kind, 'muted'),
+         el('span', { text: `${cand.title}${cand.year ? ' (' + cand.year + ')' : ''}` }),
+         el('span', { class: 'mono small muted', text: cand.id })
+        ),
+        cand.id !== c.title_id ? el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: 'Merge Into This',
+         onclick: () => resolveHorizonConflict(c.id, {
+          decision: 'merge_entities',
+          source_title_id: c.title_id,
+          target_title_id: cand.id,
+          reasoning: 'Merged in UI',
+         }),
+        }) : pill('New Candidate', 'warn')
+       )
+      )
+     )
+    ));
+   } else {
+    const [st, aud] = await Promise.all([
+     apiJson('/api/v1/horizon/status'),
+     apiJson('/api/v1/horizon/audit?limit=30'),
+    ]);
+    const srcs = st.sources || [];
+    const logs = aud.items || [];
+    if (subtitle) {
+     subtitle.textContent = `Titles: ${st.stats?.titles_total ?? 0} | Curator: ${st.curator_backend} (${st.curator_enabled ? 'enabled' : 'disabled'})`;
+    }
+    body.replaceChildren(
+     el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+      el('strong', { text: 'Source Sync Health' }),
+      ...(srcs.length ? srcs.map(s =>
+       el('div', { class: 'row' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         pill(s.source, s.consecutive_failures > 0 ? 'err' : 'ok'),
+         el('span', { class: 'small muted', text: `${s.last_item_count} items` }),
+         s.last_error ? el('span', { class: 'small err', text: s.last_error }) : null
+        ),
+        el('span', { class: 'mono small muted', text: fmtDate(s.last_success_at || s.last_sync_at) })
+       )
+      ) : [el('div', { class: 'small muted', text: 'No sources synced yet.' })])
+     ),
+     el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+      el('strong', { text: 'Curator & Resolution Audit Log' }),
+      ...(logs.length ? logs.map(l =>
+       el('div', { class: 'row' },
+        el('div', { class: 'flex', style: 'gap:8px;min-width:0;' },
+         pill(l.actor, 'info'),
+         pill(l.decision, 'muted'),
+         pill(l.outcome, l.outcome === 'applied' ? 'ok' : (l.outcome === 'rejected_invalid_output' ? 'err' : 'warn')),
+         el('span', { class: 'small trunc muted', text: l.reasoning || '' })
+        ),
+        el('span', { class: 'mono small muted', text: fmtDate(l.created_at) })
+       )
+      ) : [el('div', { class: 'small muted', text: 'No audit entries yet.' })])
+     )
+    );
+   }
+  } catch (_) {}
+ }
+ window.syncHorizonNow = async () => {
+  toast('Running Horizon multi-source sync...', 'info');
+  try {
+   const res = await apiJson('/api/v1/horizon/sync', { method: 'POST', body: '{}' });
+   toast(`Synced ${res.observations_upserted ?? 0} sightings (${res.events_upserted ?? 0} events, ${res.conflicts_opened ?? 0} conflicts)`, 'ok');
+   await refreshHorizonSurface();
+  } catch (_) {}
+ };
+ window.curateHorizon = async (dryRun) => {
+  try {
+   const res = await apiJson('/api/v1/horizon/curate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: dryRun }),
+   });
+   toast(`Curator (${res.backend}, ${dryRun ? 'dry-run' : 'applied'}): ${res.applied} ok, ${res.deferred} deferred, ${res.rejected} rejected`, 'ok');
+   await refreshHorizonSurface();
+  } catch (_) {}
+ };
+ window.resolveHorizonConflict = async (id, body) => {
+  try {
+   await apiJson(`/api/v1/horizon/conflicts/${encodeURIComponent(id)}/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+   });
+   toast('Conflict resolved', 'ok');
+   await refreshHorizonSurface();
+  } catch (_) {}
+ };
+ // ---- WANTED & ACTIVITY ----
+ window.setWantedSub = (sub) => {
+  state.wanted.sub = sub;
+  state.wanted.stage = '';
+  state.wanted.offset = 0;
+  document.querySelectorAll('#wanted-subtabs .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.wsub === sub));
+  document.getElementById('wanted-filter-bar').classList.toggle('hidden', sub !== 'missing' && sub !== 'unreleased' && sub !== 'cutoff');
+  const chipsBox = document.getElementById('wanted-stage-chips');
+  if (chipsBox) chipsBox.classList.toggle('hidden', sub !== 'unreleased');
+  const heading = document.getElementById('wanted-heading');
+  if (heading) heading.textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
+  if (state.activeTab === 'wanted') {
+   document.getElementById('topbar-title').textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
   }
-  window.loadConfig = loadConfig;
-
-  window.copyMcpEndpoint = async () => {
-    try {
-      await navigator.clipboard.writeText(location.origin + '/mcp');
-      toast('Copied MCP URL', 'ok');
-    } catch (_) {}
-  };
-
-  // ---- INTERACTIVE SEARCH MODAL ----
-  window.openInteractiveSearch = async (itemId, opts = {}) => {
-    if (!itemId) return;
-    state.isearch = { itemId, report: null, filter: 'all' };
-    document.getElementById('interactive-search-modal').classList.remove('hidden');
-    document.getElementById('isearch-title').textContent = 'Interactive Search — Querying Indexers...';
-    document.getElementById('isearch-subtitle').textContent = '';
-    document.getElementById('isearch-filters').replaceChildren();
-    document.getElementById('isearch-summary').replaceChildren();
-    document.getElementById('isearch-body').replaceChildren();
-
-    try {
-      const d = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/interactive-search`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Object.assign({ user_invoked: true }, opts)),
-      });
-      state.isearch.report = d;
-      document.getElementById('isearch-title').textContent = 'Interactive Search — ' + (d.item?.title || itemId);
-      document.getElementById('isearch-subtitle').textContent =
-        `${d.total_results ?? 0} candidates · ${d.approved_count ?? 0} approved · ${d.duration_ms ?? 0}ms`;
-      document.getElementById('isearch-summary').replaceChildren(
-        ...(d.queries || []).map(q => pill('Query: ' + (q.text || q.imdb_id || q.tvdb_id || '-'), 'info')),
-        ...Object.entries(d.errors || {}).map(([k, v]) => pill(`${k}: ${v}`, 'bad'))
-      );
-      renderInteractiveSearchRows();
-    } catch (_) {}
-  };
-
-  function renderInteractiveSearchRows() {
-    const resList = state.isearch.report?.results || [];
-    const filters = [
-      { id: 'all', label: `All (${resList.length})` },
-      { id: 'approved', label: `Approved (${resList.filter(x => x.approved).length})` },
-      { id: 'rejected', label: `Rejected (${resList.filter(x => !x.approved).length})` },
-    ];
-    document.getElementById('isearch-filters').replaceChildren(...filters.map(f =>
+  syncNavTree();
+  loadWanted();
+ };
+ window.onWantedFilterChange = () => debounce('wanted', () => {
+  state.wanted.q = document.getElementById('wanted-search').value.trim();
+  state.wanted.kind = document.getElementById('wanted-kind').value;
+  state.wanted.offset = 0;
+  loadWanted();
+ });
+ async function loadWanted() {
+  const box = document.getElementById('wanted-container');
+  const pager = document.getElementById('wanted-pager');
+  const chipsBox = document.getElementById('wanted-stage-chips');
+  const sub = state.wanted.sub;
+  pager.replaceChildren();
+  if (chipsBox && sub !== 'unreleased') chipsBox.replaceChildren();
+  try {
+   if (sub === 'missing' || sub === 'unreleased' || sub === 'cutoff') {
+    const url = `/api/v1/wanted/${sub}?offset=${state.wanted.offset}&limit=${state.wanted.limit}` +
+     (state.wanted.kind ? '&kind=' + encodeURIComponent(state.wanted.kind) : '') +
+     (sub === 'unreleased' && state.wanted.stage ? '&stage=' + encodeURIComponent(state.wanted.stage) : '') +
+     (state.wanted.q ? '&q=' + encodeURIComponent(state.wanted.q) : '');
+    const d = await apiJson(url);
+    const items = d.items || [];
+    state.wanted.total = d.total ?? d.count ?? items.length;
+    const summaryEl = document.getElementById('wanted-summary');
+    if (summaryEl) {
+     summaryEl.textContent = sub === 'unreleased'
+      ? `${Number(state.wanted.total).toLocaleString()} unreleased items (not yet downloadable) · soonest release first`
+      : sub === 'missing'
+       ? `${Number(state.wanted.total).toLocaleString()} released & missing items ready to search · newest first`
+       : `${Number(state.wanted.total).toLocaleString()} cutoff-unmet items · newest aired/released first`;
+    }
+    if (sub === 'unreleased' && chipsBox) {
+     const sc = d.stage_counts || {};
+     const stageDefs = [
+      { id: '', label: `All Unreleased (${Number(sc.total ?? state.wanted.total).toLocaleString()})` },
+      { id: 'in_cinemas', label: `In Cinemas (${Number(sc.in_cinemas ?? 0).toLocaleString()})` },
+      { id: 'upcoming', label: `Upcoming (${Number(sc.upcoming ?? 0).toLocaleString()})` },
+      { id: 'tba', label: `TBA (${Number(sc.tba ?? 0).toLocaleString()})` },
+     ];
+     chipsBox.replaceChildren(...stageDefs.map(sd =>
       el('button', {
-        class: 'chip' + (state.isearch.filter === f.id ? ' active' : ''),
-        text: f.label,
-        onclick: () => { state.isearch.filter = f.id; renderInteractiveSearchRows(); },
+       class: 'chip' + (state.wanted.stage === sd.id ? ' active' : ''),
+       text: sd.label,
+       onclick: () => { state.wanted.stage = sd.id; state.wanted.offset = 0; loadWanted(); },
       })
-    ));
-    const visible = resList.filter(x =>
-      state.isearch.filter === 'all' || (state.isearch.filter === 'approved' ? x.approved : !x.approved)
-    );
-    document.getElementById('isearch-body').replaceChildren(...visible.map(res => {
-      const c = res.candidate || {};
-      const rev = res.quality?.revision || {};
-      const qSuf = rev.is_repack ? ' REPACK' : ((rev.version || 1) > 1 ? ' PROPER' : '');
-      return el('tr', {},
-        el('td', {}, pill(res.approved ? 'APPROVED' : (res.temporarily_rejected ? 'DELAY' : 'REJECTED'), res.approved ? 'ok' : (res.temporarily_rejected ? 'warn' : 'bad'))),
-        el('td', { style: 'max-width:300px;' }, el('div', { class: 'small', text: c.title || '-' })),
-        el('td', {}, pill((res.quality_label || '-') + qSuf, 'info')),
-        el('td', {},
-          pill('CF ' + (res.custom_format_score ?? 0), (res.custom_format_score ?? 0) >= 0 ? 'ok' : 'bad'),
-          ' ',
-          ...(res.matched_custom_formats || []).slice(0, 3).map(m => pill(`${m[0]} (${m[1]})`, 'muted'))
-        ),
-        el('td', { class: 'mono small soft', text: `${c.indexer_name || c.indexer_id || '-'} · ${fmtBytes(c.size_bytes)} · S:${c.seeders ?? '-'}` }),
-        el('td', { class: 'small muted', text: (res.rejections || []).map(x => x.message || x.reason).join('; ') || '-' }),
-        el('td', {}, el('button', {
-          class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-          onclick: async (ev) => {
-            ev.target.disabled = true;
-            try {
-              await apiJson(`/api/v1/library/${encodeURIComponent(state.isearch.itemId)}/grab`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ candidate: c }),
-              });
-              toast('Grabbed release', 'ok');
-              ev.target.textContent = 'Grabbed';
-            } catch (_) { ev.target.disabled = false; }
-          },
-        }, 'Grab'))
-      );
+     ));
+    }
+    if (items.length === 0) {
+     box.replaceChildren(el('div', { class: 'empty-state', text: `No ${sub} items match filter.` }));
+    } else if (sub === 'unreleased') {
+     box.replaceChildren(el('div', { class: 'table-wrap' },
+      el('table', {},
+       el('thead', {}, el('tr', {},
+        el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Stage' }), el('th', { text: 'Expected Release' }), el('th', { text: 'Actions' })
+       )),
+       el('tbody', {}, ...items.map(it => {
+        const ttl = it.kind === 'tv'
+         ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
+         : `${it.title || '-'} (${it.year || '-'})`;
+        const relIso = it.air_date || it.release_date || it.in_cinemas;
+        const relDateStr = fmtDate(relIso);
+        const relCountdown = fmtRelative(relIso);
+        let subDateNote = relDateStr !== '-' ? `${relCountdown} · ${relDateStr}` : 'TBA · No release date';
+        if (it.kind === 'movie' && it.availability_state === 'in_cinemas') {
+         const cinStr = fmtDate(it.in_cinemas);
+         const digStr = fmtDate(it.digital_release || it.physical_release);
+         subDateNote = digStr !== '-'
+          ? `In Cinemas ${cinStr} · Digital ${digStr} (${fmtRelative(it.digital_release || it.physical_release)})`
+          : `In Cinemas ${cinStr} · No Digital date yet`;
+        }
+        return el('tr', {},
+         el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
+         el('td', {}, el('a', {
+          href: '#', style: 'color:var(--text);text-decoration:none;font-weight:500;',
+          onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
+         }, ttl)),
+         el('td', {},
+          el('div', { class: 'flex' },
+           availabilityBadge(it.availability_state, { countdown: it.availability_state === 'upcoming' ? relCountdown : null }),
+           it.availability_state === 'in_cinemas' && it.availability_label
+            ? el('span', { class: 'small muted', text: it.availability_label.replace('In Cinemas · ', '') })
+            : null
+          )
+         ),
+         el('td', { class: 'mono small soft', text: subDateNote }),
+         el('td', {}, el('button', {
+          class: 'btn sm',
+          onclick: () => openItemDrawer(it.kind, it.catalog_item_id),
+         }, 'Details'))
+        );
+       }))
+      )
+     ));
+    } else {
+     box.replaceChildren(el('div', { class: 'table-wrap' },
+      el('table', {},
+       el('thead', {}, el('tr', {},
+        el('th', { text: 'Kind' }), el('th', { text: 'Title' }), el('th', { text: 'Profile' }), el('th', { text: sub === 'cutoff' ? 'Current / Air Date' : 'Released / Status' }), el('th', { text: 'Actions' })
+       )),
+       el('tbody', {}, ...items.map(it => {
+        const ttl = it.kind === 'tv'
+         ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
+         : `${it.title || '-'} (${it.year || '-'})`;
+        const rawIso = it.air_date || it.air_date_utc || it.release_date;
+        const airVal = fmtDate(rawIso);
+        const relAge = airVal !== '-' ? `${fmtRelative(rawIso)} · ${airVal}` : (it.status || '-');
+        const statusCell = (sub === 'cutoff' && it.current_quality)
+         ? el('td', {},
+           el('div', { class: 'flex' },
+            pill(it.current_quality, 'warn'),
+            el('span', { class: 'mono small muted', text: airVal !== '-' ? airVal : '' })
+           )
+          )
+         : el('td', { class: 'mono small muted', text: relAge });
+        return el('tr', {},
+         el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
+         el('td', {}, el('a', {
+          href: '#', style: 'color:var(--text);text-decoration:none;font-weight:500;',
+          onclick: (e) => { e.preventDefault(); openItemDrawer(it.kind, it.catalog_item_id); },
+         }, ttl)),
+         el('td', { class: 'small soft', text: it.quality_profile || '-' }),
+         statusCell,
+         el('td', {}, el('button', {
+          class: 'btn primary sm',
+          onclick: () => window.openInteractiveSearch(it.catalog_item_id, it.node_id ? { node_id: it.node_id } : {}),
+         }, 'Search'))
+        );
+       }))
+      )
+     ));
+    }
+    renderPager(pager, state.wanted.offset, state.wanted.limit, state.wanted.total, (off) => {
+     state.wanted.offset = off;
+     loadWanted();
+    });
+    return;
+   }
+   if (sub === 'queue') {
+    const d = await apiJson('/api/v1/activity/queue');
+    const items = d.items || [];
+    box.replaceChildren(items.length === 0
+     ? el('div', { class: 'empty-state', text: 'Activity queue is empty.' })
+     : el('div', { class: 'table-wrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, el('th', { text: 'Release' }), el('th', { text: 'Catalog' }), el('th', { text: 'Quality' }), el('th', { text: 'Progress' }), el('th', { text: 'Protection' }))),
+      el('tbody', {}, ...items.map(q => el('tr', {},
+       el('td', { class: 'small', text: q.name || q.info_hash || '-' }),
+       el('td', { text: q.catalog_item?.title || '-' }),
+       el('td', {}, pill(q.quality_label || '-', 'info')),
+       el('td', { class: 'mono', text: `${Math.round((q.progress || 0) * 100)}% · ${fmtBytes(q.size_bytes)}` }),
+       el('td', {}, pill(q.binding?.hnr_protected ? 'HnR Locked' : (q.backend || 'bt'), q.binding?.hnr_protected ? 'warn' : 'muted'))
+      )))
+     )));
+    return;
+   }
+   if (sub === 'history') {
+    const rows = await apiJson('/api/v1/activity/history?limit=100');
+    box.replaceChildren((rows || []).length === 0
+     ? el('div', { class: 'empty-state', text: 'No grab or import history recorded yet.' })
+     : el('div', { class: 'table-wrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, el('th', { text: 'Release Title' }), el('th', { text: 'Indexer' }), el('th', { text: 'Outcome' }), el('th', { text: 'Score' }), el('th', { text: 'Date' }))),
+      el('tbody', {}, ...rows.map(h => el('tr', {},
+       el('td', { class: 'small', text: h.release_title || '-' }),
+       el('td', { class: 'small', text: h.indexer_id || '-' }),
+       el('td', {}, pill(h.outcome || '-', 'info')),
+       el('td', { class: 'mono', text: h.score ?? 0 }),
+       el('td', { class: 'mono small muted', text: fmtDate(h.created_at) })
+      )))
+     )));
+    return;
+   }
+   const rows = await apiJson('/api/v1/activity/blocklist');
+   box.replaceChildren((rows || []).length === 0
+    ? el('div', { class: 'empty-state', text: 'Blocklist is empty.' })
+    : el('div', { class: 'table-wrap' }, el('table', {},
+     el('thead', {}, el('tr', {}, el('th', { text: 'Source Title' }), el('th', { text: 'Protocol' }), el('th', { text: 'Reason' }), el('th', { text: 'Date' }), el('th', { text: '' }))),
+     el('tbody', {}, ...rows.map(b => el('tr', {},
+      el('td', { class: 'small', text: b.source_title || '-' }),
+      el('td', { text: b.protocol || '-' }),
+      el('td', { class: 'small muted', text: b.message || '-' }),
+      el('td', { class: 'mono small', text: fmtDate(b.created_at) }),
+      el('td', {}, el('button', {
+       class: 'btn sm',
+       onclick: async () => {
+        await apiJson(`/api/v1/activity/blocklist/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
+        loadWanted();
+       },
+      }, 'Remove'))
+     )))
+    )));
+  } catch (_) {}
+ }
+ // ---- TRANSFERS ----
+ window.onTransferFilterChange = () => debounce('transfers', () => {
+  state.transfers.q = document.getElementById('transfer-search').value.trim();
+  state.transfers.state = document.getElementById('transfer-state-filter').value;
+  state.transfers.offset = 0;
+  loadTransfers();
+ });
+ async function loadTransfers() {
+  try {
+   let url = `/api/v1/transfers?offset=${state.transfers.offset}&limit=${state.transfers.limit}`;
+   if (state.transfers.q) url += '&q=' + encodeURIComponent(state.transfers.q);
+   if (state.transfers.state) url += '&state=' + encodeURIComponent(state.transfers.state);
+   const d = await apiJson(url);
+   const rows = d.transfers || [];
+   state.transfers.total = d.total ?? rows.length;
+   document.getElementById('transfers-summary').textContent = `${state.transfers.total} transfers synced`;
+   const tb = document.getElementById('transfers-body');
+   if (rows.length === 0) {
+    tb.replaceChildren(el('tr', {}, el('td', { colspan: '6' }, el('div', { class: 'empty-state', text: 'No transfers match filter.' }))));
+   } else {
+    tb.replaceChildren(...rows.map(t => {
+     const pct = Math.round((t.progress || 0) * 100);
+     const seedHrs = ((t.seed_time_secs || 0) / 3600).toFixed(1) + 'h';
+     const stTone = t.state === 'seeding' ? 'ok' : (t.state === 'downloading' ? 'info' : (t.state === 'error' ? 'bad' : 'muted'));
+     return el('tr', {},
+      el('td', { style: 'max-width:420px;' },
+       el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
+       el('div', { class: 'small muted trunc', text: `${t.tracker_domain || t.backend || '-'} · ${(t.info_hash || '').slice(0, 12)}` })
+      ),
+      el('td', {}, pill(t.state || '-', stTone)),
+      el('td', { style: 'min-width:110px;' },
+       el('div', { class: 'mono small', text: pct + '%' }),
+       el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill ' + (pct === 100 ? '' : 'info'), style: `width:${pct}%;` }))
+      ),
+      el('td', { class: 'mono', text: fmtBytes(t.total_bytes) }),
+      el('td', { class: 'mono small', text: `${Number(t.ratio || 0).toFixed(2)} · ${seedHrs}` }),
+      el('td', {},
+       t.category ? pill(t.category, 'violet') : null,
+       ' ',
+       ...(t.tags || []).slice(0, 3).map(tag => pill(tag, 'muted'))
+      )
+     );
     }));
-  }
-
-  window.closeInteractiveSearch = () => {
-    document.getElementById('interactive-search-modal').classList.add('hidden');
-  };
-
-  // ---- ADD MODALS & COMMAND PALETTE ----
-  window.closeAddModal = () => document.getElementById('add-modal').classList.add('hidden');
-
-  window.openAddMagnetModal = () => {
-    document.getElementById('add-modal-title').textContent = 'Add Magnet Transfer';
-    const mag = el('input', { type: 'text', placeholder: 'magnet:?xt=urn:btih:...', style: 'width:100%;' });
-    const cat = el('input', { type: 'text', placeholder: 'Category (e.g. movies, tv)', style: 'width:100%;' });
-    document.getElementById('add-modal-body').replaceChildren(
-      mag, cat,
-      el('div', { class: 'row', style: 'justify-content:flex-end;' },
-        el('button', {
-          class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
-          onclick: async () => {
-            await apiJson('/api/v1/transfers', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ magnet: mag.value.trim(), category: cat.value.trim() || null }),
-            });
-            window.closeAddModal();
-            toast('Added transfer', 'ok');
-            loadTransfers();
-          },
-        }, 'Submit Transfer')
-      )
-    );
-    document.getElementById('add-modal').classList.remove('hidden');
-  };
-
-  window.openAddLibraryModal = (kind) => {
-    document.getElementById('add-modal-title').textContent = kind === 'tv' ? 'Add TV Series' : 'Add Movie';
-    const title = el('input', { type: 'text', placeholder: 'Title...', style: 'width:100%;' });
-    const yr = el('input', { type: 'text', placeholder: 'Year (optional)', style: 'width:100%;' });
-    const ext = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', style: 'width:100%;' });
-    document.getElementById('add-modal-body').replaceChildren(
-      title, yr, ext,
-      el('div', { class: 'row', style: 'justify-content:flex-end;' },
-        el('button', {
-          class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
-          onclick: async () => {
-            await apiJson('/api/v1/library', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                kind,
-                title: title.value.trim(),
-                year: yr.value ? Number(yr.value) : null,
-                external_id: ext.value.trim() || null,
-                monitored: true,
-              }),
-            });
-            window.closeAddModal();
-            toast('Added to library', 'ok');
-            if (kind === 'tv') loadTv(); else loadMovies();
-          },
-        }, 'Add Item')
-      )
-    );
-    document.getElementById('add-modal').classList.remove('hidden');
-  };
-
-  window.discoverLibraryFromUi = async () => {
-    try {
-      const rep = await apiJson('/api/v1/library/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      toast(`Discovered ${rep.total ?? rep.cataloged ?? 'ok'} items`, 'ok');
-      refreshBadges();
-      window.refreshActiveTab();
-    } catch (_) {}
-  };
-
-  window.openCmdPalette = () => {
-    document.getElementById('cmd-palette').classList.remove('hidden');
-    const inp = document.getElementById('cmd-input');
-    inp.value = '';
-    updateCmdResults('');
-    setTimeout(() => inp.focus(), 20);
-  };
-
-  window.closeCmdPalette = () => document.getElementById('cmd-palette').classList.add('hidden');
-
-  async function updateCmdResults(q) {
-    const viewHits = Object.entries(TAB_TITLES)
-      .filter(([, label]) => !q || label.toLowerCase().includes(q.toLowerCase()))
-      .map(([id, label]) => ({ badge: 'View', label, run: () => window.showTab(id) }));
-
-    let mediaHits = [];
-    if (q.trim().length >= 2) {
-      try {
-        const d = await apiJson(`/api/v1/library?q=${encodeURIComponent(q.trim())}&limit=8`);
-        mediaHits = (d.items || []).map(it => ({
-          badge: it.kind === 'tv' ? 'TV' : 'Movie',
-          label: `${it.title}${it.year ? ' (' + it.year + ')' : ''}`,
-          run: () => openItemDrawer(it.kind === 'tv' ? 'tv' : 'movie', it.id),
-        }));
-      } catch (_) {}
-    }
-    state.cmd.items = [...mediaHits, ...viewHits].slice(0, 12);
-    state.cmd.sel = 0;
-    renderCmdList();
-  }
-
-  function renderCmdList() {
-    document.getElementById('cmd-results').replaceChildren(...state.cmd.items.map((it, idx) =>
+   }
+   renderPager(document.getElementById('transfers-pager'), state.transfers.offset, state.transfers.limit, state.transfers.total, (off) => {
+    state.transfers.offset = off;
+    loadTransfers();
+   });
+  } catch (_) {}
+ }
+ // ---- INDEXERS & SCORER LAB ----
+ async function loadIndexers() {
+  try {
+   const d = await apiJson('/api/v1/indexers');
+   const list = d.indexers || [];
+   document.getElementById('idx-summary').textContent = `${list.length} configured indexers`;
+   const grid = document.getElementById('indexers-cards');
+   grid.replaceChildren(...list.map(ix => {
+    const st = ix.stats || {};
+    return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+     el('div', { class: 'row' },
+      el('strong', { text: ix.name || ix.id }),
+      pill(ix.circuit_open_until ? 'Circuit Open' : (ix.enabled ? 'Enabled' : 'Disabled'), ix.circuit_open_until ? 'bad' : (ix.enabled ? 'ok' : 'muted'))
+     ),
+     el('div', { class: 'flex' },
+      pill(ix.source_app || 'manual', 'info'),
+      pill(ix.privacy || 'private', ix.privacy === 'private' ? 'violet' : 'muted'),
+      pill('prio ' + (ix.priority ?? 25), 'muted')
+     ),
+     el('div', { class: 'mono small soft', text: `Queries: ${st.queries ?? 0} · Grabs: ${st.grabs ?? 0} · Failed: ${st.failedQueries ?? 0}` }),
+     el('div', { class: 'row' },
+      el('span', { class: 'mono small muted trunc', text: ix.redacted_url || '-' }),
       el('button', {
-        class: 'cmd-item' + (idx === state.cmd.sel ? ' selected' : ''),
-        onclick: () => { window.closeCmdPalette(); it.run(); },
-      }, el('span', { text: it.label }), pill(it.badge, it.badge === 'View' ? 'muted' : 'info'))
-    ));
+       class: 'btn sm',
+       onclick: async () => {
+        const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+        toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
+       },
+      }, 'Test')
+     )
+    );
+   }));
+  } catch (_) {}
+ }
+ window.loadIndexers = loadIndexers;
+ window.syncIndexers = async () => {
+  try {
+   const d = await apiJson('/api/v1/indexers/sync', { method: 'POST' });
+   toast(`Synced indexers (${d.synced ?? d.total ?? 'ok'})`, 'ok');
+   loadIndexers();
+  } catch (_) {}
+ };
+ window.runScorerLab = async () => {
+  const title = document.getElementById('lab-title').value.trim();
+  const prof = document.getElementById('lab-profile').value;
+  if (!title) return;
+  try {
+   const d = await apiJson(`/api/v1/scoring/explain?title=${encodeURIComponent(title)}&profile=${encodeURIComponent(prof)}`);
+   document.getElementById('lab-output').replaceChildren(
+    renderScoreExplanationCard(d),
+    el('details', { style: 'margin-top:8px;' },
+     el('summary', { class: 'small muted', style: 'cursor:pointer;', text: 'Raw Decision Payload' }),
+     el('pre', { class: 'code-out', style: 'margin-top:6px;', text: JSON.stringify(d, null, 2) })
+    )
+   );
+  } catch (_) {}
+ };
+ // ---- HNR GUARDIAN ----
+ async function loadGuardian() {
+  try {
+   const [d, stRep] = await Promise.all([
+    apiJson('/api/v1/guardian/audit'),
+    apiJson('/api/v1/storage/stats').catch(() => null),
+   ]);
+   state.guardian.summary = d;
+   state.guardian.entries = d.entries || [];
+   state.guardian.offset = 0;
+   const byCls = {};
+   for (const e of state.guardian.entries) {
+    byCls[e.classification] = (byCls[e.classification] || 0) + 1;
+   }
+   document.getElementById('nav-badge-guardian').textContent = String(d.eligible_prune_count ?? 0);
+   document.getElementById('nav-badge-guardian').classList.remove('hidden');
+   const st = stRep?.stats || {};
+   const hardlinkSub = st.total_files > 0
+    ? `${Number(st.total_files).toLocaleString()} files indexed · ${Number(st.shared_hardlink_files || 0).toLocaleString()} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
+    : 'Shared library inodes';
+   const kpis = [
+    { label: 'Total Audited', val: state.guardian.entries.length, sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
+    { label: 'Eligible Prune', val: d.eligible_prune_count ?? 0, sub: 'Dry-run safety default active', cls: 'eligible_prune' },
+    { label: 'Tag Protected', val: byCls.protected_tag || 0, sub: 'keep / cross-seed rules', cls: 'protected_tag' },
+    { label: 'Hardlink Protected', val: byCls.hardlink_protected || 0, sub: hardlinkSub, cls: 'hardlink_protected' },
+   ];
+   if (st.total_files !== undefined) {
+    kpis.push({
+     label: 'Disk Inodes Indexed',
+     val: Number(st.total_files).toLocaleString(),
+     sub: `${Number(st.unique_inodes || 0).toLocaleString()} unique · ${fmtBytes(st.unique_bytes)} on disk`,
+     cls: 'all',
+    });
+   }
+   document.getElementById('guardian-kpis').replaceChildren(...kpis.map(k =>
+    el('div', { class: 'kpi-card', onclick: () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); } },
+     el('div', { class: 'kpi-label', text: k.label }),
+     el('div', { class: 'kpi-val', text: k.val }),
+     el('div', { class: 'kpi-sub', text: k.sub })
+    )
+   ));
+   const chips = ['all', ...Object.keys(byCls).sort()];
+   document.getElementById('guardian-chips').replaceChildren(...chips.map(c =>
+    el('button', {
+     class: 'chip' + (state.guardian.filter === c ? ' active' : ''),
+     text: c === 'all' ? `All (${state.guardian.entries.length})` : `${c} (${byCls[c]})`,
+     onclick: () => { state.guardian.filter = c; state.guardian.offset = 0; renderGuardianTable(); },
+    })
+   ));
+   renderGuardianTable();
+  } catch (_) {}
+ }
+ window.loadGuardian = loadGuardian;
+ window.renderGuardianTable = () => {
+  const q = (document.getElementById('guard-search')?.value || '').trim().toLowerCase();
+  document.querySelectorAll('#guardian-chips .chip').forEach(c => {
+   c.classList.toggle('active', c.textContent.startsWith(state.guardian.filter === 'all' ? 'All (' : state.guardian.filter + ' ('));
+  });
+  const filtered = state.guardian.entries.filter(e =>
+   (state.guardian.filter === 'all' || e.classification === state.guardian.filter) &&
+   (!q || (e.name || '').toLowerCase().includes(q) || (e.tracker_domain || '').toLowerCase().includes(q))
+  );
+  const slice = filtered.slice(state.guardian.offset, state.guardian.offset + state.guardian.limit);
+  document.getElementById('guardian-body').replaceChildren(...slice.map(e => {
+   const clsTone = e.classification === 'eligible_prune' ? 'warn' : (e.classification?.includes('protected') ? 'ok' : 'info');
+   return el('tr', {},
+    el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
+    el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
+    el('td', {}, pill(e.classification || '-', clsTone)),
+    el('td', { class: 'mono small', text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
+    el('td', { class: 'mono', text: `nlink:${e.shared_hardlinks ?? '?'}` }),
+    el('td', { class: 'small soft', text: `${e.recommended_action || '-'} — ${e.reason || '-'}` })
+   );
+  }));
+  renderPager(document.getElementById('guardian-pager'), state.guardian.offset, state.guardian.limit, filtered.length, (off) => {
+   state.guardian.offset = off;
+   renderGuardianTable();
+  });
+ };
+ window.scanDiskInodes = async () => {
+  try {
+   toast('Scanning mounted storage roots...', 'info');
+   const rep = await apiJson('/api/v1/storage/scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+   });
+   toast(`Indexed ${Number(rep.files_indexed || 0).toLocaleString()} files in ${rep.duration_ms ?? 0}ms`, 'ok');
+   await Promise.all([loadGuardian(), loadOverview()]);
+  } catch (_) {}
+ };
+ window.runGuardianDryPrune = async () => {
+  try {
+   const res = await apiJson('/api/v1/guardian/prune', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: true }),
+   });
+   const box = document.getElementById('guardian-prune-box');
+   box.classList.remove('hidden');
+   box.replaceChildren(
+    el('div', { class: 'row', style: 'margin-bottom:6px;' },
+     el('strong', { text: `Dry-Run Prune Preview · Evaluated ${res.evaluated ?? 0}, Would Prune ${res.pruned ?? 0}` }),
+     el('button', { class: 'btn sm', onclick: () => box.classList.add('hidden') }, 'Dismiss')
+    ),
+    el('pre', { class: 'code-out', style: 'max-height:200px;', text: JSON.stringify(res, null, 2) })
+   );
+  } catch (_) {}
+ };
+ // ---- AUTOMATION & OPS ----
+ const ircMonitorState = {
+  data: null,
+  activeChannelKey: '',
+  timer: null,
+ };
+
+ function fmtIrcTime(iso) {
+  if (!iso) return '--:--:--';
+  try {
+   return new Date(iso).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch (_) {
+   return String(iso).slice(11, 19) || '--:--:--';
+  }
+ }
+
+ function renderIrcMonitor() {
+  const pillsEl = document.getElementById('irc-monitor-pills');
+  const bodyEl = document.getElementById('irc-monitor-body');
+  if (!bodyEl) return;
+  const d = ircMonitorState.data;
+  if (!d) {
+   if (pillsEl) pillsEl.replaceChildren();
+   bodyEl.replaceChildren(el('div', { class: 'small muted', text: 'IRC racer status unavailable.' }));
+   return;
   }
 
-  // ---- BOOT ----
-  document.getElementById('gate-unlock-btn').addEventListener('click', () => {
-    attemptUnlock(document.getElementById('gate-token-input').value, document.getElementById('gate-remember').checked);
-  });
-  document.getElementById('gate-token-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') attemptUnlock(e.target.value, document.getElementById('gate-remember').checked);
-  });
-  document.getElementById('gate-reveal-btn').addEventListener('click', () => {
-    const inp = document.getElementById('gate-token-input');
-    const btn = document.getElementById('gate-reveal-btn');
-    const isPw = inp.type === 'password';
-    inp.type = isPw ? 'text' : 'password';
-    btn.textContent = isPw ? 'Hide' : 'Show';
-  });
-  document.getElementById('cmd-input').addEventListener('input', (e) => debounce('cmd', () => updateCmdResults(e.target.value), 140));
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      window.openCmdPalette();
-      return;
-    }
-    if (!document.getElementById('cmd-palette').classList.contains('hidden')) {
-      if (e.key === 'Escape') { window.closeCmdPalette(); return; }
-      if (e.key === 'ArrowDown' && state.cmd.items.length) {
-        e.preventDefault();
-        state.cmd.sel = (state.cmd.sel + 1) % state.cmd.items.length;
-        renderCmdList();
-      } else if (e.key === 'ArrowUp' && state.cmd.items.length) {
-        e.preventDefault();
-        state.cmd.sel = (state.cmd.sel - 1 + state.cmd.items.length) % state.cmd.items.length;
-        renderCmdList();
-      } else if (e.key === 'Enter' && state.cmd.items[state.cmd.sel]) {
-        e.preventDefault();
-        const item = state.cmd.items[state.cmd.sel];
-        window.closeCmdPalette();
-        item.run();
-      }
-      return;
-    }
-    if (e.key === 'Escape') {
-      window.closeInteractiveSearch();
-      window.closeDrawer();
-      window.closeAddModal();
-      return;
-    }
-    if (state.activeTab === 'calendar' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const tag = (e.target && e.target.tagName) || '';
-      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
-      const modalOpen = !document.getElementById('detail-drawer').classList.contains('hidden')
-        || !document.getElementById('interactive-search-modal').classList.contains('hidden')
-        || !document.getElementById('add-modal').classList.contains('hidden');
-      if (!isTyping && !modalOpen) {
-        if (e.key === '1') window.setCalendarView('month');
-        else if (e.key === '2') window.setCalendarView('week');
-        else if (e.key === '3') window.setCalendarView('agenda');
-        else if (e.key === '4') window.setCalendarView('forecast');
-        else if (e.key === 'ArrowLeft' || e.key === '[') { e.preventDefault(); window.stepCalendarPeriod(-1); }
-        else if (e.key === 'ArrowRight' || e.key === ']') { e.preventDefault(); window.stepCalendarPeriod(1); }
-        else if (e.key.toLowerCase() === 't') window.jumpCalendarToday();
-      }
-    }
-  });
+  const nets = Array.isArray(d.networks) ? d.networks : [];
+  const connected = nets.some(n => n.connected);
+  const ks = Boolean(d.kill_switched);
+  const outCount = Number(d.outbound_messages_sent || 0);
+  const listenOnly = d.listen_only !== false;
+  if (pillsEl) {
+   pillsEl.replaceChildren(
+    pill(connected ? 'Connected (TLS)' : 'Disconnected', connected ? 'ok' : 'warn'),
+    pill(listenOnly ? 'Listen-Only: ON' : 'Listen-Only: OFF', listenOnly ? 'ok' : 'warn'),
+    pill(ks ? 'KILL-SWITCH TRIPPED' : 'Kill-Switch Armed', ks ? 'bad' : 'ok'),
+    pill(`Outbound Sent: ${outCount}`, 'info')
+   );
+  }
 
-  (async function boot() {
-    const tok = getStoredToken();
-    try {
-      const r = await fetch('/api/v1/status', tok ? { headers: { Authorization: 'Bearer ' + tok } } : {});
-      if (r.ok) {
-        const s = await r.json();
-        applyStatusHeader(s);
-        showApp();
-        connectWs();
-        loadOverview();
-        refreshBadges();
-        return;
-      }
-    } catch (_) {}
-    showGate('');
-  })();
+  const guardBanner = el('div', { class: 'irc-guard-banner' + (ks ? ' tripped' : '') },
+   el('div', { class: 'small' },
+    el('strong', { text: ks ? 'Emergency Disconnect Active: ' : 'Email-Only Speech Guard Active: ' }),
+    el('span', {
+     text: ks
+      ? (d.kill_switch_reason || 'Unauthorized outbound speech detected — disconnected immediately.')
+      : 'Outbound IRC messages require an authenticated DKIM/SPF email reply with valid thread ID & UID. Self-speech without proof triggers instant QUIT.',
+    })
+   ),
+   el('span', { class: 'small muted mono', text: nets.map(n => `${n.nick || 'nick'}@${n.server || 'irc'}:${n.port || 6697}`).join(' · ') || 'No networks' })
+  );
+
+  const transcripts = d.channel_transcripts || {};
+  const keys = Object.keys(transcripts);
+  for (const n of nets) {
+   for (const ch of (n.joined_channels || n.configured_channels || [])) {
+    const k = `${String(n.tracker_preset || 'btn').toLowerCase()}:${String(ch).toLowerCase()}`;
+    if (!keys.includes(k)) keys.push(k);
+   }
+  }
+  keys.sort((a, b) => {
+   if (a.endsWith('#btn-announce') && !b.endsWith('#btn-announce')) return -1;
+   if (!a.endsWith('#btn-announce') && b.endsWith('#btn-announce')) return 1;
+   return a.localeCompare(b);
+  });
+  if (!ircMonitorState.activeChannelKey || !keys.includes(ircMonitorState.activeChannelKey)) {
+   ircMonitorState.activeChannelKey = keys[0] || '';
+  }
+
+  const chanTabs = el('div', { class: 'irc-chan-tabs' },
+   ...(keys.length
+    ? keys.map(k => {
+       const chLabel = k.includes(':') ? k.split(':').slice(1).join(':') : k;
+       const linesCount = (transcripts[k] || []).length;
+       return el('button', {
+        class: 'irc-chan-tab' + (ircMonitorState.activeChannelKey === k ? ' active' : ''),
+        type: 'button',
+        text: `${chLabel} (${linesCount})`,
+        onclick: () => { ircMonitorState.activeChannelKey = k; renderIrcMonitor(); },
+       });
+      })
+    : [el('span', { class: 'small muted', text: 'No IRC channels configured yet — use Setup Guide to connect.' })])
+  );
+
+  const activeLines = transcripts[ircMonitorState.activeChannelKey] || [];
+  const term = el('div', { class: 'irc-monitor-term' },
+   ...(activeLines.length
+    ? activeLines.map(ln => {
+       const kind = ln.kind || 'privmsg';
+       const ts = `[${fmtIrcTime(ln.at)}]`;
+       const sender = String(ln.sender || '');
+       const txt = String(ln.text || '');
+       let nickCls = 'peer';
+       let nickLabel = `<${sender}>`;
+       if (kind === 'topic') { nickCls = 'topic'; nickLabel = '* TOPIC'; }
+       else if (kind === 'join') { nickCls = 'join'; nickLabel = '-->'; }
+       else if (kind === 'kill_switch') { nickCls = 'ks'; nickLabel = '! KILL'; }
+       else if (ln.is_self) { nickCls = 'self'; }
+       else if (sender.toLowerCase() === 'barney') { nickCls = 'bot'; }
+
+       return el('div', { class: `irc-line ${kind === 'topic' ? 'topic' : (kind === 'kill_switch' ? 'ks' : '')}` },
+        el('span', { class: 'irc-ts', text: ts }),
+        el('span', { class: `irc-nick ${nickCls}`, text: nickLabel }),
+        el('span', { class: 'irc-msg' },
+         el('span', { text: kind === 'join' ? (txt ? `${sender}: ${txt}` : sender) : txt }),
+         ln.authorized_email_uid ? pill(`EMAIL UID #${ln.authorized_email_uid}`, 'info') : null
+        )
+       );
+      })
+    : [el('div', { class: 'small muted', text: 'Connected cleanly — waiting for channel lines (last 50 lines captured live).' })])
+  );
+
+  const recentAnn = Array.isArray(d.recent_announces) ? d.recent_announces : [];
+  const auditList = Array.isArray(d.outbound_audit) ? d.outbound_audit : [];
+
+  const bottomGrid = el('div', { class: 'two-col' },
+   el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+    el('div', { class: 'row' }, el('strong', { text: `Recent Barney Announces (${recentAnn.length})` }), el('span', { class: 'small muted', text: 'Listen-only' })),
+    ...(recentAnn.length
+     ? recentAnn.slice(0, 6).map(a => el('div', { class: 'row', style: 'padding:5px 0;border-bottom:1px solid var(--border-subtle);' },
+        el('div', { style: 'min-width:0;flex:1;' },
+         el('div', { class: 'small', style: 'font-weight:600;word-break:break-word;', text: a.title || '' }),
+         el('div', { class: 'small muted mono', text: `${a.is_freeleech ? 'FREELEECH · ' : ''}${fmtBytes(a.size_bytes || 0)} · ${fmtIrcTime(a.at)}` })
+        ),
+        pill(a.tracker || 'btn', 'info')
+       ))
+     : [el('div', { class: 'small muted', text: 'No announces buffered since last restart.' })])
+   ),
+   el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+    el('div', { class: 'row' }, el('strong', { text: `Outbound Email-Bridge Audit (${auditList.length})` }), pill(outCount === 0 ? 'Silent (0 sent)' : `${outCount} verified`, outCount === 0 ? 'ok' : 'info')),
+    ...(auditList.length
+     ? auditList.slice(0, 6).map(e => el('div', { class: 'small', style: 'padding:5px 0;border-bottom:1px solid var(--border-subtle);' },
+        el('div', { class: 'mono', text: `[${fmtIrcTime(e.at)}] ${e.target} · UID #${e.email_uid} · ${e.sender_email}` }),
+        el('div', { class: 'muted', text: e.preview || '' })
+       ))
+     : [el('div', { class: 'small muted', text: 'Zero outbound IRC messages transmitted — read-only listener active.' })])
+   )
+  );
+
+  bodyEl.replaceChildren(guardBanner, chanTabs, term, bottomGrid);
+ }
+
+ async function loadIrcMonitor() {
+  try {
+   ircMonitorState.data = await apiJson('/api/v1/racer/status');
+  } catch (e) {
+   ircMonitorState.data = null;
+  }
+  renderIrcMonitor();
+ }
+ window.loadIrcMonitor = loadIrcMonitor;
+
+ async function loadAutomationOps() {
+  loadIrcMonitor();
+  loadPolicyBundles();
+  loadOpsTab();
+  if (!ircMonitorState.timer) {
+   ircMonitorState.timer = setInterval(() => {
+    if (state.activeTab === 'automation') {
+     loadIrcMonitor();
+    } else {
+     clearInterval(ircMonitorState.timer);
+     ircMonitorState.timer = null;
+    }
+   }, 10000);
+  }
+ }
+ function summarizeAutoPreview(res) {
+  const capArray = (arr) => arr.length > 25
+   ? [...arr.slice(0, 25), `... (+${arr.length - 25} more omitted from preview)`]
+   : arr;
+  if (Array.isArray(res)) return capArray(res);
+  if (!res || typeof res !== 'object') return res;
+  const out = {};
+  for (const [k, v] of Object.entries(res)) {
+   if (Array.isArray(v)) out[k] = capArray(v);
+   else out[k] = v;
+  }
+  return out;
+ }
+ window.runAutoAction = async (path, body, title) => {
+  try {
+   const res = await apiJson(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+   });
+   document.getElementById('auto-out').replaceChildren(
+    el('div', { class: 'subbox' },
+     el('div', { class: 'row', style: 'margin-bottom:6px;' }, el('strong', { text: title }), pill('Dry-Run OK', 'ok')),
+     el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(summarizeAutoPreview(res), null, 2) })
+    )
+   );
+  } catch (_) {}
+ };
+ async function loadPolicyBundles() {
+  try {
+   const bundles = await apiJson('/api/v1/policy/bundles');
+   document.getElementById('policy-bundles-list').replaceChildren(...(bundles || []).map(b =>
+    el('div', { class: 'subbox row' },
+     el('div', {},
+      el('strong', { text: b.spec?.name || b.spec?.id || 'Bundle' }),
+      el('div', { class: 'small muted', text: b.spec?.description || '' })
+     ),
+     el('button', {
+      class: 'btn sm',
+      onclick: async () => {
+       const res = await apiJson('/api/v1/policy/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle_id: b.spec?.id, dry_run: true }),
+       });
+       toast('Synced bundle preview: ' + (res.matched_custom_formats ?? 'ok'), 'ok');
+      },
+     }, 'Preview Sync')
+    )
+   ));
+  } catch (_) {}
+ }
+ window.loadPolicyBundles = loadPolicyBundles;
+ async function loadOpsTab() {
+  try {
+   const [reqs, tel, notif, ch] = await Promise.all([
+    apiJson('/api/v1/requests').catch(() => []),
+    apiJson('/api/v1/telemetry').catch(() => ({})),
+    apiJson('/api/v1/notifications').catch(() => []),
+    apiJson('/api/v1/livetv/channels').catch(() => []),
+   ]);
+   const reqList = document.getElementById('requests-list');
+   reqList.replaceChildren(...((reqs || []).length === 0
+    ? [el('div', { class: 'small muted', text: 'No media requests yet.' })]
+    : reqs.slice(0, 12).map(r => el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
+     el('span', { text: `[${r.kind}] ${r.title} · by ${r.requested_by}` }),
+     pill(r.status || 'pending', r.status === 'approved' ? 'ok' : 'warn')
+    ))
+   ));
+   document.getElementById('ops-summary-box').replaceChildren(
+    el('div', { class: 'flex' },
+     pill(`Plays: ${tel.total_events ?? 0}`, 'info'),
+     pill(`Notifications: ${(notif || []).length}`, 'muted'),
+     pill(`Live TV Channels: ${(ch || []).length}`, 'violet')
+    )
+   );
+  } catch (_) {}
+ }
+ window.loadOpsTab = loadOpsTab;
+ window.submitMediaRequest = async () => {
+  const title = document.getElementById('req-title').value.trim();
+  if (!title) return;
+  try {
+   await apiJson('/api/v1/requests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     kind: document.getElementById('req-kind').value,
+     title,
+     requested_by: document.getElementById('req-user').value.trim() || 'admin',
+    }),
+   });
+   document.getElementById('req-title').value = '';
+   toast('Request submitted', 'ok');
+   loadOpsTab();
+  } catch (_) {}
+ };
+ window.runRetentionDry = async () => {
+  try {
+   const res = await apiJson('/api/v1/retention/evaluate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: true }),
+   });
+   toast(`Retention evaluated (${(res.candidates || []).length} candidates, HnR-safe)`, 'ok');
+  } catch (_) {}
+ };
+ // ---- RULES & NAMING ----
+ window.setRulesKind = (k) => {
+  state.rules.kind = k;
+  document.getElementById('rules-kind-tv').classList.toggle('active', k === 'tv');
+  document.getElementById('rules-kind-movie').classList.toggle('active', k === 'movie');
+  loadRulesTab();
+ };
+ async function loadRulesTab() {
+  const k = state.rules.kind;
+  try {
+   const [qps, cfs, dps, rps, nm] = await Promise.all([
+    apiJson('/api/v1/profiles/quality?kind=' + k),
+    apiJson('/api/v1/profiles/custom-formats?kind=' + k),
+    apiJson('/api/v1/profiles/delay?kind=' + k),
+    apiJson('/api/v1/profiles/release?kind=' + k),
+    apiJson('/api/v1/naming/' + k),
+   ]);
+   state.rules.cfs = cfs || [];
+   document.getElementById('rules-summary').replaceChildren(
+    pill(`Quality Profiles: ${qps.length}`, 'info'),
+    pill(`Custom Formats: ${cfs.length}`, 'ok'),
+    pill(`Delay Profiles: ${dps.length}`, 'warn'),
+    pill(`Release Profiles: ${rps.length}`, 'violet')
+   );
+   document.getElementById('qp-count').textContent = `${qps.length} profile(s)`;
+   document.getElementById('rules-qp-cards').replaceChildren(...(qps.length === 0
+    ? [el('div', { class: 'small muted', text: 'Built-in presets active.' })]
+    : qps.map(p => {
+     const pj = p.profile_json || {};
+     return el('div', { class: 'subbox', style: 'background:var(--panel);padding:9px 12px;' },
+      el('div', { class: 'row' }, el('strong', { text: p.name }), pill(p.source_app || 'monarr', 'info')),
+      el('div', { class: 'mono small muted', text: `cutoff: ${pj.cutoff ?? '-'} · minCF: ${pj.min_format_score ?? pj.minFormatScore ?? 0} · upgrade: ${pj.upgrade_allowed ?? pj.upgradeAllowed ?? true}` })
+     );
+    })
+   ));
+   renderRulesCfList();
+   document.getElementById('rules-dr-cards').replaceChildren(...[...dps, ...rps].map(x =>
+    el('div', { class: 'subbox', style: 'background:var(--panel);padding:8px 11px;' },
+     el('div', { class: 'row' }, el('strong', { class: 'small', text: x.name }), pill('order ' + (x.order_index ?? 0), 'muted')),
+     el('div', { class: 'mono small muted trunc', text: JSON.stringify(x.profile_json || {}).slice(0, 120) })
+    )
+   ));
+   document.getElementById('naming-editor').value = JSON.stringify(nm || {}, null, 2);
+  } catch (_) {}
+ }
+ window.loadRulesTab = loadRulesTab;
+ window.renderRulesCfList = () => {
+  const q = (document.getElementById('cf-filter')?.value || '').trim().toLowerCase();
+  const list = state.rules.cfs.filter(c => !q || (c.name || '').toLowerCase().includes(q));
+  document.getElementById('rules-cf-cards').replaceChildren(...list.map(c =>
+   el('div', { class: 'row', style: 'padding:6px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--border);' },
+    el('span', { class: 'small', text: c.name }),
+    el('div', { class: 'flex' },
+     c.include_when_renaming ? pill('Rename', 'info') : null,
+     pill(`${Array.isArray(c.specs_json) ? c.specs_json.length : 0} specs`, 'muted')
+    )
+   )
+  ));
+ };
+ window.saveNamingConfig = async () => {
+  let parsed;
+  try { parsed = JSON.parse(document.getElementById('naming-editor').value); }
+  catch (e) { toast('Invalid JSON: ' + e.message, 'bad'); return; }
+  try {
+   await apiJson('/api/v1/naming/' + state.rules.kind, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(parsed),
+   });
+   toast('Saved Organizer naming config', 'ok');
+  } catch (_) {}
+ };
+ // ---- MODULES & ARR PORT ----
+ async function loadModulesTab() {
+  window.discoverLocalArr();
+  try {
+   const [mods, eco] = await Promise.all([apiJson('/api/v1/modules'), apiJson('/api/v1/ecosystem')]);
+   state.modules.list = mods.modules || [];
+   state.modules.eco = eco;
+   const archs = eco.archetypes || [];
+   document.getElementById('ecosystem-summary').textContent =
+    `${state.modules.list.length} active runtime modules · ${archs.length} architectural archetypes`;
+   document.getElementById('mod-archetypes').replaceChildren(
+    el('button', { class: 'chip' + (state.modules.arch === 'all' ? ' active' : ''), text: 'All', onclick: () => { state.modules.arch = 'all'; renderModulesGrid(); } }),
+    ...archs.map(a => el('button', {
+     class: 'chip' + (state.modules.arch === a.archetype ? ' active' : ''),
+     text: `${a.display_name} (${a.module_count})`,
+     onclick: () => { state.modules.arch = a.archetype; renderModulesGrid(); },
+    }))
+   );
+   renderModulesGrid();
+  } catch (_) {}
+ }
+ window.renderModulesGrid = () => {
+  const q = (document.getElementById('mod-search')?.value || '').trim().toLowerCase();
+  const archs = (state.modules.eco?.archetypes || []).filter(a => state.modules.arch === 'all' || a.archetype === state.modules.arch);
+  document.querySelectorAll('#mod-archetypes .chip').forEach(c => {
+   c.classList.toggle('active', c.textContent === 'All' ? state.modules.arch === 'all' : archs.length === 1 && c.textContent.startsWith(archs[0].display_name));
+  });
+  const grid = document.getElementById('modules-grid');
+  grid.replaceChildren(...archs.map(a => {
+   const mods = (a.modules || []).filter(m => !q || (m.display_name + ' ' + m.id).toLowerCase().includes(q));
+   if (mods.length === 0) return null;
+   return el('div', { class: 'subbox view-stack', style: 'gap:10px;' },
+    el('div', { class: 'row' }, el('strong', { text: a.display_name }), el('span', { class: 'small muted', text: a.description })),
+    el('div', { class: 'cards-grid' }, ...mods.map(m => el('div', { class: 'subbox view-stack', style: 'background:var(--panel);gap:8px;' },
+     el('div', { class: 'row' },
+      el('strong', { class: 'small', text: m.display_name }),
+      pill(m.enabled ? 'Enabled' : (m.compiled ? 'Compiled Off' : 'Not Compiled'), m.enabled ? 'ok' : 'muted')
+     ),
+     el('div', { class: 'small muted', text: m.shared_foundation || '' }),
+     el('div', { class: 'row' },
+      el('span', { class: 'mono small muted', text: m.id }),
+      el('button', {
+       class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+       onclick: async () => {
+        await apiJson(`/api/v1/modules/${encodeURIComponent(m.id)}/toggle`, {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ enabled: !m.enabled }),
+        });
+        loadModulesTab();
+       },
+      }, m.enabled ? 'Disable' : 'Enable')
+     )
+    )))
+   );
+  }).filter(Boolean));
+ };
+ window.discoverLocalArr = async () => {
+  try {
+   const d = await apiJson('/api/v1/arr/discover');
+   document.getElementById('arr-apps-grid').replaceChildren(...(d.apps || []).map(a =>
+    el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+     el('div', { class: 'row' },
+      el('strong', { text: `${a.name} :${a.port}` }),
+      pill(a.reachable ? 'Reachable' : 'Offline', a.reachable ? 'ok' : 'muted')
+     ),
+     el('div', { class: 'flex' },
+      a.configured ? pill('Configured', 'info') : pill('Unconfigured', 'muted'),
+      ...(a.recommended_modules || []).map(rm => pill(rm, 'violet'))
+     )
+    )
+   ));
+  } catch (_) {}
+ };
+ window.portLocalArr = async () => {
+  const btn = document.getElementById('arr-port-btn');
+  btn.disabled = true;
+  btn.textContent = 'Porting...';
+  try {
+   const rep = await apiJson('/api/v1/arr/port', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: false, enable_matching_modules: false }),
+   });
+   const box = document.getElementById('arr-port-summary');
+   box.classList.remove('hidden');
+   box.replaceChildren(
+    el('div', { class: 'row', style: 'margin-bottom:6px;' },
+     el('strong', { text: `Read-Only Port Completed (${rep.library_discover?.total ?? 'ok'} items)` }),
+     pill('Zero Writes to *arr', 'ok')
+    ),
+    el('pre', { class: 'code-out', style: 'max-height:220px;', text: JSON.stringify(rep, null, 2) })
+   );
+   toast('Full read-only *arr port completed', 'ok');
+   refreshBadges();
+  } catch (_) {}
+  btn.disabled = false;
+  btn.textContent = 'Port Everything (Read-Only)';
+ };
+ // ---- CONFIG ----
+ async function loadConfig() {
+  document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
+  try {
+   const d = await apiJson('/api/v1/config');
+   document.getElementById('config-out').textContent = JSON.stringify(d, null, 2);
+  } catch (_) {}
+ }
+ window.loadConfig = loadConfig;
+ window.copyMcpEndpoint = async () => {
+  try {
+   await navigator.clipboard.writeText(location.origin + '/mcp');
+   toast('Copied MCP URL', 'ok');
+  } catch (_) {}
+ };
+ // ---- INTERACTIVE SEARCH MODAL ----
+ window.openInteractiveSearch = async (itemId, opts = {}) => {
+  if (!itemId) return;
+  state.isearch = { itemId, report: null, filter: 'all' };
+  document.getElementById('interactive-search-modal').classList.remove('hidden');
+  document.getElementById('isearch-title').textContent = 'Interactive Search — Querying Indexers...';
+  document.getElementById('isearch-subtitle').textContent = '';
+  document.getElementById('isearch-filters').replaceChildren();
+  document.getElementById('isearch-summary').replaceChildren();
+  document.getElementById('isearch-body').replaceChildren();
+  try {
+   const d = await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/interactive-search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ user_invoked: true }, opts)),
+   });
+   state.isearch.report = d;
+   document.getElementById('isearch-title').textContent = 'Interactive Search — ' + (d.item?.title || itemId);
+   document.getElementById('isearch-subtitle').textContent =
+    `${d.total_results ?? 0} candidates · ${d.approved_count ?? 0} approved · ${d.duration_ms ?? 0}ms`;
+   document.getElementById('isearch-summary').replaceChildren(
+    ...(d.queries || []).map(q => pill('Query: ' + (q.text || q.imdb_id || q.tvdb_id || '-'), 'info')),
+    ...Object.entries(d.errors || {}).map(([k, v]) => pill(`${k}: ${v}`, 'bad'))
+   );
+   renderInteractiveSearchRows();
+  } catch (_) {}
+ };
+ function renderInteractiveSearchRows() {
+  const resList = state.isearch.report?.results || [];
+  const filters = [
+   { id: 'all', label: `All (${resList.length})` },
+   { id: 'approved', label: `Approved (${resList.filter(x => x.approved).length})` },
+   { id: 'rejected', label: `Rejected (${resList.filter(x => !x.approved).length})` },
+  ];
+  document.getElementById('isearch-filters').replaceChildren(...filters.map(f =>
+   el('button', {
+    class: 'chip' + (state.isearch.filter === f.id ? ' active' : ''),
+    text: f.label,
+    onclick: () => { state.isearch.filter = f.id; renderInteractiveSearchRows(); },
+   })
+  ));
+  const visible = resList.filter(x =>
+   state.isearch.filter === 'all' || (state.isearch.filter === 'approved' ? x.approved : !x.approved)
+  );
+  document.getElementById('isearch-body').replaceChildren(...visible.map(res => {
+   const c = res.candidate || {};
+   const rev = res.quality?.revision || {};
+   const qSuf = rev.is_repack ? ' REPACK' : ((rev.version || 1) > 1 ? ' PROPER' : '');
+   return el('tr', {},
+    el('td', {}, pill(res.approved ? 'APPROVED' : (res.temporarily_rejected ? 'DELAY' : 'REJECTED'), res.approved ? 'ok' : (res.temporarily_rejected ? 'warn' : 'bad'))),
+    el('td', { style: 'max-width:300px;' }, el('div', { class: 'small', text: c.title || '-' })),
+    el('td', {}, pill((res.quality_label || '-') + qSuf, 'info')),
+    el('td', {},
+     pill('CF ' + (res.custom_format_score ?? 0), (res.custom_format_score ?? 0) >= 0 ? 'ok' : 'bad'),
+     ' ',
+     ...(res.matched_custom_formats || []).slice(0, 3).map(m => pill(`${m[0]} (${m[1]})`, 'muted'))
+    ),
+    el('td', { class: 'mono small soft', text: `${c.indexer_name || c.indexer_id || '-'} · ${fmtBytes(c.size_bytes)} · S:${c.seeders ?? '-'}` }),
+    el('td', { class: 'small muted', text: (res.rejections || []).map(x => x.message || x.reason).join('; ') || '-' }),
+    el('td', {}, el('button', {
+     class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+     onclick: async (ev) => {
+      ev.target.disabled = true;
+      try {
+       await apiJson(`/api/v1/library/${encodeURIComponent(state.isearch.itemId)}/grab`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidate: c }),
+       });
+       toast('Grabbed release', 'ok');
+       ev.target.textContent = 'Grabbed';
+      } catch (_) { ev.target.disabled = false; }
+     },
+    }, 'Grab'))
+   );
+  }));
+ }
+ window.closeInteractiveSearch = () => {
+  document.getElementById('interactive-search-modal').classList.add('hidden');
+ };
+ // ---- ADD MODALS & COMMAND PALETTE ----
+ window.closeAddModal = () => document.getElementById('add-modal').classList.add('hidden');
+ window.openAddMagnetModal = () => {
+  document.getElementById('add-modal-title').textContent = 'Add Magnet Transfer';
+  const mag = el('input', { type: 'text', placeholder: 'magnet:?xt=urn:btih:...', style: 'width:100%;' });
+  const cat = el('input', { type: 'text', placeholder: 'Category (e.g. movies, tv)', style: 'width:100%;' });
+  document.getElementById('add-modal-body').replaceChildren(
+   mag, cat,
+   el('div', { class: 'row', style: 'justify-content:flex-end;' },
+    el('button', {
+     class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     onclick: async () => {
+      await apiJson('/api/v1/transfers', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ magnet: mag.value.trim(), category: cat.value.trim() || null }),
+      });
+      window.closeAddModal();
+      toast('Added transfer', 'ok');
+      loadTransfers();
+     },
+    }, 'Submit Transfer')
+   )
+  );
+  document.getElementById('add-modal').classList.remove('hidden');
+ };
+ window.openAddLibraryModal = (kind) => {
+  document.getElementById('add-modal-title').textContent = kind === 'tv' ? 'Add TV Series' : 'Add Movie';
+  const title = el('input', { type: 'text', placeholder: 'Title...', style: 'width:100%;' });
+  const yr = el('input', { type: 'text', placeholder: 'Year (optional)', style: 'width:100%;' });
+  const ext = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', style: 'width:100%;' });
+  document.getElementById('add-modal-body').replaceChildren(
+   title, yr, ext,
+   el('div', { class: 'row', style: 'justify-content:flex-end;' },
+    el('button', {
+     class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     onclick: async () => {
+      await apiJson('/api/v1/library', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+        kind,
+        title: title.value.trim(),
+        year: yr.value ? Number(yr.value) : null,
+        external_id: ext.value.trim() || null,
+        monitored: true,
+       }),
+      });
+      window.closeAddModal();
+      toast('Added to library', 'ok');
+      if (kind === 'tv') loadTv(); else loadMovies();
+     },
+    }, 'Add Item')
+   )
+  );
+  document.getElementById('add-modal').classList.remove('hidden');
+ };
+ window.discoverLibraryFromUi = async () => {
+  try {
+   const rep = await apiJson('/api/v1/library/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+   toast(`Discovered ${rep.total ?? rep.cataloged ?? 'ok'} items`, 'ok');
+   refreshBadges();
+   window.refreshActiveTab();
+  } catch (_) {}
+ };
+ window.openCmdPalette = () => {
+  document.getElementById('cmd-palette').classList.remove('hidden');
+  const inp = document.getElementById('cmd-input');
+  inp.value = '';
+  updateCmdResults('');
+  setTimeout(() => inp.focus(), 20);
+ };
+ window.closeCmdPalette = () => document.getElementById('cmd-palette').classList.add('hidden');
+ async function updateCmdResults(q) {
+  const qLow = q.toLowerCase();
+  const baseViews = Object.entries(TAB_TITLES)
+   .filter(([id]) => id !== 'wanted')
+   .map(([id, label]) => ({ badge: 'View', label, run: () => window.showTab(id) }));
+  const wantedSubViews = Object.entries(WANTED_SUB_TITLES)
+   .map(([sub, label]) => ({ badge: 'View', label, run: () => window.showWantedSub(sub) }));
+  const extraViews = [
+   { badge: 'View', label: 'Horizon Radar Ops', run: () => { window.showTab('calendar'); window.openHorizonDrawer('recent'); } },
+   { badge: 'Wizard', label: 'Setup Guide / Onboarding Wizard', run: () => window.openOnboardingWizard() },
+  ];
+  const viewHits = [...baseViews, ...wantedSubViews, ...extraViews]
+   .filter(v => !q || v.label.toLowerCase().includes(qLow));
+  let mediaHits = [];
+  if (q.trim().length >= 2) {
+   try {
+    const d = await apiJson(`/api/v1/library?q=${encodeURIComponent(q.trim())}&limit=8`);
+    mediaHits = (d.items || []).map(it => ({
+     badge: it.kind === 'tv' ? 'TV' : 'Movie',
+     label: `${it.title}${it.year ? ' (' + it.year + ')' : ''}`,
+     run: () => openItemDrawer(it.kind === 'tv' ? 'tv' : 'movie', it.id),
+    }));
+   } catch (_) {}
+  }
+  state.cmd.items = [...mediaHits, ...viewHits].slice(0, 12);
+  state.cmd.sel = 0;
+  renderCmdList();
+ }
+ function renderCmdList() {
+  document.getElementById('cmd-results').replaceChildren(...state.cmd.items.map((it, idx) =>
+   el('button', {
+    class: 'cmd-item' + (idx === state.cmd.sel ? ' selected' : ''),
+    onclick: () => { window.closeCmdPalette(); it.run(); },
+   }, el('span', { text: it.label }), pill(it.badge, it.badge === 'View' ? 'muted' : 'info'))
+  ));
+ }
+ // ---- CONTEXTUAL ? HELP BUBBLES, AGY ASSISTANT & TV NAG ----
+ const HELP_CATALOG = {
+  'Upcoming Airs & Releases': {
+   what: 'Shows upcoming TV episodes and movies in your active calendar window synced from Sonarr, Radarr, and Horizon.',
+   why: 'Spots same-day premieres and missing monitored airings without leaving System Status.',
+   tips: 'Click Open Calendar for Month, Week, Agenda, and Forecast triage views.',
+  },
+  'Quick Release Scorer & Parser': {
+   what: 'Dry-run tester for Monarr release title parsing and Custom Format scoring (GET /api/v1/scoring/explain).',
+   why: 'Lets you see whether a torrent or NZB title would be ACCEPTED or REJECTED before grabbing anything.',
+   tips: 'Paste any release name like Show.S02E01.2160p.WEB-DL.DV-NTb and press Enter or Explain.',
+  },
+  'Active Stack & Live Events': {
+   what: 'Real-time health strip of Monarr modules plus streaming WebSocket/SQLite daemon events (imports, grabs, guardian prunes).',
+   why: 'Shows every background decision cleanly with expandable JSON details.',
+   tips: 'Click the ? button on any yellow/red event row to diagnose that exact warning or error with AGY.',
+  },
+  'kpi:tv': {
+   what: 'Total TV Series tracked in Monarr SQLite catalog synchronized from Sonarr and local filesystem discovery.',
+   why: 'Click the KPI card to open the TV Series wall.',
+   tips: 'Use Discover FS on the Series tab if disk files are missing from the catalog.',
+  },
+  'kpi:movies': {
+   what: 'Total Movies tracked in Monarr SQLite catalog synchronized from Radarr and TMDb availability metadata.',
+   why: 'Click the KPI card to browse posters, monitored status, and collections.',
+   tips: 'Missing cutoff or unreleased movies also appear under Wanted and Calendar.',
+  },
+  'kpi:transfers': {
+   what: 'Live torrent/NZB transfer count across connected clients (such as qBittorrent) with HnR protection state.',
+   why: 'Click to inspect seeding ratios, ETA, and client transfer states.',
+   tips: 'Read-only shadow mode never mutates external download clients unless enabled.',
+  },
+  'kpi:wanted': {
+   what: 'Released missing episodes and movies monitored in your library that still have no qualifying file on disk.',
+   why: 'Excludes TBA and unreleased future items (as well as untracked Horizon Radar entries).',
+   tips: 'Click to launch Interactive Search on missing items.',
+  },
+  'kpi:guardian': {
+   what: 'Disk inode inventory scanned across your media roots, tracking unique vs hardlinked files.',
+   why: 'Prevents breaking seeding hardlinks during renames, upgrades, or HnR Guardian prunes.',
+   tips: 'Review dry-run Guardian prune candidates under Settings -> HnR Guardian.',
+  },
+  'kpi:indexers': {
+   what: 'Configured Torznab/Newznab indexers and circuit-breaker health status.',
+   why: 'If an indexer repeatedly times out or rate-limits, Monarr opens its circuit temporarily.',
+   tips: 'Click to test indexers or inspect Custom Format rules.',
+  },
+  'kpi:calendar': {
+   what: 'Total scheduled library releases and enabled Horizon Radar items in the current calendar window.',
+   why: 'Shows premieres, heat scores, binge drops, and download status across Month/Week/Agenda/Forecast.',
+   tips: 'Use keys 1-4 inside Calendar to jump between views instantly.',
+  },
+  horizon_bar: {
+   what: 'Horizon Radar Overlay adds un-tracked TV Premieres, Returning Seasons, and Movies onto your Calendar without touching Missing/Wanted counts.',
+   why: 'Heat Meter (0-100) blends TVMaze, PogDesign users, TMDb trending/rating, and Reddit chatter (r/television + r/movies).',
+   tips: 'Click Radar Ops to review source sync health, conflicts queue, or trigger an immediate multi-source sync.',
+  },
+  'event:live': {
+   what: 'Individual daemon event emitted by Monarr (guardian prune, post-op, grab, import, or warning).',
+   why: 'Expand the row for full JSON context, or ask AGY below to diagnose why it triggered.',
+   tips: 'Warning and error events pre-fill AGY with the raw event payload automatically.',
+  },
+ };
+ function lookupHelpMeta(id, label, errorText = '') {
+  const hit = HELP_CATALOG[id] || HELP_CATALOG[label];
+  if (hit) {
+   return { id, label, what: hit.what, why: hit.why, tips: hit.tips, errorText };
+  }
+  return {
+   id: id || 'ui:section',
+   label: label || 'Monarr Section',
+   what: `Section "${label || id}" in Monarr view "${TAB_TITLES[state.activeTab] || state.activeTab}".`,
+   why: 'Click Diagnose with AGY (Hydrogen) for source-backed guidance or Propose Code Fix (Neon) if something looks broken.',
+   tips: 'Any code fix created on the NAS sidecar opens a GitHub PR and pops a persistent nag banner on your TV until cleared.',
+   errorText,
+  };
+ }
+ function makeHelpBtn(id, label, errorText = '', tone = '') {
+  const cls = 'help-q-btn' + (tone === 'bad' ? ' bad' : tone === 'warn' ? ' warn' : '');
+  return el('button', {
+   type: 'button',
+   class: cls,
+   title: `Explain or repair: ${label}`,
+   'aria-label': `Help for ${label}`,
+   text: '?',
+   onclick: (ev) => {
+    ev.stopPropagation();
+    window.openHelpAssistant(lookupHelpMeta(id, label, errorText));
+   },
+  });
+ }
+ function attachHelpBubbles() {
+  document.querySelectorAll('.card-head').forEach(head => {
+   if (head.dataset.helpBound === '1') return;
+   head.dataset.helpBound = '1';
+   const titleEl = head.querySelector('h2, h3, strong');
+   const label = (titleEl && titleEl.textContent ? titleEl.textContent.trim() : 'Panel');
+   head.appendChild(makeHelpBtn('panel:' + label.toLowerCase().replace(/[^a-z0-9]+/g, '_'), label));
+  });
+  const hbar = document.getElementById('cal-horizon-bar');
+  if (hbar && hbar.dataset.helpBound !== '1') {
+   hbar.dataset.helpBound = '1';
+   hbar.appendChild(makeHelpBtn('horizon_bar', 'Horizon Radar & Heat Meter'));
+  }
+ }
+ async function refreshTvNagBanner() {
+  try {
+   const d = await apiJson('/api/v1/tv-alerts');
+   const alerts = Array.isArray(d.alerts) ? d.alerts : [];
+   state.assistant.tvAlerts = alerts;
+   const banner = document.getElementById('tv-nag-banner');
+   const titleEl = document.getElementById('tv-nag-title');
+   const msgEl = document.getElementById('tv-nag-message');
+   const prLink = document.getElementById('tv-nag-pr-link');
+   const clearBtn = document.getElementById('help-tv-clear-btn');
+   if (clearBtn) clearBtn.classList.toggle('hidden', alerts.length === 0);
+   if (!banner) return;
+   if (alerts.length === 0) {
+    banner.classList.add('hidden');
+    return;
+   }
+   const head = alerts[0];
+   if (titleEl) {
+    titleEl.textContent = alerts.length > 1
+     ? `${head.title || 'Action needed'} (+${alerts.length - 1} more)`
+     : (head.title || 'Action needed');
+   }
+   if (msgEl) msgEl.textContent = head.message || '';
+   if (prLink) {
+    const validPr = typeof head.action_url === 'string' && head.action_url.startsWith('https://');
+    prLink.classList.toggle('hidden', !validPr);
+    if (validPr) prLink.href = head.action_url;
+   }
+   banner.classList.remove('hidden');
+  } catch (_) {}
+ }
+ function renderHelpStatic(meta) {
+  const box = document.getElementById('help-static-box');
+  if (!box) return;
+  const rows = [
+   el('div', {}, el('strong', { text: 'What this is: ' }), el('span', { class: 'soft', text: meta.what })),
+   el('div', {}, el('strong', { text: 'Why it exists: ' }), el('span', { class: 'soft', text: meta.why })),
+   el('div', {}, el('strong', { text: 'Tip: ' }), el('span', { class: 'muted', text: meta.tips })),
+  ];
+  if (meta.errorText) {
+   rows.push(
+    el('pre', { class: 'code-out', style: 'margin-top:6px;max-height:150px;', text: String(meta.errorText).slice(0, 2000) })
+   );
+  }
+  box.replaceChildren(...rows);
+ }
+ async function refreshAssistantSidecarStatus() {
+  const statusEl = document.getElementById('help-sidecar-status');
+  if (!statusEl) return;
+  try {
+   const d = await apiJson('/api/v1/assistant/status');
+   state.assistant.status = d;
+   const a = d.assistant || {};
+   const tv = d.tv_alerts || {};
+   const tvAlerts = Array.isArray(tv.alerts) ? tv.alerts : [];
+   const clearBtn = document.getElementById('help-tv-clear-btn');
+   if (clearBtn) clearBtn.classList.toggle('hidden', tvAlerts.length === 0);
+   if (a.agy_installed) {
+    const ghState = a.gh_authenticated ? 'GH PRs ready' : 'GH login needed for PRs';
+    const repoState = a.repo_ready ? `repo @ ${a.repo_head || 'main'}` : 'repo syncing on demand';
+    statusEl.textContent = `AGY ${a.agy_version || ''} ready (${a.diagnose_model || 'hydrogen'} -> ${a.repair_model || 'neon'}) · ${ghState} · ${repoState} · TV alerts: ${tv.count ?? 0}`;
+   } else {
+    statusEl.textContent = `Assistant sidecar status: ${a.error || 'offline (Layer-1 instant help still works)'} · TV alerts: ${tv.count ?? 0}`;
+   }
+  } catch (_) {
+   statusEl.textContent = 'Assistant sidecar unreachable — Layer-1 instant help is still active.';
+  }
+ }
+ window.openHelpAssistant = (meta) => {
+  const resolved = meta || lookupHelpMeta('overview', 'System Status');
+  state.assistant.ctx = resolved;
+  const modal = document.getElementById('help-assistant-modal');
+  if (!modal) return;
+  document.getElementById('help-modal-title').textContent = resolved.label || 'Help & AGY Assistant';
+  document.getElementById('help-modal-sub').textContent = `View: ${TAB_TITLES[state.activeTab] || state.activeTab} · ID: ${resolved.id}`;
+  document.getElementById('help-ai-output').replaceChildren();
+  const noteEl = document.getElementById('help-repair-note');
+  if (noteEl) noteEl.value = '';
+  renderHelpStatic(resolved);
+  modal.classList.remove('hidden');
+  refreshAssistantSidecarStatus();
+  refreshTvNagBanner();
+ };
+ window.closeHelpAssistant = () => {
+  document.getElementById('help-assistant-modal')?.classList.add('hidden');
+ };
+ window.runHelpDiagnose = async () => {
+  if (state.assistant.busy || !state.assistant.ctx) return;
+  const ctx = state.assistant.ctx;
+  const out = document.getElementById('help-ai-output');
+  const btn = document.getElementById('help-diagnose-btn');
+  state.assistant.busy = true;
+  if (btn) btn.disabled = true;
+  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Asking AGY (gemini-4-hydrogen-medium) on MediaCenter...' }));
+  try {
+   const d = await apiJson('/api/v1/assistant/diagnose', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     element_id: ctx.id,
+     label: ctx.label,
+     page: state.activeTab,
+     what: ctx.what,
+     error_text: ctx.errorText || '',
+    }),
+   });
+   const tone = d.ok ? 'ok' : (d.auth_required ? 'warn' : 'bad');
+   out.replaceChildren(
+    el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      pill(d.ok ? 'AGY Hydrogen Diagnosis' : (d.auth_required ? 'OAuth Sign-In Needed' : 'Diagnosis Failed'), tone),
+      d.model ? pill(d.model, 'muted') : null
+     ),
+     el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.45;', text: d.answer || d.error || 'No response received.' })
+    )
+   );
+  } catch (err) {
+   out.replaceChildren(el('div', { class: 'alert-err', text: String(err?.message || err || 'Diagnosis request failed') }));
+  } finally {
+   state.assistant.busy = false;
+   if (btn) btn.disabled = false;
+  }
+ };
+ window.runHelpRepair = async () => {
+  if (state.assistant.busy || !state.assistant.ctx) return;
+  const ctx = state.assistant.ctx;
+  const note = document.getElementById('help-repair-note')?.value.trim() || '';
+  const out = document.getElementById('help-ai-output');
+  const btn = document.getElementById('help-repair-btn');
+  state.assistant.busy = true;
+  if (btn) btn.disabled = true;
+  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Running AGY Neon worktree repair + queuing TV nag...' }));
+  try {
+   const d = await apiJson('/api/v1/assistant/repair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     element_id: ctx.id,
+     label: ctx.label,
+     page: state.activeTab,
+     note,
+     error_text: ctx.errorText || '',
+    }),
+   });
+   const tone = d.ok ? (d.changed ? 'ok' : 'info') : (d.auth_required ? 'warn' : 'bad');
+   const nodes = [
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     pill(d.ok ? (d.changed ? 'Fix Ready & TV Alert Sent' : 'No Code Change Needed') : 'Repair Failed', tone),
+     d.model ? pill(d.model, 'muted') : null,
+     d.branch ? pill(d.branch, 'info') : null,
+     d.pr_url ? el('a', { class: 'btn sm primary', href: d.pr_url, target: '_blank', rel: 'noopener noreferrer', text: 'Open GitHub PR' }) : null
+    ),
+    d.pr_note ? el('div', { class: 'small soft', text: d.pr_note }) : null,
+    d.diff_stat ? el('pre', { class: 'code-out', text: d.diff_stat }) : null,
+    el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.45;', text: d.summary || d.error || '' }),
+   ].filter(Boolean);
+   out.replaceChildren(el('div', { class: 'subbox view-stack', style: 'gap:8px;' }, ...nodes));
+   refreshTvNagBanner();
+   refreshAssistantSidecarStatus();
+  } catch (err) {
+   out.replaceChildren(el('div', { class: 'alert-err', text: String(err?.message || err || 'Repair request failed') }));
+  } finally {
+   state.assistant.busy = false;
+   if (btn) btn.disabled = false;
+  }
+ };
+ window.sendTvNagFromAssistant = async () => {
+  const ctx = state.assistant.ctx || { label: 'Monarr Check' };
+  const note = document.getElementById('help-repair-note')?.value.trim() || '';
+  try {
+   await apiJson('/api/v1/tv-alerts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     title: `Monarr: ${ctx.label || 'Action Needed'}`,
+     message: note || 'Check Monarr on NAS — click Mark Done (Clear TV) to stop this banner!',
+     severity: 'action_required',
+    }),
+   });
+   toast('Persistent nag pushed to living-room TV!', 'ok');
+   refreshTvNagBanner();
+   refreshAssistantSidecarStatus();
+  } catch (_) {}
+ };
+ window.clearAllTvAlerts = async () => {
+  try {
+   await apiJson('/api/v1/tv-alerts/clear-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+   });
+   toast('Cleared persistent TV nag banner', 'ok');
+   refreshTvNagBanner();
+   refreshAssistantSidecarStatus();
+  } catch (_) {}
+ };
+ // ---- 5-STEP HUMAN-FACTORS ONBOARDING WIZARD ----
+ const ONBOARDING_DISMISS_KEY = 'monarr_onboarding_banner_dismissed';
+ const onbState = {
+  step: 0,
+  status: null,
+  trackerPreset: 'btn',
+  ircNick: '',
+  ircChannels: '#BTN-Announce, #BTN',
+  ircIdleBtn: true,
+  cableGuyRaw: '',
+  summaryTestResult: null,
+  inlineNotice: null,
+  aiCfg: null,
+  selectedAiBackend: '',
+  aiModel: '',
+  aiRepairModel: '',
+  ollamaUrl: 'http://127.0.0.1:11434',
+  ollamaPullModel: 'llama3.2',
+  aiApiKeyDraft: '',
+  oauthCodeDraft: '',
+  installPollTimer: null,
+ };
+
+ function stopInstallPoll() {
+  if (onbState.installPollTimer) {
+   clearInterval(onbState.installPollTimer);
+   onbState.installPollTimer = null;
+  }
+ }
+
+ async function fetchAssistantConfig(syncInputs = false) {
+  try {
+   const cfg = await apiJson('/api/v1/assistant/config');
+   onbState.aiCfg = cfg;
+   if (!onbState.selectedAiBackend || syncInputs) {
+    onbState.selectedAiBackend = cfg.active_backend || 'agy';
+   }
+   const b = (cfg.backends && cfg.backends[onbState.selectedAiBackend]) || {};
+   if (!onbState.aiModel || syncInputs) {
+    onbState.aiModel = (onbState.selectedAiBackend === cfg.active_backend ? cfg.active_model : '') || (b.models && b.models[0]) || '';
+   }
+   if (!onbState.aiRepairModel || syncInputs) {
+    onbState.aiRepairModel = (onbState.selectedAiBackend === cfg.active_backend ? cfg.repair_model : '') || '';
+   }
+   if (cfg.ollama_url && (!onbState.ollamaUrl || syncInputs)) {
+    onbState.ollamaUrl = cfg.ollama_url;
+   }
+   if (cfg.install_job && cfg.install_job.status === 'running') {
+    startInstallPoll();
+   } else {
+    stopInstallPoll();
+   }
+   return cfg;
+  } catch (_) {
+   return null;
+  }
+ }
+
+ function startInstallPoll() {
+  if (onbState.installPollTimer) return;
+  onbState.installPollTimer = setInterval(async () => {
+   try {
+    const job = await apiJson('/api/v1/assistant/install/status');
+    if (!onbState.aiCfg) onbState.aiCfg = {};
+    onbState.aiCfg.install_job = job;
+    if (job.status !== 'running') {
+     stopInstallPoll();
+     await fetchAssistantConfig(false);
+     await fetchOnboardingStatus().catch(() => {});
+     if (job.status === 'succeeded') {
+      onbState.inlineNotice = { kind: 'ok', text: `${job.backend} setup step completed cleanly.` };
+     } else if (job.status === 'failed') {
+      onbState.inlineNotice = { kind: 'err', text: job.error || `${job.backend} installer failed.` };
+     }
+    }
+    const logEl = document.getElementById('onb-ai-install-log');
+    if (logEl && job.status === 'running') {
+     logEl.textContent = (job.logs || []).join('\n') || 'Working...';
+    } else {
+     renderOnboardingWizard();
+    }
+   } catch (_) {
+    stopInstallPoll();
+   }
+  }, 1500);
+ }
+
+ function copyTextWithToast(text, label) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+   navigator.clipboard.writeText(text).then(() => toast(`Copied ${label || 'text'}`, 'ok')).catch(() => {});
+  } else {
+   toast('Copy not available in this browser context', 'warn');
+  }
+ }
+
+ async function fetchOnboardingStatus() {
+  onbState.status = await apiJson('/api/v1/onboarding/status');
+  return onbState.status;
+ }
+
+ async function loadOverviewOnboardingBanner() {
+  const banner = document.getElementById('overview-onboarding-banner');
+  if (!banner) return;
+  try {
+   const st = await fetchOnboardingStatus();
+   const ready = st.readiness || {};
+   const openBtn = document.getElementById('onboarding-open-btn');
+   if (openBtn) {
+    const doneCount = [ready.email_ready, ready.irc_ready, ready.irc_bridge_ready, ready.assistant_ready].filter(Boolean).length;
+    openBtn.textContent = ready.all_ready ? 'Setup Guide (4/4)' : `Setup Guide (${doneCount}/4)`;
+   }
+   let dismissed = false;
+   try { dismissed = localStorage.getItem(ONBOARDING_DISMISS_KEY) === '1'; } catch (_) {}
+   if (ready.all_ready || dismissed) {
+    banner.classList.add('hidden');
+    return;
+   }
+   const missing = [];
+   if (!ready.email_ready) missing.push('Email Alerts');
+   if (!ready.irc_ready) missing.push('Tracker IRC');
+   if (!ready.irc_bridge_ready) missing.push('Two-Way IRC Email');
+   if (!ready.assistant_ready) missing.push('AGY Summaries');
+   banner.classList.remove('hidden');
+   banner.replaceChildren(
+    el('div', { style: 'min-width:220px;flex:1;' },
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      pill('Setup Incomplete', 'info'),
+      el('strong', { text: `Finish configuring: ${missing.join(' · ')}` })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:3px;', text: 'Takes ~2 minutes with the guided 5-step walkthrough (zero spam & safety locks enforced).' })
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-shrink:0;' },
+     el('button', { class: 'btn sm primary', type: 'button', text: 'Open Setup Guide', onclick: () => window.openOnboardingWizard() }),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Dismiss',
+      onclick: () => {
+       try { localStorage.setItem(ONBOARDING_DISMISS_KEY, '1'); } catch (_) {}
+       banner.classList.add('hidden');
+      },
+     })
+    )
+   );
+  } catch (_) {}
+ }
+
+ function renderOnbInlineNotice() {
+  if (!onbState.inlineNotice) return null;
+  const n = onbState.inlineNotice;
+  const cls = n.kind === 'err' ? 'alert-err' : (n.kind === 'ok' ? 'onb-card' : 'hint-box');
+  return el('div', { class: cls, style: n.kind === 'ok' ? 'border-color:rgba(39,174,96,0.55);background:var(--ok-soft);' : '' },
+   el('div', { class: 'small', text: n.text })
+  );
+ }
+
+ function parseCableGuyPaste(raw) {
+  const txt = String(raw || '').trim();
+  const m = txt.match(/CableGuy\s+IDENTIFY\s+(\S+)\s+([A-Za-z0-9]+)/i);
+  if (!m) return null;
+  return { username: m[1], keyMasked: `${m[2].slice(0, 4)}...${m[2].slice(-4)}` };
+ }
+
+ function renderOnboardingWizard() {
+  const st = onbState.status || {};
+  const readiness = st.readiness || {};
+  const emailCfg = (st.email && st.email.config) || {};
+  const irc = st.irc || {};
+  const ircNets = (irc.snapshot && irc.snapshot.networks) || [];
+  const bridge = st.irc_bridge || {};
+  const bridgeCfg = bridge.config || {};
+  const bridgeTel = bridge.telemetry || {};
+  const assistant = st.assistant || {};
+  const aHealth = assistant.health || {};
+  const safety = st.safety || {};
+
+  const overallPill = document.getElementById('onb-overall-pill');
+  if (overallPill) {
+   const cnt = [readiness.email_ready, readiness.irc_ready, readiness.irc_bridge_ready, readiness.assistant_ready].filter(Boolean).length;
+   overallPill.className = `pill ${readiness.all_ready ? 'ok' : 'info'}`;
+   overallPill.textContent = readiness.all_ready ? 'All Systems Ready (4/4)' : `${cnt}/4 Ready`;
+  }
+
+   const stepsMeta = [
+   { title: 'Email Alerts', done: Boolean(readiness.email_ready) },
+   { title: 'Tracker IRC', done: Boolean(readiness.irc_ready) },
+   { title: 'Two-Way irc@', done: Boolean(readiness.irc_bridge_ready) },
+   { title: 'AI Assistant', done: Boolean((onbState.aiCfg && onbState.aiCfg.active_ready) || (aHealth && aHealth.active_ready)) },
+   { title: 'Safety & Review', done: Boolean(readiness.all_ready) },
+  ];
+
+  const stepper = document.getElementById('onb-stepper');
+  if (stepper) {
+   stepper.replaceChildren(...stepsMeta.map((s, idx) =>
+    el('button', {
+     class: 'onb-step-btn' + (onbState.step === idx ? ' active' : ''),
+     type: 'button',
+     role: 'tab',
+     'aria-selected': String(onbState.step === idx),
+     onclick: () => { onbState.inlineNotice = null; onbState.step = idx; renderOnboardingWizard(); },
+    },
+     el('div', { class: 'onb-step-num' },
+      el('span', { text: `STEP ${idx + 1}` }),
+      pill(s.done ? 'Done' : 'Setup', s.done ? 'ok' : 'muted')
+     ),
+     el('div', { class: 'onb-step-title', text: s.title })
+    )
+   ));
+  }
+
+  const body = document.getElementById('onb-body');
+  if (!body) return;
+  const children = [];
+  const notice = renderOnbInlineNotice();
+  if (notice) children.push(notice);
+
+  if (onbState.step === 0) {
+   // STEP 1: EMAIL ALERTS
+   const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
+   const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@getmonarr.com').split('@')[0], placeholder: 'monarr' });
+   const notifyInp = el('input', { id: 'onb-em-notify', type: 'email', value: (emailCfg.notify_to || [])[0] || '', placeholder: 'you@gmail.com' });
+   const tokenInp = el('input', { id: 'onb-em-token', type: 'password', value: emailCfg.has_muddlemail_provision_token ? '[REDACTED]' : '', placeholder: 'Optional if already configured' });
+   const imapHostInp = el('input', { id: 'onb-em-imaphost', type: 'text', value: emailCfg.imap_host || 'mail.muddlemail.com' });
+   const smtpHostInp = el('input', { id: 'onb-em-smtphost', type: 'text', value: emailCfg.smtp_host || 'mail.muddlemail.com' });
+   const addrInp = el('input', { id: 'onb-em-addr', type: 'email', value: emailCfg.address || '' });
+   const passInp = el('input', { id: 'onb-em-pass', type: 'password', value: emailCfg.has_password ? '[REDACTED]' : '' });
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '1. System Alert Mailbox (monarr@)' }),
+       el('div', { class: 'small muted', text: 'Sends episode imports, degraded indexers, and blocklist alerts straight to your inbox.' })
+      ),
+      pill(readiness.email_ready ? `Active: ${emailCfg.address}` : 'Not Configured', readiness.email_ready ? 'ok' : 'warn')
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Test IMAP/SMTP Login',
+       onclick: async () => {
+        try {
+         const r = await apiJson('/api/v1/email/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+         onbState.inlineNotice = { kind: 'ok', text: `Mailbox verified (${r.protocol || 'imap'} · ${r.inbox_messages ?? 0} messages in inbox).` };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: `Test failed: ${e.message}` };
+        }
+        renderOnboardingWizard();
+       },
+      }),
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: 'Send Test Email',
+       onclick: async () => {
+        try {
+         const to = notifyInp.value.trim();
+         const payload = {
+          to: to ? [to] : undefined,
+          subject: '[Monarr] Onboarding Test Email',
+          body: 'Your Monarr notification email is working cleanly.',
+         };
+         await apiJson('/api/v1/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+         onbState.inlineNotice = { kind: 'ok', text: `Test email sent cleanly to ${to || 'configured recipient'}.` };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: `Send failed: ${e.message}` };
+        }
+        renderOnboardingWizard();
+       },
+      })
+     )
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Quick Setup via MuddleMail (Recommended)' }),
+     el('div', { class: 'yt-oauth-grid' },
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Your Email Domain' }), domainInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Deliver Alerts To (Gmail/etc.)' }), notifyInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'MuddleMail Provision Token' }), tokenInp)
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: 'Provision Mailbox with MuddleMail',
+       onclick: async () => {
+        try {
+         await apiJson('/api/v1/email/provision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+           domain: domainInp.value.trim(),
+           address: `${localInp.value.trim() || 'monarr'}@${domainInp.value.trim()}`,
+           notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
+           muddlemail_provision_token: tokenInp.value.trim() || undefined,
+          }),
+         });
+         await fetchOnboardingStatus();
+         onbState.inlineNotice = { kind: 'ok', text: 'Provisioned MuddleMail mailbox and saved encrypted settings.' };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: e.message };
+        }
+        renderOnboardingWizard();
+       },
+      })
+     ),
+     el('details', {},
+      el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual IMAP & SMTP Settings' }),
+      el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Sender Address' }), addrInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), passInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), imapHostInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), smtpHostInp)
+      ),
+      el('div', { class: 'flex', style: 'margin-top:10px;' },
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Save Manual Email Config',
+        onclick: async () => {
+         try {
+          await apiJson('/api/v1/email/config', {
+           method: 'PUT',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+            enabled: true,
+            mode: 'imap_pop',
+            address: addrInp.value.trim(),
+            username: addrInp.value.trim(),
+            password: passInp.value.trim(),
+            imap_host: imapHostInp.value.trim(),
+            smtp_host: smtpHostInp.value.trim(),
+            notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
+           }),
+          });
+          await fetchOnboardingStatus();
+          onbState.inlineNotice = { kind: 'ok', text: 'Saved manual email configuration.' };
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: e.message };
+         }
+         renderOnboardingWizard();
+        },
+       })
+      )
+     )
+    )
+   );
+  } else if (onbState.step === 1) {
+   // STEP 2: TRACKER IRC (LISTEN-ONLY)
+   const presets = [
+    { id: 'btn', title: 'BTN (BroadcasTheNet)', desc: 'irc.broadcasthe.net:6697 TLS · Barney 4-line parser · #BTN-Announce & #BTN', ch: '#BTN-Announce, #BTN', bot: 'Barney' },
+    { id: 'ptp', title: 'PTP (PassThePopcorn)', desc: 'irc.passthepopcorn.me:7000 TLS · #ptp-announce', ch: '#ptp-announce', bot: 'Hummingbird' },
+    { id: 'custom', title: 'Custom Tracker', desc: 'Any private tracker IRC announce channel with TLS + NickServ', ch: '#announce', bot: 'AnnounceBot' },
+   ];
+   const activePreset = presets.find(p => p.id === onbState.trackerPreset) || presets[0];
+   const firstNet = ircNets[0] || {};
+   if (!onbState.ircNick && firstNet.nick) onbState.ircNick = firstNet.nick;
+   const cgParsed = parseCableGuyPaste(onbState.cableGuyRaw);
+   const effectiveNick = (cgParsed && cgParsed.username) || onbState.ircNick || firstNet.nick || 'your_nick';
+   const chansList = onbState.trackerPreset === 'btn'
+    ? (onbState.ircIdleBtn ? ['#BTN-Announce', '#BTN'] : ['#BTN-Announce'])
+    : activePreset.ch.split(',').map(s => s.trim()).filter(Boolean);
+
+   const tomlSnippet = [
+    '[modules]',
+    'racer = true',
+    '',
+    '[racer]',
+    'listen_only = true',
+    '',
+    '[[racer.irc_networks]]',
+    `name = "${onbState.trackerPreset}"`,
+    `tracker_preset = "${onbState.trackerPreset}"`,
+    `server = "${onbState.trackerPreset === 'ptp' ? 'irc.passthepopcorn.me' : (onbState.trackerPreset === 'btn' ? 'irc.broadcasthe.net' : 'irc.example.net')}"`,
+    `port = ${onbState.trackerPreset === 'ptp' ? 7000 : 6697}`,
+    'use_tls = true',
+    `nick = "${effectiveNick}"`,
+    'nickserv_password = "YOUR_NICKSERV_PASSWORD"',
+    `channels = [${chansList.map(c => `"${c}"`).join(', ')}]`,
+    `announce_bot = "${activePreset.bot}"`,
+    'reconnect_delay_secs = 60',
+    'max_reconnect_delay_secs = 600',
+   ].join('\n');
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '2. Private Tracker IRC (Listen-Only Release Radar)' }),
+       el('div', { class: 'small muted', text: 'Measures exact release timing for adaptive RSS windows while sending zero spam or unsolicited grabs.' })
+      ),
+      pill(readiness.irc_ready ? `Connected (${ircNets.filter(n => n.connected).length} net)` : 'Not Connected', readiness.irc_ready ? 'ok' : 'warn')
+     ),
+     ircNets.length > 0
+      ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, ...ircNets.map(n =>
+         pill(`${n.name}: ${n.connected ? 'LIVE' : 'offline'} · channels: ${(n.joined_channels || []).join(', ') || 'none'} · seen: ${n.announces_seen || 0}`, n.connected ? 'ok' : 'warn')
+        ))
+      : el('div', { class: 'small muted', text: 'No IRC networks active in monarr.toml yet.' })
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Choose Tracker Preset' }),
+     el('div', { class: 'onb-preset-grid' }, ...presets.map(p =>
+      el('button', {
+       class: 'onb-preset-btn' + (onbState.trackerPreset === p.id ? ' active' : ''),
+       type: 'button',
+       onclick: () => { onbState.trackerPreset = p.id; renderOnboardingWizard(); },
+      },
+       el('div', { class: 'small', style: 'font-weight:700;', text: p.title }),
+       el('div', { class: 'small muted', style: 'margin-top:3px;', text: p.desc })
+      )
+     )),
+     onbState.trackerPreset === 'btn' ? el('div', { class: 'view-stack', style: 'gap:8px;margin-top:4px;' },
+      el('label', { class: 'small soft', text: 'Optional: Paste your BTN Profile CableGuy line to auto-fill nick (never stored/re-sent on reconnects):' }),
+      el('input', {
+       type: 'password',
+       value: onbState.cableGuyRaw,
+       placeholder: '/msg CableGuy IDENTIFY your_username your_irc_key',
+       oninput: (e) => { onbState.cableGuyRaw = e.target.value; },
+       onblur: () => renderOnboardingWizard(),
+      }),
+      cgParsed ? el('div', { class: 'hint-box', text: `Detected BTN user '${cgParsed.username}' (key ${cgParsed.keyMasked} masked). BTN rule: run CableGuy IDENTIFY once during onboarding, then use NickServ IDENTIFY only.` }) : null,
+      el('label', { class: 'check-label' },
+       el('input', {
+        type: 'checkbox',
+        checked: onbState.ircIdleBtn,
+        onchange: (e) => { onbState.ircIdleBtn = e.target.checked; renderOnboardingWizard(); },
+       }),
+       el('span', { text: 'Silently idle in #BTN for passive IRC bonus (zero channel messages sent unless you reply via email)' })
+      )
+     ) : el('div', { class: 'view-stack', style: 'gap:4px;' },
+      el('label', { class: 'small soft', text: 'IRC Nick' }),
+      el('input', { type: 'text', value: effectiveNick, oninput: (e) => { onbState.ircNick = e.target.value; } })
+     ),
+     el('div', { class: 'hint-box', text: 'Checklist: In BTN Edit Profile -> IRC, make sure #BTN and #BTN-Announce are checked so NickServ auto-permits entry.' }),
+     el('div', { class: 'onb-code-copy' },
+      el('pre', { style: 'margin:0;white-space:pre-wrap;flex:1;', text: tomlSnippet }),
+      el('button', { class: 'btn sm', type: 'button', text: 'Copy TOML', onclick: () => copyTextWithToast(tomlSnippet, 'monarr.toml IRC block') })
+     )
+    )
+   );
+  } else if (onbState.step === 2) {
+   // STEP 3: TWO-WAY IRC EMAIL BRIDGE (irc@)
+   const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
+   const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@getmonarr.com').split('@')[0], placeholder: 'irc' });
+   const replySendersInp = el('input', { type: 'text', value: (bridgeCfg.allowed_reply_senders || emailCfg.notify_to || []).join(', '), placeholder: 'you@gmail.com' });
+   const blockedInp = el('input', { type: 'text', value: (bridgeCfg.blocked_outbound_channels || ['#BTN-Announce']).join(', '), placeholder: '#BTN-Announce' });
+   const dkimChk = el('input', { type: 'checkbox', checked: bridgeCfg.require_dkim_or_spf_pass !== false });
+   const agyChk = el('input', { type: 'checkbox', checked: bridgeCfg.summarize_with_assistant !== false });
+   const advAddr = el('input', { type: 'email', value: bridgeCfg.bridge_address || '' });
+   const advPass = el('input', { type: 'password', value: bridgeCfg.has_password ? '[REDACTED]' : '' });
+   const advImap = el('input', { type: 'text', value: bridgeCfg.imap_host || 'mail.muddlemail.com' });
+   const advSmtp = el('input', { type: 'text', value: bridgeCfg.smtp_host || 'mail.muddlemail.com' });
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '3. Two-Way IRC Email Bridge (irc@)' }),
+       el('div', { class: 'small muted', text: 'Never open an IRC client: get alerted with 50-line AI context and just hit Reply in Gmail.' })
+      ),
+      pill(readiness.irc_bridge_ready ? `Active: ${bridgeCfg.bridge_address}` : 'Not Configured', readiness.irc_bridge_ready ? 'ok' : 'warn')
+     ),
+     el('div', { class: 'onb-flow' },
+      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '1. Mention / DM arrives' }), el('div', { class: 'small muted', text: 'Captures triggering line + previous 50 chat lines.' })),
+      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '2. Briefing emailed' }), el('div', { class: 'small muted', text: 'AGY writes a 2–4 sentence summary from irc@.' })),
+      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '3. Hit Reply in Gmail' }), el('div', { class: 'small muted', text: 'Monarr verifies DKIM, strips quotes, and posts back.' }))
+     ),
+     bridgeTel.last_poll_at ? el('div', { class: 'small muted', text: `Last IMAP poll: ${bridgeTel.last_poll_at} · Relayed: ${bridgeTel.replies_relayed || 0} · Rejected: ${bridgeTel.replies_rejected || 0}${bridgeTel.last_error ? ' · Error: ' + bridgeTel.last_error : ''}` }) : null
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Configure & Provision Bridge Mailbox' }),
+     el('div', { class: 'yt-oauth-grid' },
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Domain' }), domainInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Authorized Reply Senders (comma-sep)' }), replySendersInp),
+      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Write-Blocked Channels' }), blockedInp)
+     ),
+     el('div', { class: 'flex', style: 'gap:16px;flex-wrap:wrap;' },
+      el('label', { class: 'check-label' }, dkimChk, el('span', { text: 'Require DKIM/SPF pass on inbound email replies (anti-spoof lock)' })),
+      el('label', { class: 'check-label' }, agyChk, el('span', { text: 'Summarize previous 50 lines with AGY before sending' }))
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: '1-Click Provision irc@ via MuddleMail',
+       onclick: async () => {
+        try {
+         const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
+         const res = await apiJson('/api/v1/onboarding/irc-bridge/provision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+           domain: domainInp.value.trim(),
+           localpart: localInp.value.trim() || 'irc',
+           notify_to: senders,
+           allowed_reply_senders: senders,
+          }),
+         });
+         await fetchOnboardingStatus();
+         const okTest = res.test && res.test.ok;
+         onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? `Provisioned ${res.config?.bridge_address} and verified IMAPS login.` : `Provisioned mailbox, IMAP check note: ${res.test?.error || 'pending'}` };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: e.message };
+        }
+        renderOnboardingWizard();
+       },
+      }),
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Save & Test Bridge Settings',
+       onclick: async () => {
+        try {
+         const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
+         const blocked = blockedInp.value.split(',').map(s => s.trim()).filter(Boolean);
+         const res = await apiJson('/api/v1/onboarding/irc-bridge', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+           enabled: true,
+           bridge_address: advAddr.value.trim() || undefined,
+           username: advAddr.value.trim() || undefined,
+           password: advPass.value.trim() || undefined,
+           imap_host: advImap.value.trim() || undefined,
+           smtp_host: advSmtp.value.trim() || undefined,
+           notify_to: senders,
+           allowed_reply_senders: senders,
+           blocked_outbound_channels: blocked,
+           require_dkim_or_spf_pass: dkimChk.checked,
+           summarize_with_assistant: agyChk.checked,
+          }),
+         });
+         await fetchOnboardingStatus();
+         const okTest = res.test && res.test.ok;
+         onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? 'Saved bridge config and verified IMAPS connection.' : `Saved config, but IMAPS test failed: ${res.test?.error || 'unknown error'}` };
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: e.message };
+        }
+        renderOnboardingWizard();
+       },
+      })
+     ),
+     el('details', {},
+      el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual Bridge IMAP/SMTP Credentials' }),
+      el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Email Address' }), advAddr),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), advPass),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), advImap),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), advSmtp)
+      )
+     )
+    )
+   );
+  } else if (onbState.step === 3) {
+   // STEP 4: MULTI-BACKEND AI ASSISTANT SETUP (agy / claude / codex / ollama)
+   const aiCfg = onbState.aiCfg || {};
+   const backends = aiCfg.backends || aHealth.backends || {};
+   const order = ['agy', 'claude', 'codex', 'ollama'];
+   const activeId = aiCfg.active_backend || aHealth.active_backend || 'agy';
+   const selId = order.includes(onbState.selectedAiBackend) ? onbState.selectedAiBackend : activeId;
+   const sel = backends[selId] || { id: selId, label: selId.toUpperCase(), installed: false, authenticated: false, models: [] };
+   const installJob = aiCfg.install_job || {};
+   const jobRunning = installJob.status === 'running';
+   const authSess = aiCfg.auth_session || {};
+   const sshHint = aHealth.ssh_auth_hint || "ssh nas-host 'docker exec -it monarr-assistant agy'";
+   const stTest = onbState.summaryTestResult;
+
+   const defaultCardsMeta = {
+    agy: { title: 'Antigravity (agy)', sub: 'Google OAuth sign-in right inside this screen.' },
+    claude: { title: 'Claude Code (claude)', sub: 'Anthropic CLI via npm + ANTHROPIC_API_KEY.' },
+    codex: { title: 'OpenAI Codex (codex)', sub: 'OpenAI CLI via npm + OPENAI_API_KEY.' },
+    ollama: { title: 'Ollama (Local LLM)', sub: '100% private LAN/NAS models — zero cloud login.' },
+   };
+
+   const providerCards = order.map(id => {
+    const info = backends[id] || {};
+    const meta = defaultCardsMeta[id];
+    const isSel = selId === id;
+    const isAct = activeId === id;
+    const isReady = Boolean(info.installed && info.authenticated);
+    const stPill = !info.installed
+     ? pill(id === 'ollama' ? 'Offline' : 'Not Installed', 'muted')
+     : (isReady ? pill('Ready', 'ok') : pill('Needs Login / Key', 'warn'));
+    return el('button', {
+     type: 'button',
+     class: 'onb-ai-card' + (isSel ? ' active' : ''),
+     onclick: () => {
+      onbState.selectedAiBackend = id;
+      const b = backends[id] || {};
+      onbState.aiModel = (id === activeId ? aiCfg.active_model : '') || (b.models && b.models[0]) || '';
+      onbState.aiRepairModel = (id === activeId ? aiCfg.repair_model : '') || '';
+      onbState.aiApiKeyDraft = '';
+      renderOnboardingWizard();
+     },
+    },
+     el('div', { class: 'onb-ai-head' },
+      el('strong', { text: info.label || meta.title }),
+      el('div', { class: 'flex', style: 'gap:4px;' },
+       isAct ? pill('Active', 'info') : null,
+       stPill
+      )
+     ),
+     el('div', { class: 'small muted', text: info.summary || meta.sub }),
+     info.version ? el('div', { class: 'small mono muted', text: info.version }) : null
+    );
+   });
+
+   // Step 4.1: Install / Connect block
+   const ollamaUrlInp = selId === 'ollama'
+    ? el('input', {
+       type: 'url',
+       value: onbState.ollamaUrl || sel.ollama_url || 'http://127.0.0.1:11434',
+       placeholder: 'http://127.0.0.1:11434',
+       style: 'flex:1;min-width:200px;',
+       oninput: (e) => { onbState.ollamaUrl = e.target.value; },
+      })
+    : null;
+   const ollamaPullInp = selId === 'ollama'
+    ? el('input', {
+       type: 'text',
+       value: onbState.ollamaPullModel || 'llama3.2',
+       placeholder: 'e.g. llama3.2 or qwen2.5-coder:7b',
+       style: 'flex:1;min-width:180px;',
+       oninput: (e) => { onbState.ollamaPullModel = e.target.value; },
+      })
+    : null;
+
+   const installBlock = el('div', { class: 'onb-ai-step' },
+    el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      el('span', { class: 'onb-ai-step-num', text: '1' }),
+      el('strong', { text: selId === 'ollama' ? 'Connect Local Ollama Endpoint' : `Install ${sel.label || selId}` })
+     ),
+     pill(sel.installed ? (sel.version || 'Installed') : 'Not Installed', sel.installed ? 'ok' : 'warn')
+    ),
+    selId === 'ollama'
+     ? el('div', { class: 'view-stack', style: 'gap:8px;' },
+        el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+         ollamaUrlInp,
+         el('button', {
+          class: 'btn sm primary',
+          type: 'button',
+          text: 'Detect Models',
+          onclick: async () => {
+           try {
+            onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ ollama_url: onbState.ollamaUrl }),
+            });
+            const det = (onbState.aiCfg.backends?.ollama?.detected_models) || [];
+            if (det.length && !onbState.aiModel) onbState.aiModel = det[0];
+            onbState.inlineNotice = det.length
+             ? { kind: 'ok', text: `Connected to Ollama! Found ${det.length} model(s): ${det.join(', ')}` }
+             : { kind: 'err', text: `Could not reach Ollama at ${onbState.ollamaUrl}. Ensure Ollama is running on NAS or LAN.` };
+           } catch (e) {
+            onbState.inlineNotice = { kind: 'err', text: e.message };
+           }
+           renderOnboardingWizard();
+          },
+         })
+        ),
+        el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+         ollamaPullInp,
+         el('button', {
+          class: 'btn sm',
+          type: 'button',
+          disabled: jobRunning,
+          text: jobRunning ? 'Pulling...' : 'Pull Model',
+          onclick: async () => {
+           try {
+            await apiJson('/api/v1/assistant/ollama/pull', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ model: onbState.ollamaPullModel, ollama_url: onbState.ollamaUrl }),
+            });
+            onbState.inlineNotice = { kind: 'info', text: `Pulling ${onbState.ollamaPullModel} from Ollama...` };
+            await fetchAssistantConfig(false);
+            startInstallPoll();
+           } catch (e) {
+            onbState.inlineNotice = { kind: 'err', text: e.message };
+           }
+           renderOnboardingWizard();
+          },
+         })
+        )
+       )
+     : el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+        el('button', {
+         class: sel.installed ? 'btn sm' : 'btn sm primary',
+         type: 'button',
+         disabled: jobRunning,
+         text: jobRunning ? `Installing ${installJob.backend}...` : (sel.installed ? `Reinstall / Update ${selId}` : `Install ${sel.label || selId}`),
+         onclick: async () => {
+          try {
+           await apiJson('/api/v1/assistant/install', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ backend: selId }),
+           });
+           onbState.inlineNotice = { kind: 'info', text: `Started installing ${selId} inside monarr-assistant...` };
+           await fetchAssistantConfig(false);
+           startInstallPoll();
+          } catch (e) {
+           onbState.inlineNotice = { kind: 'err', text: e.message };
+          }
+          renderOnboardingWizard();
+         },
+        }),
+        el('span', { class: 'small muted', text: selId === 'agy' ? 'Installs Antigravity CLI into /home/agent/.local/bin' : `Installs via npm inside monarr-assistant container` })
+       ),
+    (jobRunning || (installJob.logs && installJob.logs.length))
+     ? el('pre', { id: 'onb-ai-install-log', class: 'onb-log-box', text: (installJob.logs || []).join('\n') })
+     : null
+   );
+
+   // Step 4.2: Authenticate (Zero-SSH!)
+   let authBody;
+   if (selId === 'agy') {
+    const codeInp = el('input', {
+     type: 'text',
+     value: onbState.oauthCodeDraft || '',
+     placeholder: 'Paste Google authorization code here...',
+     style: 'flex:1;min-width:220px;',
+     oninput: (e) => { onbState.oauthCodeDraft = e.target.value; },
+    });
+    authBody = el('div', { class: 'view-stack', style: 'gap:8px;' },
+     el('div', { class: 'small muted', text: 'Zero-SSH browser login: click Start Google Sign-In, authorize in Google, then paste the returned code right here.' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       disabled: !sel.installed,
+       text: authSess.status === 'awaiting_code' ? 'Restart Google Sign-In' : 'Start Google Sign-In',
+       onclick: async () => {
+        try {
+         const res = await apiJson('/api/v1/assistant/auth/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+         if (!onbState.aiCfg) onbState.aiCfg = {};
+         onbState.aiCfg.auth_session = res;
+         if (res.status === 'authenticated') {
+          onbState.inlineNotice = { kind: 'ok', text: 'Antigravity CLI (agy) is already signed in!' };
+          await fetchAssistantConfig(false);
+         } else if (res.auth_url) {
+          onbState.inlineNotice = { kind: 'info', text: 'Google OAuth link ready — open it, sign in, and paste your code below.' };
+         } else {
+          onbState.inlineNotice = { kind: 'err', text: res.message || 'Could not start OAuth prompt.' };
+         }
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: e.message };
+        }
+        renderOnboardingWizard();
+       },
+      }),
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Refresh Auth State',
+       onclick: async () => {
+        await fetchAssistantConfig(false);
+        await fetchOnboardingStatus().catch(() => {});
+        renderOnboardingWizard();
+       },
+      })
+     ),
+     authSess.auth_url ? el('div', { class: 'onb-auth-box' },
+      el('div', { class: 'flex', style: 'justify-content:space-between;gap:8px;flex-wrap:wrap;' },
+       el('a', { class: 'btn sm primary', href: authSess.auth_url, target: '_blank', rel: 'noopener noreferrer', text: '1. Open Google Sign-In ↗' }),
+       el('button', { class: 'btn sm', type: 'button', text: 'Copy Link', onclick: () => copyTextWithToast(authSess.auth_url, 'Google Sign-In URL') })
+      ),
+      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+       codeInp,
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        text: '2. Complete Sign-In',
+        onclick: async () => {
+         try {
+          const res = await apiJson('/api/v1/assistant/auth/submit', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ code: onbState.oauthCodeDraft }),
+          });
+          if (!onbState.aiCfg) onbState.aiCfg = {};
+          onbState.aiCfg.auth_session = res;
+          if (res.ok) {
+           onbState.oauthCodeDraft = '';
+           onbState.inlineNotice = { kind: 'ok', text: 'Google Sign-In completed! AGY is now authenticated on the NAS.' };
+           await fetchAssistantConfig(false);
+           await fetchOnboardingStatus().catch(() => {});
+          } else {
+           onbState.inlineNotice = { kind: 'err', text: res.error || res.message || 'Sign-in failed.' };
+          }
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: e.message };
+         }
+         renderOnboardingWizard();
+        },
+       })
+      )
+     ) : null,
+     el('details', {},
+      el('summary', { class: 'small muted', style: 'cursor:pointer;', text: 'Optional terminal fallback (SSH)' }),
+      el('div', { class: 'onb-code-copy', style: 'margin-top:6px;' },
+       el('code', { style: 'flex:1;', text: sshHint }),
+       el('button', { class: 'btn sm', type: 'button', text: 'Copy', onclick: () => copyTextWithToast(sshHint, 'AGY SSH login command') })
+      )
+     )
+    );
+   } else if (selId === 'claude' || selId === 'codex') {
+    const fieldName = selId === 'claude' ? 'anthropic_api_key' : 'openai_api_key';
+    const keyInp = el('input', {
+     type: 'password',
+     value: onbState.aiApiKeyDraft || '',
+     placeholder: sel.key_set ? 'Saved in 0600 sidecar store (enter new key to replace)' : `Paste ${sel.key_label || 'API key'}...`,
+     style: 'flex:1;min-width:220px;',
+     oninput: (e) => { onbState.aiApiKeyDraft = e.target.value; },
+    });
+    authBody = el('div', { class: 'view-stack', style: 'gap:8px;' },
+     el('div', { class: 'small muted', text: `Stored securely in /home/agent/.monarr-assistant/secrets.json (chmod 600) — never echoed back to the browser.` }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      keyInp,
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: `Save ${sel.key_label || 'API Key'}`,
+       onclick: async () => {
+        try {
+         const payload = { backend: selId, [fieldName]: onbState.aiApiKeyDraft };
+         onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+         });
+         onbState.aiApiKeyDraft = '';
+         onbState.inlineNotice = { kind: 'ok', text: `${sel.key_label} saved cleanly.` };
+         await fetchOnboardingStatus().catch(() => {});
+        } catch (e) {
+         onbState.inlineNotice = { kind: 'err', text: e.message };
+        }
+        renderOnboardingWizard();
+       },
+      })
+     )
+    );
+   } else {
+    authBody = el('div', { class: 'small muted', text: 'No API key or cloud login required — Ollama runs 100% locally over HTTP.' });
+   }
+
+   const authBlock = el('div', { class: 'onb-ai-step' },
+    el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      el('span', { class: 'onb-ai-step-num', text: '2' }),
+      el('strong', { text: selId === 'ollama' ? 'Local Privacy Check' : 'Authenticate (No SSH Required)' })
+     ),
+     pill(sel.authenticated ? 'Authenticated' : 'Action Needed', sel.authenticated ? 'ok' : 'warn')
+    ),
+    authBody
+   );
+
+   // Step 4.3: Select Model, Activate & Test Live Summary
+   const suggestedModels = Array.isArray(sel.models) ? sel.models : [];
+   const modelOptions = [...new Set([onbState.aiModel, ...suggestedModels].filter(Boolean))];
+   const modelSelect = el('select', {
+    style: 'min-width:210px;',
+    onchange: (e) => { onbState.aiModel = e.target.value; renderOnboardingWizard(); },
+   }, ...modelOptions.map(m => el('option', { value: m, selected: m === onbState.aiModel, text: m })));
+   const modelCustomInp = el('input', {
+    type: 'text',
+    value: onbState.aiModel || '',
+    placeholder: 'Custom model name...',
+    style: 'flex:1;min-width:170px;',
+    oninput: (e) => { onbState.aiModel = e.target.value; },
+   });
+
+   const activateBlock = el('div', { class: 'onb-ai-step' },
+    el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+     el('div', { class: 'flex', style: 'gap:8px;' },
+      el('span', { class: 'onb-ai-step-num', text: '3' }),
+      el('strong', { text: 'Choose Model, Activate & Verify Live' })
+     ),
+     activeId === selId ? pill(`Active: ${aiCfg.active_model || onbState.aiModel}`, 'info') : pill('Click Activate to switch', 'muted')
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, modelSelect, modelCustomInp),
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     el('button', {
+      class: 'btn sm primary',
+      type: 'button',
+      text: `Use ${sel.label || selId}`,
+      onclick: async () => {
+       try {
+        const body = {
+         backend: selId,
+         model: onbState.aiModel || undefined,
+         repair_model: onbState.aiRepairModel || undefined,
+        };
+        if (selId === 'ollama' && onbState.ollamaUrl) body.ollama_url = onbState.ollamaUrl;
+        onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify(body),
+        });
+        await fetchOnboardingStatus().catch(() => {});
+        onbState.inlineNotice = { kind: 'ok', text: `Switched AI Assistant to ${sel.label || selId} (${onbState.aiCfg.active_model}).` };
+       } catch (e) {
+        onbState.inlineNotice = { kind: 'err', text: e.message };
+       }
+       renderOnboardingWizard();
+      },
+     }),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Test 50-Line IRC Summary',
+      onclick: async () => {
+       try {
+        onbState.summaryTestResult = await apiJson('/api/v1/onboarding/test-summary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        if (onbState.summaryTestResult.ok) {
+         onbState.inlineNotice = { kind: 'ok', text: `${onbState.summaryTestResult.backend || activeId} generated a live 50-line IRC summary cleanly!` };
+         await fetchAssistantConfig(false);
+        } else {
+         onbState.inlineNotice = { kind: 'err', text: onbState.summaryTestResult.error || 'Summary check failed (verify authentication above).' };
+        }
+       } catch (e) {
+        onbState.inlineNotice = { kind: 'err', text: e.message };
+       }
+       renderOnboardingWizard();
+      },
+     })
+    ),
+    stTest && stTest.ok && stTest.summary ? el('div', { class: 'subbox' },
+     el('div', { class: 'small', style: 'font-weight:700;margin-bottom:4px;', text: `Live Summary Output (${stTest.backend || activeId} · ${stTest.model || ''}):` }),
+     el('div', { class: 'small', text: stTest.summary })
+    ) : null
+   );
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+      el('div', {},
+       el('strong', { text: '4. AI Assistant Setup (50-Line IRC Summaries & Diagnostics)' }),
+       el('div', { class: 'small muted', text: `Sidecar: ${assistant.url || 'http://127.0.0.1:8788'} · Active: ${activeId} (${aiCfg.active_model || aHealth.active_model || 'default'})` })
+      ),
+      pill(readiness.assistant_ready ? 'Sidecar Online' : 'Sidecar Offline', readiness.assistant_ready ? 'ok' : 'bad')
+     ),
+     el('div', { class: 'small muted', text: 'Pick any AI engine for 50-line IRC context summaries & ? diagnostics. Install, sign in, and test right here — even if offline, Monarr still emails raw IRC context safely.' }),
+     el('div', { class: 'onb-ai-grid' }, ...providerCards),
+     installBlock,
+     authBlock,
+     activateBlock
+    )
+   );
+  } else {
+   // STEP 5: REVIEW & SAFETY CHECKLIST
+   const aiCfg5 = onbState.aiCfg || {};
+   const activeAiId = aiCfg5.active_backend || aHealth.active_backend || 'agy';
+   const activeAiModel = aiCfg5.active_model || aHealth.active_model || aHealth.diagnose_model || 'default';
+   const checklist = [
+    { label: 'Primary Email Alerts (monarr@)', ok: Boolean(readiness.email_ready), detail: emailCfg.address || 'Not configured' },
+    { label: 'Private Tracker IRC Listener', ok: Boolean(readiness.irc_ready), detail: ircNets.map(n => `${n.name} (${(n.joined_channels || []).join(', ') || 'connecting'})`).join(' | ') || 'Not connected' },
+    { label: 'Two-Way IRC Email Bridge (irc@)', ok: Boolean(readiness.irc_bridge_ready), detail: bridgeCfg.bridge_address ? `${bridgeCfg.bridge_address} -> ${(bridgeCfg.allowed_reply_senders || []).join(', ')}` : 'Not configured' },
+    { label: `AI Assistant (${activeAiId})`, ok: Boolean(aiCfg5.active_ready || readiness.assistant_ready), detail: `${activeAiId} · ${activeAiModel} (${assistant.url || '127.0.0.1:8788'})` },
+   ];
+   const locks = [
+    { name: 'Listen-Only IRC Racing', ok: safety.racer_listen_only !== false, desc: 'Zero automatic torrent grabs or unsolicited IRC chatter.' },
+    { name: 'Announce-Channel Write Lock', ok: (safety.blocked_outbound_channels || []).length > 0, desc: `Blocked outbound reply targets: ${(safety.blocked_outbound_channels || ['#BTN-Announce']).join(', ')}` },
+    { name: 'DKIM/SPF Anti-Spoof Gate', ok: safety.require_dkim_or_spf_pass !== false, desc: 'Only cryptographically verified emails from allowlisted senders can relay to IRC.' },
+    { name: 'qBit & Guardian Shadow Locks', ok: Boolean(safety.qbit_read_only && safety.guardian_dry_run), desc: `qBit write categories: ${(safety.qbit_allowed_write_categories || ['tv-sonarr']).join(', ') || 'none'} · Guardian dry-run: ${Boolean(safety.guardian_dry_run)}` },
+   ];
+
+   children.push(
+    el('div', { class: 'onb-card' },
+     el('strong', { text: '5. Readiness Checklist' }),
+     el('div', { class: 'view-stack', style: 'gap:8px;' }, ...checklist.map(item =>
+      el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);' },
+       el('div', {},
+        el('div', { class: 'small', style: 'font-weight:700;', text: item.label }),
+        el('div', { class: 'small muted', text: item.detail })
+       ),
+       pill(item.ok ? 'Ready' : 'Action Needed', item.ok ? 'ok' : 'warn')
+      )
+     ))
+    ),
+    el('div', { class: 'onb-card' },
+     el('strong', { text: 'Active Safety Locks (Human-Factors Guardrails)' }),
+     el('div', { class: 'onb-safety-grid' }, ...locks.map(l =>
+      el('div', { class: 'subbox' },
+       el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;margin-bottom:4px;' },
+        el('span', { class: 'small', style: 'font-weight:700;', text: l.name }),
+        pill(l.ok ? 'Locked ON' : 'Check', l.ok ? 'ok' : 'warn')
+       ),
+       el('div', { class: 'small muted', text: l.desc })
+      )
+     ))
+    )
+   );
+  }
+
+  body.replaceChildren(...children);
+
+  const footer = document.getElementById('onb-footer');
+  if (footer) {
+   footer.replaceChildren(
+    el('button', {
+     class: 'btn sm',
+     type: 'button',
+     disabled: onbState.step === 0,
+     text: 'Back',
+     onclick: () => { if (onbState.step > 0) { onbState.inlineNotice = null; onbState.step -= 1; renderOnboardingWizard(); } },
+    }),
+    el('span', { class: 'small muted', text: `Step ${onbState.step + 1} of 5` }),
+    el('div', { class: 'flex', style: 'gap:8px;' },
+     onbState.step < 4
+      ? el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: 'Next Step',
+         onclick: () => { onbState.inlineNotice = null; onbState.step += 1; renderOnboardingWizard(); },
+        })
+      : el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: 'Done',
+         onclick: () => window.closeOnboardingWizard(),
+        })
+    )
+   );
+  }
+ }
+
+ window.openOnboardingWizard = async (startStep) => {
+  if (typeof startStep === 'number') onbState.step = Math.max(0, Math.min(4, startStep));
+  onbState.inlineNotice = null;
+  document.getElementById('onboarding-modal').classList.remove('hidden');
+  renderOnboardingWizard();
+  try {
+   await Promise.all([fetchOnboardingStatus(), fetchAssistantConfig(true)]);
+   renderOnboardingWizard();
+  } catch (e) {
+   onbState.inlineNotice = { kind: 'err', text: `Could not load status: ${e.message}` };
+   renderOnboardingWizard();
+  }
+ };
+ window.closeOnboardingWizard = () => {
+  stopInstallPoll();
+  const m = document.getElementById('onboarding-modal');
+  if (m) m.classList.add('hidden');
+ };
+ // ---- BOOT ----
+ document.getElementById('gate-unlock-btn').addEventListener('click', () => {
+  attemptUnlock(document.getElementById('gate-token-input').value, document.getElementById('gate-remember').checked);
+ });
+ document.getElementById('gate-token-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') attemptUnlock(e.target.value, document.getElementById('gate-remember').checked);
+ });
+ document.getElementById('gate-reveal-btn').addEventListener('click', () => {
+  const inp = document.getElementById('gate-token-input');
+  const btn = document.getElementById('gate-reveal-btn');
+  const isPw = inp.type === 'password';
+  inp.type = isPw ? 'text' : 'password';
+  btn.textContent = isPw ? 'Hide' : 'Show';
+ });
+ document.getElementById('cmd-input').addEventListener('input', (e) => debounce('cmd', () => updateCmdResults(e.target.value), 140));
+ document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+   e.preventDefault();
+   window.openCmdPalette();
+   return;
+  }
+  if (!document.getElementById('cmd-palette').classList.contains('hidden')) {
+   if (e.key === 'Escape') { window.closeCmdPalette(); return; }
+   if (e.key === 'ArrowDown' && state.cmd.items.length) {
+    e.preventDefault();
+    state.cmd.sel = (state.cmd.sel + 1) % state.cmd.items.length;
+    renderCmdList();
+   } else if (e.key === 'ArrowUp' && state.cmd.items.length) {
+    e.preventDefault();
+    state.cmd.sel = (state.cmd.sel - 1 + state.cmd.items.length) % state.cmd.items.length;
+    renderCmdList();
+   } else if (e.key === 'Enter' && state.cmd.items[state.cmd.sel]) {
+    e.preventDefault();
+    const item = state.cmd.items[state.cmd.sel];
+    window.closeCmdPalette();
+    item.run();
+   }
+   return;
+  }
+  if (e.key === 'Escape') {
+   window.closeInteractiveSearch();
+   window.closeDrawer();
+   window.closeHorizonDrawer();
+   window.closeHelpAssistant();
+   window.closeAddModal();
+   window.closeOnboardingWizard();
+   return;
+  }
+  if (state.activeTab === 'calendar' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+   const tag = (e.target && e.target.tagName) || '';
+   const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+   const modalOpen = !document.getElementById('detail-drawer').classList.contains('hidden')
+    || !document.getElementById('horizon-drawer').classList.contains('hidden')
+    || !document.getElementById('help-assistant-modal').classList.contains('hidden')
+    || !document.getElementById('interactive-search-modal').classList.contains('hidden')
+    || !document.getElementById('add-modal').classList.contains('hidden')
+    || !document.getElementById('onboarding-modal').classList.contains('hidden');
+   if (!isTyping && !modalOpen) {
+    if (e.key === '1') window.setCalendarView('month');
+    else if (e.key === '2') window.setCalendarView('week');
+    else if (e.key === '3') window.setCalendarView('agenda');
+    else if (e.key === '4') window.setCalendarView('forecast');
+    else if (e.key === 'ArrowLeft' || e.key === '[') { e.preventDefault(); window.stepCalendarPeriod(-1); }
+    else if (e.key === 'ArrowRight' || e.key === ']') { e.preventDefault(); window.stepCalendarPeriod(1); }
+    else if (e.key.toLowerCase() === 't') window.jumpCalendarToday();
+   }
+  }
+ });
+ (async function boot() {
+  hydrateIcons();
+  syncNavTree();
+  attachHelpBubbles();
+  syncMediaViewButtons('tv');
+  syncMediaViewButtons('movies');
+  const tok = getStoredToken();
+  try {
+   const r = await fetch('/api/v1/status', tok ? { headers: { Authorization: 'Bearer ' + tok } } : {});
+   if (r.ok) {
+    const s = await r.json();
+    applyStatusHeader(s);
+    showApp();
+    connectWs();
+    loadOverview();
+    refreshBadges();
+    refreshTvNagBanner();
+    setInterval(refreshTvNagBanner, 30000);
+    return;
+   }
+  } catch (_) {}
+  showGate('');
+ })();
 })();

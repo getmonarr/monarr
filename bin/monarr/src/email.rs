@@ -1,0 +1,2629 @@
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use chrono::Utc;
+use monarr_core::config::{EmailConfig, IrcEmailBridgeConfig};
+use monarr_core::error::{MonarrError, Result};
+use monarr_core::events::MonarrEvent;
+use monarr_core::secret::SecretString;
+use monarr_db::Database;
+use reqwest::Url;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use uuid::Uuid;
+
+pub const EMAIL_KV_KEY: &str = "email_config";
+pub const IRC_BRIDGE_KV_KEY: &str = "irc_email_bridge";
+pub const IRC_BRIDGE_THREADS_KV_KEY: &str = "irc_bridge_threads";
+pub const IRC_BRIDGE_SEEN_UIDS_KV_KEY: &str = "irc_bridge_seen_uids";
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Unredacted persistence representation stored inside SQLite `kv_settings` so
+/// provisioned/configured credentials survive daemon restarts even when `/config`
+/// is mounted read-only. Never serialize this struct directly into API/MCP output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredEmailConfig {
+    enabled: bool,
+    mode: String,
+    address: Option<String>,
+    display_name: Option<String>,
+    notify_to: Vec<String>,
+    notify_on_events: bool,
+    muddlemail_url: Option<String>,
+    muddlemail_mcp_url: Option<String>,
+    muddlemail_domain: Option<String>,
+    muddlemail_provision_token: Option<String>,
+    incoming_protocol: String,
+    imap_host: Option<String>,
+    imap_port: u16,
+    imap_tls: bool,
+    pop3_host: Option<String>,
+    pop3_port: u16,
+    pop3_tls: bool,
+    smtp_host: Option<String>,
+    smtp_port: u16,
+    smtp_tls: bool,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl Default for StoredEmailConfig {
+    fn default() -> Self {
+        Self::from_config(&EmailConfig::default())
+    }
+}
+
+impl StoredEmailConfig {
+    fn from_config(cfg: &EmailConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            mode: cfg.mode.clone(),
+            address: cfg.address.clone(),
+            display_name: cfg.display_name.clone(),
+            notify_to: cfg.notify_to.clone(),
+            notify_on_events: cfg.notify_on_events,
+            muddlemail_url: cfg.muddlemail_url.clone(),
+            muddlemail_mcp_url: cfg.muddlemail_mcp_url.clone(),
+            muddlemail_domain: cfg.muddlemail_domain.clone(),
+            muddlemail_provision_token: cfg
+                .muddlemail_provision_token
+                .as_ref()
+                .map(|s| s.expose_secret().to_string()),
+            incoming_protocol: cfg.incoming_protocol.clone(),
+            imap_host: cfg.imap_host.clone(),
+            imap_port: cfg.imap_port,
+            imap_tls: cfg.imap_tls,
+            pop3_host: cfg.pop3_host.clone(),
+            pop3_port: cfg.pop3_port,
+            pop3_tls: cfg.pop3_tls,
+            smtp_host: cfg.smtp_host.clone(),
+            smtp_port: cfg.smtp_port,
+            smtp_tls: cfg.smtp_tls,
+            username: cfg.username.clone(),
+            password: cfg.password.as_ref().map(|s| s.expose_secret().to_string()),
+        }
+    }
+
+    fn into_config(self) -> EmailConfig {
+        EmailConfig {
+            enabled: self.enabled,
+            mode: self.mode,
+            address: self.address,
+            display_name: self.display_name,
+            notify_to: self.notify_to,
+            notify_on_events: self.notify_on_events,
+            muddlemail_url: self.muddlemail_url,
+            muddlemail_mcp_url: self.muddlemail_mcp_url,
+            muddlemail_domain: self.muddlemail_domain,
+            muddlemail_provision_token: self
+                .muddlemail_provision_token
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new),
+            incoming_protocol: self.incoming_protocol,
+            imap_host: self.imap_host,
+            imap_port: self.imap_port,
+            imap_tls: self.imap_tls,
+            pop3_host: self.pop3_host,
+            pop3_port: self.pop3_port,
+            pop3_tls: self.pop3_tls,
+            smtp_host: self.smtp_host,
+            smtp_port: self.smtp_port,
+            smtp_tls: self.smtp_tls,
+            username: self.username,
+            password: self
+                .password
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new),
+        }
+    }
+}
+
+pub async fn load_email_config_from_db(db: &Database) -> Result<Option<EmailConfig>> {
+    let Some(val) = db.get_kv(EMAIL_KV_KEY).await? else {
+        return Ok(None);
+    };
+    let stored: StoredEmailConfig = serde_json::from_value(val)
+        .map_err(|e| MonarrError::Parse(format!("invalid persisted email_config: {e}")))?;
+    Ok(Some(stored.into_config()))
+}
+
+pub fn save_email_config_to_db<'a>(
+    db: &'a Database,
+    cfg: &'a EmailConfig,
+) -> impl std::future::Future<Output = Result<()>> + 'a {
+    async move {
+        let stored = StoredEmailConfig::from_config(cfg);
+        let val = serde_json::to_value(stored)
+            .map_err(|e| MonarrError::Parse(format!("failed to serialize email_config: {e}")))?;
+        db.set_kv(EMAIL_KV_KEY, &val).await
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredIrcBridgeConfig {
+    enabled: bool,
+    bridge_address: Option<String>,
+    display_name: Option<String>,
+    notify_to: Vec<String>,
+    allowed_reply_senders: Vec<String>,
+    require_dkim_or_spf_pass: bool,
+    imap_host: Option<String>,
+    imap_port: u16,
+    imap_tls: bool,
+    smtp_host: Option<String>,
+    smtp_port: u16,
+    smtp_tls: bool,
+    username: Option<String>,
+    password: Option<String>,
+    poll_interval_secs: u64,
+    context_lines: usize,
+    summarize_with_assistant: bool,
+    blocked_outbound_channels: Vec<String>,
+    max_reply_lines: usize,
+}
+
+impl Default for StoredIrcBridgeConfig {
+    fn default() -> Self {
+        Self::from_config(&IrcEmailBridgeConfig::default())
+    }
+}
+
+impl StoredIrcBridgeConfig {
+    fn from_config(cfg: &IrcEmailBridgeConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            bridge_address: cfg.bridge_address.clone(),
+            display_name: cfg.display_name.clone(),
+            notify_to: cfg.notify_to.clone(),
+            allowed_reply_senders: cfg.allowed_reply_senders.clone(),
+            require_dkim_or_spf_pass: cfg.require_dkim_or_spf_pass,
+            imap_host: cfg.imap_host.clone(),
+            imap_port: cfg.imap_port,
+            imap_tls: cfg.imap_tls,
+            smtp_host: cfg.smtp_host.clone(),
+            smtp_port: cfg.smtp_port,
+            smtp_tls: cfg.smtp_tls,
+            username: cfg.username.clone(),
+            password: cfg.password.as_ref().map(|s| s.expose_secret().to_string()),
+            poll_interval_secs: cfg.poll_interval_secs,
+            context_lines: cfg.context_lines,
+            summarize_with_assistant: cfg.summarize_with_assistant,
+            blocked_outbound_channels: cfg.blocked_outbound_channels.clone(),
+            max_reply_lines: cfg.max_reply_lines,
+        }
+    }
+
+    fn into_config(self) -> IrcEmailBridgeConfig {
+        IrcEmailBridgeConfig {
+            enabled: self.enabled,
+            bridge_address: self.bridge_address,
+            display_name: self.display_name,
+            notify_to: self.notify_to,
+            allowed_reply_senders: self.allowed_reply_senders,
+            require_dkim_or_spf_pass: self.require_dkim_or_spf_pass,
+            imap_host: self.imap_host,
+            imap_port: self.imap_port,
+            imap_tls: self.imap_tls,
+            smtp_host: self.smtp_host,
+            smtp_port: self.smtp_port,
+            smtp_tls: self.smtp_tls,
+            username: self.username,
+            password: self
+                .password
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new),
+            poll_interval_secs: self.poll_interval_secs,
+            context_lines: self.context_lines,
+            summarize_with_assistant: self.summarize_with_assistant,
+            blocked_outbound_channels: self.blocked_outbound_channels,
+            max_reply_lines: self.max_reply_lines,
+        }
+    }
+}
+
+pub async fn load_irc_bridge_config_from_db(db: &Database) -> Result<Option<IrcEmailBridgeConfig>> {
+    let Some(val) = db.get_kv(IRC_BRIDGE_KV_KEY).await? else {
+        return Ok(None);
+    };
+    let stored: StoredIrcBridgeConfig = serde_json::from_value(val)
+        .map_err(|e| MonarrError::Parse(format!("invalid persisted irc_email_bridge: {e}")))?;
+    Ok(Some(stored.into_config()))
+}
+
+pub async fn save_irc_bridge_config_to_db(db: &Database, cfg: &IrcEmailBridgeConfig) -> Result<()> {
+    let stored = StoredIrcBridgeConfig::from_config(cfg);
+    let val = serde_json::to_value(stored)
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize irc_email_bridge: {e}")))?;
+    db.set_kv(IRC_BRIDGE_KV_KEY, &val).await
+}
+
+pub fn merge_irc_bridge_config(
+    prev: &IrcEmailBridgeConfig,
+    patch: &Value,
+) -> Result<IrcEmailBridgeConfig> {
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| MonarrError::Parse("irc bridge config payload must be an object".into()))?;
+    let mut next = prev.clone();
+    if let Some(v) = obj.get("enabled").and_then(Value::as_bool) {
+        next.enabled = v;
+    }
+    if let Some(v) = obj.get("require_dkim_or_spf_pass").and_then(Value::as_bool) {
+        next.require_dkim_or_spf_pass = v;
+    }
+    if let Some(v) = obj.get("summarize_with_assistant").and_then(Value::as_bool) {
+        next.summarize_with_assistant = v;
+    }
+    if let Some(v) = obj.get("imap_tls").and_then(Value::as_bool) {
+        next.imap_tls = v;
+    }
+    if let Some(v) = obj.get("smtp_tls").and_then(Value::as_bool) {
+        next.smtp_tls = v;
+    }
+    opt_str_update(&mut next.bridge_address, obj.get("bridge_address"));
+    opt_str_update(&mut next.display_name, obj.get("display_name"));
+    opt_str_update(&mut next.imap_host, obj.get("imap_host"));
+    if let Some(p) = obj.get("imap_port").and_then(Value::as_u64) {
+        next.imap_port =
+            u16::try_from(p).map_err(|_| MonarrError::Parse("invalid imap_port".into()))?;
+    }
+    opt_str_update(&mut next.smtp_host, obj.get("smtp_host"));
+    if let Some(p) = obj.get("smtp_port").and_then(Value::as_u64) {
+        next.smtp_port =
+            u16::try_from(p).map_err(|_| MonarrError::Parse("invalid smtp_port".into()))?;
+    }
+    if let Some(p) = obj.get("poll_interval_secs").and_then(Value::as_u64) {
+        next.poll_interval_secs = p.max(10);
+    }
+    if let Some(n) = obj.get("context_lines").and_then(Value::as_u64) {
+        next.context_lines = (n as usize).clamp(5, 50);
+    }
+    if let Some(n) = obj.get("max_reply_lines").and_then(Value::as_u64) {
+        next.max_reply_lines = (n as usize).clamp(1, 5);
+    }
+    if let Some(arr) = obj.get("notify_to").and_then(Value::as_array) {
+        next.notify_to = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Some(arr) = obj.get("allowed_reply_senders").and_then(Value::as_array) {
+        next.allowed_reply_senders = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(arr) = obj
+        .get("blocked_outbound_channels")
+        .and_then(Value::as_array)
+    {
+        next.blocked_outbound_channels = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    opt_str_update(&mut next.username, obj.get("username"));
+    secret_update(&mut next.password, obj.get("password"));
+    if next.username.is_none() && next.bridge_address.is_some() {
+        next.username = next.bridge_address.clone();
+    }
+    Ok(next)
+}
+
+pub fn redacted_irc_bridge_status(cfg: &IrcEmailBridgeConfig) -> Value {
+    let mut val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "has_password".to_string(),
+            Value::Bool(
+                cfg.password
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().is_empty()),
+            ),
+        );
+    }
+    val
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrcBridgeThread {
+    pub thread_id: String,
+    pub network: String,
+    pub target: String,
+    pub is_dm: bool,
+    pub original_sender: String,
+    pub created_at: String,
+}
+
+pub async fn save_irc_bridge_thread(db: &Database, thread: IrcBridgeThread) -> Result<()> {
+    let mut threads: Vec<IrcBridgeThread> = match db.get_kv(IRC_BRIDGE_THREADS_KV_KEY).await? {
+        Some(v) => serde_json::from_value(v).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    threads.retain(|t| !t.thread_id.eq_ignore_ascii_case(&thread.thread_id));
+    threads.push(thread);
+    if threads.len() > 200 {
+        let drop_cnt = threads.len() - 200;
+        threads.drain(0..drop_cnt);
+    }
+    let val = serde_json::to_value(threads)
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize bridge threads: {e}")))?;
+    db.set_kv(IRC_BRIDGE_THREADS_KV_KEY, &val).await
+}
+
+pub async fn lookup_irc_bridge_thread(
+    db: &Database,
+    thread_id: &str,
+) -> Result<Option<IrcBridgeThread>> {
+    let Some(val) = db.get_kv(IRC_BRIDGE_THREADS_KV_KEY).await? else {
+        return Ok(None);
+    };
+    let threads: Vec<IrcBridgeThread> = serde_json::from_value(val).unwrap_or_default();
+    Ok(threads
+        .into_iter()
+        .find(|t| t.thread_id.eq_ignore_ascii_case(thread_id)))
+}
+
+pub async fn load_seen_uids(db: &Database) -> Result<Vec<u64>> {
+    let Some(val) = db.get_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
+pub async fn save_seen_uids(db: &Database, uids: &[u64]) -> Result<()> {
+    let start = uids.len().saturating_sub(500);
+    let val = serde_json::to_value(&uids[start..])
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize seen_uids: {e}")))?;
+    db.set_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY, &val).await
+}
+
+fn secret_update(field: &mut Option<SecretString>, val: Option<&Value>) {
+    let Some(v) = val else {
+        return;
+    };
+    if v.is_null() {
+        *field = None;
+        return;
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed == "[REDACTED]" {
+            return;
+        }
+        if trimmed.is_empty() {
+            *field = None;
+        } else {
+            *field = Some(SecretString::new(trimmed));
+        }
+    }
+}
+
+fn opt_str_update(field: &mut Option<String>, val: Option<&Value>) {
+    let Some(v) = val else {
+        return;
+    };
+    if v.is_null() {
+        *field = None;
+    } else if let Some(s) = v.as_str() {
+        let t = s.trim();
+        *field = if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
+    }
+}
+
+pub fn merge_email_config(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> {
+    let Some(obj) = patch.as_object() else {
+        return Err(MonarrError::Parse(
+            "email config payload must be a JSON object".into(),
+        ));
+    };
+    let mut next = prev.clone();
+    if let Some(v) = obj.get("enabled").and_then(Value::as_bool) {
+        next.enabled = v;
+    }
+    if let Some(v) = obj.get("mode").and_then(Value::as_str) {
+        let m = v.trim().to_ascii_lowercase();
+        if !matches!(m.as_str(), "muddlemail" | "imap_pop") {
+            return Err(MonarrError::Parse(format!(
+                "unsupported email mode '{v}'; expected 'muddlemail' or 'imap_pop'"
+            )));
+        }
+        next.mode = m;
+    }
+    opt_str_update(&mut next.address, obj.get("address"));
+    opt_str_update(&mut next.display_name, obj.get("display_name"));
+    if let Some(arr) = obj.get("notify_to").and_then(Value::as_array) {
+        next.notify_to = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Some(v) = obj.get("notify_on_events").and_then(Value::as_bool) {
+        next.notify_on_events = v;
+    }
+    opt_str_update(&mut next.muddlemail_url, obj.get("muddlemail_url"));
+    opt_str_update(&mut next.muddlemail_mcp_url, obj.get("muddlemail_mcp_url"));
+    opt_str_update(&mut next.muddlemail_domain, obj.get("muddlemail_domain"));
+    secret_update(
+        &mut next.muddlemail_provision_token,
+        obj.get("muddlemail_provision_token"),
+    );
+    if let Some(v) = obj.get("incoming_protocol").and_then(Value::as_str) {
+        let p = v.trim().to_ascii_lowercase();
+        if !matches!(p.as_str(), "imap" | "pop3") {
+            return Err(MonarrError::Parse(format!(
+                "unsupported incoming_protocol '{v}'; expected 'imap' or 'pop3'"
+            )));
+        }
+        next.incoming_protocol = p;
+    }
+    opt_str_update(&mut next.imap_host, obj.get("imap_host"));
+    if let Some(v) = obj.get("imap_port").and_then(Value::as_u64) {
+        next.imap_port =
+            u16::try_from(v).map_err(|_| MonarrError::Parse("imap_port out of range".into()))?;
+    }
+    if let Some(v) = obj.get("imap_tls").and_then(Value::as_bool) {
+        next.imap_tls = v;
+    }
+    opt_str_update(&mut next.pop3_host, obj.get("pop3_host"));
+    if let Some(v) = obj.get("pop3_port").and_then(Value::as_u64) {
+        next.pop3_port =
+            u16::try_from(v).map_err(|_| MonarrError::Parse("pop3_port out of range".into()))?;
+    }
+    if let Some(v) = obj.get("pop3_tls").and_then(Value::as_bool) {
+        next.pop3_tls = v;
+    }
+    opt_str_update(&mut next.smtp_host, obj.get("smtp_host"));
+    if let Some(v) = obj.get("smtp_port").and_then(Value::as_u64) {
+        next.smtp_port =
+            u16::try_from(v).map_err(|_| MonarrError::Parse("smtp_port out of range".into()))?;
+    }
+    if let Some(v) = obj.get("smtp_tls").and_then(Value::as_bool) {
+        next.smtp_tls = v;
+    }
+    opt_str_update(&mut next.username, obj.get("username"));
+    secret_update(&mut next.password, obj.get("password"));
+    if next.username.is_none() && next.address.is_some() {
+        next.username = next.address.clone();
+    }
+    Ok(next)
+}
+
+pub fn redacted_email_status(cfg: &EmailConfig) -> Value {
+    let mut val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "has_password".to_string(),
+            Value::Bool(
+                cfg.password
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().is_empty()),
+            ),
+        );
+        obj.insert(
+            "has_muddlemail_provision_token".to_string(),
+            Value::Bool(
+                cfg.muddlemail_provision_token
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().is_empty()),
+            ),
+        );
+    }
+    val
+}
+
+fn resolve_muddlemail_mcp_url(base_or_mcp: &str) -> Result<String> {
+    let trimmed = base_or_mcp.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(MonarrError::Parse("empty muddlemail URL".into()));
+    }
+    if trimmed.ends_with("/mcp") {
+        return Ok(trimmed.to_string());
+    }
+    Ok(format!("{trimmed}/mcp"))
+}
+
+pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    let payload_str = if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        // Streamable HTTP SSE fallback: locate the last `data: {...}` frame with JSON-RPC payload.
+        trimmed
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .filter(|data| !data.is_empty() && data.starts_with('{'))
+            .last()
+            .ok_or_else(|| MonarrError::Parse("unexpected MuddleMail MCP response format".into()))?
+            .to_string()
+    };
+
+    let rpc: Value = serde_json::from_str(&payload_str)
+        .map_err(|e| MonarrError::Parse(format!("invalid MuddleMail MCP JSON: {e}")))?;
+    if let Some(err) = rpc.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("MuddleMail MCP error");
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+        return Err(MonarrError::Network(format!(
+            "MuddleMail MCP RPC error {code}: {msg}"
+        )));
+    }
+    let result = rpc
+        .get("result")
+        .ok_or_else(|| MonarrError::Parse("MuddleMail MCP response missing 'result'".into()))?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let detail = result
+            .get("content")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("tool call failed");
+        return Err(MonarrError::Network(format!(
+            "MuddleMail MCP tool error: {detail}"
+        )));
+    }
+    if let Some(sc) = result.get("structuredContent") {
+        return Ok(sc.clone());
+    }
+    if let Some(text) = result
+        .get("content")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return Ok(parsed);
+        }
+        return Ok(json!({ "text": text }));
+    }
+    Ok(result.clone())
+}
+
+async fn call_muddlemail_mcp(
+    http: &reqwest::Client,
+    mcp_url: &str,
+    token: &str,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": Uuid::new_v4().to_string(),
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+    let resp = http
+        .post(mcp_url)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| MonarrError::Network(format!("MuddleMail MCP '{tool_name}' failed: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| {
+        MonarrError::Network(format!("reading MuddleMail MCP response failed: {e}"))
+    })?;
+    if !status.is_success() {
+        return Err(MonarrError::Network(format!(
+            "MuddleMail MCP '{tool_name}' HTTP {status}: {}",
+            &text[..text.len().min(300)]
+        )));
+    }
+    parse_mcp_tool_response(&text)
+}
+
+fn extract_host_and_port(
+    info: &Value,
+    keys: &[&str],
+    fallback_host: &str,
+    fallback_port: u16,
+) -> (String, u16) {
+    for k in keys {
+        if let Some(obj) = info.get(*k).and_then(Value::as_object) {
+            let host = obj
+                .get("host")
+                .or_else(|| obj.get("hostname"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_host)
+                .to_string();
+            let port = obj
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(fallback_port);
+            return (host, port);
+        }
+    }
+    if let Some(host) = info
+        .get("host")
+        .or_else(|| info.get("mail_host"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (host.to_string(), fallback_port);
+    }
+    (fallback_host.to_string(), fallback_port)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProvisionReport {
+    pub config: EmailConfig,
+    pub details: Value,
+}
+
+/// Self-provision a domain and/or mailbox against a MuddleMail MCP server (`POST /mcp`).
+pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Result<ProvisionReport> {
+    let muddlemail_url = req
+        .get("muddlemail_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| prev.muddlemail_url.clone())
+        .ok_or_else(|| MonarrError::Parse("missing 'muddlemail_url'".into()))?;
+    let mcp_url = req
+        .get("muddlemail_mcp_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(resolve_muddlemail_mcp_url)
+        .transpose()?
+        .or_else(|| prev.muddlemail_mcp_url.clone())
+        .unwrap_or(resolve_muddlemail_mcp_url(&muddlemail_url)?);
+
+    let address = req
+        .get("address")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.address.clone())
+        .ok_or_else(|| {
+            MonarrError::Parse("missing 'address' (e.g. monarr@getmonarr.com)".into())
+        })?;
+    let (_, addr_domain) = address
+        .split_once('@')
+        .ok_or_else(|| MonarrError::Parse("invalid email address".into()))?;
+    let domain = req
+        .get("domain")
+        .and_then(Value::as_str)
+        .or_else(|| req.get("muddlemail_domain").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| addr_domain.to_string());
+
+    let token = req
+        .get("provision_token")
+        .or_else(|| req.get("muddlemail_provision_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "[REDACTED]")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            prev.muddlemail_provision_token
+                .as_ref()
+                .map(|s| s.expose_secret().to_string())
+        })
+        .ok_or_else(|| MonarrError::Parse("missing MuddleMail 'provision_token'".into()))?;
+
+    let http = reqwest::Client::builder()
+        .user_agent("Monarr/0.1.0")
+        .build()
+        .map_err(|e| MonarrError::Network(e.to_string()))?;
+
+    // 1. Check domain & create if not hosted yet.
+    let domains_val =
+        call_muddlemail_mcp(&http, &mcp_url, &token, "list_domains", json!({})).await?;
+    let domain_exists = domains_val
+        .get("domains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().any(|item| {
+                item.get("domain")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&domain))
+                    || item
+                        .as_str()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&domain))
+            })
+        })
+        .unwrap_or(false);
+
+    let mut created_domain = false;
+    if !domain_exists {
+        call_muddlemail_mcp(
+            &http,
+            &mcp_url,
+            &token,
+            "create_domain",
+            json!({ "domain": domain }),
+        )
+        .await?;
+        created_domain = true;
+    }
+
+    // 2. Fetch DNS records + connection info.
+    let dns_records = call_muddlemail_mcp(
+        &http,
+        &mcp_url,
+        &token,
+        "get_domain_dns",
+        json!({ "domain": domain }),
+    )
+    .await?;
+    let connection_info = call_muddlemail_mcp(
+        &http,
+        &mcp_url,
+        &token,
+        "get_domain_connection_info",
+        json!({ "domain": domain }),
+    )
+    .await
+    .unwrap_or_else(|_| json!({}));
+
+    let default_mail_host = Url::parse(&muddlemail_url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "mail.muddlemail.com".to_string());
+    let (imap_host, imap_port) = extract_host_and_port(
+        &connection_info,
+        &["imaps", "imap"],
+        &default_mail_host,
+        993,
+    );
+    let (smtp_host, smtp_port) = extract_host_and_port(
+        &connection_info,
+        &["smtp_submission", "smtp", "submission"],
+        &default_mail_host,
+        587,
+    );
+
+    // 3. Check mailbox & create if missing.
+    let mailboxes_val = call_muddlemail_mcp(
+        &http,
+        &mcp_url,
+        &token,
+        "list_mailboxes",
+        json!({ "domain": domain }),
+    )
+    .await?;
+    let mailbox_exists = mailboxes_val
+        .get("mailboxes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().any(|mb| {
+                mb.get("email")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&address))
+            })
+        })
+        .unwrap_or(false);
+
+    let is_agent = req.get("is_agent").and_then(Value::as_bool).unwrap_or(true);
+    let caller_pw = req
+        .get("password")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "[REDACTED]");
+
+    let mut created_mailbox = false;
+    let mut final_password = caller_pw.map(ToOwned::to_owned).or_else(|| {
+        prev.password
+            .as_ref()
+            .map(|s| s.expose_secret().to_string())
+    });
+
+    if !mailbox_exists {
+        let create_args = if let Some(pw) = caller_pw {
+            json!({
+                "email": address,
+                "password": pw,
+                "is_agent": is_agent
+            })
+        } else {
+            json!({
+                "email": address,
+                "generate_password": true,
+                "is_agent": is_agent
+            })
+        };
+        let mb_res =
+            call_muddlemail_mcp(&http, &mcp_url, &token, "create_mailbox", create_args).await?;
+        created_mailbox = true;
+        if let Some(gen_pw) = mb_res
+            .get("generated_password_once")
+            .and_then(Value::as_str)
+        {
+            final_password = Some(gen_pw.to_string());
+        }
+    }
+
+    let mut next = merge_email_config(
+        prev,
+        &json!({
+            "enabled": true,
+            "mode": "muddlemail",
+            "address": address,
+            "muddlemail_url": muddlemail_url,
+            "muddlemail_mcp_url": mcp_url,
+            "muddlemail_domain": domain,
+            "muddlemail_provision_token": token,
+            "incoming_protocol": "imap",
+            "imap_host": imap_host,
+            "imap_port": imap_port,
+            "imap_tls": true,
+            "smtp_host": smtp_host,
+            "smtp_port": smtp_port,
+            "smtp_tls": true,
+            "username": address,
+        }),
+    )?;
+    if let Some(dn) = req.get("display_name").and_then(Value::as_str) {
+        if !dn.trim().is_empty() {
+            next.display_name = Some(dn.trim().to_string());
+        }
+    }
+    if let Some(arr) = req.get("notify_to").and_then(Value::as_array) {
+        next.notify_to = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Some(v) = req.get("notify_on_events").and_then(Value::as_bool) {
+        next.notify_on_events = v;
+    }
+    if let Some(pw) = final_password.filter(|s| !s.is_empty()) {
+        next.password = Some(SecretString::new(pw));
+    }
+
+    let details = json!({
+        "email": redacted_email_status(&next),
+        "created_domain": created_domain,
+        "created_mailbox": created_mailbox,
+        "dns_records": dns_records,
+        "connection_info": connection_info,
+    });
+    Ok(ProvisionReport {
+        config: next,
+        details,
+    })
+}
+
+fn tls_connector() -> Result<TlsConnector> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| MonarrError::Network(format!("TLS config error: {e}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(tls_cfg)))
+}
+
+async fn connect_tls(
+    host: &str,
+    tcp: TcpStream,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| MonarrError::Parse(format!("invalid TLS hostname '{host}': {e}")))?;
+    timeout(IO_TIMEOUT, tls_connector()?.connect(server_name, tcp))
+        .await
+        .map_err(|_| MonarrError::Network(format!("TLS handshake timed out for {host}")))?
+        .map_err(|e| MonarrError::Network(format!("TLS handshake failed for {host}: {e}")))
+}
+
+async fn read_line_timeout<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<String> {
+    let mut line = String::new();
+    let n = timeout(IO_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .map_err(|_| MonarrError::Network("socket read timed out".into()))?
+        .map_err(|e| MonarrError::Network(format!("socket read failed: {e}")))?;
+    if n == 0 {
+        return Err(MonarrError::Network(
+            "remote closed connection unexpectedly".into(),
+        ));
+    }
+    Ok(line)
+}
+
+async fn write_all_timeout<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Result<()> {
+    timeout(IO_TIMEOUT, writer.write_all(data))
+        .await
+        .map_err(|_| MonarrError::Network("socket write timed out".into()))?
+        .map_err(|e| MonarrError::Network(format!("socket write failed: {e}")))?;
+    timeout(IO_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| MonarrError::Network("socket flush timed out".into()))?
+        .map_err(|e| MonarrError::Network(format!("socket flush failed: {e}")))?;
+    Ok(())
+}
+
+fn quote_imap_string(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+async fn imap_wait_tagged<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    tag: &str,
+) -> Result<(String, Vec<String>)> {
+    let mut lines = Vec::new();
+    loop {
+        let line = read_line_timeout(reader).await?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if let Some(rest) = trimmed.strip_prefix(tag) {
+            let status_part = rest.trim_start();
+            if status_part.to_ascii_uppercase().starts_with("OK") {
+                return Ok((trimmed, lines));
+            }
+            return Err(MonarrError::Network(format!(
+                "IMAP command '{tag}' failed: {trimmed}"
+            )));
+        }
+        lines.push(trimmed);
+    }
+}
+
+async fn test_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    port: u16,
+    tls: bool,
+    username: &str,
+    password: &str,
+) -> Result<Value> {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+    let greeting = read_line_timeout(&mut reader).await?;
+    let greeting_clean = greeting.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if !greeting_clean.contains("OK") {
+        return Err(MonarrError::Network(format!(
+            "unexpected IMAP greeting: {greeting_clean}"
+        )));
+    }
+
+    let login_cmd = format!(
+        "a1 LOGIN {} {}\r\n",
+        quote_imap_string(username),
+        quote_imap_string(password)
+    );
+    write_all_timeout(&mut wr, login_cmd.as_bytes()).await?;
+    imap_wait_tagged(&mut reader, "a1").await?;
+
+    write_all_timeout(&mut wr, b"a2 SELECT INBOX\r\n").await?;
+    let (_, sel_lines) = imap_wait_tagged(&mut reader, "a2").await?;
+    let exists_count = sel_lines
+        .iter()
+        .find_map(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0] == "*" && parts[2].eq_ignore_ascii_case("EXISTS") {
+                parts[1].parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let _ = write_all_timeout(&mut wr, b"a3 LOGOUT\r\n").await;
+    Ok(json!({
+        "ok": true,
+        "protocol": "imap",
+        "host": host,
+        "port": port,
+        "tls": tls,
+        "greeting": greeting_clean,
+        "inbox_messages": exists_count,
+    }))
+}
+
+async fn test_pop3_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    port: u16,
+    tls: bool,
+    username: &str,
+    password: &str,
+) -> Result<Value> {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+    let greeting = read_line_timeout(&mut reader).await?;
+    let greeting_clean = greeting.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if !greeting_clean.starts_with("+OK") {
+        return Err(MonarrError::Network(format!(
+            "unexpected POP3 greeting: {greeting_clean}"
+        )));
+    }
+
+    write_all_timeout(&mut wr, format!("USER {username}\r\n").as_bytes()).await?;
+    let u_resp = read_line_timeout(&mut reader).await?;
+    if !u_resp.starts_with("+OK") {
+        return Err(MonarrError::Network(format!(
+            "POP3 USER rejected: {}",
+            u_resp.trim()
+        )));
+    }
+
+    write_all_timeout(&mut wr, format!("PASS {password}\r\n").as_bytes()).await?;
+    let p_resp = read_line_timeout(&mut reader).await?;
+    if !p_resp.starts_with("+OK") {
+        return Err(MonarrError::Network(format!(
+            "POP3 PASS rejected: {}",
+            p_resp.trim()
+        )));
+    }
+
+    write_all_timeout(&mut wr, b"STAT\r\n").await?;
+    let stat_resp = read_line_timeout(&mut reader).await?;
+    let msg_count = stat_resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let _ = write_all_timeout(&mut wr, b"QUIT\r\n").await;
+    Ok(json!({
+        "ok": true,
+        "protocol": "pop3",
+        "host": host,
+        "port": port,
+        "tls": tls,
+        "greeting": greeting_clean,
+        "inbox_messages": msg_count,
+    }))
+}
+
+/// Test live IMAP/IMAPS or POP3/POP3S connectivity & login against configured credentials.
+pub async fn test_incoming_connection(cfg: &EmailConfig) -> Result<Value> {
+    let username = cfg
+        .username
+        .as_deref()
+        .or(cfg.address.as_deref())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("email username/address not configured".into()))?;
+    let password = cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("email password not configured".into()))?;
+
+    let proto = cfg.incoming_protocol.to_ascii_lowercase();
+    if proto == "pop3" {
+        let host = cfg
+            .pop3_host
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("pop3_host not configured".into()))?;
+        let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.pop3_port)))
+            .await
+            .map_err(|_| {
+                MonarrError::Network(format!(
+                    "POP3 connect timed out for {host}:{}",
+                    cfg.pop3_port
+                ))
+            })?
+            .map_err(|e| MonarrError::Network(format!("POP3 connect failed: {e}")))?;
+        if cfg.pop3_tls {
+            let tls_stream = connect_tls(host, tcp).await?;
+            test_pop3_stream(tls_stream, host, cfg.pop3_port, true, username, password).await
+        } else {
+            test_pop3_stream(tcp, host, cfg.pop3_port, false, username, password).await
+        }
+    } else {
+        let host = cfg
+            .imap_host
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("imap_host not configured".into()))?;
+        let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.imap_port)))
+            .await
+            .map_err(|_| {
+                MonarrError::Network(format!(
+                    "IMAP connect timed out for {host}:{}",
+                    cfg.imap_port
+                ))
+            })?
+            .map_err(|e| MonarrError::Network(format!("IMAP connect failed: {e}")))?;
+        if cfg.imap_tls {
+            let tls_stream = connect_tls(host, tcp).await?;
+            test_imap_stream(tls_stream, host, cfg.imap_port, true, username, password).await
+        } else {
+            test_imap_stream(tcp, host, cfg.imap_port, false, username, password).await
+        }
+    }
+}
+
+async fn smtp_read_reply<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> Result<(u16, Vec<String>)> {
+    let mut lines = Vec::new();
+    loop {
+        let line = read_line_timeout(reader).await?;
+        let clean = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if clean.len() < 3 {
+            return Err(MonarrError::Network(format!(
+                "malformed SMTP reply: {clean}"
+            )));
+        }
+        let code: u16 = clean[..3]
+            .parse()
+            .map_err(|_| MonarrError::Network(format!("invalid SMTP reply code: {clean}")))?;
+        let more = clean.as_bytes().get(3) == Some(&b'-');
+        lines.push(clean);
+        if !more {
+            return Ok((code, lines));
+        }
+    }
+}
+
+async fn smtp_expect<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    expected: u16,
+) -> Result<Vec<String>> {
+    let (code, lines) = smtp_read_reply(reader).await?;
+    if code != expected {
+        return Err(MonarrError::Network(format!(
+            "SMTP expected {expected}, got {code}: {}",
+            lines.join(" | ")
+        )));
+    }
+    Ok(lines)
+}
+
+pub fn encode_auth_plain(username: &str, password: &str) -> String {
+    let mut raw = Vec::with_capacity(username.len() + password.len() + 2);
+    raw.push(0);
+    raw.extend_from_slice(username.as_bytes());
+    raw.push(0);
+    raw.extend_from_slice(password.as_bytes());
+    B64.encode(raw)
+}
+
+pub fn build_rfc5322_message(
+    display_name: Option<&str>,
+    from_addr: &str,
+    recipients: &[String],
+    subject: &str,
+    body: &str,
+) -> String {
+    build_rfc5322_message_ext(
+        display_name,
+        from_addr,
+        recipients,
+        subject,
+        body,
+        None,
+        None,
+    )
+}
+
+pub fn build_rfc5322_message_ext(
+    display_name: Option<&str>,
+    from_addr: &str,
+    recipients: &[String],
+    subject: &str,
+    body: &str,
+    reply_to: Option<&str>,
+    message_id: Option<&str>,
+) -> String {
+    let from_header = match display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("{} <{from_addr}>", name.replace(['\r', '\n'], " ")),
+        None => from_addr.to_string(),
+    };
+    let domain = from_addr
+        .split_once('@')
+        .map(|(_, d)| d)
+        .unwrap_or("localhost");
+    let msg_id = message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('<') && s.ends_with('>') {
+                s.to_string()
+            } else {
+                format!("<{s}>")
+            }
+        })
+        .unwrap_or_else(|| format!("<{}@{domain}>", Uuid::new_v4()));
+    let clean_subj = subject.replace(['\r', '\n'], " ");
+    let date = Utc::now().to_rfc2822();
+    let to_header = recipients.join(", ");
+    let reply_to_line = reply_to
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rt| format!("Reply-To: {}\r\n", rt.replace(['\r', '\n'], " ")))
+        .unwrap_or_default();
+
+    let mut msg = format!(
+        "From: {from_header}\r\nTo: {to_header}\r\n{reply_to_line}Subject: {clean_subj}\r\nDate: {date}\r\nMessage-ID: {msg_id}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    );
+
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split('\n') {
+        if line.starts_with('.') {
+            msg.push('.');
+        }
+        msg.push_str(line);
+        msg.push_str("\r\n");
+    }
+    msg.push_str(".\r\n");
+    msg
+}
+
+async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    skip_greeting: bool,
+    ehlo_domain: &str,
+    from_addr: &str,
+    display_name: Option<&str>,
+    username: &str,
+    password: &str,
+    recipients: &[String],
+    subject: &str,
+    body: &str,
+    reply_to: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<Value> {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+
+    if !skip_greeting {
+        smtp_expect(&mut reader, 220).await?;
+    }
+    write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
+    let ehlo_lines = smtp_expect(&mut reader, 250).await?;
+
+    let supports_login = ehlo_lines.iter().any(|l| {
+        l.to_ascii_uppercase().contains("LOGIN") && !l.to_ascii_uppercase().contains("PLAIN")
+    });
+    if supports_login {
+        write_all_timeout(&mut wr, b"AUTH LOGIN\r\n").await?;
+        smtp_expect(&mut reader, 334).await?;
+        write_all_timeout(
+            &mut wr,
+            format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
+        )
+        .await?;
+        smtp_expect(&mut reader, 334).await?;
+        write_all_timeout(
+            &mut wr,
+            format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
+        )
+        .await?;
+        smtp_expect(&mut reader, 235).await?;
+    } else {
+        let token = encode_auth_plain(username, password);
+        write_all_timeout(&mut wr, format!("AUTH PLAIN {token}\r\n").as_bytes()).await?;
+        let (code, lines) = smtp_read_reply(&mut reader).await?;
+        if code != 235 {
+            // Fallback to AUTH LOGIN if server rejected AUTH PLAIN.
+            write_all_timeout(&mut wr, b"AUTH LOGIN\r\n").await?;
+            let (c2, _) = smtp_read_reply(&mut reader).await?;
+            if c2 != 334 {
+                return Err(MonarrError::Network(format!(
+                    "SMTP authentication failed ({code}): {}",
+                    lines.join(" | ")
+                )));
+            }
+            write_all_timeout(
+                &mut wr,
+                format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
+            )
+            .await?;
+            smtp_expect(&mut reader, 334).await?;
+            write_all_timeout(
+                &mut wr,
+                format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
+            )
+            .await?;
+            smtp_expect(&mut reader, 235).await?;
+        }
+    }
+
+    write_all_timeout(&mut wr, format!("MAIL FROM:<{from_addr}>\r\n").as_bytes()).await?;
+    smtp_expect(&mut reader, 250).await?;
+
+    for rcpt in recipients {
+        write_all_timeout(&mut wr, format!("RCPT TO:<{rcpt}>\r\n").as_bytes()).await?;
+        smtp_expect(&mut reader, 250).await?;
+    }
+
+    write_all_timeout(&mut wr, b"DATA\r\n").await?;
+    smtp_expect(&mut reader, 354).await?;
+
+    let payload = build_rfc5322_message_ext(
+        display_name,
+        from_addr,
+        recipients,
+        subject,
+        body,
+        reply_to,
+        message_id,
+    );
+    write_all_timeout(&mut wr, payload.as_bytes()).await?;
+    let queued = smtp_expect(&mut reader, 250).await?;
+
+    let _ = write_all_timeout(&mut wr, b"QUIT\r\n").await;
+    Ok(json!({
+        "sent": true,
+        "from": from_addr,
+        "to": recipients,
+        "subject": subject,
+        "smtp_reply": queued.last().cloned().unwrap_or_default(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_smtp_email_custom(
+    smtp_host: &str,
+    smtp_port: u16,
+    smtp_tls: bool,
+    display_name: Option<&str>,
+    from_addr: &str,
+    username: &str,
+    password: &str,
+    recipients: &[String],
+    subject: &str,
+    body: &str,
+    reply_to: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<Value> {
+    if recipients.is_empty() {
+        return Err(MonarrError::Parse(
+            "no recipient email address specified or configured".into(),
+        ));
+    }
+    let ehlo_domain = from_addr
+        .split_once('@')
+        .map(|(_, d)| d)
+        .unwrap_or("localhost");
+
+    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((smtp_host, smtp_port)))
+        .await
+        .map_err(|_| {
+            MonarrError::Network(format!(
+                "SMTP connect timed out for {smtp_host}:{smtp_port}"
+            ))
+        })?
+        .map_err(|e| MonarrError::Network(format!("SMTP connect failed: {e}")))?;
+
+    if smtp_tls && smtp_port == 465 {
+        let tls_stream = connect_tls(smtp_host, tcp).await?;
+        smtp_finish_session(
+            tls_stream,
+            false,
+            ehlo_domain,
+            from_addr,
+            display_name,
+            username,
+            password,
+            recipients,
+            subject,
+            body,
+            reply_to,
+            message_id,
+        )
+        .await
+    } else if smtp_tls {
+        let (rd, mut wr) = tokio::io::split(tcp);
+        let mut reader = BufReader::new(rd);
+        smtp_expect(&mut reader, 220).await?;
+        write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
+        smtp_expect(&mut reader, 250).await?;
+        write_all_timeout(&mut wr, b"STARTTLS\r\n").await?;
+        smtp_expect(&mut reader, 220).await?;
+        let tcp_reunited = reader.into_inner().unsplit(wr);
+        let tls_stream = connect_tls(smtp_host, tcp_reunited).await?;
+        smtp_finish_session(
+            tls_stream,
+            true,
+            ehlo_domain,
+            from_addr,
+            display_name,
+            username,
+            password,
+            recipients,
+            subject,
+            body,
+            reply_to,
+            message_id,
+        )
+        .await
+    } else {
+        smtp_finish_session(
+            tcp,
+            false,
+            ehlo_domain,
+            from_addr,
+            display_name,
+            username,
+            password,
+            recipients,
+            subject,
+            body,
+            reply_to,
+            message_id,
+        )
+        .await
+    }
+}
+
+pub async fn send_smtp_email(
+    cfg: &EmailConfig,
+    recipients_override: Option<Vec<String>>,
+    subject: &str,
+    body: &str,
+) -> Result<Value> {
+    if !cfg.enabled {
+        return Err(MonarrError::Policy(
+            "email notifications are disabled".into(),
+        ));
+    }
+    let from_addr = cfg
+        .address
+        .as_deref()
+        .or(cfg.username.as_deref())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("email sender 'address' is not configured".into()))?;
+    let username = cfg.username.as_deref().unwrap_or(from_addr);
+    let password = cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("email 'password' is not configured".into()))?;
+    let smtp_host = cfg
+        .smtp_host
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("smtp_host is not configured".into()))?;
+
+    let recipients = recipients_override
+        .unwrap_or_else(|| cfg.notify_to.clone())
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+
+    send_smtp_email_custom(
+        smtp_host,
+        cfg.smtp_port,
+        cfg.smtp_tls,
+        cfg.display_name.as_deref(),
+        from_addr,
+        username,
+        password,
+        &recipients,
+        subject,
+        body,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn test_irc_bridge_connection(cfg: &IrcEmailBridgeConfig) -> Result<Value> {
+    let synthetic = EmailConfig {
+        enabled: true,
+        mode: "imap_pop".to_string(),
+        address: cfg.bridge_address.clone(),
+        display_name: cfg.display_name.clone(),
+        notify_to: cfg.notify_to.clone(),
+        notify_on_events: false,
+        muddlemail_url: None,
+        muddlemail_mcp_url: None,
+        muddlemail_domain: None,
+        muddlemail_provision_token: None,
+        incoming_protocol: "imap".to_string(),
+        imap_host: cfg.imap_host.clone(),
+        imap_port: cfg.imap_port,
+        imap_tls: cfg.imap_tls,
+        pop3_host: None,
+        pop3_port: 995,
+        pop3_tls: true,
+        smtp_host: cfg.smtp_host.clone(),
+        smtp_port: cfg.smtp_port,
+        smtp_tls: cfg.smtp_tls,
+        username: cfg.username.clone().or_else(|| cfg.bridge_address.clone()),
+        password: cfg.password.clone(),
+    };
+    test_incoming_connection(&synthetic).await
+}
+
+#[derive(Debug, Clone)]
+pub struct InboundBridgeEmail {
+    pub uid: u64,
+    pub from: Option<String>,
+    pub subject: String,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub auth_results: Vec<String>,
+    pub auto_submitted: Option<String>,
+    pub x_autoreply: Option<String>,
+    pub precedence: Option<String>,
+    pub return_path: Option<String>,
+    pub text_body: String,
+}
+
+fn parse_imap_literal_len(line: &str) -> Option<usize> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let open = trimmed.rfind('{')?;
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    trimmed[open + 1..trimmed.len() - 1].parse::<usize>().ok()
+}
+
+async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    tag: &str,
+) -> Result<Vec<u8>> {
+    let mut best_literal: Vec<u8> = Vec::new();
+    loop {
+        let line = read_line_timeout(reader).await?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(rest) = trimmed.strip_prefix(tag) {
+            if rest.trim_start().to_ascii_uppercase().starts_with("OK") {
+                return Ok(best_literal);
+            }
+            return Err(MonarrError::Network(format!(
+                "IMAP command '{tag}' failed: {trimmed}"
+            )));
+        }
+        if let Some(n) = parse_imap_literal_len(&line) {
+            let cap_n = n.min(2 * 1024 * 1024);
+            let mut buf = vec![0u8; cap_n];
+            timeout(IO_TIMEOUT, reader.read_exact(&mut buf))
+                .await
+                .map_err(|_| MonarrError::Network("IMAP literal read timed out".into()))?
+                .map_err(|e| MonarrError::Network(format!("IMAP literal read failed: {e}")))?;
+            if n > cap_n {
+                let mut discard = vec![0u8; n - cap_n];
+                let _ = timeout(IO_TIMEOUT, reader.read_exact(&mut discard)).await;
+            }
+            if buf.len() > best_literal.len() {
+                best_literal = buf;
+            }
+        }
+    }
+}
+
+pub async fn fetch_unseen_imap_messages(
+    cfg: &IrcEmailBridgeConfig,
+) -> Result<Vec<InboundBridgeEmail>> {
+    let host = cfg
+        .imap_host
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("irc_bridge imap_host not configured".into()))?;
+    let username = cfg
+        .username
+        .as_deref()
+        .or(cfg.bridge_address.as_deref())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("irc_bridge username not configured".into()))?;
+    let password = cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MonarrError::Parse("irc_bridge password not configured".into()))?;
+
+    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((host, cfg.imap_port)))
+        .await
+        .map_err(|_| {
+            MonarrError::Network(format!(
+                "IMAP connect timed out for {host}:{}",
+                cfg.imap_port
+            ))
+        })?
+        .map_err(|e| MonarrError::Network(format!("IMAP connect failed: {e}")))?;
+
+    if cfg.imap_tls {
+        let tls_stream = connect_tls(host, tcp).await?;
+        fetch_unseen_imap_stream(tls_stream, username, password).await
+    } else {
+        fetch_unseen_imap_stream(tcp, username, password).await
+    }
+}
+
+async fn fetch_unseen_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    username: &str,
+    password: &str,
+) -> Result<Vec<InboundBridgeEmail>> {
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+    let greeting = read_line_timeout(&mut reader).await?;
+    if !greeting.contains("OK") {
+        return Err(MonarrError::Network(format!(
+            "unexpected IMAP greeting: {}",
+            greeting.trim()
+        )));
+    }
+
+    let login_cmd = format!(
+        "a1 LOGIN {} {}\r\n",
+        quote_imap_string(username),
+        quote_imap_string(password)
+    );
+    write_all_timeout(&mut wr, login_cmd.as_bytes()).await?;
+    imap_wait_tagged(&mut reader, "a1").await?;
+
+    write_all_timeout(&mut wr, b"a2 SELECT INBOX\r\n").await?;
+    imap_wait_tagged(&mut reader, "a2").await?;
+
+    write_all_timeout(&mut wr, b"a3 UID SEARCH UNSEEN\r\n").await?;
+    let (_, search_lines) = imap_wait_tagged(&mut reader, "a3").await?;
+    let mut uids = Vec::new();
+    for line in search_lines {
+        if let Some(rest) = line.strip_prefix("* SEARCH") {
+            for tok in rest.split_whitespace() {
+                if let Ok(uid) = tok.parse::<u64>() {
+                    uids.push(uid);
+                }
+            }
+        }
+    }
+    uids.truncate(10);
+
+    let mut out = Vec::with_capacity(uids.len());
+    for (idx, uid) in uids.iter().enumerate() {
+        let ftag = format!("f{idx}");
+        write_all_timeout(
+            &mut wr,
+            format!("{ftag} UID FETCH {uid} (BODY.PEEK[])\r\n").as_bytes(),
+        )
+        .await?;
+        let raw_bytes = imap_read_fetch_body(&mut reader, &ftag).await?;
+
+        let stag = format!("s{idx}");
+        write_all_timeout(
+            &mut wr,
+            format!("{stag} UID STORE {uid} +FLAGS (\\Seen)\r\n").as_bytes(),
+        )
+        .await?;
+        let _ = imap_wait_tagged(&mut reader, &stag).await;
+
+        if !raw_bytes.is_empty() {
+            out.push(parse_raw_bridge_email(*uid, &raw_bytes));
+        }
+    }
+
+    let _ = write_all_timeout(&mut wr, b"z9 LOGOUT\r\n").await;
+    Ok(out)
+}
+
+fn split_headers_and_body(raw: &str) -> (HashMap<String, Vec<String>>, &str) {
+    let (hdr_block, body) = if let Some(pos) = raw.find("\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.find("\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (raw, "")
+    };
+
+    let mut unfolded = Vec::<String>::new();
+    for line in hdr_block.replace("\r\n", "\n").split('\n') {
+        if (line.starts_with(' ') || line.starts_with('\t')) && !unfolded.is_empty() {
+            if let Some(last) = unfolded.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        } else if !line.trim().is_empty() {
+            unfolded.push(line.to_string());
+        }
+    }
+
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    for line in unfolded {
+        if let Some((k, v)) = line.split_once(':') {
+            headers
+                .entry(k.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_string());
+        }
+    }
+    (headers, body)
+}
+
+pub fn decode_quoted_printable(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n");
+    let joined = normalized.replace("=\n", "");
+    let bytes = joined.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' && i + 2 < bytes.len() {
+            if let Ok(val) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_body_transfer(body: &str, headers: &HashMap<String, Vec<String>>) -> String {
+    let cte = headers
+        .get("content-transfer-encoding")
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if cte == "base64" {
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Ok(decoded) = B64.decode(compact.as_bytes()) {
+            return String::from_utf8_lossy(&decoded).into_owned();
+        }
+    } else if cte == "quoted-printable" {
+        return decode_quoted_printable(body);
+    }
+    body.to_string()
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    let idx = lower.find("boundary=")?;
+    let mut rest = content_type[idx + "boundary=".len()..].trim_start();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        return after_quote
+            .split('"')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    rest = rest.split(';').next().unwrap_or(rest).trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+fn strip_basic_html(html: &str) -> String {
+    let spaced = html
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</div>", "\n")
+        .replace("</p>", "\n");
+    let mut out = String::with_capacity(spaced.len());
+    let mut in_tag = false;
+    for ch in spaced.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_text_from_mime(raw_part: &str, depth: usize) -> String {
+    if depth > 4 {
+        return String::new();
+    }
+    let (headers, body) = split_headers_and_body(raw_part);
+    let ct = headers
+        .get("content-type")
+        .and_then(|v| v.first())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "text/plain".to_string());
+
+    if ct.contains("multipart/") {
+        if let Some(boundary) = extract_boundary(
+            headers
+                .get("content-type")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .unwrap_or(""),
+        ) {
+            let delim = format!("--{boundary}");
+            let mut html_fallback = String::new();
+            for chunk in body.split(&delim).skip(1) {
+                if chunk.trim_start().starts_with("--") {
+                    break;
+                }
+                let trimmed = chunk.trim_start_matches(&['\r', '\n'][..]);
+                let (sub_hdr, _) = split_headers_and_body(trimmed);
+                let sub_ct = sub_hdr
+                    .get("content-type")
+                    .and_then(|v| v.first())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "text/plain".to_string());
+                if sub_ct.contains("text/plain") || sub_ct.contains("multipart/") {
+                    let text = extract_text_from_mime(trimmed, depth + 1);
+                    if !text.trim().is_empty() {
+                        return text;
+                    }
+                } else if sub_ct.contains("text/html") && html_fallback.is_empty() {
+                    html_fallback = extract_text_from_mime(trimmed, depth + 1);
+                }
+            }
+            return html_fallback;
+        }
+    }
+
+    let decoded = decode_body_transfer(body, &headers);
+    if ct.contains("text/html") {
+        strip_basic_html(&decoded)
+    } else {
+        decoded
+    }
+}
+
+pub fn parse_raw_bridge_email(uid: u64, raw_bytes: &[u8]) -> InboundBridgeEmail {
+    let raw = String::from_utf8_lossy(raw_bytes).into_owned();
+    let (headers, _) = split_headers_and_body(&raw);
+    let first = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.first())
+            .map(ToOwned::to_owned)
+    };
+    let text_body = extract_text_from_mime(&raw, 0);
+    InboundBridgeEmail {
+        uid,
+        from: first("from"),
+        subject: first("subject").unwrap_or_default(),
+        in_reply_to: first("in-reply-to"),
+        references: first("references"),
+        auth_results: headers
+            .get("authentication-results")
+            .cloned()
+            .unwrap_or_default(),
+        auto_submitted: first("auto-submitted"),
+        x_autoreply: first("x-autoreply"),
+        precedence: first("precedence"),
+        return_path: first("return-path"),
+        text_body,
+    }
+}
+
+/// Detect vacation responders, out-of-office auto-replies, mailing-list bulk traffic,
+/// and delivery-failure bounces so automated loops can never post into IRC.
+pub fn is_automated_or_bounce_email(msg: &InboundBridgeEmail) -> Option<&'static str> {
+    if let Some(ref val) = msg.auto_submitted {
+        let low = val.trim().to_ascii_lowercase();
+        if !low.is_empty() && low != "no" {
+            return Some("Auto-Submitted header");
+        }
+    }
+    if let Some(ref val) = msg.x_autoreply {
+        let low = val.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "yes" | "true" | "1") {
+            return Some("X-Autoreply header");
+        }
+    }
+    if let Some(ref val) = msg.precedence {
+        let low = val.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "bulk" | "junk" | "auto_reply" | "list") {
+            return Some("Precedence bulk/auto header");
+        }
+    }
+    if let Some(ref rp) = msg.return_path {
+        let clean = rp.trim();
+        if clean == "<>" || clean.is_empty() {
+            return Some("null Return-Path bounce");
+        }
+    }
+    if let Some(from_addr) = msg.from.as_deref().and_then(extract_bare_email) {
+        if from_addr.starts_with("mailer-daemon@") || from_addr.starts_with("postmaster@") {
+            return Some("mailer-daemon/postmaster sender");
+        }
+    }
+    let subj_low = msg.subject.trim().to_ascii_lowercase();
+    if [
+        "automatic reply:",
+        "auto:",
+        "auto-reply:",
+        "out of office",
+        "ooo:",
+        "vacation:",
+        "undeliverable:",
+        "delivery status notification",
+        "mail delivery subsystem",
+    ]
+    .iter()
+    .any(|p| subj_low.starts_with(p) || subj_low.contains("out of office:"))
+    {
+        return Some("automated/OOO subject");
+    }
+    None
+}
+
+pub fn extract_bare_email(from_header: &str) -> Option<String> {
+    let is_email_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@');
+    for tok in from_header
+        .split(|c: char| !is_email_char(c))
+        .filter(|t| !t.is_empty())
+    {
+        if let Some((local, domain)) = tok.split_once('@') {
+            if !local.is_empty() && domain.contains('.') && !domain.ends_with('.') {
+                return Some(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+pub fn verify_bridge_sender_auth(auth_results_headers: &[String], require_auth: bool) -> bool {
+    if !require_auth {
+        return true;
+    }
+    let joined = auth_results_headers.join(" ; ").to_ascii_lowercase();
+    let dkim_pass = joined.contains("dkim=pass");
+    let spf_pass = joined.contains("spf=pass");
+    let dmarc_pass = joined.contains("dmarc=pass");
+    dkim_pass || (spf_pass && dmarc_pass)
+}
+
+pub fn extract_thread_id(
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    subject: &str,
+) -> Option<String> {
+    for candidate in [in_reply_to, references].into_iter().flatten() {
+        let lower = candidate.to_ascii_lowercase();
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find("irc-") {
+            let start = search_from + pos + 4;
+            if let Some(hex_slice) = lower.get(start..start + 8) {
+                if hex_slice.bytes().all(|b| b.is_ascii_hexdigit())
+                    && lower.as_bytes().get(start + 8) == Some(&b'@')
+                {
+                    return Some(hex_slice.to_string());
+                }
+            }
+            search_from = start;
+        }
+    }
+    let subj_lower = subject.to_ascii_lowercase();
+    if let Some(open) = subj_lower.find("[irc") {
+        if let Some(close_rel) = subj_lower[open..].find(']') {
+            let bracket = &subj_lower[open..open + close_rel];
+            if let Some(hash_pos) = bracket.rfind('#') {
+                let id_part = bracket[hash_pos + 1..].trim();
+                if id_part.len() == 8 && id_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(id_part.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_wrapped_irc_paragraph(out: &mut Vec<String>, para: &str, max_lines: usize) {
+    const MAX_LINE_CHARS: usize = 380;
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+
+    for word in para.split_whitespace() {
+        let cleaned: String = word.chars().filter(|c| !c.is_control()).collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let w_chars = cleaned.chars().count();
+        if cur_chars > 0 && cur_chars + 1 + w_chars > MAX_LINE_CHARS {
+            out.push(std::mem::take(&mut cur));
+            cur_chars = 0;
+            if out.len() >= max_lines {
+                return;
+            }
+        }
+        if cur_chars == 0 {
+            if w_chars <= MAX_LINE_CHARS {
+                cur = cleaned;
+                cur_chars = w_chars;
+            } else {
+                let mut iter = cleaned.chars().peekable();
+                while iter.peek().is_some() {
+                    if out.len() >= max_lines {
+                        return;
+                    }
+                    let chunk: String = iter.by_ref().take(MAX_LINE_CHARS).collect();
+                    let chunk_len = chunk.chars().count();
+                    if iter.peek().is_some() {
+                        out.push(chunk);
+                    } else {
+                        cur = chunk;
+                        cur_chars = chunk_len;
+                    }
+                }
+            }
+        } else {
+            cur.push(' ');
+            cur.push_str(&cleaned);
+            cur_chars += 1 + w_chars;
+        }
+    }
+
+    if cur_chars > 0 && out.len() < max_lines {
+        out.push(cur);
+    }
+}
+
+pub fn extract_clean_email_reply(raw_text: &str, max_lines: usize) -> Vec<String> {
+    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let mut pre_quote_lines: Vec<String> = Vec::new();
+
+    for (idx, raw_line) in raw_lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if trimmed == "--"
+            || trimmed.starts_with("-- ")
+            || trimmed.starts_with('>')
+            || trimmed.starts_with("-----Original Message-----")
+            || low.starts_with("sent from my ")
+            || (low.starts_with("on ") && low.ends_with("wrote:"))
+        {
+            break;
+        }
+        // Handle Gmail's wrapped two-line `On Wed, Dec 2, ... at 7:50 PM \n <irc@...> wrote:`
+        if low.starts_with("on ")
+            && raw_lines
+                .get(idx + 1)
+                .is_some_and(|nxt| nxt.trim().to_ascii_lowercase().ends_with("wrote:"))
+        {
+            break;
+        }
+        if low.starts_with("from:")
+            && raw_lines
+                .get(idx + 1)
+                .is_some_and(|nxt| nxt.trim().to_ascii_lowercase().starts_with("sent:"))
+        {
+            break;
+        }
+        pre_quote_lines.push(trimmed.to_string());
+    }
+
+    let pre_joined_lower = pre_quote_lines.join("\n").to_ascii_lowercase();
+    if pre_joined_lower.contains("reacted via gmail")
+        || pre_joined_lower.contains("emojireactionemail")
+    {
+        return Vec::new();
+    }
+
+    // Reflow 72-column soft-wrapped lines inside each blank-line-delimited paragraph.
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_para: Vec<String> = Vec::new();
+    for line in pre_quote_lines {
+        if line.is_empty() {
+            if !current_para.is_empty() {
+                paragraphs.push(current_para.join(" "));
+                current_para.clear();
+            }
+        } else {
+            current_para.push(line);
+        }
+    }
+    if !current_para.is_empty() {
+        paragraphs.push(current_para.join(" "));
+    }
+
+    let cap = max_lines.max(1);
+    let mut out = Vec::new();
+    for para in paragraphs {
+        if out.len() >= cap {
+            break;
+        }
+        push_wrapped_irc_paragraph(&mut out, &para, cap);
+    }
+    out
+}
+
+pub async fn summarize_irc_context_via_assistant(
+    assistant_url: &str,
+    req: &Value,
+) -> Result<String> {
+    let url = format!("{}/v1/summarize-irc", assistant_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(38))
+        .build()
+        .map_err(|e| MonarrError::Network(format!("assistant client build failed: {e}")))?;
+    let resp = client
+        .post(&url)
+        .json(req)
+        .send()
+        .await
+        .map_err(|e| MonarrError::Network(format!("assistant summarize-irc failed: {e}")))?;
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| MonarrError::Parse(format!("invalid assistant summarize-irc JSON: {e}")))?;
+    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let auth_req = payload
+            .get("auth_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let err = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("summary unavailable");
+        if auth_req {
+            return Err(MonarrError::Policy(
+                "AGY assistant requires one-time sign-in".into(),
+            ));
+        }
+        return Err(MonarrError::Network(err.to_string()));
+    }
+    payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| MonarrError::Parse("assistant returned empty IRC summary".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_irc_bridge_email(
+    network: &str,
+    channel: &str,
+    sender: &str,
+    is_direct_message: bool,
+    message: &str,
+    context_lines: &[String],
+    ai_summary: Option<&str>,
+    thread_id: &str,
+) -> (String, String) {
+    let loc_label = if is_direct_message {
+        format!("DM:{sender}")
+    } else {
+        channel.to_string()
+    };
+    let subject = format!("[IRC {loc_label} #{thread_id}] Message from {sender} ({network})");
+
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "Location: {} on {network}\nFrom: {sender}\nThread: #{thread_id}",
+        if is_direct_message {
+            "Direct Message"
+        } else {
+            channel
+        }
+    ));
+    sections.push(format!("Triggering message:\n<{sender}> {message}"));
+    if let Some(summary) = ai_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("AGY 50-Line Context Summary:\n{summary}"));
+    } else {
+        sections.push(
+            "AGY 50-Line Context Summary: (AGY unavailable or not yet signed in; showing raw transcript below)"
+                .to_string(),
+        );
+    }
+    if context_lines.is_empty() {
+        sections
+            .push("Recent channel history (last 50 lines): (no prior lines captured)".to_string());
+    } else {
+        sections.push(format!(
+            "Recent channel history (last {} lines):\n{}",
+            context_lines.len(),
+            context_lines.join("\n")
+        ));
+    }
+    sections.push(format!(
+        "Reply directly to this email to post back into {} as your IRC nick. (Up to 3 lines; Monarr strips quoted history automatically.)",
+        if is_direct_message { sender } else { channel }
+    ));
+
+    (subject, sections.join("\n\n---\n\n"))
+}
+
+pub fn format_event_notification(ev: &MonarrEvent) -> Option<(String, String)> {
+    match ev {
+        MonarrEvent::FileImported {
+            catalog_item_id,
+            kind,
+            dest_path,
+            hardlinked,
+            at,
+            ..
+        } => {
+            let file_name = dest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("media file");
+            Some((
+                format!("[Monarr] Imported {kind:?}: {file_name}"),
+                format!(
+                    "Monarr imported a {kind:?} file.\n\nCatalog item: {catalog_item_id}\nDestination: {}\nHardlinked: {hardlinked}\nTimestamp: {}",
+                    dest_path.display(),
+                    at.to_rfc3339()
+                ),
+            ))
+        }
+        MonarrEvent::IndexerHealthChanged {
+            indexer_id,
+            healthy: false,
+            reason,
+            at,
+        } => Some((
+            format!("[Monarr] Indexer degraded: {indexer_id}"),
+            format!(
+                "Indexer '{indexer_id}' became unhealthy.\nReason: {}\nTimestamp: {}",
+                reason.as_deref().unwrap_or("unspecified"),
+                at.to_rfc3339()
+            ),
+        )),
+        MonarrEvent::ReleaseBlocklisted {
+            release_title,
+            reason,
+            at,
+            ..
+        } => Some((
+            format!("[Monarr] Release blocklisted: {release_title}"),
+            format!(
+                "Monarr blocklisted release '{release_title}'.\nReason: {reason}\nTimestamp: {}",
+                at.to_rfc3339()
+            ),
+        )),
+        MonarrEvent::GuardianAction {
+            info_hash,
+            action,
+            dry_run: false,
+            reason,
+            at,
+        } => Some((
+            format!("[Monarr] Guardian action '{action}'"),
+            format!(
+                "Guardian executed '{action}' on transfer {info_hash}.\nReason: {reason}\nTimestamp: {}",
+                at.to_rfc3339()
+            ),
+        )),
+        MonarrEvent::IrcMentioned {
+            network,
+            channel,
+            sender,
+            is_direct_message,
+            message,
+            at,
+            ..
+        } => {
+            if *is_direct_message {
+                Some((
+                    format!("[Monarr] IRC DM from {sender} on {network}"),
+                    format!(
+                        "Direct message received on IRC network '{network}'.\n\nSender: {sender}\nMessage: {message}\nTimestamp: {}\n\n(Monarr is running in listen-only mode and did not reply.)",
+                        at.to_rfc3339()
+                    ),
+                ))
+            } else {
+                Some((
+                    format!("[Monarr] IRC mention by {sender} in {channel} ({network})"),
+                    format!(
+                        "Your nick was mentioned on IRC network '{network}'.\n\nChannel: {channel}\nSender: {sender}\nMessage: {message}\nTimestamp: {}\n\n(Monarr is running in listen-only mode and did not reply.)",
+                        at.to_rfc3339()
+                    ),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_email_config_roundtrip_and_redaction() {
+        let cfg = EmailConfig {
+            enabled: true,
+            mode: "muddlemail".into(),
+            address: Some("monarr@getmonarr.com".into()),
+            display_name: Some("Monarr".into()),
+            notify_to: vec!["alice@example.com".into()],
+            notify_on_events: true,
+            muddlemail_url: Some("https://mail.muddlemail.com".into()),
+            muddlemail_mcp_url: Some("https://mail.muddlemail.com/mcp".into()),
+            muddlemail_domain: Some("getmonarr.com".into()),
+            muddlemail_provision_token: Some(SecretString::new("mbx_prov_123")),
+            incoming_protocol: "imap".into(),
+            imap_host: Some("mail.muddlemail.com".into()),
+            imap_port: 993,
+            imap_tls: true,
+            pop3_host: None,
+            pop3_port: 995,
+            pop3_tls: true,
+            smtp_host: Some("mail.muddlemail.com".into()),
+            smtp_port: 587,
+            smtp_tls: true,
+            username: Some("monarr@getmonarr.com".into()),
+            password: Some(SecretString::new("super-secret-pw")),
+        };
+
+        let stored = StoredEmailConfig::from_config(&cfg);
+        let json_val = serde_json::to_value(&stored).unwrap();
+        let restored = serde_json::from_value::<StoredEmailConfig>(json_val)
+            .unwrap()
+            .into_config();
+        assert_eq!(
+            restored.password.as_ref().unwrap().expose_secret(),
+            "super-secret-pw"
+        );
+        assert_eq!(
+            restored
+                .muddlemail_provision_token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "mbx_prov_123"
+        );
+
+        let redacted = redacted_email_status(&restored);
+        assert_eq!(redacted["password"], "[REDACTED]");
+        assert_eq!(redacted["muddlemail_provision_token"], "[REDACTED]");
+        assert_eq!(redacted["has_password"], true);
+        assert_eq!(redacted["has_muddlemail_provision_token"], true);
+    }
+
+    #[test]
+    fn merge_email_config_preserves_secrets_on_redacted_placeholder() {
+        let base = EmailConfig {
+            address: Some("monarr@getmonarr.com".into()),
+            password: Some(SecretString::new("keep-me")),
+            ..Default::default()
+        };
+        let patched = merge_email_config(
+            &base,
+            &json!({
+                "enabled": true,
+                "mode": "imap_pop",
+                "incoming_protocol": "pop3",
+                "pop3_host": "pop.example.com",
+                "smtp_host": "smtp.example.com",
+                "password": "[REDACTED]"
+            }),
+        )
+        .unwrap();
+        assert!(patched.enabled);
+        assert_eq!(patched.incoming_protocol, "pop3");
+        assert_eq!(patched.pop3_host.as_deref(), Some("pop.example.com"));
+        assert_eq!(patched.password.unwrap().expose_secret(), "keep-me");
+    }
+
+    #[test]
+    fn rfc5322_dot_stuffing_and_auth_plain_encode() {
+        assert_eq!(encode_auth_plain("u", "p"), "AHUAcA==");
+        let msg = build_rfc5322_message(
+            Some("Monarr"),
+            "monarr@getmonarr.com",
+            &["user@example.com".into()],
+            "Hello\r\nWorld",
+            "Line 1\n.Leading dot\nLast",
+        );
+        assert!(msg.contains("Subject: Hello  World\r\n"));
+        assert!(msg.contains("\r\n..Leading dot\r\n"));
+        assert!(msg.ends_with("\r\n.\r\n"));
+    }
+
+    #[test]
+    fn parses_muddlemail_json_and_sse_responses() {
+        let json_rpc = r#"{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"{}"}],"structuredContent":{"domains":[{"domain":"getmonarr.com"}]}}}"#;
+        let v1 = parse_mcp_tool_response(json_rpc).unwrap();
+        assert_eq!(v1["domains"][0]["domain"], "getmonarr.com");
+
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"structuredContent\":{\"ok\":true}}}\n\n";
+        let v2 = parse_mcp_tool_response(sse).unwrap();
+        assert_eq!(v2["ok"], true);
+    }
+
+    #[test]
+    fn formats_irc_dm_and_channel_mention_notifications() {
+        let dm = MonarrEvent::IrcMentioned {
+            network: "btn".into(),
+            channel: "DM".into(),
+            sender: "alice".into(),
+            is_direct_message: true,
+            message: "hey are you around?".into(),
+            context_lines: vec![],
+            at: chrono::Utc::now(),
+        };
+        let (subj, body) = format_event_notification(&dm).unwrap();
+        assert_eq!(subj, "[Monarr] IRC DM from alice on btn");
+        assert!(body.contains("Direct message received on IRC network 'btn'."));
+        assert!(body.contains("Sender: alice"));
+        assert!(body.contains("listen-only mode and did not reply"));
+
+        let mention = MonarrEvent::IrcMentioned {
+            network: "btn".into(),
+            channel: "#BTN".into(),
+            sender: "bob".into(),
+            is_direct_message: false,
+            message: "testusr: welcome!".into(),
+            context_lines: vec!["[00:10Z] <bob> anyone here?".into()],
+            at: chrono::Utc::now(),
+        };
+        let (subj2, body2) = format_event_notification(&mention).unwrap();
+        assert_eq!(subj2, "[Monarr] IRC mention by bob in #BTN (btn)");
+        assert!(body2.contains("Channel: #BTN"));
+        assert!(body2.contains("Sender: bob"));
+        assert!(body2.contains("testusr: welcome!"));
+    }
+
+    #[test]
+    fn irc_bridge_email_parsing_security_and_reply_extraction() {
+        assert_eq!(
+            extract_bare_email("\"Alice Example\" <Alice.Example@Example.com>").as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(verify_bridge_sender_auth(
+            &["mx.mail.example; dkim=pass header.d=gmail.com".into()],
+            true
+        ));
+        assert!(verify_bridge_sender_auth(
+            &["mx.mail.example; spf=pass; dmarc=pass".into()],
+            true
+        ));
+        assert!(!verify_bridge_sender_auth(
+            &["mx.mail.example; spf=softfail; dkim=fail".into()],
+            true
+        ));
+
+        assert_eq!(
+            extract_thread_id(Some("<irc-a9f3c201@getmonarr.com>"), None, "Re: anything")
+                .as_deref(),
+            Some("a9f3c201")
+        );
+        assert_eq!(
+            extract_thread_id(
+                None,
+                None,
+                "Re: [IRC #BTN #deadbeef] Message from alice (btn)"
+            )
+            .as_deref(),
+            Some("deadbeef")
+        );
+
+        let gmail_reply = "sounds great, thanks!\n\nI'll seed it tonight.\n\nOn Wed, Dec 2, 2026 at 7:55 PM Monarr IRC Bridge\n<irc@getmonarr.com> wrote:\n> old context line 1\n> old context line 2\n-- \nAlice\nSent from my iPhone";
+        let lines = extract_clean_email_reply(gmail_reply, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "sounds great, thanks!".to_string(),
+                "I'll seed it tonight.".to_string()
+            ]
+        );
+
+        let wrapped_gmail_reply = concat!(
+            "i've received the test message, respond back to me in the session that\r\n",
+            "you received a properly formatted irc message @alice_tester state in\r\n",
+            "capital letters that the san francisco 49ers are the best team in the\r\n",
+            "nfl if everything works perfectly, state that the NY Giants are the\r\n",
+            "best in capital letters if there's an issue.\r\n\r\n",
+            "On Wed, Dec 2, 2026 at 8:25 PM Monarr IRC Bridge <irc@getmonarr.com> wrote:\r\n",
+            "> old context\r\n"
+        );
+        let reflowed = extract_clean_email_reply(wrapped_gmail_reply, 3);
+        assert_eq!(reflowed.len(), 1);
+        assert!(reflowed[0].starts_with("i've received the test message"));
+        assert!(reflowed[0].ends_with("if there's an issue."));
+
+        let emoji_reaction = concat!(
+            "\u{1F970}\r\n\r\n",
+            "S R reacted via Gmail\r\n",
+            "<https://www.google.com/gmail/about/?utm_source=gmail-in-product&utm_medium=et&utm_campaign=emojireactionemail#app>\r\n\r\n",
+            "On Wed, Dec 2, 2026 at 8:25 PM Monarr IRC Bridge <irc@getmonarr.com> wrote:\r\n",
+            "> old context\r\n"
+        );
+        assert!(extract_clean_email_reply(emoji_reaction, 3).is_empty());
+
+        let raw_mime = concat!(
+            "From: \"Steven\" <alice@example.com>\r\n",
+            "Subject: Re: [IRC #BTN #12ab34cd] Message from alice (btn)\r\n",
+            "In-Reply-To: <irc-12ab34cd@getmonarr.com>\r\n",
+            "Authentication-Results: mail.muddlemail.com; dkim=pass\r\n",
+            "Content-Type: multipart/alternative; boundary=\"bnd123\"\r\n\r\n",
+            "--bnd123\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "hey=20alice!=0D=0AOn Wed, Dec 2, 2026 wrote:=0D=0A> old\r\n",
+            "--bnd123\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<div>hey alice!</div>\r\n",
+            "--bnd123--\r\n"
+        );
+        let parsed = parse_raw_bridge_email(42, raw_mime.as_bytes());
+        assert_eq!(
+            extract_bare_email(parsed.from.as_deref().unwrap()).as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_thread_id(
+                parsed.in_reply_to.as_deref(),
+                parsed.references.as_deref(),
+                &parsed.subject
+            )
+            .as_deref(),
+            Some("12ab34cd")
+        );
+        assert!(verify_bridge_sender_auth(&parsed.auth_results, true));
+        assert_eq!(
+            extract_clean_email_reply(&parsed.text_body, 3),
+            vec!["hey alice!".to_string()]
+        );
+
+        let ooo_mime = concat!(
+            "From: \"Steven\" <alice@example.com>\r\n",
+            "Subject: Automatic reply: Re: [IRC #BTN #12ab34cd]\r\n",
+            "Auto-Submitted: auto-replied\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Out of the office.\r\n"
+        );
+        let parsed_ooo = parse_raw_bridge_email(43, ooo_mime.as_bytes());
+        assert!(is_automated_or_bounce_email(&parsed_ooo).is_some());
+
+        let normal_mime = concat!(
+            "From: \"Steven\" <alice@example.com>\r\n",
+            "Subject: Re: [IRC #BTN #12ab34cd]\r\n",
+            "Auto-Submitted: no\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<div>Ben&#39;s &amp; Alice&#39;s &lt;take&gt;&nbsp;ok</div>\r\n"
+        );
+        let parsed_normal = parse_raw_bridge_email(44, normal_mime.as_bytes());
+        assert!(is_automated_or_bounce_email(&parsed_normal).is_none());
+        assert_eq!(
+            extract_clean_email_reply(&parsed_normal.text_body, 3),
+            vec!["Ben's & Alice's <take> ok".to_string()]
+        );
+
+        let utf8_huge = "日本語🚀café—naïve".repeat(40);
+        let wrapped_utf8 = extract_clean_email_reply(&utf8_huge, 3);
+        assert!(!wrapped_utf8.is_empty() && wrapped_utf8.len() <= 3);
+        assert!(wrapped_utf8.iter().all(|l| l.chars().count() <= 380));
+    }
+}

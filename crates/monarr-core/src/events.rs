@@ -126,6 +126,16 @@ pub enum MonarrEvent {
         dry_run: bool,
         at: DateTime<Utc>,
     },
+    IrcMentioned {
+        network: String,
+        channel: String,
+        sender: String,
+        is_direct_message: bool,
+        message: String,
+        #[serde(default)]
+        context_lines: Vec<String>,
+        at: DateTime<Utc>,
+    },
 }
 
 pub const RECENT_HISTORY_CAP: usize = 64;
