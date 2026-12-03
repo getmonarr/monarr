@@ -38,6 +38,10 @@ pub struct TelemetryWindowSample {
     pub write_budget_wait_us_delta: u64,
     pub corrupt_pieces_delta: u64,
     pub protocol_errors_delta: u64,
+    #[serde(default)]
+    pub eft_slow_peer_gated_hits_delta: u64,
+    #[serde(default)]
+    pub eft_straggler_preemptions_delta: u64,
     pub rss_bytes: Option<u64>,
     pub bottleneck_hints: Vec<String>,
 }
@@ -401,6 +405,17 @@ impl BtTuningController {
                     patch.insert("endgame_age_gate_ms".to_string(), next);
                 }
             }
+            if sample.eft_straggler_preemptions_delta > 0 {
+                if let (Some(&pre_cur), Some(pre_spec)) = (
+                    current.get("eft_preempt_min_age_ms"),
+                    spec_by_key("eft_preempt_min_age_ms"),
+                ) {
+                    let next = pre_cur.saturating_add(200).min(pre_spec.hard_max);
+                    if next != pre_cur {
+                        patch.insert("eft_preempt_min_age_ms".to_string(), next);
+                    }
+                }
+            }
             if !patch.is_empty() {
                 return Some((
                     patch,
@@ -409,6 +424,31 @@ impl BtTuningController {
                         sample.wire_overhead_pct, sample.duplicate_bytes_delta
                     ),
                 ));
+            }
+        }
+
+        // Priority 1b: Tighten EFT convergence window cleanly when peers drain empty in endgame with low waste.
+        if sample.regime == "endgame"
+            && sample.pipeline_empty_stalls_delta > 25
+            && sample.wire_overhead_pct < 0.20
+            && sample.eft_slow_peer_gated_hits_delta == 0
+        {
+            if let (Some(&eft_cur), Some(eft_spec)) = (
+                current.get("eft_convergence_margin_ms"),
+                spec_by_key("eft_convergence_margin_ms"),
+            ) {
+                let floor = eft_spec.hard_min.max(1000);
+                let next = eft_cur.saturating_sub(250).max(floor);
+                if next != eft_cur {
+                    patch.insert("eft_convergence_margin_ms".to_string(), next);
+                    return Some((
+                        patch,
+                        format!(
+                            "pipeline_empty_stalls={} in endgame with low waste: tightening eft_convergence_margin_ms",
+                            sample.pipeline_empty_stalls_delta
+                        ),
+                    ));
+                }
             }
         }
 
@@ -500,6 +540,8 @@ impl BtTuningController {
                 write_budget_wait_us_delta: 0,
                 corrupt_pieces_delta: 0,
                 protocol_errors_delta: 0,
+                eft_slow_peer_gated_hits_delta: 0,
+                eft_straggler_preemptions_delta: 0,
                 rss_bytes: snap.process_rss_bytes,
                 bottleneck_hints: Vec::new(),
             };
@@ -543,6 +585,12 @@ impl BtTuningController {
             .total_corrupt_bytes
             .saturating_sub(prev_c.total_corrupt_bytes);
         let per_d = cur.protocol_errors.saturating_sub(prev_c.protocol_errors);
+        let eft_gate_d = cur
+            .eft_slow_peer_gated_hits
+            .saturating_sub(prev_c.eft_slow_peer_gated_hits);
+        let eft_preempt_d = cur
+            .eft_straggler_preemptions
+            .saturating_sub(prev_c.eft_straggler_preemptions);
 
         let wasted_d = dup_d.saturating_add(corrupt_bytes_d);
         let denom = wire_d.max(ver_d);
@@ -589,6 +637,8 @@ impl BtTuningController {
             write_budget_wait_us_delta: wbw_d,
             corrupt_pieces_delta: cor_d,
             protocol_errors_delta: per_d,
+            eft_slow_peer_gated_hits_delta: eft_gate_d,
+            eft_straggler_preemptions_delta: eft_preempt_d,
             rss_bytes: snap.process_rss_bytes,
             bottleneck_hints: hints,
         };
@@ -773,6 +823,8 @@ mod tests {
             evictions_slow_turnover: 0,
             write_budget_wait_count: 0,
             write_budget_wait_us_total: 0,
+            eft_slow_peer_gated_hits: 0,
+            eft_straggler_preemptions: 0,
         };
         let _ = &mut counters;
         BtEngineTelemetry {

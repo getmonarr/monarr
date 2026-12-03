@@ -2960,15 +2960,17 @@ impl SwarmCoordinator {
             return;
         }
         let room = target_depth - current_in_flight;
+        let swarm_rate_bps = entry.dl_meter.rate_bps();
         let now = Instant::now();
         let (reqs, timeout_cancels) = match entry.picker.lock() {
             Ok(mut pk) => {
-                let reqs = pk.next_requests_with_context(
+                let reqs = pk.next_requests_with_swarm_context(
                     peer_key,
                     peer_bf,
                     room,
                     now,
                     rate_bps,
+                    swarm_rate_bps,
                     Some(current_in_flight),
                 );
                 let cancels = pk.take_timeout_cancels();

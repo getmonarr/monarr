@@ -3,7 +3,8 @@ use crate::storage_io::{Bitfield, PieceBufferPool, PieceMap};
 use crate::telemetry::BtTelemetryCounters;
 use crate::wire::BLOCK_SIZE;
 use rand::Rng;
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -139,12 +140,14 @@ pub struct PiecePicker {
     max_in_flight_pieces: usize,
     piece_length_hint: usize,
     known_min_avail: u32,
+    remaining_bytes: u64,
     cursor: usize,
     request_timeout: Duration,
     last_timeout_sweep: Instant,
     dials: Arc<BtTuningDials>,
     telemetry: Option<Arc<BtTelemetryCounters>>,
     buf_pool: Option<Arc<PieceBufferPool>>,
+    peer_rates: HashMap<u64, u64>,
     pending_timeout_cancels: Vec<(u64, u32, u32, u32)>,
     pub duplicate_blocks: u64,
     pub duplicate_block_bytes: u64,
@@ -155,9 +158,15 @@ pub struct PiecePicker {
 impl PiecePicker {
     pub fn new(have: Bitfield, map: &PieceMap) -> Self {
         let count = map.piece_count;
-        let piece_sizes = (0..count)
+        let piece_sizes: Vec<usize> = (0..count)
             .map(|i| map.piece_size(i as u32).unwrap_or(0))
             .collect();
+        let remaining_bytes: u64 = piece_sizes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !have.has(*i as u32))
+            .map(|(_, &sz)| sz as u64)
+            .sum();
         let piece_length_hint = map.piece_length.max(16_384) as usize;
         let max_in_flight_pieces = ((128 * 1024 * 1024) / piece_length_hint).clamp(32, 320);
         let cursor = if count > 1 {
@@ -173,12 +182,14 @@ impl PiecePicker {
             max_in_flight_pieces,
             piece_length_hint,
             known_min_avail: 1,
+            remaining_bytes,
             cursor,
             request_timeout: Duration::from_secs(30),
             last_timeout_sweep: Instant::now(),
             dials: Arc::new(BtTuningDials::default()),
             telemetry: None,
             buf_pool: None,
+            peer_rates: HashMap::new(),
             pending_timeout_cancels: Vec::new(),
             duplicate_blocks: 0,
             duplicate_block_bytes: 0,
@@ -289,6 +300,7 @@ impl PiecePicker {
             }
         }
         self.known_min_avail = self.known_min_avail.saturating_sub(1).max(1);
+        self.peer_rates.remove(&peer_key);
         for piece in self.in_flight.values_mut() {
             piece.release_peer(peer_key);
         }
@@ -342,8 +354,34 @@ impl PiecePicker {
         peer_rate_bps: u64,
         peer_in_flight_hint: Option<usize>,
     ) -> Vec<BlockRequest> {
+        self.next_requests_with_swarm_context(
+            peer_key,
+            peer_bf,
+            max_count,
+            now,
+            peer_rate_bps,
+            0,
+            peer_in_flight_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_requests_with_swarm_context(
+        &mut self,
+        peer_key: u64,
+        peer_bf: &Bitfield,
+        max_count: usize,
+        now: Instant,
+        peer_rate_bps: u64,
+        swarm_rate_bps: u64,
+        peer_in_flight_hint: Option<usize>,
+    ) -> Vec<BlockRequest> {
         if max_count == 0 || self.is_complete() {
             return Vec::new();
+        }
+
+        if peer_rate_bps > 0 {
+            self.peer_rates.insert(peer_key, peer_rate_bps);
         }
 
         let endgame_thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
@@ -389,12 +427,59 @@ impl PiecePicker {
             }
         }
 
-        let mut out = Vec::with_capacity(max_count);
+        // Rolling Makespan / Earliest-Finish-Time (EFT) Convergence horizon
+        let eft_margin_ms = self.dials.eft_convergence_margin_ms.load(Ordering::Relaxed);
+        let eft_preempt_min_age =
+            Duration::from_millis(self.dials.eft_preempt_min_age_ms.load(Ordering::Relaxed));
+        let eft_preempt_ratio = self
+            .dials
+            .eft_preempt_speed_ratio
+            .load(Ordering::Relaxed)
+            .max(2);
+        let eft_min_swarm_bps = self
+            .dials
+            .eft_min_swarm_rate_kib
+            .load(Ordering::Relaxed)
+            .saturating_mul(1024);
+        let effective_swarm_bps = swarm_rate_bps.max(peer_rate_bps);
+        let eft_active = effective_swarm_bps >= eft_min_swarm_bps && self.remaining_bytes > 0;
+        let t_finish_ms = if effective_swarm_bps > 0 {
+            self.remaining_bytes.saturating_mul(1000) / effective_swarm_bps
+        } else {
+            u64::MAX
+        };
+        let allowed_horizon_ms = t_finish_ms.saturating_add(eft_margin_ms);
+        let eft_slow_peer = eft_active
+            && peer_rate_bps > 0
+            && peer_rate_bps.saturating_mul(2) < effective_swarm_bps;
+        let peer_queued_blocks = peer_in_flight_hint.unwrap_or_else(|| {
+            self.in_flight
+                .values()
+                .flat_map(|p| p.blocks.iter())
+                .filter(|b| !b.received && b.requested_by.iter().any(|(pk, _)| *pk == peer_key))
+                .count()
+        });
+        let effective_max_count = if eft_slow_peer {
+            let max_total_blocks = ((peer_rate_bps.saturating_mul(allowed_horizon_ms) / 1000)
+                / (BLOCK_SIZE as u64)) as usize;
+            let eft_budget = max_total_blocks.saturating_sub(peer_queued_blocks);
+            if eft_budget == 0 {
+                if let Some(ref tel) = self.telemetry {
+                    tel.eft_slow_peer_gated_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Vec::new();
+            }
+            max_count.min(eft_budget)
+        } else {
+            max_count
+        };
+
+        let mut out = Vec::with_capacity(effective_max_count);
 
         // 1a. Prefer unrequested blocks from pieces owned by this peer or unowned,
         // skipping saturated pieces in O(1) via `unrequested_blocks == 0`.
         for (&piece_idx, piece) in &mut self.in_flight {
-            if out.len() >= max_count {
+            if out.len() >= effective_max_count {
                 return out;
             }
             if piece.unrequested_blocks == 0 || !peer_bf.has(piece_idx) {
@@ -405,12 +490,12 @@ impl PiecePicker {
                     continue;
                 }
             }
-            piece.assign_unrequested(piece_idx, peer_key, now, max_count, &mut out);
+            piece.assign_unrequested(piece_idx, peer_key, now, effective_max_count, &mut out);
         }
 
         let bootstrap_collab = self.piece_sizes.len() >= 64 && self.have.count_ones() < 2;
-        if bootstrap_collab && out.len() < max_count && !self.in_flight.is_empty() {
-            self.assist_in_flight_blocks(peer_key, peer_bf, max_count, now, &mut out);
+        if bootstrap_collab && out.len() < effective_max_count && !self.in_flight.is_empty() {
+            self.assist_in_flight_blocks(peer_key, peer_bf, effective_max_count, now, &mut out);
         }
 
         // First-piece TTFB rescue: while have == 0 on multi-piece swarms, allow a fast idle peer
@@ -420,7 +505,7 @@ impl PiecePicker {
         if self.piece_sizes.len() >= 64
             && self.have.count_ones() == 0
             && ttfb_max_blocks > 0
-            && out.len() < max_count
+            && out.len() < effective_max_count
             && (peer_rate_bps == 0 || peer_rate_bps >= 256 * 1024)
         {
             if let Some((&piece_idx, piece)) =
@@ -428,7 +513,7 @@ impl PiecePicker {
             {
                 let mut rescued = 0usize;
                 for b in &mut piece.blocks {
-                    if out.len() >= max_count || rescued >= ttfb_max_blocks {
+                    if out.len() >= effective_max_count || rescued >= ttfb_max_blocks {
                         break;
                     }
                     let oldest_ts = b
@@ -476,15 +561,7 @@ impl PiecePicker {
             .values()
             .filter(|p| p.owner_peer == Some(peer_key))
             .count();
-        let mut peer_has_any_req = !out.is_empty()
-            || match peer_in_flight_hint {
-                Some(n) => n > 0,
-                None => self.in_flight.values().any(|p| {
-                    p.blocks.iter().any(|b| {
-                        !b.received && b.requested_by.iter().any(|(pk, _)| *pk == peer_key)
-                    })
-                }),
-            };
+        let mut peer_has_any_req = !out.is_empty() || peer_queued_blocks > 0;
         let remaining_pieces = self
             .piece_sizes
             .len()
@@ -506,7 +583,7 @@ impl PiecePicker {
         let n_pieces = self.availability.len();
         let mut scan_iters_accum: u64 = 0;
 
-        while n_pieces > 0 && out.len() < max_count && any_unopened {
+        while n_pieces > 0 && out.len() < effective_max_count && any_unopened {
             if slow_in_late_tail && self.in_flight.len() >= effective_max_in_flight / 2 {
                 break;
             }
@@ -539,7 +616,7 @@ impl PiecePicker {
             } else {
                 in_flight_room
             };
-            let blocks_rem = max_count - out.len();
+            let blocks_rem = effective_max_count - out.len();
             let pieces_want = if slow_in_late_tail {
                 1
             } else {
@@ -586,8 +663,9 @@ impl PiecePicker {
             }
 
             let mut opened_any = false;
+            let mut eft_gated_new_piece = false;
             for next_idx in picks {
-                if out.len() >= max_count {
+                if out.len() >= effective_max_count {
                     break;
                 }
                 let cur_limit = if !peer_has_any_req {
@@ -603,12 +681,25 @@ impl PiecePicker {
                 {
                     break;
                 }
-                self.cursor = (next_idx as usize + 1) % n_pieces;
                 let piece_sz = self
                     .piece_sizes
                     .get(next_idx as usize)
                     .copied()
                     .unwrap_or(0);
+                if eft_slow_peer && piece_sz > 0 {
+                    let projected_bytes = ((peer_queued_blocks + out.len()) as u64)
+                        .saturating_mul(BLOCK_SIZE as u64)
+                        .saturating_add(piece_sz as u64);
+                    let piece_eta_ms = projected_bytes.saturating_mul(1000) / peer_rate_bps.max(1);
+                    if piece_eta_ms > allowed_horizon_ms {
+                        if let Some(ref tel) = self.telemetry {
+                            tel.eft_slow_peer_gated_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        eft_gated_new_piece = true;
+                        break;
+                    }
+                }
+                self.cursor = (next_idx as usize + 1) % n_pieces;
                 if piece_sz == 0 {
                     self.have.set(next_idx);
                     opened_any = true;
@@ -624,7 +715,7 @@ impl PiecePicker {
                 };
                 let buf = self.alloc_piece_buf(piece_sz);
                 let mut piece = InFlightPiece::new_with_buf(piece_sz, owner, buf, now);
-                piece.assign_unrequested(next_idx, peer_key, now, max_count, &mut out);
+                piece.assign_unrequested(next_idx, peer_key, now, effective_max_count, &mut out);
                 if owner == Some(peer_key) {
                     owned_by_peer += 1;
                 }
@@ -632,7 +723,7 @@ impl PiecePicker {
                 self.in_flight.insert(next_idx, piece);
                 opened_any = true;
             }
-            if !opened_any {
+            if !opened_any || eft_gated_new_piece {
                 break;
             }
         }
@@ -645,21 +736,136 @@ impl PiecePicker {
 
         // 1b. If peer still has pipeline room, assist with unrequested blocks of any peer's in-flight piece
         // in finish-first order (fewest remaining unrequested blocks first).
-        if out.len() < max_count {
-            self.assist_in_flight_blocks(peer_key, peer_bf, max_count, now, &mut out);
+        if out.len() < effective_max_count {
+            self.assist_in_flight_blocks(peer_key, peer_bf, effective_max_count, now, &mut out);
+        }
+
+        // 2b. Predictive Straggler Preemption (EFT): when zero unopened pieces remain, a fast
+        // peer preempts excess blocks held by a slower peer whose remaining ETA exceeds T_finish + margin,
+        // emitting explicit BEP-3 Cancel tuples instead of blind duplicate hedging.
+        let mut eft_preempted = 0usize;
+        if out.len() < effective_max_count
+            && !any_unopened
+            && !self.in_flight.is_empty()
+            && eft_active
+            && peer_rate_bps > 0
+        {
+            let is_fast_rescuer = peer_rate_bps >= 2 * 1024 * 1024
+                || peer_rate_bps.saturating_mul(3) >= effective_swarm_bps;
+            if is_fast_rescuer {
+                let mut holder_blocks: HashMap<u64, usize> = HashMap::new();
+                for piece in self.in_flight.values() {
+                    for b in &piece.blocks {
+                        if !b.received {
+                            for (pk, _) in &b.requested_by {
+                                *holder_blocks.entry(*pk).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                let mut preempt_candidates: Vec<(u64, Instant, u32, usize, u64)> = Vec::new();
+                for (&piece_idx, piece) in &self.in_flight {
+                    if !peer_bf.has(piece_idx) {
+                        continue;
+                    }
+                    for (b_idx, b) in piece.blocks.iter().enumerate() {
+                        if b.received || b.requested_by.len() != 1 {
+                            continue;
+                        }
+                        let (holder_pk, req_ts) = b.requested_by[0];
+                        if holder_pk == peer_key
+                            || now.saturating_duration_since(req_ts) < eft_preempt_min_age
+                        {
+                            continue;
+                        }
+                        let Some(&holder_rate) = self.peer_rates.get(&holder_pk) else {
+                            continue;
+                        };
+                        if holder_rate == 0
+                            || peer_rate_bps < holder_rate.saturating_mul(eft_preempt_ratio)
+                        {
+                            continue;
+                        }
+                        let holder_q = holder_blocks.get(&holder_pk).copied().unwrap_or(0);
+                        let holder_eta_ms = ((holder_q as u64)
+                            .saturating_mul(BLOCK_SIZE as u64)
+                            .saturating_mul(1000))
+                            / holder_rate;
+                        if holder_eta_ms > allowed_horizon_ms {
+                            preempt_candidates.push((
+                                holder_eta_ms,
+                                req_ts,
+                                piece_idx,
+                                b_idx,
+                                holder_pk,
+                            ));
+                        }
+                    }
+                }
+                preempt_candidates
+                    .sort_by_key(|&(eta, ts, p_idx, b_idx, _)| (Reverse(eta), ts, p_idx, b_idx));
+                for (_, _, piece_idx, b_idx, holder_pk) in preempt_candidates {
+                    if out.len() >= effective_max_count || eft_preempted >= 32 {
+                        break;
+                    }
+                    let holder_rate = self.peer_rates.get(&holder_pk).copied().unwrap_or(0);
+                    if holder_rate == 0 {
+                        continue;
+                    }
+                    let holder_q = holder_blocks.get(&holder_pk).copied().unwrap_or(0);
+                    let holder_eta_ms = ((holder_q as u64)
+                        .saturating_mul(BLOCK_SIZE as u64)
+                        .saturating_mul(1000))
+                        / holder_rate;
+                    if holder_eta_ms <= allowed_horizon_ms {
+                        continue;
+                    }
+                    if let Some(piece) = self.in_flight.get_mut(&piece_idx) {
+                        let b = &mut piece.blocks[b_idx];
+                        if !b.received
+                            && b.requested_by.len() == 1
+                            && b.requested_by[0].0 == holder_pk
+                        {
+                            b.requested_by.clear();
+                            b.requested_by.push((peer_key, now));
+                            self.pending_timeout_cancels
+                                .push((holder_pk, piece_idx, b.begin, b.length));
+                            out.push(BlockRequest {
+                                index: piece_idx,
+                                begin: b.begin,
+                                length: b.length,
+                            });
+                            if let Some(cnt) = holder_blocks.get_mut(&holder_pk) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                            eft_preempted += 1;
+                            if let Some(ref tel) = self.telemetry {
+                                tel.eft_straggler_preemptions
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Universal endgame mode: whenever zero unopened pieces remain, rescue stalled blocks
         // across all remaining in-flight pieces with 3-tier age gating so > endgame_thresh partial
-        // pieces never block completion.
-        if out.len() < max_count && !any_unopened && !self.in_flight.is_empty() {
+        // pieces never block completion. Skip blind hedging if EFT just cleanly preempted blocks.
+        if out.len() < effective_max_count
+            && eft_preempted == 0
+            && !any_unopened
+            && !self.in_flight.is_empty()
+        {
             let wide_tail = self.in_flight.len() > endgame_thresh;
             if wide_tail && peer_rate_bps > 0 && peer_rate_bps < 2 * 1024 * 1024 {
                 return out;
             }
             let very_wide_tail = self.in_flight.len() > 48;
             let medium_tail = !wide_tail && self.in_flight.len() > 4;
-            let min_age = if self.piece_sizes.len() <= 2 {
+            let small_eft_guard =
+                self.piece_sizes.len() <= 32 && eft_active && self.in_flight.len() > 2;
+            let mut min_age = if self.piece_sizes.len() <= 2 {
                 Duration::ZERO
             } else if very_wide_tail {
                 Duration::from_millis(
@@ -675,6 +881,9 @@ impl PiecePicker {
             } else {
                 Duration::from_millis(self.dials.endgame_age_gate_ms.load(Ordering::Relaxed))
             };
+            if small_eft_guard {
+                min_age = min_age.max(eft_preempt_min_age);
+            }
             let hedge_room = if wide_tail {
                 let peer_active_blocks: usize = self
                     .in_flight
@@ -691,13 +900,14 @@ impl PiecePicker {
             }
             let tail_budget = self.dials.endgame_budget_tail.load(Ordering::Relaxed) as usize;
             let max_fanout_dial = self.dials.endgame_max_fanout.load(Ordering::Relaxed) as usize;
-            let endgame_budget = max_count.saturating_sub(out.len()).min(hedge_room).min(
-                if self.in_flight.len() <= 4 {
+            let endgame_budget = effective_max_count
+                .saturating_sub(out.len())
+                .min(hedge_room)
+                .min(if self.in_flight.len() <= 4 {
                     tail_budget
                 } else {
                     1
-                },
-            );
+                });
             let mut candidates: Vec<(Instant, u32, usize)> = Vec::new();
             let enforce_piece_idle = self.piece_sizes.len() > 2;
             for (&piece_idx, piece) in &self.in_flight {
@@ -736,7 +946,7 @@ impl PiecePicker {
                     {
                         continue;
                     }
-                    let max_fanout = if very_wide_tail {
+                    let mut max_fanout = if very_wide_tail {
                         2
                     } else if wide_tail {
                         if age >= Duration::from_secs(4) {
@@ -759,6 +969,9 @@ impl PiecePicker {
                     } else {
                         2
                     };
+                    if small_eft_guard && age < Duration::from_secs(4) {
+                        max_fanout = max_fanout.min(2);
+                    }
                     if !b.received
                         && b.requested_by.len() < max_fanout
                         && !b.requested_by.iter().any(|(p, _)| *p == peer_key)
@@ -903,7 +1116,12 @@ impl PiecePicker {
 
     pub fn commit_verified_piece(&mut self, index: u32) {
         self.in_flight.remove(&index);
-        self.have.set(index);
+        if !self.have.has(index) {
+            if let Some(&sz) = self.piece_sizes.get(index as usize) {
+                self.remaining_bytes = self.remaining_bytes.saturating_sub(sz as u64);
+            }
+            self.have.set(index);
+        }
     }
 
     pub fn fail_piece(&mut self, index: u32) {
@@ -1622,5 +1840,136 @@ mod tests {
         );
         assert_eq!(p3_reqs.len(), 1);
         assert_eq!(p3_reqs[0].index, 1, "must not exceed fanout=2 on piece 0");
+    }
+
+    #[test]
+    fn eft_makespan_gate_allocates_proportionally_and_gates_slow_peer_new_pieces() {
+        let now = Instant::now();
+        // 20 pieces x 1 MiB = 20 MiB total; swarm = 20 MiB/s -> T_finish = 1000ms, horizon = 3000ms.
+        let piece_sz = 1024 * 1024usize;
+        let map = dummy_map(20, piece_sz as u64, 20 * piece_sz as u64);
+        let mut picker = PiecePicker::new(Bitfield::new(20), &map);
+        let dials = Arc::new(BtTuningDials::default());
+        let tel = Arc::new(BtTelemetryCounters::default());
+        picker.set_runtime_hooks(
+            dials,
+            Arc::clone(&tel),
+            Arc::new(PieceBufferPool::default()),
+        );
+        let bf = Bitfield::full(20);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+
+        let swarm_bps = 20 * 1024 * 1024;
+        // Slow peer @ 200 KiB/s has max_total_blocks = (200 KiB/s * 3.0s) / 16 KiB = 37 blocks,
+        // and cannot open a whole 1 MiB piece (64 blocks -> 5120ms > 3000ms horizon).
+        let slow_reqs = picker.next_requests_with_swarm_context(
+            1,
+            &bf,
+            64,
+            now,
+            200 * 1024,
+            swarm_bps,
+            Some(0),
+        );
+        assert_eq!(slow_reqs.len(), 0);
+        assert!(tel.eft_slow_peer_gated_hits.load(Ordering::Relaxed) >= 1);
+
+        // Fast peer @ 20 MiB/s is NOT gated and opens a piece immediately; then slow peer assists
+        // up to its 37-block (16 KiB) horizon slice!
+        let fast_reqs =
+            picker.next_requests_with_swarm_context(2, &bf, 16, now, swarm_bps, swarm_bps, Some(0));
+        assert_eq!(fast_reqs.len(), 16);
+
+        let slow_assist = picker.next_requests_with_swarm_context(
+            1,
+            &bf,
+            64,
+            now,
+            200 * 1024,
+            swarm_bps,
+            Some(0),
+        );
+        assert!(
+            !slow_assist.is_empty() && slow_assist.len() <= 37,
+            "slow peer must assist only blocks fitting in horizon (got {})",
+            slow_assist.len()
+        );
+    }
+
+    #[test]
+    fn eft_predictive_preemption_trims_straggler_with_bep3_cancel_into_window() {
+        let now = Instant::now();
+        // 4 pieces x 256 KiB = 1 MiB (64 blocks total). T_finish @ 10 MiB/s = 100ms, horizon = 2100ms.
+        let piece_sz = 256 * 1024usize;
+        let map = dummy_map(4, piece_sz as u64, 4 * piece_sz as u64);
+        let mut picker = PiecePicker::new(Bitfield::new(4), &map);
+        let dials = Arc::new(BtTuningDials::default());
+        let tel = Arc::new(BtTelemetryCounters::default());
+        picker.set_runtime_hooks(
+            dials,
+            Arc::clone(&tel),
+            Arc::new(PieceBufferPool::default()),
+        );
+        let bf = Bitfield::full(4);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+
+        // Slow peer @ 200 KiB/s opens all 64 blocks before fast peer ramps (ETA = 5120ms > 2100ms).
+        // With 1 MiB at 200 KiB/s, T_finish=5000ms so slow peer is not initially gated.
+        let initial = picker.next_requests_with_swarm_context(
+            1,
+            &bf,
+            64,
+            now,
+            200 * 1024,
+            200 * 1024,
+            Some(0),
+        );
+        assert_eq!(initial.len(), 64);
+
+        // 1.1s later (> 1000ms eft_preempt_min_age_ms), fast peer @ 10 MiB/s enters (T_finish=100ms, horizon=2100ms).
+        // Fast peer preempts slow peer's excess blocks down until slow peer's remaining ETA <= 2100ms (~26 blocks).
+        let fast_reqs = picker.next_requests_with_swarm_context(
+            2,
+            &bf,
+            64,
+            now + Duration::from_millis(1100),
+            10 * 1024 * 1024,
+            10 * 1024 * 1024,
+            Some(0),
+        );
+        assert_eq!(fast_reqs.len(), 32);
+        let cancels = picker.take_timeout_cancels();
+        assert_eq!(cancels.len(), 32);
+        assert!(cancels.iter().all(|(pk, _, _, _)| *pk == 1));
+        assert_eq!(tel.eft_straggler_preemptions.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn eft_cold_start_and_sole_slow_peer_are_never_starved() {
+        let now = Instant::now();
+        let piece_sz = 256 * 1024usize;
+        let map = dummy_map(4, piece_sz as u64, 4 * piece_sz as u64);
+        let mut picker = PiecePicker::new(Bitfield::new(4), &map);
+        let bf = Bitfield::full(4);
+        picker.on_peer_bitfield(&bf);
+
+        // Unmeasured cold-start peer (rate == 0) in a 20 MiB/s swarm must NEVER be gated.
+        let cold =
+            picker.next_requests_with_swarm_context(1, &bf, 16, now, 0, 20 * 1024 * 1024, Some(0));
+        assert_eq!(cold.len(), 16);
+
+        // Sole slow peer (200 KiB/s, below 512 KiB/s floor) must NEVER be gated.
+        let sole = picker.next_requests_with_swarm_context(
+            2,
+            &bf,
+            16,
+            now,
+            200 * 1024,
+            200 * 1024,
+            Some(0),
+        );
+        assert_eq!(sole.len(), 16);
     }
 }

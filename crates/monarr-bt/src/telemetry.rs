@@ -90,6 +90,8 @@ pub struct BtTelemetryCounters {
     pub evictions_slow_turnover: AtomicU64,
     pub write_budget_wait_count: AtomicU64,
     pub write_budget_wait_us_total: AtomicU64,
+    pub eft_slow_peer_gated_hits: AtomicU64,
+    pub eft_straggler_preemptions: AtomicU64,
 
     recent_security_events: Mutex<VecDeque<BtSecurityEvent>>,
     security_log_tx: Mutex<Option<tokio::sync::mpsc::Sender<BtSecurityEvent>>>,
@@ -214,6 +216,8 @@ impl BtTelemetryCounters {
             evictions_slow_turnover: self.evictions_slow_turnover.load(Ordering::Relaxed),
             write_budget_wait_count: self.write_budget_wait_count.load(Ordering::Relaxed),
             write_budget_wait_us_total: self.write_budget_wait_us_total.load(Ordering::Relaxed),
+            eft_slow_peer_gated_hits: self.eft_slow_peer_gated_hits.load(Ordering::Relaxed),
+            eft_straggler_preemptions: self.eft_straggler_preemptions.load(Ordering::Relaxed),
         }
     }
 }
@@ -307,6 +311,10 @@ pub struct BtGlobalCountersSnapshot {
     pub write_budget_wait_count: u64,
     #[serde(default)]
     pub write_budget_wait_us_total: u64,
+    #[serde(default)]
+    pub eft_slow_peer_gated_hits: u64,
+    #[serde(default)]
+    pub eft_straggler_preemptions: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
