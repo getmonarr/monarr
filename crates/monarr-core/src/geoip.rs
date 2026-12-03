@@ -748,6 +748,16 @@ impl GeoResolver {
         Ok(())
     }
 
+    pub fn reload_asn_from_reader(&self, reader: MmdbReader, path_label: Option<String>) {
+        if let Ok(mut dbs) = self.dbs.write() {
+            dbs.asn = Some(Arc::new(reader));
+            dbs.asn_path = path_label;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
     pub fn info(&self) -> GeoResolverInfo {
         let cache_entries = self.cache.lock().map(|c| c.len()).unwrap_or(0);
         let dbs = self.dbs.read().ok();

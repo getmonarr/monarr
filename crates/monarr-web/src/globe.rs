@@ -181,14 +181,26 @@ pub(crate) async fn api_globe_set_home(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct GlobeDownloadAtlasReq {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
 pub(crate) async fn api_globe_download_atlas(
     State(st): State<WebAppState>,
     headers: HeaderMap,
+    body: Option<Json<GlobeDownloadAtlasReq>>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.globe_download_atlas().await {
+    let kind = body
+        .and_then(|Json(req)| req.kind)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "city".to_string());
+    match st.control.globe_download_atlas_kind(&kind).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

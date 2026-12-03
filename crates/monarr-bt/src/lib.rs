@@ -3,6 +3,8 @@ pub mod controller;
 #[cfg(feature = "bt-public-discovery")]
 pub mod dht;
 pub mod dials;
+pub mod lsd;
+pub mod metadata_exchange;
 pub mod metainfo;
 pub mod pex;
 pub mod piece_picker;
@@ -817,6 +819,9 @@ impl NativeBtEngine {
             0,
             pre_verified,
         ));
+        if let Some(raw) = raw_torrent.as_deref() {
+            entry.set_raw_info_from_torrent_bytes(raw);
+        }
 
         {
             let mut guard = self.entries.write().await;

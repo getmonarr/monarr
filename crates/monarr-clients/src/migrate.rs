@@ -173,9 +173,10 @@ pub async fn migrate_transfers(
             .or_else(|| meta.tracker_domain());
 
         if req.target_backend == TransferBackendKind::NativeBt
-            && resolved_domain
-                .as_deref()
-                .is_some_and(crate::is_strict_whitelist_tracker_domain)
+            && resolved_domain.as_deref().is_some_and(|d| {
+                crate::is_strict_whitelist_tracker_domain(d)
+                    && !router.is_native_bt_tracker_approved(d)
+            })
         {
             report.skipped += 1;
             report.items.push(TransferMigrationItem {

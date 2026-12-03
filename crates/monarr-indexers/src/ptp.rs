@@ -92,13 +92,6 @@ impl PtpAdapter {
             })?;
 
         let status = resp.status();
-        if !status.is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: "ptp".to_string(),
-                message: format!("PTP verification failed with HTTP {status}"),
-            });
-        }
-
         let body = resp.text().await.map_err(|e| MonarrError::Indexer {
             indexer: "ptp".to_string(),
             message: scrub_secrets(
@@ -106,6 +99,18 @@ impl PtpAdapter {
                 &[user, key],
             ),
         })?;
+        if !status.is_success() {
+            let detail = sanitize_error_snippet(&body, &[user, key]);
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+            return Err(MonarrError::Indexer {
+                indexer: "ptp".to_string(),
+                message: format!("PTP verification failed with HTTP {status}{suffix}"),
+            });
+        }
 
         let json: Value = serde_json::from_str(&body).map_err(|_| MonarrError::Indexer {
             indexer: "ptp".to_string(),
@@ -323,11 +328,18 @@ impl PtpAdapter {
                 indexer: self.cfg.id.clone(),
                 message: format!("invalid PTP indexer url: {e}"),
             })?;
+        let has_imdb = query.imdb_id.as_deref().and_then(normalize_imdb).is_some();
+        let has_text = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let is_rss = !has_imdb && !has_text;
         {
             let mut qp = parsed.query_pairs_mut();
             qp.append_pair("action", "advanced");
             qp.append_pair("json", "noredirect");
-            qp.append_pair("order_by", "seeders");
+            qp.append_pair("order_by", if is_rss { "time" } else { "seeders" });
             qp.append_pair("order_way", "desc");
             qp.append_pair("grouping", "0");
 
@@ -378,17 +390,23 @@ impl IndexerClient for PtpAdapter {
                 ),
             })?;
 
-        if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("PTP search failed with HTTP {}", resp.status()),
-            });
-        }
-
+        let status = resp.status();
         let body = resp.text().await.map_err(|e| MonarrError::Indexer {
             indexer: self.cfg.id.clone(),
             message: scrub_secrets(&format!("PTP response read failed: {e}"), &[api_user, api_key]),
         })?;
+        if !status.is_success() {
+            let detail = sanitize_error_snippet(&body, &[api_user, api_key]);
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("PTP search failed with HTTP {status}{suffix}"),
+            });
+        }
 
         let json: Value = serde_json::from_str(&body).map_err(|_| MonarrError::Indexer {
             indexer: self.cfg.id.clone(),
@@ -547,6 +565,16 @@ fn scrub_secrets(input: &str, secrets: &[&str]) -> String {
         if !secret.is_empty() {
             out = out.replace(secret, "[REDACTED]");
         }
+    }
+    out
+}
+
+fn sanitize_error_snippet(body: &str, secrets: &[&str]) -> String {
+    let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let scrubbed = scrub_secrets(&normalized, secrets);
+    let mut out = String::new();
+    for ch in scrubbed.chars().take(200) {
+        out.push(ch);
     }
     out
 }
@@ -797,5 +825,57 @@ mod tests {
             .unwrap();
         assert!(empty.is_empty());
         assert!(adapter.test_connection().await.unwrap().contains("PTP OK"));
+    }
+
+    #[tokio::test]
+    async fn ptp_rss_uses_order_by_time_and_4xx_errors_surface_sanitized_reason() {
+        let app = Router::new().route(
+            "/torrents.php",
+            get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                let api_key = headers.get("apikey").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if api_key == "bad-secret-key" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "{\"Status\":\"Error\",\"Message\":\"invalid key bad-secret-key\"}".to_string(),
+                    );
+                }
+                assert_eq!(params.get("order_by").map(String::as_str), Some("time"));
+                assert!(!params.contains_key("searchstr"));
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "AuthKey": "a",
+                        "PassKey": "p",
+                        "Movies": []
+                    })
+                    .to_string(),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = test_http();
+        let base = format!("http://{addr}");
+        let mut cfg = make_cfg(base);
+        cfg.api_user = Some(SecretString::new("u-1"));
+        cfg.api_key = Some(SecretString::new("good-key"));
+        let adapter = PtpAdapter::new(cfg.clone(), http.clone());
+        let rss = adapter.search(&SearchQuery::default()).await.unwrap();
+        assert!(rss.is_empty());
+
+        cfg.api_key = Some(SecretString::new("bad-secret-key"));
+        let err = PtpAdapter::new(cfg, http)
+            .search(&SearchQuery::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 400"));
+        assert!(err.contains("invalid key"));
+        assert!(!err.contains("bad-secret-key"));
     }
 }

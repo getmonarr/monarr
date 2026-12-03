@@ -201,6 +201,20 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-page-body">
 <div id="overview-onboarding-banner" class="onb-overview-banner hidden"></div>
 <div id="overview-kpis" class="kpi-grid"></div>
+<div id="cutover-readiness-card" class="card cutover-card">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;min-width:0;">
+<h2>Cutover Readiness</h2>
+<span id="cutover-mode-pill" class="pill muted">checking...</span>
+<span id="cutover-overall-pill" class="pill muted">Checking</span>
+</div>
+<div class="flex" style="gap:6px;flex-shrink:0;">
+<button id="btn-refresh-cutover" class="btn sm" type="button" onclick="refreshCutoverReadiness()">Refresh</button>
+</div>
+</div>
+<div id="cutover-summary-row" class="cutover-summary-grid"></div>
+<div id="cutover-checks-list" class="cutover-checks-list"></div>
+</div>
 <div id="overview-plex-sessions" class="card hidden">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
@@ -756,6 +770,10 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="globe-atlas-install-wrap" class="view-stack" style="gap:6px;">
 <button id="globe-atlas-dl-btn" class="btn sm primary" type="button" data-gaction="downloadAtlas">Download Free City Atlas (DB-IP Lite)</button>
 <div class="small muted">Or configure <span class="mono">geoip_city_mmdb</span> / <span class="mono">geoip_asn_mmdb</span> in <span class="mono">monarr.toml</span>.</div>
+</div>
+<div id="globe-asn-status" class="small muted"></div>
+<div id="globe-asn-install-wrap" class="view-stack" style="gap:6px;">
+<button id="globe-asn-dl-btn" class="btn sm" type="button" data-gaction="downloadAsnAtlas">Download Free ASN/ISP Atlas (DB-IP Lite)</button>
 </div>
 </div>
 <div class="subbox view-stack" style="gap:8px;margin-bottom:10px;">
