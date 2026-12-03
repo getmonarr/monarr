@@ -441,8 +441,43 @@ async fn announce_http(
     parse_http_announce_response(&raw)
 }
 
+/// Decode BEP-23 compact IPv4 peers (6 bytes per peer: 4-byte IPv4 + 2-byte big-endian port).
+/// Safely ignores any truncated trailing bytes without panicking.
+pub fn parse_compact_peers_v4(compact: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::with_capacity(compact.len() / 6);
+    for chunk in compact.chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if port > 0 && !ip.is_unspecified() {
+            peers.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    peers
+}
+
+/// Decode BEP-7 / BEP-23 compact IPv6 peers (18 bytes per peer: 16-byte big-endian IPv6 + 2-byte big-endian port).
+/// Safely ignores any truncated trailing bytes without panicking.
+pub fn parse_compact_peers_v6(compact: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::with_capacity(compact.len() / 18);
+    for chunk in compact.chunks_exact(18) {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&chunk[..16]);
+        let ip = Ipv6Addr::from(octets);
+        let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+        if port > 0 && !ip.is_unspecified() {
+            peers.push(SocketAddr::new(IpAddr::V6(ip), port));
+        }
+    }
+    peers
+}
+
 pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
     let val = decode(raw)?;
+    if !matches!(val, BencodeValue::Dict(_)) {
+        return Err(MonarrError::Parse(
+            "tracker announce response is not a bencode dict".into(),
+        ));
+    }
     if let Some(failure) = val
         .dict_get("failure reason")
         .and_then(BencodeValue::as_str)
@@ -479,13 +514,7 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
     if let Some(p) = val.dict_get("peers") {
         match p {
             BencodeValue::Bytes(compact) => {
-                for chunk in compact.chunks_exact(6) {
-                    let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-                    let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-                    if port > 0 {
-                        peers.push(SocketAddr::new(IpAddr::V4(ip), port));
-                    }
-                }
+                peers.extend(parse_compact_peers_v4(compact));
             }
             BencodeValue::List(list) => {
                 for item in list {
@@ -496,7 +525,9 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
                             .and_then(|v| u16::try_from(v).ok()),
                     ) {
                         if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                            peers.push(SocketAddr::new(ip, port));
+                            if port > 0 && !ip.is_unspecified() {
+                                peers.push(SocketAddr::new(ip, port));
+                            }
                         }
                     }
                 }
@@ -505,15 +536,7 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
         }
     }
     if let Some(compact6) = val.dict_get("peers6").and_then(BencodeValue::as_bytes) {
-        for chunk in compact6.chunks_exact(18) {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&chunk[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
-            if port > 0 {
-                peers.push(SocketAddr::new(IpAddr::V6(ip), port));
-            }
-        }
+        peers.extend(parse_compact_peers_v6(compact6));
     }
 
     Ok(AnnounceResponse {
@@ -699,5 +722,67 @@ mod tests {
         assert!(session
             .plan_announce(AnnounceEvent::None, 4096, false, due_at, false)
             .is_some());
+    }
+
+    #[test]
+    fn parse_http_announce_response_decodes_compact_ipv6_peers6_and_mixed_peers() {
+        use std::collections::BTreeMap;
+
+        let v4_peer: SocketAddr = "203.0.113.42:51413".parse().unwrap();
+        let v6_peer_a: SocketAddr = "[2001:db8::10]:6881".parse().unwrap();
+        let v6_peer_b: SocketAddr = "[2001:db8:cafe::2]:51414".parse().unwrap();
+
+        let mut peers4 = Vec::new();
+        if let SocketAddr::V4(v4) = v4_peer {
+            peers4.extend_from_slice(&v4.ip().octets());
+            peers4.extend_from_slice(&v4.port().to_be_bytes());
+        }
+
+        let mut peers6 = Vec::new();
+        for addr in [v6_peer_a, v6_peer_b] {
+            if let SocketAddr::V6(v6) = addr {
+                peers6.extend_from_slice(&v6.ip().octets());
+                peers6.extend_from_slice(&v6.port().to_be_bytes());
+            }
+        }
+        // Append an unspecified IPv6 and a zero-port IPv6 that must be filtered out,
+        // plus 5 truncated trailing bytes that must not panic.
+        peers6.extend_from_slice(&Ipv6Addr::UNSPECIFIED.octets());
+        peers6.extend_from_slice(&6881u16.to_be_bytes());
+        peers6.extend_from_slice(&"2001:db8::99".parse::<Ipv6Addr>().unwrap().octets());
+        peers6.extend_from_slice(&0u16.to_be_bytes());
+        peers6.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BencodeValue::Int(900));
+        dict.insert(b"min interval".to_vec(), BencodeValue::Int(60));
+        dict.insert(b"complete".to_vec(), BencodeValue::Int(12));
+        dict.insert(b"incomplete".to_vec(), BencodeValue::Int(4));
+        dict.insert(b"peers".to_vec(), BencodeValue::Bytes(peers4));
+        dict.insert(b"peers6".to_vec(), BencodeValue::Bytes(peers6));
+
+        let raw = BencodeValue::Dict(dict).encode();
+        let resp = parse_http_announce_response(&raw).unwrap();
+        assert_eq!(resp.interval, 900);
+        assert_eq!(resp.min_interval, Some(60));
+        assert_eq!(resp.complete, Some(12));
+        assert_eq!(resp.incomplete, Some(4));
+        assert_eq!(resp.peers, vec![v4_peer, v6_peer_a, v6_peer_b]);
+    }
+
+    #[test]
+    fn parse_compact_peers6_handles_short_and_truncated_buffers_without_panic() {
+        assert!(parse_compact_peers_v6(&[]).is_empty());
+        assert!(parse_compact_peers_v6(&[1, 2, 3, 4, 5]).is_empty());
+        assert!(parse_compact_peers_v6(&[0x20; 17]).is_empty());
+
+        let mut one_plus_tail = Vec::new();
+        let expected: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        if let SocketAddr::V6(v6) = expected {
+            one_plus_tail.extend_from_slice(&v6.ip().octets());
+            one_plus_tail.extend_from_slice(&v6.port().to_be_bytes());
+        }
+        one_plus_tail.extend_from_slice(&[0xff; 17]);
+        assert_eq!(parse_compact_peers_v6(&one_plus_tail), vec![expected]);
     }
 }

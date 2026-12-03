@@ -3,6 +3,8 @@ pub mod controller;
 #[cfg(feature = "bt-public-discovery")]
 pub mod dht;
 pub mod dials;
+pub mod lsd;
+pub mod metadata_exchange;
 pub mod metainfo;
 pub mod pex;
 pub mod piece_picker;

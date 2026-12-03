@@ -10983,4 +10983,151 @@ mod tests {
             .unwrap();
         assert_eq!(fan.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn cutover_readiness_enforces_auth_and_returns_checks() {
+        struct CutoverMockControl;
+        #[async_trait]
+        impl ControlPlane for CutoverMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "status": "ok" }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("not used".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn cutover_readiness(&self) -> Result<Value> {
+                Ok(json!({
+                    "mode": "canary_shadow",
+                    "lock_runtime_mutations": true,
+                    "allow_tv_mutations_in_shadow": true,
+                    "allow_movie_mutations_in_shadow": false,
+                    "tv_automation": { "enabled": true, "dry_run": false, "canary_count": 2 },
+                    "movie_automation": { "enabled": false, "dry_run": true, "canary_count": 0 },
+                    "qbittorrent": {
+                        "configured": true,
+                        "read_only": true,
+                        "allowed_write_categories": ["tv-canary"]
+                    },
+                    "guardian": { "dry_run": true, "lock_dry_run": true },
+                    "racer": { "listen_only": true },
+                    "plex": {
+                        "enabled": true,
+                        "configured": true,
+                        "media_plex_configured": true,
+                        "path_mappings_count": 0
+                    },
+                    "bt_native": { "approved_private_trackers": [], "strict_mode": "strict" },
+                    "rss_mib": 64.5,
+                    "checks": [
+                        { "id": "shadow_lock", "label": "Mutation Policy", "status": "ok", "detail": "canary_shadow" },
+                        { "id": "qbittorrent", "label": "qBittorrent Write Scope", "status": "ok", "detail": "scoped" },
+                        { "id": "plex_paths", "label": "Plex Integration & Path Mappings", "status": "ok", "detail": "media plex configured" },
+                        { "id": "guardian", "label": "HnR Guardian Dry-Run Guard", "status": "ok", "detail": "dry_run=true" },
+                        { "id": "bt_whitelist", "label": "Native BT Whitelist Interlock", "status": "ok", "detail": "blocked" },
+                        { "id": "memory_headroom", "label": "Container RSS Headroom", "status": "ok", "detail": "64.5 MiB RSS" }
+                    ]
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("cutover-tok")),
+                    ..WebConfig::default()
+                },
+                control: Arc::new(CutoverMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let no_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                no_auth.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "expected 401 or 403 without token, got {}",
+            no_auth.status()
+        );
+
+        let bad_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                bad_auth.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "expected 401 or 403 with invalid token, got {}",
+            bad_auth.status()
+        );
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .header(header::AUTHORIZATION, "Bearer cutover-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["mode"], "canary_shadow");
+        assert_eq!(body["plex"]["configured"], true);
+        assert_eq!(body["plex"]["media_plex_configured"], true);
+        let checks = body["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 6);
+        let ids: Vec<&str> = checks
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "shadow_lock",
+            "qbittorrent",
+            "plex_paths",
+            "guardian",
+            "bt_whitelist",
+            "memory_headroom",
+        ] {
+            assert!(ids.contains(&expected), "missing check id {expected}");
+        }
+    }
 }

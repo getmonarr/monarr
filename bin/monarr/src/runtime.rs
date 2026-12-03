@@ -7054,7 +7054,7 @@ impl ControlPlane for MonarrRuntime {
             .unwrap_or_default();
 
         let plex_enabled = cfg.modules.is_enabled(ModuleId::Plex);
-        let plex_configured = cfg
+        let dedicated_plex_configured = cfg
             .plex
             .url
             .as_deref()
@@ -7064,11 +7064,54 @@ impl ControlPlane for MonarrRuntime {
                 .token
                 .as_ref()
                 .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let media_plex_configured = cfg
+            .media
+            .plex_refresh_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && cfg
+                .media
+                .plex_token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let eff_plex = cfg.effective_plex_config();
+        let effective_plex_configured = eff_plex
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && eff_plex
+                .token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let plex_configured =
+            dedicated_plex_configured || media_plex_configured || effective_plex_configured;
+        let plex_tv_sections_count = cfg.media.resolved_plex_tv_section_ids().len();
+        let plex_movie_sections_count = cfg.media.resolved_plex_movie_section_ids().len();
+        let configured_media_roots: Vec<&std::path::PathBuf> =
+            if !cfg.storage.media_roots.is_empty() {
+                cfg.storage.media_roots.iter().collect()
+            } else if !cfg.media.discovery_roots.is_empty() {
+                cfg.media.discovery_roots.iter().collect()
+            } else {
+                vec![&cfg.media.tv_root, &cfg.media.movie_root]
+            };
+        let media_roots_exist = !configured_media_roots.is_empty()
+            && configured_media_roots.iter().all(|p| p.exists());
         let plex_mappings_count = cfg.plex.path_mappings.len();
         let plex_mappings_valid = cfg.plex.path_mappings.iter().all(|m| {
             !m.monarr_prefix.trim().is_empty()
+                && !m.plex_prefix.trim().is_empty()
                 && std::path::Path::new(m.monarr_prefix.trim()).exists()
         });
+        let plex_paths_status = if !plex_enabled
+            || !plex_configured
+            || !media_roots_exist
+            || (plex_mappings_count > 0 && !plex_mappings_valid)
+        {
+            "warn"
+        } else {
+            "ok"
+        };
 
         let tv_canary_count = cfg.media.tv_canary_item_ids.len();
         let movie_canary_count = cfg.media.movie_canary_item_ids.len();
@@ -7105,9 +7148,9 @@ impl ControlPlane for MonarrRuntime {
         checks.push(json!({
             "id": "plex_paths",
             "label": "Plex Integration & Path Mappings",
-            "status": if !plex_enabled || !plex_configured { "warn" } else if plex_mappings_count == 0 || !plex_mappings_valid { "warn" } else { "ok" },
+            "status": plex_paths_status,
             "detail": format!(
-                "enabled={plex_enabled}, configured={plex_configured}, path_mappings={plex_mappings_count}, roots_exist={plex_mappings_valid}"
+                "enabled={plex_enabled}, configured={plex_configured} (plex={dedicated_plex_configured}, media={media_plex_configured}), tv_sections={plex_tv_sections_count}, movie_sections={plex_movie_sections_count}, media_roots_exist={media_roots_exist}, path_mappings={plex_mappings_count}, mappings_valid={plex_mappings_valid}"
             )
         }));
         checks.push(json!({
@@ -7170,7 +7213,13 @@ impl ControlPlane for MonarrRuntime {
             "plex": {
                 "enabled": plex_enabled,
                 "configured": plex_configured,
+                "dedicated_plex_configured": dedicated_plex_configured,
+                "media_plex_configured": media_plex_configured,
+                "tv_section_ids_count": plex_tv_sections_count,
+                "movie_section_ids_count": plex_movie_sections_count,
+                "media_roots_exist": media_roots_exist,
                 "path_mappings_count": plex_mappings_count,
+                "path_mappings_valid": plex_mappings_valid,
             },
             "bt_native": {
                 "approved_private_trackers": cfg.bt_native.approved_private_trackers,
