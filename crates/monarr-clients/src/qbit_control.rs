@@ -2,9 +2,8 @@ use crate::qbit_sync::parse_qbit_tracker_rows;
 use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
 use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::{
-    GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackend, TransferBackendKind,
-    TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferState,
-    TransferTuningPatch,
+    GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackendKind,
+    TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferTuningPatch,
 };
 use futures::stream::{self, StreamExt};
 use reqwest::StatusCode;
@@ -59,6 +58,27 @@ struct QbitRawTorrentFlags {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct QbitPeerCandidateJson {
+    hash: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    dlspeed: u64,
+    #[serde(default)]
+    upspeed: u64,
+    #[serde(default)]
+    num_seeds: i64,
+    #[serde(default)]
+    num_leechs: i64,
+    #[serde(default)]
+    connections_count: i64,
+    #[serde(default)]
+    last_activity: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct QbitPeersResponse {
     #[serde(default)]
     peers: HashMap<String, QbitPeerJson>,
@@ -88,6 +108,23 @@ struct QbitPeerJson {
     connection: String,
     #[serde(default)]
     country: Option<String>,
+    #[serde(default)]
+    country_code: Option<String>,
+}
+
+fn map_qbit_peer_country(p: &QbitPeerJson) -> Option<String> {
+    p.country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            p.country
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
 }
 
 impl QbittorrentBackend {
@@ -660,59 +697,83 @@ impl QbittorrentBackend {
             }
         }
 
-        let mut transfers = self.list_transfers().await?;
-        transfers.retain(|t| {
-            matches!(
-                t.state,
-                TransferState::Downloading | TransferState::Seeding
-            ) || t.download_rate_bps > 0
-                || t.upload_rate_bps > 0
-        });
-        transfers.sort_by(|a, b| {
-            let ra = a.download_rate_bps.saturating_add(a.upload_rate_bps);
-            let rb = b.download_rate_bps.saturating_add(b.upload_rate_bps);
-            rb.cmp(&ra)
-        });
-        transfers.truncate(25);
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/info")
+            .await?;
+        let mut candidates: Vec<QbitPeerCandidateJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /api/v2/torrents/info response: {e}"),
+            })?;
 
-        let batches: Vec<Option<TorrentPeerBatch>> = stream::iter(transfers)
+        candidates.retain(|t| {
+            t.dlspeed > 0
+                || t.upspeed > 0
+                || t.connections_count > 0
+                || t.num_seeds > 0
+                || t.num_leechs > 0
+        });
+        candidates.sort_by(|a, b| {
+            let ra = a.dlspeed.saturating_add(a.upspeed);
+            let rb = b.dlspeed.saturating_add(b.upspeed);
+            let swa = a.num_seeds.max(0).saturating_add(a.num_leechs.max(0));
+            let swb = b.num_seeds.max(0).saturating_add(b.num_leechs.max(0));
+            rb.cmp(&ra)
+                .then_with(|| b.connections_count.max(0).cmp(&a.connections_count.max(0)))
+                .then_with(|| swb.cmp(&swa))
+                .then_with(|| b.last_activity.cmp(&a.last_activity))
+        });
+        candidates.truncate(80);
+
+        let batches: Vec<Option<TorrentPeerBatch>> = stream::iter(candidates)
             .map(|t| async move {
-                let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.info_hash);
+                let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.hash);
                 let body = self.get_json_or_text_with_retry(&path).await.ok()?;
                 let parsed: QbitPeersResponse = serde_json::from_str(&body).ok()?;
                 let peers: Vec<TransferPeerInfo> = parsed
                     .peers
                     .into_values()
-                    .map(|p| TransferPeerInfo {
-                        ip: p.ip,
-                        port: p.port,
-                        client: p.client,
-                        progress: p.progress,
-                        download_rate_bps: p.dl_speed,
-                        upload_rate_bps: p.up_speed,
-                        downloaded_bytes: p.downloaded,
-                        uploaded_bytes: p.uploaded,
-                        flags: p.flags,
-                        connection: p.connection,
-                        country: p.country,
-                        rtt_ms: None,
-                        is_inbound: None,
-                        have_rx_count: 0,
+                    .map(|p| {
+                        let country = map_qbit_peer_country(&p);
+                        TransferPeerInfo {
+                            ip: p.ip,
+                            port: p.port,
+                            client: p.client,
+                            progress: p.progress,
+                            download_rate_bps: p.dl_speed,
+                            upload_rate_bps: p.up_speed,
+                            downloaded_bytes: p.downloaded,
+                            uploaded_bytes: p.uploaded,
+                            flags: p.flags,
+                            connection: p.connection,
+                            country,
+                            rtt_ms: None,
+                            is_inbound: None,
+                            have_rx_count: 0,
+                        }
                     })
                     .collect();
                 if peers.is_empty() {
                     return None;
                 }
+                let candidate_peers = usize::try_from(
+                    t.num_seeds
+                        .max(0)
+                        .saturating_add(t.num_leechs.max(0))
+                        .max(t.connections_count.max(0)),
+                )
+                .unwrap_or(0)
+                .max(peers.len());
                 Some(TorrentPeerBatch {
-                    info_hash: t.info_hash,
+                    info_hash: t.hash,
                     name: t.name,
                     backend: TransferBackendKind::Qbittorrent,
-                    state: t.state,
-                    candidate_peers: 0,
+                    state: Self::map_state(&t.state),
+                    candidate_peers,
                     peers,
                 })
             })
-            .buffer_unordered(4)
+            .buffer_unordered(8)
             .collect()
             .await;
 
@@ -720,5 +781,28 @@ impl QbittorrentBackend {
         let mut guard = self.globe_peers_cache.lock().await;
         *guard = Some((std::time::Instant::now(), out.clone()));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qbit_peer_json_prefers_country_code_over_full_country_name() {
+        let with_both: QbitPeerJson = serde_json::from_str(
+            r#"{"ip":"1.2.3.4","port":51413,"country":"United States","country_code":"us"}"#,
+        )
+        .unwrap();
+        assert_eq!(map_qbit_peer_country(&with_both).as_deref(), Some("us"));
+
+        let empty_code: QbitPeerJson = serde_json::from_str(
+            r#"{"ip":"1.2.3.4","port":51413,"country":"Netherlands","country_code":"  "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_qbit_peer_country(&empty_code).as_deref(),
+            Some("Netherlands")
+        );
     }
 }

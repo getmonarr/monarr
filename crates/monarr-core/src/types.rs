@@ -841,12 +841,29 @@ pub struct GlobeAtlasStatus {
     pub fallback_mode: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobeBackendSummary {
+    pub backend: TransferBackendKind,
+    pub label: String,
+    pub reachable: bool,
+    pub read_only: bool,
+    pub active_torrents: usize,
+    pub total_peers: usize,
+    pub mapped_peers: usize,
+    pub dl_bps: u64,
+    pub ul_bps: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobeSnapshot {
     pub captured_at: DateTime<Utc>,
     pub home: GlobeHomeAnchor,
     pub atlas: GlobeAtlasStatus,
     pub stats: GlobeStats,
+    #[serde(default)]
+    pub active_backend: Option<TransferBackendKind>,
+    #[serde(default)]
+    pub backends: Vec<GlobeBackendSummary>,
     pub torrents: Vec<GlobeTorrentSummary>,
     pub peers: Vec<GlobePeerView>,
     pub pulses: Vec<GlobePulse>,
@@ -857,6 +874,10 @@ pub struct GlobeDelta {
     pub captured_at: DateTime<Utc>,
     pub home: GlobeHomeAnchor,
     pub stats: GlobeStats,
+    #[serde(default)]
+    pub active_backend: Option<TransferBackendKind>,
+    #[serde(default)]
+    pub backends: Vec<GlobeBackendSummary>,
     pub torrents: Vec<GlobeTorrentSummary>,
     pub upsert: Vec<GlobePeerView>,
     pub remove: Vec<String>,

@@ -573,7 +573,11 @@ pub trait ControlPlane: Send + Sync {
     async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("crossseed".into()))
     }
-    async fn globe_snapshot(&self, _info_hash: Option<&str>) -> Result<Value> {
+    async fn globe_snapshot(
+        &self,
+        _info_hash: Option<&str>,
+        _backend: Option<&str>,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
     async fn globe_status(&self) -> Result<Value> {
@@ -584,6 +588,7 @@ pub trait ControlPlane: Send + Sync {
         _mode: &str,
         _range: &str,
         _info_hash: Option<&str>,
+        _backend: Option<&str>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
@@ -594,6 +599,9 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
     async fn globe_download_atlas(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_geocode(&self, _query: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
 }

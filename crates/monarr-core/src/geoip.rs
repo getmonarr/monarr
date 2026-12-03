@@ -711,17 +711,16 @@ impl GeoResolver {
 
         if loc.precision == GeoPrecision::Unknown {
             if let Some(code) = loc.country_code.as_deref().or(hint_country) {
-                if let Some((cname, clat, clon)) = country_centroid(code) {
-                    let upper = code.trim().to_ascii_uppercase();
+                if let Some((iso2, cname, clat, clon)) = country_centroid_any(code) {
                     loc = GeoLocation {
                         lat: clat,
                         lon: clon,
-                        country_code: Some(upper.clone()),
+                        country_code: Some(iso2.to_string()),
                         country_name: Some(cname.to_string()),
                         city: None,
                         subdivision: None,
-                        area_label: format!("{cname} ({upper})"),
-                        geo_key: format!("CC:{upper}"),
+                        area_label: format!("{cname} ({iso2})"),
+                        geo_key: format!("CC:{iso2}"),
                         asn: None,
                         asn_org: None,
                         precision: GeoPrecision::CountryCentroid,
@@ -875,14 +874,56 @@ fn extract_city_location(root: &MmdbValue) -> Option<GeoLocation> {
 
 /// ISO 3166-1 alpha-2 country centroids for zero-config fallback when no City MMDB is present.
 pub fn country_centroid(iso2: &str) -> Option<(&'static str, f32, f32)> {
-    let code = iso2.trim().to_ascii_uppercase();
+    country_centroid_any(iso2).map(|(_, name, lat, lon)| (name, lat, lon))
+}
+
+/// Resolve either an ISO 3166-1 alpha-2 code (e.g. `"US"`, `"nl"`) or a full/common country name
+/// (e.g. `"United States"`, `"Netherlands"`, `"Russian Federation"`) to `(iso2, name, lat, lon)`.
+pub fn country_centroid_any(hint: &str) -> Option<(&'static str, &'static str, f32, f32)> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 2 {
+        if let Ok(idx) = COUNTRY_CENTROIDS.binary_search_by_key(&upper.as_str(), |(k, _, _, _)| *k) {
+            let (code, name, lat, lon) = COUNTRY_CENTROIDS[idx];
+            return Some((code, name, lat, lon));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let alias_iso2 = match lower.as_str() {
+        "united states of america" | "usa" | "u.s." | "u.s.a." => Some("US"),
+        "united kingdom" | "great britain" | "uk" | "england" => Some("GB"),
+        "russian federation" => Some("RU"),
+        "korea, republic of" | "republic of korea" | "south korea" => Some("KR"),
+        "korea, democratic people's republic of" | "north korea" => Some("KP"),
+        "czechia" | "czech republic" => Some("CZ"),
+        "viet nam" => Some("VN"),
+        "taiwan, province of china" | "chinese taipei" => Some("TW"),
+        "hong kong" | "hong kong sar" => Some("HK"),
+        "macao" | "macau" => Some("MO"),
+        "iran, islamic republic of" => Some("IR"),
+        "syrian arab republic" => Some("SY"),
+        "venezuela, bolivarian republic of" => Some("VE"),
+        "bolivia, plurinational state of" => Some("BO"),
+        "tanzania, united republic of" => Some("TZ"),
+        "moldova, republic of" => Some("MD"),
+        "macedonia" | "north macedonia" => Some("MK"),
+        "turkiye" | "türkiye" => Some("TR"),
+        "the netherlands" => Some("NL"),
+        _ => None,
+    };
+    if let Some(code) = alias_iso2 {
+        if let Ok(idx) = COUNTRY_CENTROIDS.binary_search_by_key(&code, |(k, _, _, _)| *k) {
+            let (c, name, lat, lon) = COUNTRY_CENTROIDS[idx];
+            return Some((c, name, lat, lon));
+        }
+    }
     COUNTRY_CENTROIDS
-        .binary_search_by_key(&code.as_str(), |(k, _, _, _)| *k)
-        .ok()
-        .map(|idx| {
-            let (_, name, lat, lon) = COUNTRY_CENTROIDS[idx];
-            (name, lat, lon)
-        })
+        .iter()
+        .find(|(_, name, _, _)| name.eq_ignore_ascii_case(trimmed))
+        .map(|&(code, name, lat, lon)| (code, name, lat, lon))
 }
 
 // Sorted alphabetically by ISO-2 code for O(log n) binary search.
@@ -1295,6 +1336,17 @@ mod tests {
         assert_eq!(loc.precision, GeoPrecision::CountryCentroid);
         assert_eq!(loc.country_code.as_deref(), Some("DE"));
         assert!(loc.lat > 40.0 && loc.lon > 5.0);
+
+        let loc_us = resolver.resolve("1.1.1.1".parse().unwrap(), Some("United States"));
+        assert_eq!(loc_us.precision, GeoPrecision::CountryCentroid);
+        assert_eq!(loc_us.country_code.as_deref(), Some("US"));
+        assert_eq!(loc_us.geo_key, "CC:US");
+        assert_eq!(loc_us.area_label, "United States (US)");
+
+        let loc_nl = resolver.resolve("9.9.9.9".parse().unwrap(), Some("nl"));
+        assert_eq!(loc_nl.precision, GeoPrecision::CountryCentroid);
+        assert_eq!(loc_nl.country_code.as_deref(), Some("NL"));
+        assert_eq!(loc_nl.geo_key, "CC:NL");
     }
 
     #[test]

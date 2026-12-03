@@ -601,67 +601,85 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div id="globe-a11y-live" class="sr-only" aria-live="polite"></div>
 <div id="globe-tooltip" class="globe-tooltip hidden"></div>
 
-<!-- Top-Left Controls & Direction Filters -->
-<div class="globe-hud globe-hud-tl">
-<div class="flex" style="gap:6px;flex-wrap:wrap;align-items:center;">
-<span class="pill ok" title="Raw peer IPs are stripped on the server and never stored">Zero-IP Privacy</span>
-<span id="globe-stat-mapped" class="pill info mono">0 mapped</span>
-<span id="globe-stat-dl" class="pill info mono" style="color:var(--accent);">↓ 0 B/s</span>
-<span id="globe-stat-ul" class="pill warn mono">↑ 0 B/s</span>
-<span id="globe-stat-private" class="pill muted mono hidden">Local/Hidden: 0</span>
+<!-- Zone 1: Unified Top Telemetry Bar -->
+<header class="globe-topbar" aria-label="Swarm Globe Controls">
+<div class="globe-topbar-left">
+<div id="globe-backend-seg" class="globe-seg" role="tablist" aria-label="Download client source">
+<button class="globe-seg-btn active" type="button" role="tab" aria-selected="true" data-gbackend="all">
+<span class="globe-dot ok"></span><span>All</span><span class="globe-seg-count" data-gcount="all">0</span>
+</button>
+<button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend="qbittorrent">
+<span class="globe-dot idle"></span><span>qBittorrent</span><span class="globe-seg-count" data-gcount="qbittorrent">0</span>
+</button>
+<button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend="native_bt">
+<span class="globe-dot idle"></span><span>Monarr BT</span><span class="globe-seg-count" data-gcount="native_bt">0</span>
+</button>
 </div>
-<div class="flex" style="gap:6px;flex-wrap:wrap;align-items:center;">
+</div>
+
+<div class="globe-topbar-center">
+<div class="globe-seg" role="tablist" aria-label="Visualization mode">
+<button class="globe-seg-btn active" type="button" role="tab" aria-selected="true" data-gmode="live">Live</button>
+<button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gmode="timelapse">Time-Lapse</button>
+<button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gmode="cumulative">History</button>
+</div>
+</div>
+
+<div class="globe-topbar-right">
+<div class="globe-kpi-strip" aria-label="Live swarm throughput">
+<span id="globe-stat-mapped" class="globe-kpi mono">0 peers</span>
+<span id="globe-stat-dl" class="globe-kpi mono is-dl">↓ 0 B/s</span>
+<span id="globe-stat-ul" class="globe-kpi mono is-ul">↑ 0 B/s</span>
+<span id="globe-stat-private" class="globe-kpi mono is-muted hidden">Local: 0</span>
+</div>
+<div class="globe-actions">
+<button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">2D Map</button>
+<button id="globe-table-btn" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">Peers</button>
+<button id="globe-settings-btn" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Home Pin &amp; Map Layers">
+<span>Setup</span><span id="globe-setup-dot" class="globe-setup-dot hidden" title="City Atlas or Home Anchor not configured"></span>
+</button>
+</div>
+</div>
+</header>
+
+<!-- Zone 2: Slim Contextual Filter Rail -->
+<div class="globe-filter-bar" aria-label="Torrent and direction filters">
 <select id="globe-torrent-select" class="globe-select" aria-label="Filter by torrent">
 <option value="">All Active Torrents (0)</option>
 </select>
-<button class="chip active" type="button" data-gdir="all">All</button>
-<button class="chip" type="button" data-gdir="feeding_us">Feeding Us</button>
-<button class="chip" type="button" data-gdir="we_feed">We Feed</button>
-<button class="chip" type="button" data-gdir="choked">Idle</button>
+<div class="globe-seg compact" role="group" aria-label="Flow direction filter">
+<button class="globe-seg-btn active" type="button" data-gdir="all">All</button>
+<button class="globe-seg-btn" type="button" data-gdir="feeding_us">Inbound</button>
+<button class="globe-seg-btn" type="button" data-gdir="we_feed">Outbound</button>
+<button class="globe-seg-btn" type="button" data-gdir="choked">Idle</button>
 </div>
 </div>
 
-<!-- Top-Center Mode Switcher (Live / Time-Lapse / Cumulative) -->
-<div class="globe-hud globe-hud-tc">
-<div class="flex" style="gap:4px;">
-<button class="chip active" type="button" data-gmode="live">Live</button>
-<button class="chip" type="button" data-gmode="timelapse">Time-Lapse</button>
-<button class="chip" type="button" data-gmode="cumulative">Cumulative History</button>
+<!-- Zone 3: Contextual Diagnostic & Setup Callouts -->
+<div class="globe-callout-stack">
+<div id="globe-atlas-banner" class="globe-callout hidden" role="status">
+<span class="globe-callout-text">Country centroids active — install the free offline DB-IP City Atlas for city-level arcs.</span>
+<button id="globe-atlas-banner-btn" class="btn sm primary" type="button" data-gaction="downloadAtlas">Install City Atlas</button>
+<button class="globe-icon-close" type="button" data-gaction="dismissAtlasBanner" aria-label="Dismiss atlas notice">&times;</button>
 </div>
-<div id="globe-range-bar" class="flex hidden" style="gap:4px;margin-top:4px;justify-content:center;">
-<button class="chip" type="button" data-grange="1h">1h</button>
-<button class="chip active" type="button" data-grange="24h">24h</button>
-<button class="chip" type="button" data-grange="7d">7d</button>
-<button class="chip" type="button" data-grange="30d">30d</button>
-<button class="chip" type="button" data-grange="all">All-Time</button>
+<div id="globe-empty-banner" class="globe-empty-card hidden" role="status">
+<div id="globe-empty-title" class="globe-empty-title">No visible peers</div>
+<div id="globe-empty-desc" class="globe-empty-desc"></div>
+<div id="globe-empty-actions" class="globe-empty-actions"></div>
 </div>
-<div id="globe-lens-bar" class="flex hidden" style="gap:4px;margin-top:4px;justify-content:center;align-items:center;">
-<button class="chip active" type="button" data-glens="net">Net Balance</button>
-<button class="chip" type="button" data-glens="sources">Top Sources (In)</button>
-<button class="chip" type="button" data-glens="destinations">Top Destinations (Out)</button>
-<span id="globe-cum-summary" class="small mono muted" style="margin-left:6px;"></span>
-</div>
-</div>
-
-<!-- Top-Right Action Buttons -->
-<div class="globe-hud globe-hud-tr">
-<button id="globe-proj-btn" class="btn sm" type="button" data-gaction="toggleProjection" title="Toggle 3D Globe / 2D Equal Earth Map (M)">2D Map</button>
-<button id="globe-priv-btn" class="btn sm" type="button" data-gaction="togglePrivacy" title="Extra Country-Only Mask for Screenshots (P)">Mask</button>
-<button class="btn sm" type="button" data-gaction="toggleTable">Peer Table</button>
-<button class="btn sm primary" type="button" data-gaction="toggleSettings">Atlas &amp; Home</button>
 </div>
 
 <!-- Cumulative Top-5 Sources / Destinations Leaderboard -->
 <div id="globe-leaderboard" class="globe-leaderboard hidden">
-<div class="small" style="font-weight:700;color:var(--accent);margin-bottom:4px;">Where Data Came From (Top 5)</div>
+<div class="globe-lb-head">Top Sources (Inbound)</div>
 <div id="globe-top-sources" class="view-stack" style="gap:3px;margin-bottom:10px;"></div>
-<div class="small" style="font-weight:700;color:var(--warn);margin-bottom:4px;">Where Data Went (Top 5)</div>
+<div class="globe-lb-head is-out">Top Destinations (Outbound)</div>
 <div id="globe-top-dests" class="view-stack" style="gap:3px;"></div>
 </div>
 
 <!-- Slide-Over Peer / Cluster Inspector -->
 <aside id="globe-inspector" class="globe-drawer hidden" aria-label="Peer Inspector">
-<div class="row" style="margin-bottom:6px;">
+<div class="row" style="margin-bottom:4px;">
 <strong id="globe-insp-title" style="font-size:14px;">Peer</strong>
 <button class="btn sm" type="button" data-gaction="clearSelection">Close</button>
 </div>
@@ -669,10 +687,10 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div id="globe-insp-body" class="view-stack" style="gap:6px;"></div>
 </aside>
 
-<!-- Atlas & Home Pin Settings Popover (Options 1B & 3A) -->
-<div id="globe-settings-popover" class="globe-popover hidden" role="dialog" aria-label="Globe Atlas and Home Settings">
-<div class="row" style="margin-bottom:8px;">
-<strong>Globe Atlas &amp; Home Anchor</strong>
+<!-- Setup Drawer: Offline City Atlas, Home Anchor & Map Layers -->
+<div id="globe-settings-popover" class="globe-popover hidden" role="dialog" aria-label="Globe Setup and Layers">
+<div class="row" style="margin-bottom:10px;">
+<strong style="font-size:14px;">Swarm Globe Setup</strong>
 <button class="btn sm" type="button" data-gaction="toggleSettings">Close</button>
 </div>
 <div class="subbox view-stack" style="gap:8px;margin-bottom:10px;">
@@ -683,8 +701,15 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 </div>
 <div class="subbox view-stack" style="gap:8px;margin-bottom:10px;">
 <div class="row">
-<span class="small" style="font-weight:600;">Home Anchor (Manual / Fuzzy Pin)</span>
-<button id="globe-droppin-btn" class="btn sm" type="button" data-gaction="startDropPin">Click Globe to Drop Pin</button>
+<span class="small" style="font-weight:600;">Home Anchor (Fuzzy Pin)</span>
+<button id="globe-droppin-btn" class="btn sm" type="button" data-gaction="startDropPin">Click Globe to Place</button>
+</div>
+<div class="globe-search-wrap">
+<div class="flex" style="gap:6px;">
+<input id="globe-home-search" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" style="flex:1;" aria-label="Search home location" />
+<button id="globe-home-search-btn" class="btn sm" type="button" data-gaction="searchHomeLocation">Search</button>
+</div>
+<div id="globe-home-search-results" class="globe-search-results hidden" role="listbox" aria-label="Matching locations"></div>
 </div>
 <div id="globe-home-presets" class="flex" style="gap:4px;flex-wrap:wrap;"></div>
 <div class="flex" style="gap:6px;flex-wrap:wrap;">
@@ -695,13 +720,16 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 </div>
 </div>
 <div class="subbox view-stack" style="gap:6px;">
-<div class="small" style="font-weight:600;">Layers</div>
-<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<div class="small" style="font-weight:600;">Cartographic Layers</div>
+<div class="flex" style="gap:10px;flex-wrap:wrap;">
+<label class="check-label"><input type="checkbox" checked data-glayer="borders" /> Country Borders</label>
+<label class="check-label"><input type="checkbox" checked data-glayer="geoLabels" /> Country &amp; Continent Names</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="pulses" /> Flow Pulses</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="ripples" /> HAVE Ripples</label>
+<label class="check-label"><input type="checkbox" checked data-glayer="idleTethers" /> Idle Peer Tethers</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="clusters" /> Hub Clusters</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="terminator" /> Day/Night</label>
-<label class="check-label"><input type="checkbox" checked data-glayer="labels" /> City Labels</label>
+<label class="check-label"><input type="checkbox" checked data-glayer="labels" /> Peer City Labels</label>
 </div>
 </div>
 </div>
@@ -712,24 +740,42 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <strong class="small">Synchronized Peer List (Zero-IP Privacy)</strong>
 <button class="btn sm" type="button" data-gaction="toggleTable">Hide</button>
 </div>
-<div class="table-wrap" style="max-height:190px;overflow-y:auto;">
+<div class="table-wrap" style="max-height:200px;overflow-y:auto;">
 <table>
-<thead><tr><th>City / District</th><th>Network / Client</th><th>Down</th><th>Up</th><th>RTT / Flags</th></tr></thead>
+<thead><tr><th>Location</th><th>Client / Backend</th><th>Network / ASN</th><th>Down</th><th>Up</th><th>State / RTT</th></tr></thead>
 <tbody id="globe-peer-tbody"></tbody>
 </table>
 </div>
 </div>
 
-<!-- Bottom Floating Dock (Camera + Live 60s Replay / Time-Lapse Scrubber) -->
-<div class="globe-dock">
-<div id="globe-live-bar" class="flex" style="gap:8px;align-items:center;">
-<button id="globe-live-pause-btn" class="btn sm" type="button" data-gaction="toggleLivePause">Pause</button>
-<span class="small muted">60s Replay:</span>
-<input id="globe-replay-slider" type="range" min="0" max="0" value="0" style="width:160px;" aria-label="60 second live replay scrubber" />
-<span id="globe-replay-label" class="pill ok mono">LIVE</span>
+<!-- Zone 4a: Bottom-Left Semantic Legend & Privacy Mode -->
+<div class="globe-legend" aria-label="Map Legend and Privacy Mask">
+<span class="globe-leg-item"><span class="globe-swatch is-in"></span>Inbound</span>
+<span class="globe-leg-item"><span class="globe-swatch is-out"></span>Outbound</span>
+<span class="globe-leg-item"><span class="globe-swatch is-both"></span>Both</span>
+<span class="globe-leg-item"><span class="globe-swatch is-idle"></span>Idle</span>
+<span class="globe-leg-item"><span class="globe-swatch is-home"></span>Home</span>
+<button id="globe-priv-btn" class="globe-priv-pill" type="button" data-gaction="togglePrivacy" title="Mask cities to country-only for screenshots (P)">Zero-IP</button>
 </div>
-<div id="globe-tl-bar" class="view-stack hidden" style="gap:4px;min-width:340px;">
-<canvas id="globe-sparkline" width="340" height="30" style="width:100%;height:30px;border-radius:4px;background:rgba(0,0,0,0.25);"></canvas>
+
+<!-- Zone 4b: Bottom-Center Mode Transport Dock -->
+<div class="globe-dock">
+<div id="globe-live-bar" class="flex" style="gap:10px;align-items:center;">
+<span id="globe-replay-label" class="globe-live-badge mono">LIVE</span>
+<button id="globe-live-pause-btn" class="btn sm" type="button" data-gaction="toggleLivePause">Pause</button>
+<span class="small muted">60s Buffer</span>
+<input id="globe-replay-slider" type="range" min="0" max="0" value="0" style="width:150px;" aria-label="60 second live replay scrubber" />
+</div>
+
+<div id="globe-tl-bar" class="view-stack hidden" style="gap:6px;min-width:340px;">
+<div id="globe-range-bar" class="flex" style="gap:4px;justify-content:center;">
+<button class="chip" type="button" data-grange="1h">1h</button>
+<button class="chip active" type="button" data-grange="24h">24h</button>
+<button class="chip" type="button" data-grange="7d">7d</button>
+<button class="chip" type="button" data-grange="30d">30d</button>
+<button class="chip" type="button" data-grange="all">All</button>
+</div>
+<canvas id="globe-sparkline" width="340" height="28" style="width:100%;height:28px;border-radius:5px;background:rgba(0,0,0,0.28);"></canvas>
 <div class="flex" style="gap:6px;align-items:center;">
 <button id="globe-tl-play-btn" class="btn sm primary" type="button" data-gaction="toggleTimelapsePlay">Play</button>
 <button id="globe-tl-speed-btn" class="btn sm" type="button" data-gaction="cycleTimelapseSpeed">1x</button>
@@ -737,11 +783,35 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 </div>
 <div id="globe-tl-ts" class="small mono muted" style="text-align:center;"></div>
 </div>
-<div class="flex" style="gap:6px;align-items:center;">
-<button class="btn sm" type="button" data-gaction="flyHome" title="Fly to Home Anchor (H)">Home</button>
-<button class="btn sm" type="button" data-gaction="flyTopFlow" title="Fly to Highest-Rate Peer">Top Flow</button>
-<button class="btn sm" type="button" data-gaction="resetView">Reset</button>
+
+<div id="globe-cum-bar" class="view-stack hidden" style="gap:6px;align-items:center;">
+<div class="flex" style="gap:4px;justify-content:center;flex-wrap:wrap;">
+<button class="chip" type="button" data-grange="1h">1h</button>
+<button class="chip active" type="button" data-grange="24h">24h</button>
+<button class="chip" type="button" data-grange="7d">7d</button>
+<button class="chip" type="button" data-grange="30d">30d</button>
+<button class="chip" type="button" data-grange="all">All</button>
+<span class="globe-dock-sep"></span>
+<button class="chip active" type="button" data-glens="net">Net Balance</button>
+<button class="chip" type="button" data-glens="sources">Sources</button>
+<button class="chip" type="button" data-glens="destinations">Destinations</button>
 </div>
+<div id="globe-cum-summary" class="small mono muted"></div>
+</div>
+<span class="globe-dock-sep"></span>
+<button id="globe-snap-home-btn" class="globe-snap-btn" type="button" data-gaction="flyHome" title="Center globe directly on your Home Anchor (H)">
+<span>&#8962;</span><span id="globe-snap-home-label">Snap to Home</span>
+</button>
+</div>
+
+<!-- Zone 4c: Bottom-Right Camera Ergonomics Rail -->
+<div class="globe-cam-rail" aria-label="Camera Controls">
+<button class="globe-cam-btn" type="button" data-gaction="zoomIn" title="Zoom In (+)" aria-label="Zoom In">+</button>
+<button class="globe-cam-btn" type="button" data-gaction="zoomOut" title="Zoom Out (-)" aria-label="Zoom Out">&minus;</button>
+<button class="globe-cam-btn" type="button" data-gaction="flyHome" title="Center on Home Anchor (H)" aria-label="Fly to Home Anchor">&#8962;</button>
+<button class="globe-cam-btn" type="button" data-gaction="flyTopFlow" title="Focus Highest-Throughput Peer" aria-label="Focus Top Flow">&#9889;</button>
+<button id="globe-orbit-btn" class="globe-cam-btn active" type="button" data-gaction="toggleOrbit" title="Toggle Auto-Orbit" aria-label="Toggle Auto-Orbit">&#8635;</button>
+<button class="globe-cam-btn" type="button" data-gaction="resetView" title="Reset Camera View" aria-label="Reset View">&#10226;</button>
 </div>
 </div>
 </section>

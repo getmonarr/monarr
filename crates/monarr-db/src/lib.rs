@@ -26,6 +26,7 @@ const MIGRATION_0006: &str = include_str!("../migrations/0006_youtube_feeds.sql"
 const MIGRATION_0007: &str = include_str!("../migrations/0007_tracker_snatch_ledger.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_secrets_vault.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_globe_history.sql");
+const MIGRATION_0010: &str = include_str!("../migrations/0010_globe_backend.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -517,6 +518,25 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("migration 0009 failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v10: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 10",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v10.is_none() {
+            conn.execute_batch(MIGRATION_0010)
+                .map_err(|e| MonarrError::Database(format!("migration 0010 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;

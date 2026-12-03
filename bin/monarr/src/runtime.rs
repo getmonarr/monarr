@@ -4916,7 +4916,11 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    async fn globe_snapshot(&self, info_hash: Option<&str>) -> Result<Value> {
+    async fn globe_snapshot(
+        &self,
+        info_hash: Option<&str>,
+        backend: Option<&str>,
+    ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
         #[cfg(any(
             feature = "bt-native",
@@ -4925,7 +4929,10 @@ impl ControlPlane for MonarrRuntime {
             feature = "crossseed",
             feature = "guardian"
         ))]
-        let batches = self.transfers.list_all_peers().await.unwrap_or_default();
+        let (batches, clients) = (
+            self.transfers.list_all_peers().await.unwrap_or_default(),
+            self.transfers.client_versions().await,
+        );
         #[cfg(not(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -4933,9 +4940,15 @@ impl ControlPlane for MonarrRuntime {
             feature = "crossseed",
             feature = "guardian"
         )))]
-        let batches: Vec<monarr_core::TorrentPeerBatch> = Vec::new();
+        let (batches, clients): (
+            Vec<monarr_core::TorrentPeerBatch>,
+            Vec<monarr_core::ClientVersionInfo>,
+        ) = (Vec::new(), Vec::new());
 
-        let snap = self.globe.build_snapshot(&cfg, &batches, info_hash);
+        let backend_filter = crate::globe::parse_backend_filter(backend);
+        let snap = self
+            .globe
+            .build_snapshot(&cfg, &batches, &clients, info_hash, backend_filter);
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -4957,15 +4970,24 @@ impl ControlPlane for MonarrRuntime {
         mode: &str,
         range: &str,
         info_hash: Option<&str>,
+        backend: Option<&str>,
     ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
         let home = crate::globe::GlobeService::home_anchor(&cfg);
         let hash_opt = info_hash.map(|s| s.to_string());
+        let backend_opt = crate::globe::parse_backend_filter(backend)
+            .map(|k| crate::globe::backend_key(k).to_string());
         if mode.eq_ignore_ascii_case("timelapse") {
-            let res = self.db.query_globe_timelapse(range, hash_opt, home).await?;
+            let res = self
+                .db
+                .query_globe_timelapse(range, hash_opt, backend_opt, home)
+                .await?;
             serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
         } else {
-            let res = self.db.query_globe_cumulative(range, hash_opt, home).await?;
+            let res = self
+                .db
+                .query_globe_cumulative(range, hash_opt, backend_opt, home)
+                .await?;
             serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
         }
     }
@@ -5001,7 +5023,6 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn globe_set_home(&self, lat: f64, lon: f64, label: String) -> Result<Value> {
-        self.ensure_mutations_allowed("globe_set_home").await?;
         if !lat.is_finite()
             || !lon.is_finite()
             || !(-90.0..=90.0).contains(&lat)
@@ -5041,12 +5062,16 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn globe_download_atlas(&self) -> Result<Value> {
-        self.ensure_mutations_allowed("globe_download_atlas").await?;
         let status = self
             .globe
             .download_free_city_atlas(&self.config, &self.db)
             .await?;
         serde_json::to_value(status).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn globe_geocode(&self, query: &str) -> Result<Value> {
+        let results = self.globe.geocode_location(query).await?;
+        Ok(json!({ "results": results }))
     }
 }
 

@@ -1,4 +1,4 @@
-// Monarr Swarm Globe — Zero-IP WebGL2 + Equal Earth 2D + History Time-Lapse Engine
+// Monarr Swarm Globe — Zero-IP WebGL2 Cartography + Equal Earth 2D + History Time-Lapse Engine
 (() => {
   'use strict';
 
@@ -18,10 +18,90 @@
     { label: 'Sydney, AU', lat: -33.87, lon: 151.21 },
   ];
 
+  const GEO_CONTINENTS = [
+    ['NORTH AMERICA', 46, -101],
+    ['SOUTH AMERICA', -15, -59],
+    ['EUROPE', 51, 15],
+    ['AFRICA', 7, 21],
+    ['ASIA', 44, 92],
+    ['OCEANIA', -25, 136],
+  ];
+
+  // Natural Earth 110m countries: [name, iso2, labelLat, labelLon, tier (1=major, 2=regional, 3=detail)]
+  const GEO_COUNTRIES = [["Argentina","AR",-33.5,-64.17,1],["Australia","AU",-24.13,134.05,1],["Brazil","BR",-12.1,-49.56,1],["Canada","CA",60.32,-101.91,1],["Chile","CL",-38.15,-72.32,1],["China","CN",32.5,106.34,1],["Colombia","CO",3.37,-73.17,1],["Egypt","EG",26.19,29.45,1],["Ethiopia","ET",8.03,39.09,1],["Finland","FI",63.25,27.28,1],["France","FR",46.7,2.55,1],["Germany","DE",50.96,9.68,1],["India","IN",22.69,79.36,1],["Indonesia","ID",-0.95,101.89,1],["Italy","IT",44.73,11.08,1],["Japan","JP",36.14,138.44,1],["Kenya","KE",0.55,37.91,1],["Mexico","MX",23.92,-102.29,1],["Netherlands","NL",52.42,5.61,1],["New Zealand","NZ",-39.76,172.79,1],["Nigeria","NG",9.44,7.5,1],["Norway","NO",61.36,9.68,1],["Peru","PE",-12.98,-72.9,1],["Poland","PL",51.99,19.49,1],["Russia","RU",58.25,44.69,1],["Saudi Arabia","SA",23.81,44.7,1],["South Africa","ZA",-29.71,23.67,1],["South Korea","KR",36.38,128.13,1],["Spain","ES",40.09,-3.46,1],["Sweden","SE",65.86,19.02,1],["Thailand","TH",15.46,101.07,1],["Turkey","TR",39.35,34.51,1],["Ukraine","UA",49.72,32.14,1],["United Kingdom","GB",54.4,-2.12,1],["United States","US",39.54,-97.48,1],["Vietnam","VN",21.72,105.39,1],["Afghanistan","AF",34.16,66.5,2],["Algeria","DZ",27.4,2.81,2],["Angola","AO",-12.18,17.98,2],["Austria","AT",47.52,14.13,2],["Bahamas","BS",26.4,-77.15,2],["Bangladesh","BD",24.21,89.68,2],["Belarus","BY",53.82,28.42,2],["Belgium","BE",50.79,4.8,2],["Bolivia","BO",-16.67,-64.59,2],["Botswana","BW",-22.1,24.18,2],["Bulgaria","BG",42.51,25.16,2],["Burkina Faso","BF",12.67,-1.36,2],["Cambodia","KH",12.65,104.5,2],["Cameroon","CM",4.59,12.47,2],["Central African Rep.","CF",6.99,20.91,2],["Chad","TD",15.14,18.65,2],["Congo","CG",0.14,15.9,2],["Cuba","CU",21.33,-77.98,2],["DR Congo","CD",-1.86,23.46,2],["Denmark","DK",55.97,9.02,2],["Ecuador","EC",-1.26,-78.19,2],["Eq. Guinea","GQ",2.33,8.99,2],["Eritrea","ER",15.79,38.29,2],["Gabon","GA",-0.44,11.84,2],["Ghana","GH",7.72,-1.04,2],["Greece","GR",39.49,21.73,2],["Greenland","GL",74.32,-39.34,2],["Guatemala","GT",14.98,-90.5,2],["Guinea","GN",10.62,-10.02,2],["Guyana","GY",5.12,-58.94,2],["Iceland","IS",64.78,-18.67,2],["Iran","IR",32.17,54.93,2],["Iraq","IQ",33.09,43.26,2],["Ireland","IE",53.08,-7.8,2],["Israel","IL",30.91,34.85,2],["Ivory Coast","CI",7.49,-5.57,2],["Jamaica","JM",18.14,-77.32,2],["Jordan","JO",30.81,36.38,2],["Kazakhstan","KZ",49.05,68.69,2],["Kyrgyzstan","KG",41.67,74.53,2],["Laos","LA",19.43,102.53,2],["Liberia","LR",6.45,-9.46,2],["Libya","LY",26.64,18.01,2],["Madagascar","MG",-18.63,46.7,2],["Malaysia","MY",2.53,113.84,2],["Mali","ML",18.69,-2.04,2],["Mauritania","MR",19.59,-9.74,2],["Mongolia","MN",46.0,104.15,2],["Morocco","MA",31.65,-7.19,2],["Mozambique","MZ",-13.94,37.84,2],["Myanmar","MM",21.57,95.8,2],["Namibia","NA",-20.58,17.11,2],["Nepal","NP",28.3,83.64,2],["New Caledonia","NC",-21.06,165.08,2],["Niger","NE",17.45,9.5,2],["North Korea","KP",39.89,126.44,2],["Oman","OM",22.12,57.34,2],["Pakistan","PK",29.33,68.55,2],["Panama","PA",8.72,-80.35,2],["Papua New Guinea","PG",-5.7,143.91,2],["Paraguay","PY",-21.67,-60.15,2],["Philippines","PH",11.2,122.47,2],["Portugal","PT",39.61,-8.27,2],["Romania","RO",45.73,24.97,2],["Rwanda","RW",-1.9,30.1,2],["Senegal","SN",15.14,-14.78,2],["Sierra Leone","SL",8.62,-11.76,2],["Solomon Is.","SB",-8.03,159.17,2],["South Sudan","SS",7.23,30.39,2],["Sri Lanka","LK",7.58,80.7,2],["Sudan","SD",16.33,29.26,2],["Suriname","SR",4.14,-55.91,2],["Switzerland","CH",46.72,7.46,2],["Syria","SY",35.01,38.28,2],["Taiwan","TW",23.65,120.87,2],["Tajikistan","TJ",38.2,72.59,2],["Tanzania","TZ",-6.05,34.96,2],["Tunisia","TN",33.69,9.01,2],["Turkmenistan","TM",39.86,58.68,2],["Uganda","UG",1.97,32.95,2],["United Arab Emirates","AE",23.47,54.55,2],["Uruguay","UY",-32.96,-55.97,2],["Uzbekistan","UZ",41.69,64.01,2],["Vanuatu","VU",-15.37,166.91,2],["Venezuela","VE",7.18,-64.6,2],["Yemen","YE",15.33,45.87,2],["Zambia","ZM",-14.66,26.4,2],["Zimbabwe","ZW",-18.91,29.93,2],["eSwatini","SZ",-26.53,31.47,2],["Albania","AL",40.65,20.11,3],["Armenia","AM",40.46,44.8,3],["Azerbaijan","AZ",40.4,47.21,3],["Belize","BZ",17.2,-88.71,3],["Benin","BJ",10.32,2.35,3],["Bhutan","BT",27.54,90.04,3],["Bosnia & Herz.","BA",44.09,18.07,3],["Brunei","BN",4.45,114.55,3],["Burundi","BI",-3.33,29.92,3],["Costa Rica","CR",10.07,-84.08,3],["Croatia","HR",45.81,16.37,3],["Cyprus","CY",34.91,33.08,3],["Czechia","CZ",49.88,15.38,3],["Djibouti","DJ",11.98,42.5,3],["Dominican Rep.","DO",19.1,-70.65,3],["El Salvador","SV",13.69,-88.89,3],["Estonia","EE",58.72,25.87,3],["Falkland Is.","FK",-51.61,-58.74,3],["Fiji","FJ",-17.83,177.98,3],["Gambia","GM",13.64,-15.0,3],["Georgia","GE",41.87,43.74,3],["Guinea-Bissau","GW",12.16,-14.52,3],["Haiti","HT",19.26,-72.22,3],["Honduras","HN",14.79,-86.89,3],["Hungary","HU",47.09,19.45,3],["Kosovo","XK",42.59,20.86,3],["Kuwait","KW",29.41,47.31,3],["Latvia","LV",57.07,25.46,3],["Lebanon","LB",34.13,35.99,3],["Lesotho","LS",-29.48,28.25,3],["Lithuania","LT",55.1,24.09,3],["Luxembourg","LU",49.73,6.08,3],["Malawi","MW",-13.39,33.61,3],["Moldova","MD",47.43,28.49,3],["Montenegro","ME",42.8,19.14,3],["Nicaragua","NI",12.67,-85.07,3],["North Macedonia","MK",41.56,21.56,3],["Palestine","PS",32.05,35.29,3],["Puerto Rico","PR",18.23,-66.48,3],["Qatar","QA",25.24,51.14,3],["Serbia","RS",44.19,20.79,3],["Slovakia","SK",48.73,19.05,3],["Slovenia","SI",46.06,14.92,3],["Somalia","SO",3.57,45.19,3],["Timor-Leste","TL",-8.8,125.85,3],["Togo","TG",8.81,1.06,3],["Trinidad and Tobago","TT",11.0,-60.92,3],["W. Sahara","EH",23.97,-12.63,3]];
+
+  const OFFLINE_CITIES = [
+    ['New York, NY, US', 40.71, -74.01], ['Los Angeles, CA, US', 34.05, -118.24],
+    ['Chicago, IL, US', 41.88, -87.63], ['Houston, TX, US', 29.76, -95.37],
+    ['Phoenix, AZ, US', 33.45, -112.07], ['Philadelphia, PA, US', 39.95, -75.17],
+    ['San Antonio, TX, US', 29.42, -98.49], ['San Diego, CA, US', 32.72, -117.16],
+    ['Dallas, TX, US', 32.78, -96.80], ['Austin, TX, US', 30.27, -97.74],
+    ['San Jose, CA, US', 37.34, -121.89], ['San Francisco, CA, US', 37.77, -122.42],
+    ['Seattle, WA, US', 47.61, -122.33], ['Denver, CO, US', 39.74, -104.99],
+    ['Washington, DC, US', 38.91, -77.04], ['Boston, MA, US', 42.36, -71.06],
+    ['Atlanta, GA, US', 33.75, -84.39], ['Miami, FL, US', 25.76, -80.19],
+    ['Orlando, FL, US', 28.54, -81.38], ['Tampa, FL, US', 27.95, -82.46],
+    ['Charlotte, NC, US', 35.23, -80.84], ['Raleigh, NC, US', 35.78, -78.64],
+    ['Nashville, TN, US', 36.16, -86.78], ['Detroit, MI, US', 42.33, -83.05],
+    ['Minneapolis, MN, US', 44.98, -93.27], ['Portland, OR, US', 45.52, -122.68],
+    ['Las Vegas, NV, US', 36.17, -115.14], ['Salt Lake City, UT, US', 40.76, -111.89],
+    ['Kansas City, MO, US', 39.10, -94.58], ['St. Louis, MO, US', 38.63, -90.20],
+    ['Pittsburgh, PA, US', 40.44, -80.00], ['Columbus, OH, US', 39.96, -83.00],
+    ['Cleveland, OH, US', 41.50, -81.69], ['Indianapolis, IN, US', 39.77, -86.16],
+    ['New Orleans, LA, US', 29.95, -90.07], ['Honolulu, HI, US', 21.31, -157.86],
+    ['Anchorage, AK, US', 61.22, -149.90],
+    ['Toronto, ON, CA', 43.65, -79.38], ['Montreal, QC, CA', 45.50, -73.57],
+    ['Vancouver, BC, CA', 49.28, -123.12], ['Calgary, AB, CA', 51.04, -114.07],
+    ['Ottawa, ON, CA', 45.42, -75.70], ['Edmonton, AB, CA', 53.55, -113.49],
+    ['Mexico City, MX', 19.43, -99.13], ['Guadalajara, MX', 20.66, -103.35],
+    ['Monterrey, MX', 25.69, -100.32], ['Sao Paulo, BR', -23.55, -46.63],
+    ['Rio de Janeiro, BR', -22.91, -43.17], ['Buenos Aires, AR', -34.60, -58.38],
+    ['Santiago, CL', -33.45, -70.67], ['Bogota, CO', 4.71, -74.07],
+    ['Lima, PE', -12.05, -77.04],
+    ['London, GB', 51.51, -0.13], ['Manchester, GB', 53.48, -2.24],
+    ['Edinburgh, GB', 55.95, -3.19], ['Dublin, IE', 53.35, -6.26],
+    ['Amsterdam, NL', 52.37, 4.90], ['Rotterdam, NL', 51.92, 4.48],
+    ['Brussels, BE', 50.85, 4.35], ['Paris, FR', 48.86, 2.35],
+    ['Lyon, FR', 45.76, 4.84], ['Marseille, FR', 43.30, 5.37],
+    ['Frankfurt, DE', 50.11, 8.68], ['Berlin, DE', 52.52, 13.40],
+    ['Munich, DE', 48.14, 11.58], ['Hamburg, DE', 53.55, 9.99],
+    ['Zurich, CH', 47.37, 8.54], ['Geneva, CH', 46.20, 6.14],
+    ['Vienna, AT', 48.21, 16.37], ['Madrid, ES', 40.42, -3.70],
+    ['Barcelona, ES', 41.39, 2.17], ['Lisbon, PT', 38.72, -9.14],
+    ['Rome, IT', 41.90, 12.50], ['Milan, IT', 45.46, 9.19],
+    ['Stockholm, SE', 59.33, 18.07], ['Oslo, NO', 59.91, 10.75],
+    ['Copenhagen, DK', 55.68, 12.57], ['Helsinki, FI', 60.17, 24.94],
+    ['Warsaw, PL', 52.23, 21.01], ['Prague, CZ', 50.08, 14.44],
+    ['Bucharest, RO', 44.43, 26.10], ['Athens, GR', 37.98, 23.73],
+    ['Istanbul, TR', 41.01, 28.98], ['Kyiv, UA', 50.45, 30.52],
+    ['Moscow, RU', 55.76, 37.62], ['Cairo, EG', 30.04, 31.24],
+    ['Johannesburg, ZA', -26.20, 28.05], ['Cape Town, ZA', -33.92, 18.42],
+    ['Lagos, NG', 6.52, 3.38], ['Nairobi, KE', -1.29, 36.82],
+    ['Dubai, AE', 25.20, 55.27], ['Tel Aviv, IL', 32.09, 34.78],
+    ['Riyadh, SA', 24.71, 46.68], ['Mumbai, IN', 19.08, 72.88],
+    ['New Delhi, IN', 28.61, 77.21], ['Bengaluru, IN', 12.97, 77.59],
+    ['Singapore, SG', 1.35, 103.82], ['Bangkok, TH', 13.76, 100.50],
+    ['Jakarta, ID', -6.21, 106.85], ['Manila, PH', 14.60, 120.98],
+    ['Kuala Lumpur, MY', 3.14, 101.69], ['Ho Chi Minh City, VN', 10.82, 106.63],
+    ['Hong Kong, HK', 22.32, 114.17], ['Taipei, TW', 25.03, 121.57],
+    ['Shanghai, CN', 31.23, 121.47], ['Beijing, CN', 39.90, 116.41],
+    ['Seoul, KR', 37.57, 126.98], ['Tokyo, JP', 35.68, 139.77],
+    ['Osaka, JP', 34.69, 135.50], ['Sydney, AU', -33.87, 151.21],
+    ['Melbourne, AU', -37.81, 144.96], ['Brisbane, AU', -27.47, 153.03],
+    ['Perth, AU', -31.95, 115.86], ['Auckland, NZ', -36.85, 174.76],
+  ];
+
   // ---- Pure Geodesy & Quaternion Math ----
   const GlobeMath = {
     clamp(v, lo, hi) {
       return v < lo ? lo : v > hi ? hi : v;
+    },
+    wrapLon(lonDeg) {
+      return ((((lonDeg + 180) % 360) + 360) % 360) - 180;
+    },
+    shortestLonDelta(fromDeg, toDeg) {
+      let d = ((toDeg - fromDeg + 540) % 360) - 180;
+      return d < -180 ? d + 360 : d;
     },
     latLonToVec(latDeg, lonDeg) {
       const phi = latDeg * DEG;
@@ -83,35 +163,9 @@
         iz * qw + iw * -qz + ix * -qy - iy * -qx,
       ];
     },
-    quatSlerp(a, b, t) {
-      let cosHalf = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-      let b2 = b;
-      if (cosHalf < 0) {
-        b2 = [-b[0], -b[1], -b[2], -b[3]];
-        cosHalf = -cosHalf;
-      }
-      if (cosHalf > 0.9995) {
-        return this.quatNorm([
-          a[0] + t * (b2[0] - a[0]),
-          a[1] + t * (b2[1] - a[1]),
-          a[2] + t * (b2[2] - a[2]),
-          a[3] + t * (b2[3] - a[3]),
-        ]);
-      }
-      const half = Math.acos(this.clamp(cosHalf, -1, 1));
-      const sinHalf = Math.sqrt(1 - cosHalf * cosHalf);
-      const rA = Math.sin((1 - t) * half) / sinHalf;
-      const rB = Math.sin(t * half) / sinHalf;
-      return [
-        a[0] * rA + b2[0] * rB,
-        a[1] * rA + b2[1] * rB,
-        a[2] * rA + b2[2] * rB,
-        a[3] * rA + b2[3] * rB,
-      ];
-    },
     quatForTarget(latDeg, lonDeg) {
-      // Orient camera so target (lat, lon) faces +Z toward viewer
-      const qYaw = this.quatAxisAngle(0, 1, 0, (lonDeg - 90) * DEG);
+      // North-up camera orientation: brings (latDeg, lonDeg) to +Z with North (+Y) upright.
+      const qYaw = this.quatAxisAngle(0, 1, 0, -(lonDeg + 90) * DEG);
       const qPitch = this.quatAxisAngle(1, 0, 0, latDeg * DEG);
       return this.quatNorm(this.quatMul(qPitch, qYaw));
     },
@@ -152,15 +206,18 @@
     },
     arcHeight(u0, u1) {
       const theta = Math.acos(this.clamp(this.dot(u0, u1), -1, 1));
-      return this.clamp(0.04 + 0.34 * Math.pow(theta / Math.PI, 0.75), 0.04, 0.42);
+      return this.clamp(0.035 + 0.30 * Math.pow(theta / Math.PI, 0.78), 0.035, 0.36);
     },
     slerpArcPoint(u0, u1, t, altScale, binormalOffset) {
-      let d = this.clamp(this.dot(u0, u1), -1, 1);
+      const d = this.clamp(this.dot(u0, u1), -1, 1);
       let dir;
       if (d > 0.99995) {
-        dir = this.norm([u0[0] + (u1[0] - u0[0]) * t, u0[1] + (u1[1] - u0[1]) * t, u0[2] + (u1[2] - u0[2]) * t]);
+        dir = this.norm([
+          u0[0] + (u1[0] - u0[0]) * t,
+          u0[1] + (u1[1] - u0[1]) * t,
+          u0[2] + (u1[2] - u0[2]) * t,
+        ]);
       } else if (d < -0.9995) {
-        // Antipodal guard: pick deterministic orthogonal axis
         const up = Math.abs(u0[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
         const ortho = this.norm(this.cross(u0, up));
         const ang = Math.PI * t;
@@ -177,7 +234,7 @@
         dir = [u0[0] * w0 + u1[0] * w1, u0[1] * w0 + u1[1] * w1, u0[2] * w0 + u1[2] * w1];
       }
       const lift = Math.sin(Math.PI * t);
-      const r = 1.0 + altScale * lift;
+      const r = 1.005 + altScale * lift;
       let px = dir[0] * r, py = dir[1] * r, pz = dir[2] * r;
       if (binormalOffset !== 0) {
         const b = this.cross(u0, u1);
@@ -192,15 +249,15 @@
       return [px, py, pz];
     },
     subsolarDir(epochMs) {
-      const d = new Date(epochMs || Date.now());
+      const ms = epochMs || Date.now();
+      const d = new Date(ms);
       const start = Date.UTC(d.getUTCFullYear(), 0, 1);
-      const doy = (epochMs - start) / 86400000;
+      const doy = (ms - start) / 86400000;
       const decl = -23.44 * Math.cos(((360 / 365) * (doy + 10)) * DEG);
       const utcHrs = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
       const subLon = (12 - utcHrs) * 15;
       return this.latLonToVec(decl, subLon);
     },
-    // Equal Earth projection normalized to [-1, 1] x [-0.51, 0.51]
     equalEarth(latDeg, lonDeg) {
       const A1 = 1.340264, A2 = -0.081106, A3 = 0.000893, A4 = 0.003796;
       const sinTheta = (Math.sqrt(3) / 2) * Math.sin(latDeg * DEG);
@@ -213,7 +270,6 @@
       return [x / 2.75, y / 2.75];
     },
     equalEarthInverse(nx, ny) {
-      // Newton iteration for inverse Equal Earth
       const x = nx * 2.75;
       const y = ny * 2.75;
       if (Math.abs(y) > 1.32) return null;
@@ -245,9 +301,9 @@
       return h >>> 0;
     },
     logScore(rateBps) {
-      if (!rateBps || rateBps <= 0) return 0.12;
+      if (!rateBps || rateBps <= 0) return 0.14;
       const s = Math.log10(1 + rateBps / 1024) / Math.log10(1 + 100000);
-      return this.clamp(s, 0.14, 1.0);
+      return this.clamp(s, 0.16, 1.0);
     },
   };
 
@@ -268,30 +324,40 @@
     return fmtBytes(bps) + '/s';
   }
 
+  function backendNiceName(kind) {
+    if (kind === 'qbittorrent') return 'qBittorrent';
+    if (kind === 'native_bt') return 'Monarr BT';
+    if (kind === 'transmission') return 'Transmission';
+    return kind || 'Client';
+  }
+
   function themePalette() {
     const light = document.documentElement.dataset.theme === 'light';
     return {
       light,
-      bg: light ? [0.91, 0.93, 0.96] : [0.043, 0.055, 0.075],
-      oceanDay: light ? [0.80, 0.86, 0.92] : [0.075, 0.115, 0.175],
-      oceanNight: light ? [0.64, 0.72, 0.82] : [0.032, 0.050, 0.082],
-      coast: light ? [0.42, 0.50, 0.60, 0.85] : [0.22, 0.31, 0.43, 0.82],
-      graticule: light ? [0.62, 0.70, 0.80, 0.25] : [0.18, 0.25, 0.35, 0.28],
-      rim: light ? [0.10, 0.55, 0.82] : [0.20, 0.77, 0.95],
-      inbound: light ? '#0284c7' : '#35c5f4',
+      bg: light ? [0.89, 0.92, 0.96] : [0.025, 0.037, 0.062],
+      oceanDay: light ? [0.74, 0.83, 0.92] : [0.043, 0.094, 0.165],
+      oceanNight: light ? [0.62, 0.72, 0.84] : [0.022, 0.048, 0.088],
+      landDay: light ? [0.94, 0.96, 0.99] : [0.165, 0.248, 0.365],
+      landNight: light ? [0.82, 0.87, 0.93] : [0.105, 0.160, 0.242],
+      coastCol: light ? [0.32, 0.44, 0.58] : [0.38, 0.62, 0.86],
+      borderCol: light ? [0.56, 0.65, 0.76] : [0.30, 0.45, 0.63],
+      graticule: light ? [0.46, 0.56, 0.70, 0.22] : [0.22, 0.34, 0.48, 0.22],
+      rim: light ? [0.08, 0.52, 0.82] : [0.22, 0.74, 0.97],
+      inbound: light ? '#0284c7' : '#38bdf8',
       outbound: light ? '#d97706' : '#f59e0b',
       both: light ? '#7c3aed' : '#a78bfa',
       choked: light ? '#64748b' : '#64748b',
-      ban: '#f05050',
-      have: light ? '#0d9488' : '#5eead4',
+      ban: '#ef4444',
+      have: light ? '#0d9488' : '#2dd4bf',
       home: light ? '#0f172a' : '#ffffff',
-      inboundRgb: light ? [0.01, 0.52, 0.78] : [0.21, 0.77, 0.96],
+      inboundRgb: light ? [0.01, 0.52, 0.78] : [0.22, 0.74, 0.97],
       outboundRgb: light ? [0.85, 0.47, 0.02] : [0.96, 0.62, 0.04],
       bothRgb: light ? [0.49, 0.23, 0.93] : [0.65, 0.55, 0.98],
-      chokedRgb: [0.40, 0.46, 0.55],
+      chokedRgb: [0.42, 0.50, 0.61],
       homeRgb: light ? [0.06, 0.09, 0.16] : [1.0, 1.0, 1.0],
-      haveRgb: light ? [0.05, 0.58, 0.53] : [0.37, 0.92, 0.83],
-      banRgb: [0.94, 0.31, 0.31],
+      haveRgb: light ? [0.05, 0.58, 0.53] : [0.18, 0.83, 0.75],
+      banRgb: [0.94, 0.27, 0.27],
     };
   }
 
@@ -319,11 +385,135 @@
     return rings;
   }
 
-  // ---- WebGL2 3D Renderer ----
+  // Parse MWBD binary country & state borders asset
+  function parseWorldBorders(buf) {
+    const dv = new DataView(buf);
+    if (buf.byteLength < 8) return { intlLines: [], stateLines: [] };
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== 'MWBD') return { intlLines: [], stateLines: [] };
+    let off = 4;
+    const readGroup = () => {
+      if (off + 2 > buf.byteLength) return [];
+      const count = dv.getUint16(off, true);
+      off += 2;
+      const out = [];
+      for (let r = 0; r < count && off + 2 <= buf.byteLength; r++) {
+        const ptCount = dv.getUint16(off, true);
+        off += 2;
+        const pts = [];
+        for (let i = 0; i < ptCount && off + 4 <= buf.byteLength; i++) {
+          const lon = dv.getInt16(off, true) / 100;
+          const lat = dv.getInt16(off + 2, true) / 100;
+          off += 4;
+          pts.push([lat, lon]);
+        }
+        if (pts.length >= 2) out.push(pts);
+      }
+      return out;
+    };
+    const intlLines = readGroup();
+    const stateLines = readGroup();
+    return { intlLines, stateLines };
+  }
+
+  // Build 4096x2048 equirectangular RGB mask texture from MWLD landmass rings & MWBD borders:
+  // R = filled land, G = crisp coastline stroke, B = international + state borders.
+  function buildEarthMaskCanvas(rings, borders) {
+    const W = 4096;
+    const H = 2048;
+    const cvs = document.createElement('canvas');
+    cvs.width = W;
+    cvs.height = H;
+    const ctx = cvs.getContext('2d');
+    if (!ctx || !rings || rings.length === 0) return cvs;
+
+    const toX = (lon) => ((lon + 180) / 360) * W;
+    const toY = (lat) => ((90 - lat) / 180) * H;
+
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+
+    // 1. Red channel: crisp filled landmass polygons
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = '#ff0000';
+    for (const ring of rings) {
+      ctx.beginPath();
+      for (let i = 0; i < ring.length; i++) {
+        const x = toX(ring[i][1]);
+        const y = toY(ring[i][0]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 2. Green channel: sharp coastline contours (skip antimeridian edge jump)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = '#00ff00';
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (const ring of rings) {
+      let prevX = 0;
+      for (let i = 0; i < ring.length; i++) {
+        const x = toX(ring[i][1]);
+        const y = toY(ring[i][0]);
+        if (i === 0 || Math.abs(x - prevX) > W * 0.5) {
+          ctx.moveTo(x, y);
+        } else {
+          ctx.lineTo(x, y);
+        }
+        prevX = x;
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // 3. Blue channel: international borders (bright) + US/CA state lines (subtle)
+    const strokeLines = (lines, color, lineWidth) => {
+      if (!lines || lines.length === 0) return;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (const line of lines) {
+        let prevX = 0;
+        for (let i = 0; i < line.length; i++) {
+          const x = toX(line[i][1]);
+          const y = toY(line[i][0]);
+          if (i === 0 || Math.abs(x - prevX) > W * 0.5) {
+            ctx.moveTo(x, y);
+          } else {
+            ctx.lineTo(x, y);
+          }
+          prevX = x;
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+    if (borders) {
+      strokeLines(borders.stateLines, 'rgba(0,0,255,0.42)', 1.25);
+      strokeLines(borders.intlLines, '#0000ff', 2.0);
+    }
+
+    return cvs;
+  }
+
+  // ---- WebGL2 3D Cartographic Renderer ----
   class GlobeRendererWebGL2 {
-    constructor(canvas, landRings) {
+    constructor(canvas, landRings, borders) {
       this.canvas = canvas;
       this.rings = landRings;
+      this.borders = borders;
       this.gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
       this.lost = false;
       if (!this.gl) throw new Error('WebGL2 unavailable');
@@ -358,8 +548,8 @@
     _init() {
       const gl = this.gl;
 
-      // 1. Sphere geometry (lat/lon grid)
-      const latSteps = 48, lonSteps = 96;
+      // 1. Outward-facing (CCW) high-resolution sphere mesh (64 x 128)
+      const latSteps = 64, lonSteps = 128;
       const sPos = [], sIdx = [];
       for (let i = 0; i <= latSteps; i++) {
         const lat = -90 + (180 * i) / latSteps;
@@ -373,7 +563,8 @@
         for (let j = 0; j < lonSteps; j++) {
           const a = i * (lonSteps + 1) + j;
           const b = a + lonSteps + 1;
-          sIdx.push(a, b, a + 1, b, b + 1, a + 1);
+          // Outward CCW winding: (a, a+1, b) and (a+1, b+1, b)
+          sIdx.push(a, a + 1, b, a + 1, b + 1, b);
         }
       }
       this.sphereIdxCount = sIdx.length;
@@ -387,6 +578,23 @@
       const sEbo = gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sEbo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sIdx), gl.STATIC_DRAW);
+
+      // 2. Earth equirectangular mask texture (Land / Coast / Country Borders)
+      const maskCanvas = buildEarthMaskCanvas(this.rings, this.borders);
+      this.earthTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.earthTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+      if (aniso) {
+        const maxA = gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+        gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA || 4));
+      }
 
       this.sphereProg = this._prog(
         `#version 300 es
@@ -404,106 +612,182 @@
          precision highp float;
          in vec3 v_local;
          in vec3 v_world;
+         uniform sampler2D u_earthTex;
          uniform vec3 u_sun;
+         uniform float u_useTerm;
+         uniform float u_showBorders;
          uniform vec3 u_oceanDay;
          uniform vec3 u_oceanNight;
+         uniform vec3 u_landDay;
+         uniform vec3 u_landNight;
+         uniform vec3 u_coastCol;
+         uniform vec3 u_borderCol;
          uniform vec3 u_rim;
          uniform vec4 u_grat;
          out vec4 fragColor;
          void main() {
            vec3 n = normalize(v_local);
-           float sunDot = dot(n, normalize(u_sun));
-           float dayMix = smoothstep(-0.18, 0.24, sunDot);
-           vec3 col = mix(u_oceanNight, u_oceanDay, dayMix);
-           // Subtle twilight glow along solar terminator
-           float twi = exp(-pow(sunDot * 5.2, 2.0)) * 0.22;
-           col += u_rim * twi;
-           // Graticule every 30 degrees
+           vec3 wn = normalize(v_world);
            float lat = asin(clamp(n.y, -1.0, 1.0));
            float lon = atan(-n.z, n.x);
+           vec2 uv = vec2(fract(lon / 6.28318530718 + 0.5), clamp(0.5 - lat / 3.14159265359, 0.001, 0.999));
+
+           vec3 mask = texture(u_earthTex, uv).rgb;
+           float land = smoothstep(0.28, 0.65, mask.r);
+           float coast = mask.g;
+           float border = mask.b * u_showBorders;
+
+           float sunDot = dot(n, normalize(u_sun));
+           float dayMix = u_useTerm > 0.5 ? smoothstep(-0.22, 0.26, sunDot) : 0.78;
+
+           vec3 ocean = mix(u_oceanNight, u_oceanDay, dayMix);
+           vec3 landCol = mix(u_landNight, u_landDay, dayMix);
+           vec3 col = mix(ocean, landCol, land);
+
+           // Country & state borders over landmasses
+           col = mix(col, u_borderCol, clamp(border * land * mix(0.62, 0.92, dayMix), 0.0, 0.90));
+
+           // Crisp coastline highlight
+           col = mix(col, u_coastCol, clamp(coast * mix(0.58, 0.92, dayMix), 0.0, 0.95));
+
+           // Subtle ocean specular sheen from camera-aligned key light
+           vec3 keyDir = normalize(vec3(-0.35, 0.45, 0.82));
+           vec3 halfVec = normalize(keyDir + vec3(0.0, 0.0, 1.0));
+           float spec = (1.0 - land) * pow(max(dot(wn, halfVec), 0.0), 30.0) * 0.06;
+           col += u_rim * spec;
+
+           // Anti-aliased 30-degree cartographic graticule (ocean-only so borders stay clean)
            float gLat = abs(fract(lat / 0.52359877 + 0.5) - 0.5);
            float gLon = abs(fract(lon / 0.52359877 + 0.5) - 0.5);
-           float gLine = 1.0 - smoothstep(0.0, 0.015, min(gLat, gLon));
+           float fwLat = max(fwidth(lat / 0.52359877), 0.002);
+           float fwLon = max(fwidth(lon / 0.52359877), 0.002);
+           float lLat = 1.0 - smoothstep(0.0, fwLat * 1.35, gLat);
+           float lLon = 1.0 - smoothstep(0.0, fwLon * 1.35, gLon);
+           float gLine = max(lLat, lLon) * (1.0 - land);
            col = mix(col, u_grat.rgb, gLine * u_grat.a);
-           // Fresnel atmosphere rim
-           vec3 wn = normalize(v_world);
-           float fresnel = pow(1.0 - max(wn.z, 0.0), 3.4);
-           col += u_rim * fresnel * 0.45;
+
+           // Subtle solar terminator twilight band
+           if (u_useTerm > 0.5) {
+             float twi = exp(-pow(sunDot * 7.5, 2.0)) * 0.07;
+             col += u_rim * twi;
+           }
+
+           // Tight atmospheric Fresnel limb on front face
+           float fresnel = pow(1.0 - clamp(wn.z, 0.0, 1.0), 4.4);
+           col += u_rim * fresnel * 0.30;
            fragColor = vec4(col, 1.0);
          }`
       );
+      this.uSphere = {
+        mvp: gl.getUniformLocation(this.sphereProg, 'u_mvp'),
+        model: gl.getUniformLocation(this.sphereProg, 'u_model'),
+        earthTex: gl.getUniformLocation(this.sphereProg, 'u_earthTex'),
+        sun: gl.getUniformLocation(this.sphereProg, 'u_sun'),
+        useTerm: gl.getUniformLocation(this.sphereProg, 'u_useTerm'),
+        showBorders: gl.getUniformLocation(this.sphereProg, 'u_showBorders'),
+        oceanDay: gl.getUniformLocation(this.sphereProg, 'u_oceanDay'),
+        oceanNight: gl.getUniformLocation(this.sphereProg, 'u_oceanNight'),
+        landDay: gl.getUniformLocation(this.sphereProg, 'u_landDay'),
+        landNight: gl.getUniformLocation(this.sphereProg, 'u_landNight'),
+        coastCol: gl.getUniformLocation(this.sphereProg, 'u_coastCol'),
+        borderCol: gl.getUniformLocation(this.sphereProg, 'u_borderCol'),
+        rim: gl.getUniformLocation(this.sphereProg, 'u_rim'),
+        grat: gl.getUniformLocation(this.sphereProg, 'u_grat'),
+      };
 
-      // 2. Coastlines + graticule lines VAO
-      const lineVerts = [];
-      for (const ring of this.rings) {
-        for (let i = 0; i < ring.length - 1; i++) {
-          const a = GlobeMath.latLonToVec(ring[i][0], ring[i][1]);
-          const b = GlobeMath.latLonToVec(ring[i + 1][0], ring[i + 1][1]);
-          lineVerts.push(a[0] * 1.002, a[1] * 1.002, a[2] * 1.002);
-          lineVerts.push(b[0] * 1.002, b[1] * 1.002, b[2] * 1.002);
-        }
-      }
-      this.coastVertCount = lineVerts.length / 3;
-      this.coastVao = gl.createVertexArray();
-      gl.bindVertexArray(this.coastVao);
-      const cVbo = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, cVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-
-      this.lineProg = this._prog(
+      // 3. Outer Atmosphere Halo Program (back-sphere additive scatter)
+      this.haloProg = this._prog(
         `#version 300 es
          layout(location=0) in vec3 a_pos;
          uniform mat4 u_mvp;
          uniform mat4 u_model;
-         out float v_z;
+         out vec3 v_world;
          void main() {
-           v_z = (u_model * vec4(a_pos, 1.0)).z;
-           gl_Position = u_mvp * vec4(a_pos, 1.0);
+           vec3 p = a_pos * 1.068;
+           v_world = normalize((u_model * vec4(a_pos, 1.0)).xyz);
+           gl_Position = u_mvp * vec4(p, 1.0);
          }`,
         `#version 300 es
          precision highp float;
-         in float v_z;
-         uniform vec4 u_color;
+         in vec3 v_world;
+         uniform vec3 u_rim;
          out vec4 fragColor;
          void main() {
-           float vis = smoothstep(-0.1, 0.18, v_z);
-           if (vis <= 0.01) discard;
-           fragColor = vec4(u_color.rgb, u_color.a * vis);
+           float intensity = pow(clamp(0.72 - v_world.z, 0.0, 1.0), 3.4);
+           fragColor = vec4(u_rim, intensity * 0.22);
          }`
       );
+      this.uHalo = {
+        mvp: gl.getUniformLocation(this.haloProg, 'u_mvp'),
+        model: gl.getUniformLocation(this.haloProg, 'u_model'),
+        rim: gl.getUniformLocation(this.haloProg, 'u_rim'),
+      };
 
-      // 3. Dynamic line/arc & point/pulse programs
+      // 4. Camera-Facing Anti-Aliased Arc Ribbon Program
       this.arcProg = this._prog(
         `#version 300 es
-         layout(location=0) in vec3 a_pos;
-         layout(location=1) in vec4 a_col;
+         layout(location=0) in vec3 a_p0;
+         layout(location=1) in vec3 a_p1;
+         layout(location=2) in vec2 a_uv;
+         layout(location=3) in float a_width;
+         layout(location=4) in vec4 a_col;
          uniform mat4 u_mvp;
+         uniform vec2 u_res;
          out vec4 v_col;
+         out float v_side;
+         out float v_hw;
          void main() {
+           vec4 c0 = u_mvp * vec4(a_p0, 1.0);
+           vec4 c1 = u_mvp * vec4(a_p1, 1.0);
+           vec2 s0 = (c0.xy / max(c0.w, 0.001)) * u_res * 0.5;
+           vec2 s1 = (c1.xy / max(c1.w, 0.001)) * u_res * 0.5;
+           vec2 seg = s1 - s0;
+           float segLen = length(seg);
+           vec2 fwd = segLen > 0.001 ? seg / segLen : vec2(1.0, 0.0);
+           vec2 perp = vec2(-fwd.y, fwd.x);
+           vec4 c = mix(c0, c1, a_uv.x);
+           float pad = a_width + 1.0;
+           vec2 pxOff = perp * (a_uv.y * pad) * (2.0 / u_res);
+           gl_Position = c + vec4(pxOff * c.w, 0.0, 0.0);
            v_col = a_col;
-           gl_Position = u_mvp * vec4(a_pos, 1.0);
+           v_side = a_uv.y;
+           v_hw = a_width;
          }`,
         `#version 300 es
          precision highp float;
          in vec4 v_col;
+         in float v_side;
+         in float v_hw;
          out vec4 fragColor;
          void main() {
-           fragColor = v_col;
+           float distPx = abs(v_side) * (v_hw + 1.0);
+           float aa = 1.0 - smoothstep(max(0.0, v_hw - 0.55), v_hw + 0.85, distPx);
+           if (aa <= 0.01) discard;
+           fragColor = vec4(v_col.rgb, v_col.a * aa);
          }`
       );
+      this.uArc = {
+        mvp: gl.getUniformLocation(this.arcProg, 'u_mvp'),
+        res: gl.getUniformLocation(this.arcProg, 'u_res'),
+      };
 
       this.arcVao = gl.createVertexArray();
       this.arcVbo = gl.createBuffer();
       gl.bindVertexArray(this.arcVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.arcVbo);
+      const arcStride = 13 * 4;
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, arcStride, 0);
       gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, arcStride, 12);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, arcStride, 24);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, arcStride, 32);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, arcStride, 36);
 
-      // 4. Instanced SDF Nodes / Pulses / Ripples
+      // 5. Instanced SDF Nodes / Pulses / Ripples
       this.nodeProg = this._prog(
         `#version 300 es
          layout(location=0) in vec2 a_quad;
@@ -520,7 +804,7 @@
          out float v_vis;
          void main() {
            vec4 w = u_model * vec4(a_center, 1.0);
-           v_vis = smoothstep(-0.08, 0.14, w.z);
+           v_vis = smoothstep(0.04, 0.16, w.z);
            vec4 clip = u_mvp * vec4(a_center, 1.0);
            vec2 px = a_quad * a_size * 2.0 / u_res;
            gl_Position = clip + vec4(px * clip.w, 0.0, 0.0);
@@ -542,24 +826,26 @@
            float alpha = 0.0;
            vec3 rgb = v_col.rgb;
            if (v_kind < 0.5) {
-             // Core dot + soft halo
-             float core = 1.0 - smoothstep(0.32, 0.52, d);
-             float halo = (1.0 - smoothstep(0.35, 1.0, d)) * 0.45;
+             float core = 1.0 - smoothstep(0.30, 0.50, d);
+             float halo = (1.0 - smoothstep(0.35, 1.0, d)) * 0.48;
              alpha = (core + halo) * v_col.a;
              rgb = mix(rgb, vec3(1.0), core * 0.35);
            } else if (v_kind < 1.5) {
-             // Expanding ring / cluster halo
              float ring = exp(-pow((d - 0.72) * 7.5, 2.0));
              alpha = ring * v_col.a;
            } else {
-             // Home anchor beacon
-             float core = 1.0 - smoothstep(0.26, 0.44, d);
-             float ring = exp(-pow((d - 0.74) * 6.5, 2.0)) * 0.75;
+             float core = 1.0 - smoothstep(0.24, 0.42, d);
+             float ring = exp(-pow((d - 0.74) * 6.5, 2.0)) * 0.78;
              alpha = (core + ring) * v_col.a;
            }
            fragColor = vec4(rgb, alpha * v_vis);
          }`
       );
+      this.uNode = {
+        mvp: gl.getUniformLocation(this.nodeProg, 'u_mvp'),
+        model: gl.getUniformLocation(this.nodeProg, 'u_model'),
+        res: gl.getUniformLocation(this.nodeProg, 'u_res'),
+      };
 
       this.nodeVao = gl.createVertexArray();
       gl.bindVertexArray(this.nodeVao);
@@ -611,55 +897,69 @@
       const mv = GlobeMath.mulMat4(view, model);
       const mvp = GlobeMath.mulMat4(proj, mv);
 
-      gl.enable(gl.DEPTH_TEST);
+      // 1. Outer atmospheric halo (back-face sphere slightly enlarged)
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.disable(gl.DEPTH_TEST);
       gl.enable(gl.CULL_FACE);
-      gl.cullFace(gl.BACK);
-      gl.disable(gl.BLEND);
-
-      // 1. Ocean + Solar Terminator Sphere
-      gl.useProgram(this.sphereProg);
+      gl.cullFace(gl.FRONT);
+      gl.useProgram(this.haloProg);
       gl.bindVertexArray(this.sphereVao);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.sphereProg, 'u_mvp'), false, mvp);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.sphereProg, 'u_model'), false, model);
-      gl.uniform3fv(gl.getUniformLocation(this.sphereProg, 'u_sun'), scene.sunDir);
-      gl.uniform3fv(gl.getUniformLocation(this.sphereProg, 'u_oceanDay'), pal.oceanDay);
-      gl.uniform3fv(gl.getUniformLocation(this.sphereProg, 'u_oceanNight'), pal.oceanNight);
-      gl.uniform3fv(gl.getUniformLocation(this.sphereProg, 'u_rim'), pal.rim);
-      gl.uniform4fv(gl.getUniformLocation(this.sphereProg, 'u_grat'), pal.graticule);
+      gl.uniformMatrix4fv(this.uHalo.mvp, false, mvp);
+      gl.uniformMatrix4fv(this.uHalo.model, false, model);
+      gl.uniform3fv(this.uHalo.rim, pal.rim);
       gl.drawElements(gl.TRIANGLES, this.sphereIdxCount, gl.UNSIGNED_SHORT, 0);
 
-      // 2. Coastlines
+      // 2. Main Earth Sphere (Land, Coastlines, Ocean, Graticule, Solar Terminator)
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.cullFace(gl.BACK);
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.sphereProg);
+      gl.bindVertexArray(this.sphereVao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.earthTex);
+      gl.uniform1i(this.uSphere.earthTex, 0);
+      gl.uniformMatrix4fv(this.uSphere.mvp, false, mvp);
+      gl.uniformMatrix4fv(this.uSphere.model, false, model);
+      gl.uniform3fv(this.uSphere.sun, scene.sunDir);
+      gl.uniform1f(this.uSphere.useTerm, scene.useTerminator ? 1.0 : 0.0);
+      gl.uniform1f(this.uSphere.showBorders, scene.showBorders ? 1.0 : 0.0);
+      gl.uniform3fv(this.uSphere.oceanDay, pal.oceanDay);
+      gl.uniform3fv(this.uSphere.oceanNight, pal.oceanNight);
+      gl.uniform3fv(this.uSphere.landDay, pal.landDay);
+      gl.uniform3fv(this.uSphere.landNight, pal.landNight);
+      gl.uniform3fv(this.uSphere.coastCol, pal.coastCol);
+      gl.uniform3fv(this.uSphere.borderCol, pal.borderCol);
+      gl.uniform3fv(this.uSphere.rim, pal.rim);
+      gl.uniform4fv(this.uSphere.grat, pal.graticule);
+      gl.drawElements(gl.TRIANGLES, this.sphereIdxCount, gl.UNSIGNED_SHORT, 0);
+
+      // 3. Geodesic Arc Ribbons (depth-tested against sphere, depthMask false)
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      gl.useProgram(this.lineProg);
-      gl.bindVertexArray(this.coastVao);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.lineProg, 'u_mvp'), false, mvp);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.lineProg, 'u_model'), false, model);
-      gl.uniform4fv(gl.getUniformLocation(this.lineProg, 'u_color'), pal.coast);
-      gl.drawArrays(gl.LINES, 0, this.coastVertCount);
-
-      // 3. Geodesic Arcs
+      gl.disable(gl.CULL_FACE);
       if (scene.arcVerts.length > 0) {
         gl.useProgram(this.arcProg);
         gl.bindVertexArray(this.arcVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.arcVbo);
         gl.bufferData(gl.ARRAY_BUFFER, scene.arcVerts, gl.DYNAMIC_DRAW);
-        gl.uniformMatrix4fv(gl.getUniformLocation(this.arcProg, 'u_mvp'), false, mvp);
-        gl.drawArrays(gl.LINES, 0, scene.arcVerts.length / 7);
+        gl.uniformMatrix4fv(this.uArc.mvp, false, mvp);
+        gl.uniform2f(this.uArc.res, w, h);
+        gl.drawArrays(gl.TRIANGLES, 0, scene.arcVerts.length / 13);
       }
 
       // 4. Nodes, Pulses & Ripples (Instanced)
       if (scene.nodeData.length > 0) {
         gl.disable(gl.DEPTH_TEST);
-        gl.disable(gl.CULL_FACE);
         gl.useProgram(this.nodeProg);
         gl.bindVertexArray(this.nodeVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeInstVbo);
         gl.bufferData(gl.ARRAY_BUFFER, scene.nodeData, gl.DYNAMIC_DRAW);
-        gl.uniformMatrix4fv(gl.getUniformLocation(this.nodeProg, 'u_mvp'), false, mvp);
-        gl.uniformMatrix4fv(gl.getUniformLocation(this.nodeProg, 'u_model'), false, model);
-        gl.uniform2f(gl.getUniformLocation(this.nodeProg, 'u_res'), w, h);
+        gl.uniformMatrix4fv(this.uNode.mvp, false, mvp);
+        gl.uniformMatrix4fv(this.uNode.model, false, model);
+        gl.uniform2f(this.uNode.res, w, h);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, scene.nodeData.length / 9);
       }
 
@@ -673,14 +973,14 @@
       const h = this.canvas.height;
       if (!w || !h) return null;
       const rot = GlobeMath.quatRotateVec(scene.quat, vec3);
-      if (rot[2] < -0.05) return null; // Back hemisphere occluded
+      if (rot[2] <= 0.05) return null;
       const f = 1 / Math.tan(19 * DEG);
       const aspect = w / h;
       const zCam = rot[2] - scene.dist;
       if (zCam >= -0.05) return null;
       const ndcX = (rot[0] * f / aspect) / -zCam;
       const ndcY = (rot[1] * f) / -zCam;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       return {
         x: ((ndcX + 1) * 0.5) * (w / dpr),
         y: ((1 - ndcY) * 0.5) * (h / dpr),
@@ -691,7 +991,7 @@
     unprojectScreen(cssX, cssY, scene) {
       const w = this.canvas.width;
       const h = this.canvas.height;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const ndcX = ((cssX * dpr) / w) * 2 - 1;
       const ndcY = 1 - ((cssY * dpr) / h) * 2;
       const f = 1 / Math.tan(19 * DEG);
@@ -712,16 +1012,20 @@
 
   // ---- Canvas 2D Fallback & Equal Earth 2D Renderer ----
   class GlobeRenderer2D {
-    constructor(canvas, landRings) {
+    constructor(canvas, landRings, borders) {
       this.canvas = canvas;
       this.rings = landRings;
+      this.borders = borders;
       this.ctx = canvas.getContext('2d');
     }
 
     _mapLayout(w, h) {
-      const pad = 24;
-      const scale = Math.min((w - pad * 2) / 2.0, (h - pad * 2) / 1.05);
-      return { cx: w * 0.5, cy: h * 0.5, scale };
+      const padTop = 98;
+      const padBottom = 74;
+      const padSide = 26;
+      const availH = Math.max(180, h - padTop - padBottom);
+      const scale = Math.min((w - padSide * 2) / 2.0, availH / 1.05);
+      return { cx: w * 0.5, cy: padTop + availH * 0.5, scale };
     }
 
     project2D(lat, lon, w, h) {
@@ -741,7 +1045,7 @@
     render(scene, items, homeAnchor) {
       const ctx = this.ctx;
       if (!ctx) return;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = this.canvas.width / dpr;
       const h = this.canvas.height / dpr;
       if (w <= 0 || h <= 0) return;
@@ -749,50 +1053,107 @@
       ctx.save();
       ctx.scale(dpr, dpr);
       const pal = scene.palette;
-      ctx.fillStyle = pal.light ? '#e8edf3' : '#0b0e13';
+      ctx.fillStyle = pal.light ? '#e4ebf3' : '#070b12';
       ctx.fillRect(0, 0, w, h);
 
-      const { cx, cy, scale } = this._mapLayout(w, h);
+      const { scale } = this._mapLayout(w, h);
 
-      // Equal Earth oval outline
+      // Equal Earth ocean oval
       ctx.beginPath();
-      for (let lat = -90; lat <= 90; lat += 5) {
+      for (let lat = -90; lat <= 90; lat += 4) {
         const p = this.project2D(lat, 180, w, h);
         if (lat === -90) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
       }
-      for (let lat = 90; lat >= -90; lat -= 5) {
+      for (let lat = 90; lat >= -90; lat -= 4) {
         const p = this.project2D(lat, -180, w, h);
         ctx.lineTo(p.x, p.y);
       }
       ctx.closePath();
-      ctx.fillStyle = pal.light ? '#cfdbe8' : '#101824';
+      ctx.fillStyle = pal.light ? '#c7d6e6' : '#0b1422';
       ctx.fill();
-      ctx.strokeStyle = pal.light ? '#94a3b8' : '#263549';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = pal.light ? '#94a3b8' : '#1e334d';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Coastlines
+      // Clip to oval and draw 30-degree graticule + filled landmasses + coastlines
+      ctx.save();
+      ctx.clip();
+
       ctx.beginPath();
+      for (let lat = -60; lat <= 60; lat += 30) {
+        for (let lon = -180; lon <= 180; lon += 6) {
+          const p = this.project2D(lat, lon, w, h);
+          if (lon === -180) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
+      }
+      for (let lon = -150; lon <= 150; lon += 30) {
+        for (let lat = -90; lat <= 90; lat += 6) {
+          const p = this.project2D(lat, lon, w, h);
+          if (lat === -90) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
+      }
+      ctx.strokeStyle = pal.light ? 'rgba(100,116,139,0.22)' : 'rgba(56,92,132,0.22)';
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+
+      // Land fill
+      ctx.fillStyle = pal.light ? '#eef3f8' : '#21324b';
       for (const ring of this.rings) {
+        ctx.beginPath();
         for (let i = 0; i < ring.length; i++) {
           const p = this.project2D(ring[i][0], ring[i][1], w, h);
           if (i === 0) ctx.moveTo(p.x, p.y);
-          else {
-            const prev = this.project2D(ring[i - 1][0], ring[i - 1][1], w, h);
-            if (Math.abs(p.x - prev.x) < scale * 0.8) ctx.lineTo(p.x, p.y);
-            else ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Country & state borders
+      if (scene.showBorders && this.borders) {
+        const drawBorderSet = (lines, color, lw) => {
+          if (!lines || lines.length === 0) return;
+          ctx.beginPath();
+          for (const line of lines) {
+            let prevX = 0;
+            for (let i = 0; i < line.length; i++) {
+              const p = this.project2D(line[i][0], line[i][1], w, h);
+              if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) ctx.moveTo(p.x, p.y);
+              else ctx.lineTo(p.x, p.y);
+              prevX = p.x;
+            }
           }
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lw;
+          ctx.stroke();
+        };
+        drawBorderSet(this.borders.stateLines, pal.light ? 'rgba(100,116,139,0.22)' : 'rgba(100,140,185,0.24)', 0.6);
+        drawBorderSet(this.borders.intlLines, pal.light ? 'rgba(71,85,105,0.45)' : 'rgba(120,165,215,0.52)', 0.85);
+      }
+
+      // Crisp coastlines
+      ctx.beginPath();
+      for (const ring of this.rings) {
+        let prevX = 0;
+        for (let i = 0; i < ring.length; i++) {
+          const p = this.project2D(ring[i][0], ring[i][1], w, h);
+          if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) {
+            ctx.moveTo(p.x, p.y);
+          } else {
+            ctx.lineTo(p.x, p.y);
+          }
+          prevX = p.x;
         }
       }
-      ctx.strokeStyle = pal.light ? 'rgba(71,85,105,0.55)' : 'rgba(94,124,158,0.5)';
-      ctx.lineWidth = 0.8;
+      ctx.strokeStyle = pal.light ? 'rgba(51,65,85,0.65)' : 'rgba(98,162,224,0.72)';
+      ctx.lineWidth = 1.0;
       ctx.stroke();
+      ctx.restore();
 
-      // Home anchor
       const hp = this.project2D(homeAnchor.lat, homeAnchor.lon, w, h);
-
-      // Arcs & nodes
       const nowSec = performance.now() * 0.001;
       for (const it of items) {
         const pp = this.project2D(it.lat, it.lon, w, h);
@@ -815,16 +1176,16 @@
             const px = omt * omt * hp.x + 2 * omt * t * mx + t * t * pp.x;
             const py = omt * omt * hp.y + 2 * omt * t * my + t * t * pp.y;
             ctx.beginPath();
-            ctx.arc(px, py, 2.4, 0, Math.PI * 2);
+            ctx.arc(px, py, 2.6, 0, Math.PI * 2);
             ctx.fillStyle = it.colorHex;
             ctx.globalAlpha = 0.95 * dim;
             ctx.fill();
           }
         }
         ctx.beginPath();
-        ctx.arc(pp.x, pp.y, it.nodeSize * 0.48, 0, Math.PI * 2);
+        ctx.arc(pp.x, pp.y, it.nodeSize * 0.5, 0, Math.PI * 2);
         ctx.fillStyle = it.colorHex;
-        ctx.globalAlpha = (it.isCluster ? 0.92 : 0.85) * dim;
+        ctx.globalAlpha = (it.isCluster ? 0.94 : 0.88) * dim;
         ctx.fill();
       }
 
@@ -837,7 +1198,7 @@
       ctx.beginPath();
       ctx.arc(hp.x, hp.y, 9 + Math.sin(nowSec * 3) * 2, 0, Math.PI * 2);
       ctx.strokeStyle = pal.inbound;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
       ctx.restore();
@@ -852,57 +1213,69 @@
       this.rafId = 0;
       this.ws = null;
       this.landRings = [];
+      this.borders = { intlLines: [], stateLines: [] };
       this.landLoaded = false;
 
       this.mode = 'live'; // live | timelapse | cumulative
       this.proj = '3d'; // 3d | 2d
+      this.backendFilter = 'all'; // all | qbittorrent | native_bt
       this.dirFilter = 'all'; // all | feeding_us | we_feed | choked
       this.hashFilter = '';
       this.cumLens = 'net'; // net | sources | destinations
       this.historyRange = '24h';
       this.layers = {
+        borders: true,
+        geoLabels: true,
         pulses: true,
         ripples: true,
+        idleTethers: true,
         clusters: true,
         terminator: true,
         labels: true,
       };
       this.privacyMask = false;
-      this.autoOrbit = true;
+      this.autoOrbit = false;
       this.reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       this.dropPinMode = false;
+      this.atlasBannerDismissed = false;
+      this._initialHomeSnapped = false;
+      this._homeFarSide = null;
+      this._searchDebounce = 0;
 
-      // Camera state
-      this.quat = GlobeMath.quatForTarget(30, -25);
-      this.velX = 0;
-      this.velY = 0;
-      this.dist = 2.45;
+      // North-up camera state (centerLat/centerLon -> quat)
+      this.centerLat = 40.71;
+      this.centerLon = -74.01;
+      this.velLat = 0;
+      this.velLon = 0;
+      this.dist = 3.2;
+      this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
       this.flyAnim = null;
 
       // Data state
       this.home = { lat: 40.71, lon: -74.01, label: 'Local Node', configured: false };
       this.atlas = null;
+      this.backends = [];
       this.torrents = [];
       this.stats = {};
-      this.livePeers = new Map(); // composite key -> GlobePeerView
-      this.replayRing = []; // 60s ring buffer of { ts, peers, stats }
+      this.livePeers = new Map();
+      this.replayRing = [];
       this.livePaused = false;
-      this.replayIdx = -1; // -1 = live head
+      this.replayIdx = -1;
 
-      this.timelapse = null; // { buckets: [] }
+      this.timelapse = null;
       this.tlIndex = 0;
       this.tlPlaying = false;
       this.tlSpeed = 1;
       this.tlLastStep = 0;
 
-      this.cumulative = null; // GlobeCumulativeResponse
-      this.ripples = []; // { vec, colorRgb, startMs, durationMs }
+      this.cumulative = null;
+      this.ripples = [];
       this.selectedKey = null;
       this.hoverKey = null;
       this.tableOpen = false;
       this.settingsOpen = false;
 
-      this.renderedItems = []; // current projected items for picking/labels
+      this.renderedItems = [];
       this.glRenderer = null;
       this.c2dRenderer = null;
       this.use2DFallback = false;
@@ -948,11 +1321,20 @@
       if (el) el.textContent = text;
     }
 
+    _idealDefaultDist() {
+      const host = document.getElementById('globe-stage');
+      if (!host) return 3.2;
+      const rect = host.getBoundingClientRect();
+      const aspect = rect.width / Math.max(1, rect.height);
+      return aspect < 1.15 ? 3.65 : 3.22;
+    }
+
     async mount(filterHash) {
       if (typeof filterHash === 'string') {
         this.hashFilter = filterHash.trim().toLowerCase();
       }
-      if (!this.mounted) {
+      const firstMount = !this.mounted;
+      if (firstMount) {
         if (!this._mountPromise) {
           this._mountPromise = (async () => {
             await this._ensureLand();
@@ -966,6 +1348,9 @@
         await this._mountPromise;
       }
       this._resize();
+      if (firstMount) {
+        this.dist = this._idealDefaultDist();
+      }
       this.running = true;
       this._startLoop();
 
@@ -992,9 +1377,24 @@
       this.hashFilter = (hash || '').trim().toLowerCase();
       const sel = document.getElementById('globe-torrent-select');
       if (sel) sel.value = this.hashFilter;
+      this._pushWsFilterOrReload();
+    }
+
+    setBackendFilter(backend) {
+      const norm = (backend || 'all').trim().toLowerCase();
+      this.backendFilter = norm || 'all';
+      this.hashFilter = '';
+      this.selectedKey = null;
+      this._renderInspector();
+      this._pushWsFilterOrReload();
+      this._syncControls();
+    }
+
+    _pushWsFilterOrReload() {
+      const backendParam = this.backendFilter === 'all' ? null : this.backendFilter;
       if (this.mode === 'live') {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ hash: this.hashFilter || null }));
+          this.ws.send(JSON.stringify({ hash: this.hashFilter || null, backend: backendParam || 'all' }));
         } else if (this.running) {
           this._connectWs();
         }
@@ -1006,10 +1406,17 @@
     async _ensureLand() {
       if (this.landLoaded) return;
       try {
-        const res = await fetch('/assets/world-land.bin', { headers: this._authHeader() });
-        if (res.ok) {
-          const buf = await res.arrayBuffer();
+        const [landRes, borderRes] = await Promise.all([
+          fetch('/assets/world-land.bin', { headers: this._authHeader() }),
+          fetch('/assets/world-borders.bin', { headers: this._authHeader() }).catch(() => null),
+        ]);
+        if (landRes && landRes.ok) {
+          const buf = await landRes.arrayBuffer();
           this.landRings = parseWorldLand(buf);
+        }
+        if (borderRes && borderRes.ok) {
+          const bBuf = await borderRes.arrayBuffer();
+          this.borders = parseWorldBorders(bBuf);
         }
       } catch (_) {}
       this.landLoaded = true;
@@ -1019,13 +1426,12 @@
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
       if (c2dCanvas && !this.c2dRenderer) {
-        this.c2dRenderer = new GlobeRenderer2D(c2dCanvas, this.landRings);
+        this.c2dRenderer = new GlobeRenderer2D(c2dCanvas, this.landRings, this.borders);
       }
       if (glCanvas) {
         try {
-          // WebGL2 requires its own dedicated canvas; never request a 2d context on glCanvas.
           if (!this.glRenderer && !this.use2DFallback) {
-            this.glRenderer = new GlobeRendererWebGL2(glCanvas, this.landRings);
+            this.glRenderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders);
             glCanvas.addEventListener('webglcontextlost', (e) => {
               e.preventDefault();
               if (this.glRenderer) this.glRenderer.lost = true;
@@ -1061,6 +1467,9 @@
     _bindDom() {
       const section = document.getElementById('tab-globe');
       if (section) {
+        section.querySelectorAll('[data-gbackend]').forEach((b) => {
+          b.addEventListener('click', () => this.setBackendFilter(b.dataset.gbackend));
+        });
         section.querySelectorAll('[data-gmode]').forEach((b) => {
           b.addEventListener('click', () => this.setMode(b.dataset.gmode));
         });
@@ -1085,7 +1494,12 @@
               case 'toggleSettings': this.toggleSettings(); break;
               case 'clearSelection': this.selectItem(null); break;
               case 'downloadAtlas': this.downloadFreeAtlas(); break;
+              case 'dismissAtlasBanner':
+                this.atlasBannerDismissed = true;
+                this._syncControls();
+                break;
               case 'startDropPin': this.startDropPin(); break;
+              case 'searchHomeLocation': this.searchHomeLocation(true); break;
               case 'saveHome': {
                 const lat = document.getElementById('globe-home-lat')?.value;
                 const lon = document.getElementById('globe-home-lon')?.value;
@@ -1096,6 +1510,9 @@
               case 'toggleLivePause': this.toggleLivePause(); break;
               case 'toggleTimelapsePlay': this.toggleTimelapsePlay(); break;
               case 'cycleTimelapseSpeed': this.cycleTimelapseSpeed(); break;
+              case 'zoomIn': this.zoomBy(0.84); break;
+              case 'zoomOut': this.zoomBy(1.18); break;
+              case 'toggleOrbit': this.toggleOrbit(); break;
               case 'flyHome': this.flyHome(); break;
               case 'flyTopFlow': this.flyTopFlow(); break;
               case 'resetView': this.resetView(); break;
@@ -1108,6 +1525,19 @@
         if (rSl) rSl.addEventListener('input', () => this.scrubReplay(rSl.value));
         const tlSl = document.getElementById('globe-tl-slider');
         if (tlSl) tlSl.addEventListener('input', () => this.scrubTimelapse(tlSl.value));
+        const hsIn = document.getElementById('globe-home-search');
+        if (hsIn) {
+          hsIn.addEventListener('input', () => {
+            clearTimeout(this._searchDebounce);
+            this._searchDebounce = setTimeout(() => this.searchHomeLocation(false), 80);
+          });
+          hsIn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              this.searchHomeLocation(true);
+            }
+          });
+        }
       }
 
       window.addEventListener('resize', () => {
@@ -1132,16 +1562,17 @@
         let lastX = 0, lastY = 0;
 
         stage.addEventListener('pointerdown', (e) => {
-          if (e.target.closest('.globe-hud, .globe-drawer, .globe-dock, .globe-popover, .globe-table-drawer, .globe-leaderboard')) {
+          if (e.target.closest('.globe-topbar, .globe-filter-bar, .globe-callout-stack, .globe-legend, .globe-dock, .globe-cam-rail, .globe-drawer, .globe-popover, .globe-table-drawer, .globe-leaderboard')) {
             return;
           }
           dragging = true;
           moved = false;
           lastX = e.clientX;
           lastY = e.clientY;
-          this.velX = 0;
-          this.velY = 0;
+          this.velLat = 0;
+          this.velLon = 0;
           this.flyAnim = null;
+          stage.style.cursor = 'grabbing';
           stage.setPointerCapture(e.pointerId);
         });
 
@@ -1155,11 +1586,14 @@
             if (Math.hypot(dx, dy) > 2) moved = true;
             lastX = e.clientX;
             lastY = e.clientY;
-            const sens = 0.0042 * Math.max(0.25, this.dist - 1.0);
-            this._rotateBy(dx * sens, dy * sens);
-            this.velX = dx * sens;
-            this.velY = dy * sens;
+            const degPerPx = 0.16 * Math.max(0.32, (this.dist - 1.0) * 0.55);
+            const dLon = -dx * degPerPx;
+            const dLat = dy * degPerPx;
+            this._panLatLon(dLat, dLon);
+            this.velLat = dLat;
+            this.velLon = dLon;
             this.autoOrbit = false;
+            this._syncOrbitBtn();
             return;
           }
           if (!dragging) {
@@ -1170,6 +1604,7 @@
         stage.addEventListener('pointerup', (e) => {
           if (!dragging) return;
           dragging = false;
+          stage.style.cursor = 'grab';
           try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
           if (!moved) {
             const rect = stage.getBoundingClientRect();
@@ -1181,30 +1616,32 @@
           if (e.target.closest('.globe-drawer, .globe-table-drawer, .globe-popover')) return;
           e.preventDefault();
           if (this.proj === '3d') {
-            const factor = Math.exp(e.deltaY * 0.0012);
-            this.dist = GlobeMath.clamp(this.dist * factor, 1.28, 3.6);
+            const factor = Math.exp(e.deltaY * 0.0011);
+            this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
           }
         }, { passive: false });
       }
 
-      // Keyboard navigation when Globe tab active
       document.addEventListener('keydown', (e) => {
         if (!this.running) return;
         const tag = (document.activeElement && document.activeElement.tagName) || '';
         if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
         switch (e.key) {
+          case '1': this.setBackendFilter('all'); break;
+          case '2': this.setBackendFilter('qbittorrent'); break;
+          case '3': this.setBackendFilter('native_bt'); break;
           case 'ArrowLeft': case 'a': case 'A':
-            this.autoOrbit = false; this._rotateBy(0.08, 0); break;
+            this.autoOrbit = false; this._panLatLon(0, -6); this._syncOrbitBtn(); break;
           case 'ArrowRight': case 'd': case 'D':
-            this.autoOrbit = false; this._rotateBy(-0.08, 0); break;
+            this.autoOrbit = false; this._panLatLon(0, 6); this._syncOrbitBtn(); break;
           case 'ArrowUp': case 'w': case 'W':
-            this.autoOrbit = false; this._rotateBy(0, 0.08); break;
+            this.autoOrbit = false; this._panLatLon(5, 0); this._syncOrbitBtn(); break;
           case 'ArrowDown': case 's': case 'S':
-            this.autoOrbit = false; this._rotateBy(0, -0.08); break;
+            this.autoOrbit = false; this._panLatLon(-5, 0); this._syncOrbitBtn(); break;
           case '+': case '=':
-            this.dist = GlobeMath.clamp(this.dist * 0.88, 1.28, 3.6); break;
+            this.zoomBy(0.86); break;
           case '-': case '_':
-            this.dist = GlobeMath.clamp(this.dist * 1.12, 1.28, 3.6); break;
+            this.zoomBy(1.16); break;
           case ' ':
             e.preventDefault();
             if (this.mode === 'live') this.toggleLivePause();
@@ -1218,39 +1655,62 @@
             this.togglePrivacy(); break;
           case 'Escape':
             this.dropPinMode = false;
+            this.settingsOpen = false;
             this.selectItem(null);
+            this._syncControls();
             break;
         }
       });
     }
 
-    _rotateBy(dx, dy) {
-      const qYaw = GlobeMath.quatAxisAngle(0, 1, 0, dx);
-      const qPitch = GlobeMath.quatAxisAngle(1, 0, 0, dy);
-      this.quat = GlobeMath.quatNorm(GlobeMath.quatMul(qYaw, GlobeMath.quatMul(qPitch, this.quat)));
+    _panLatLon(dLat, dLon) {
+      this.centerLat = GlobeMath.clamp(this.centerLat + dLat, -82, 82);
+      this.centerLon = GlobeMath.wrapLon(this.centerLon + dLon);
+      this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
     }
 
-    flyToLatLon(lat, lon, targetDist = 2.15) {
+    zoomBy(factor) {
       if (this.proj !== '3d') return;
-      const toQuat = GlobeMath.quatForTarget(lat, lon);
+      this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
+    }
+
+    toggleOrbit() {
+      this.autoOrbit = !this.autoOrbit;
+      this._syncOrbitBtn();
+    }
+
+    _syncOrbitBtn() {
+      const btn = document.getElementById('globe-orbit-btn');
+      if (btn) btn.classList.toggle('active', this.autoOrbit && !this.reducedMotion);
+    }
+
+    flyToLatLon(lat, lon, targetDist = 2.4) {
+      if (this.proj !== '3d') return;
+      const toLat = GlobeMath.clamp(lat, -82, 82);
+      const toLon = GlobeMath.wrapLon(lon);
       if (this.reducedMotion) {
-        this.quat = toQuat;
+        this.centerLat = toLat;
+        this.centerLon = toLon;
         this.dist = targetDist;
+        this.quat = GlobeMath.quatForTarget(toLat, toLon);
         return;
       }
       this.flyAnim = {
-        fromQ: this.quat,
-        toQ: toQuat,
+        fromLat: this.centerLat,
+        fromLon: this.centerLon,
+        toLat,
+        dLon: GlobeMath.shortestLonDelta(this.centerLon, toLon),
         fromD: this.dist,
         toD: targetDist,
         start: performance.now(),
-        dur: 650,
+        dur: 620,
       };
     }
 
     flyHome() {
       this.autoOrbit = false;
-      this.flyToLatLon(this.home.lat, this.home.lon, 2.25);
+      this._syncOrbitBtn();
+      this.flyToLatLon(this.home.lat, this.home.lon, 2.55);
     }
 
     flyTopFlow() {
@@ -1264,16 +1724,18 @@
       }
       if (best) {
         this.autoOrbit = false;
-        this.flyToLatLon(best.lat, best.lon, 1.85);
+        this._syncOrbitBtn();
+        this.flyToLatLon(best.lat, best.lon, 2.05);
         this.selectItem(best.key);
       }
     }
 
     resetView() {
-      this.velX = 0;
-      this.velY = 0;
-      this.autoOrbit = !this.reducedMotion;
-      this.flyToLatLon(26, -20, 2.45);
+      this.velLat = 0;
+      this.velLon = 0;
+      this.autoOrbit = false;
+      this._syncOrbitBtn();
+      this.flyToLatLon(this.home.lat, this.home.lon, this._idealDefaultDist());
     }
 
     setMode(mode) {
@@ -1345,13 +1807,24 @@
 
     toggleTable() {
       this.tableOpen = !this.tableOpen;
+      if (this.tableOpen) {
+        this.settingsOpen = false;
+        const p = document.getElementById('globe-settings-popover');
+        if (p) p.classList.add('hidden');
+      }
       const d = document.getElementById('globe-table-drawer');
       if (d) d.classList.toggle('hidden', !this.tableOpen);
+      const tb = document.getElementById('globe-table-btn');
+      if (tb) tb.classList.toggle('active', this.tableOpen);
       this._renderTable();
     }
 
     toggleSettings() {
       this.settingsOpen = !this.settingsOpen;
+      if (this.settingsOpen) {
+        this.selectedKey = null;
+        this._renderInspector();
+      }
       const p = document.getElementById('globe-settings-popover');
       if (p) p.classList.toggle('hidden', !this.settingsOpen);
       if (this.settingsOpen) this._refreshStatus();
@@ -1366,6 +1839,95 @@
       this._syncControls();
     }
 
+    async searchHomeLocation(remote) {
+      const inp = document.getElementById('globe-home-search');
+      const box = document.getElementById('globe-home-search-results');
+      if (!inp || !box) return;
+      const q = inp.value.trim();
+      if (q.length < 2) {
+        box.classList.add('hidden');
+        box.replaceChildren();
+        return;
+      }
+
+      const qLow = q.toLowerCase();
+      const offlineHits = [];
+      for (const [label, lat, lon] of OFFLINE_CITIES) {
+        if (label.toLowerCase().includes(qLow)) {
+          offlineHits.push({ label, detail: 'Major City', lat, lon });
+        }
+        if (offlineHits.length >= 6) break;
+      }
+      if (offlineHits.length < 6) {
+        for (const [name, iso, lat, lon] of GEO_COUNTRIES) {
+          if (name.toLowerCase().includes(qLow) || (iso && iso.toLowerCase() === qLow)) {
+            offlineHits.push({ label: iso ? `${name}, ${iso}` : name, detail: 'Country', lat, lon });
+          }
+          if (offlineHits.length >= 8) break;
+        }
+      }
+
+      const renderList = (rows, showRemoteBtn) => {
+        const nodes = [];
+        for (const r of rows) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'globe-search-item';
+          const left = document.createElement('span');
+          left.className = 'trunc';
+          left.textContent = r.label;
+          const right = document.createElement('span');
+          right.className = 'globe-search-meta mono';
+          right.textContent = `${Number(r.lat).toFixed(2)}, ${Number(r.lon).toFixed(2)}`;
+          btn.append(left, right);
+          btn.onclick = () => this.saveHome(r.lat, r.lon, r.label);
+          nodes.push(btn);
+        }
+        if (showRemoteBtn) {
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'globe-search-item';
+          more.style.color = '#38bdf8';
+          more.textContent = `Search worldwide for "${q}"...`;
+          more.onclick = () => this.searchHomeLocation(true);
+          nodes.push(more);
+        }
+        if (nodes.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'small muted';
+          empty.style.padding = '6px 8px';
+          empty.textContent = 'No matching locations found.';
+          nodes.push(empty);
+        }
+        box.replaceChildren(...nodes);
+        box.classList.remove('hidden');
+      };
+
+      if (!remote) {
+        renderList(offlineHits, true);
+        return;
+      }
+
+      const btn = document.getElementById('globe-home-search-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Searching...'; }
+      try {
+        const data = await this._apiJson(`/api/v1/globe/geocode?q=${encodeURIComponent(q)}`);
+        const remoteRows = (data && data.results) || [];
+        const merged = [...remoteRows];
+        for (const off of offlineHits) {
+          if (!merged.some((r) => Math.abs(r.lat - off.lat) < 0.25 && Math.abs(r.lon - off.lon) < 0.25)) {
+            merged.push(off);
+          }
+        }
+        renderList(merged.slice(0, 8), false);
+      } catch (e) {
+        renderList(offlineHits, false);
+        this._toast('Worldwide lookup unavailable: ' + e.message, 'warn');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Search'; }
+      }
+    }
+
     async saveHome(lat, lon, label) {
       try {
         const res = await this._apiJson('/api/v1/globe/home', {
@@ -1375,6 +1937,12 @@
         });
         this.home = res;
         this.dropPinMode = false;
+        this._initialHomeSnapped = true;
+        const box = document.getElementById('globe-home-search-results');
+        if (box) { box.classList.add('hidden'); box.replaceChildren(); }
+        this.settingsOpen = false;
+        const p = document.getElementById('globe-settings-popover');
+        if (p) p.classList.add('hidden');
         this._toast(`Home Anchor placed at ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`, 'ok');
         this.flyHome();
         this._syncControls();
@@ -1385,20 +1953,26 @@
 
     async downloadFreeAtlas() {
       const btn = document.getElementById('globe-atlas-dl-btn');
+      const bannerBtn = document.getElementById('globe-atlas-banner-btn');
       const st = document.getElementById('globe-atlas-status');
       if (btn) { btn.disabled = true; btn.textContent = 'Downloading & verifying MMDB...'; }
+      if (bannerBtn) { bannerBtn.disabled = true; bannerBtn.textContent = 'Installing...'; }
       try {
         const res = await this._apiJson('/api/v1/globe/atlas/download', { method: 'POST' });
         this.atlas = res;
         this._toast('DB-IP Lite City Atlas installed & activated!', 'ok');
         if (st) st.textContent = `City MMDB Active · ${res.attribution}`;
         if (this.mode === 'live' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ hash: this.hashFilter || null }));
+          this.ws.send(JSON.stringify({
+            hash: this.hashFilter || null,
+            backend: this.backendFilter === 'all' ? 'all' : this.backendFilter,
+          }));
         }
       } catch (e) {
         this._toast('Atlas download failed: ' + e.message, 'bad');
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Download Free City Atlas (DB-IP Lite)'; }
+        if (bannerBtn) { bannerBtn.disabled = false; bannerBtn.textContent = 'Install City Atlas'; }
         this._syncControls();
       }
     }
@@ -1439,6 +2013,7 @@
       const m = mode === 'timelapse' ? 'timelapse' : 'cumulative';
       let url = `/api/v1/globe/history?mode=${m}&range=${encodeURIComponent(this.historyRange)}`;
       if (this.hashFilter) url += `&hash=${encodeURIComponent(this.hashFilter)}`;
+      if (this.backendFilter && this.backendFilter !== 'all') url += `&backend=${encodeURIComponent(this.backendFilter)}`;
       try {
         const data = await this._apiJson(url);
         if (data.home) this.home = data.home;
@@ -1494,6 +2069,9 @@
       const qp = [];
       if (tok) qp.push('token=' + encodeURIComponent(tok));
       if (this.hashFilter) qp.push('hash=' + encodeURIComponent(this.hashFilter));
+      if (this.backendFilter && this.backendFilter !== 'all') {
+        qp.push('backend=' + encodeURIComponent(this.backendFilter));
+      }
       if (qp.length) url += '?' + qp.join('&');
 
       const ws = new WebSocket(url);
@@ -1504,7 +2082,14 @@
         if (msg.type === 'snapshot' && msg.data) {
           const s = msg.data;
           this.home = s.home || this.home;
+          if (!this._initialHomeSnapped && this.home) {
+            this._initialHomeSnapped = true;
+            this.centerLat = GlobeMath.clamp(this.home.lat ?? 40.71, -82, 82);
+            this.centerLon = GlobeMath.wrapLon(this.home.lon ?? -74.01);
+            this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
+          }
           this.atlas = s.atlas || this.atlas;
+          this.backends = s.backends || this.backends;
           this.stats = s.stats || {};
           this.torrents = s.torrents || [];
           this.livePeers.clear();
@@ -1518,6 +2103,7 @@
           this._renderInspector();
         } else if (msg.type === 'delta') {
           if (msg.home) this.home = msg.home;
+          if (msg.backends) this.backends = msg.backends;
           if (msg.stats) this.stats = msg.stats;
           if (msg.torrents) this.torrents = msg.torrents;
           for (const rk of (msg.remove || [])) {
@@ -1530,6 +2116,8 @@
           this._recordReplayFrame();
           if (!this.livePaused) {
             this._syncStatsOnly();
+            this._syncBackendPills();
+            this._renderCallouts();
             if (this.tableOpen) this._renderTable();
             if (this.selectedKey) this._renderInspector();
           }
@@ -1588,7 +2176,6 @@
       }
     }
 
-    // Build unified render items for current mode, applying direction filter & datacenter clustering
     _buildDisplayItems() {
       const pal = themePalette();
       let rawPeers = [];
@@ -1653,7 +2240,6 @@
         });
       }
 
-      // Direction filter
       const filtered = rawPeers.filter((p) => {
         if (this.mode === 'cumulative') {
           if (this.cumLens === 'sources' && (p.downloaded_bytes || 0) === 0) return false;
@@ -1666,14 +2252,13 @@
         return true;
       });
 
-      // Cluster peers when zoomed out (dist > 1.75) and clusters layer is on
-      const shouldCluster = this.mode === 'live' && this.layers.clusters && this.proj === '3d' && this.dist > 1.75;
+      const shouldCluster = this.mode === 'live' && this.layers.clusters && this.proj === '3d' && this.dist > 2.05;
       const items = [];
 
       if (shouldCluster) {
         const buckets = new Map();
         for (const p of filtered) {
-          const bKey = `${Math.round(p.lat * 6)}:${Math.round(p.lon * 6)}`;
+          const bKey = `${Math.round(p.lat * 5)}:${Math.round(p.lon * 5)}`;
           let b = buckets.get(bKey);
           if (!b) {
             b = { key: 'cluster:' + bKey, peers: [], lat: p.lat, lon: p.lon, area: p.area_label, dl: 0, ul: 0 };
@@ -1689,6 +2274,7 @@
           } else {
             const state = b.dl > 0 && b.ul > 0 ? 'bidirectional' : b.dl > 0 ? 'feeding_us' : b.ul > 0 ? 'we_feed' : 'choked';
             const style = this._stateStyle(state, b.dl, b.ul, pal);
+            const showArc = state !== 'choked' || this.layers.idleTethers || this.selectedKey === b.key;
             items.push({
               key: b.key,
               isCluster: true,
@@ -1700,15 +2286,15 @@
               dl_bps: b.dl,
               ul_bps: b.ul,
               state,
-              score: b.dl + b.ul,
-              showArc: true,
+              score: b.dl + b.ul + b.peers.length,
+              showArc,
+              isClusterIdle: state === 'choked',
               nodeSize: Math.min(18, 9 + Math.sqrt(b.peers.length) * 2.2),
               ...style,
             });
           }
         }
       } else {
-        // Deterministic golden-angle phyllotaxis expansion for colocated coordinates
         const seenCoords = new Map();
         for (const p of filtered) {
           const cKey = `${Math.round(p.lat * 20)}:${Math.round(p.lon * 20)}`;
@@ -1719,9 +2305,9 @@
           if (idx > 0 && this.mode === 'live') {
             const h = GlobeMath.hashStr(p.peer_token || String(idx));
             const ang = idx * GOLDEN_ANGLE + (h % 360) * 0.002;
-            const rad = 0.22 * Math.sqrt(idx);
+            const rad = 0.28 * Math.sqrt(idx);
             lat = GlobeMath.clamp(lat + Math.sin(ang) * rad, -88, 88);
-            lon = ((lon + Math.cos(ang) * rad + 540) % 360) - 180;
+            lon = GlobeMath.wrapLon(lon + Math.cos(ang) * rad);
           }
           items.push(this._peerToItem(p, lat, lon, pal));
         }
@@ -1735,8 +2321,10 @@
       const rateIn = p.isHistory ? (p.downloaded_bytes || 0) / 3600 : (p.dl_bps || 0);
       const rateOut = p.isHistory ? (p.uploaded_bytes || 0) / 3600 : (p.ul_bps || 0);
       const style = this._stateStyle(p.state, rateIn, rateOut, pal);
+      const isIdle = p.state === 'choked' || p.state === 'snubbed';
+      const key = `${p.torrent_hash}:${p.peer_token}`;
       return {
-        key: `${p.torrent_hash}:${p.peer_token}`,
+        key,
         isCluster: false,
         count: 1,
         peer: p,
@@ -1749,9 +2337,9 @@
         downloaded_bytes: p.downloaded_bytes || 0,
         uploaded_bytes: p.uploaded_bytes || 0,
         state: p.state,
-        score: (p.dl_bps || 0) + (p.ul_bps || 0) + (p.downloaded_bytes || 0) * 0.001 + (p.uploaded_bytes || 0) * 0.001,
-        showArc: p.state !== 'choked' || (this.selectedKey === `${p.torrent_hash}:${p.peer_token}`),
-        nodeSize: p.state === 'choked' ? 5.5 : 6.5 + style.strength * 4.5,
+        score: (p.dl_bps || 0) + (p.ul_bps || 0) + (p.downloaded_bytes || 0) * 0.001 + (p.uploaded_bytes || 0) * 0.001 + 1,
+        showArc: !isIdle || this.layers.idleTethers || this.selectedKey === key,
+        nodeSize: isIdle ? 6.2 : 7.0 + style.strength * 4.5,
         isHistory: Boolean(p.isHistory),
         ...style,
       };
@@ -1759,9 +2347,10 @@
 
     _stateStyle(state, rateIn, rateOut, pal) {
       const mag = GlobeMath.logScore(rateIn + rateOut);
+      const isIdle = state === 'choked' || state === 'snubbed';
       let colorHex = pal.choked;
       let colorRgb = pal.chokedRgb;
-      let pulseDir = 0; // -1 = toward home (in), +1 = from home (out)
+      let pulseDir = 0;
       if (state === 'feeding_us') {
         colorHex = pal.inbound; colorRgb = pal.inboundRgb; pulseDir = -1;
       } else if (state === 'we_feed') {
@@ -1771,9 +2360,9 @@
       }
       return {
         strength: mag,
-        width: 0.9 + mag * 2.6,
-        alpha: state === 'choked' ? 0.28 : 0.35 + mag * 0.58,
-        pulseSpeed: 0.24 + Math.pow(mag, 0.6) * 0.6,
+        width: isIdle ? 1.25 : 1.45 + mag * 2.75,
+        alpha: isIdle ? 0.28 : 0.42 + mag * 0.52,
+        pulseSpeed: 0.26 + Math.pow(mag, 0.6) * 0.58,
         colorHex,
         colorRgb,
         pulseDir,
@@ -1792,7 +2381,6 @@
     }
 
     _frame(now) {
-      // Time-lapse playback advance
       if (this.mode === 'timelapse' && this.tlPlaying && this.timelapse?.buckets?.length) {
         const stepMs = 950 / this.tlSpeed;
         if (now - this.tlLastStep >= stepMs) {
@@ -1806,20 +2394,21 @@
         }
       }
 
-      // Camera animation & inertia
       if (this.proj === '3d') {
         if (this.flyAnim) {
           const t = GlobeMath.clamp((now - this.flyAnim.start) / this.flyAnim.dur, 0, 1);
           const ease = 1 - Math.pow(1 - t, 3);
-          this.quat = GlobeMath.quatSlerp(this.flyAnim.fromQ, this.flyAnim.toQ, ease);
+          this.centerLat = this.flyAnim.fromLat + (this.flyAnim.toLat - this.flyAnim.fromLat) * ease;
+          this.centerLon = GlobeMath.wrapLon(this.flyAnim.fromLon + this.flyAnim.dLon * ease);
           this.dist = this.flyAnim.fromD + (this.flyAnim.toD - this.flyAnim.fromD) * ease;
+          this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
           if (t >= 1) this.flyAnim = null;
-        } else if (Math.abs(this.velX) > 1e-5 || Math.abs(this.velY) > 1e-5) {
-          this._rotateBy(this.velX, this.velY);
-          this.velX *= 0.92;
-          this.velY *= 0.92;
+        } else if (Math.abs(this.velLat) > 1e-3 || Math.abs(this.velLon) > 1e-3) {
+          this._panLatLon(this.velLat, this.velLon);
+          this.velLat *= 0.91;
+          this.velLon *= 0.91;
         } else if (this.autoOrbit && !this.reducedMotion && !this.selectedKey) {
-          this._rotateBy(-0.0007, 0);
+          this._panLatLon(0, 0.04);
         }
       }
 
@@ -1831,10 +2420,31 @@
         quat: this.quat,
         dist: this.dist,
         sunDir: this.layers.terminator ? GlobeMath.subsolarDir(sunEpoch) : [0.5, 0.3, 0.8],
+        useTerminator: this.layers.terminator,
+        showBorders: this.layers.borders,
         palette: pal,
         selectedKey: this.selectedKey,
         reducedMotion: this.reducedMotion,
       };
+
+      if (this.proj === '3d') {
+        const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
+        const homeRot = GlobeMath.quatRotateVec(this.quat, homeVec);
+        const farSide = homeRot[2] <= 0.08;
+        if (farSide !== this._homeFarSide) {
+          this._homeFarSide = farSide;
+          const btn = document.getElementById('globe-snap-home-btn');
+          const lbl = document.getElementById('globe-snap-home-label');
+          if (btn) btn.classList.toggle('is-farside', farSide);
+          if (lbl) lbl.textContent = farSide ? 'Snap to Home (Far Side)' : 'Snap to Home';
+        }
+      } else if (this._homeFarSide) {
+        this._homeFarSide = false;
+        const btn = document.getElementById('globe-snap-home-btn');
+        const lbl = document.getElementById('globe-snap-home-label');
+        if (btn) btn.classList.remove('is-farside');
+        if (lbl) lbl.textContent = 'Snap to Home';
+      }
 
       const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
       const glCanvas = document.getElementById('globe-canvas');
@@ -1850,6 +2460,22 @@
       this._renderOverlayLabels(scene, items);
     }
 
+    _pushRibbonSegment(arcFloats, p0, p1, halfWidth, rgb, alpha) {
+      const pushV = (u, side) => {
+        arcFloats.push(
+          p0[0], p0[1], p0[2],
+          p1[0], p1[1], p1[2],
+          u, side,
+          halfWidth,
+          rgb[0], rgb[1], rgb[2], alpha
+        );
+      };
+      // Triangle 1: (0,-1), (1,-1), (0,1)
+      pushV(0, -1); pushV(1, -1); pushV(0, 1);
+      // Triangle 2: (1,-1), (1,1), (0,1)
+      pushV(1, -1); pushV(1, 1); pushV(0, 1);
+    }
+
     _renderWebGL(scene, items, pal, now) {
       const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
       const arcFloats = [];
@@ -1858,32 +2484,31 @@
       // Home beacon
       nodeFloats.push(
         homeVec[0] * 1.006, homeVec[1] * 1.006, homeVec[2] * 1.006,
-        12.0,
-        pal.homeRgb[0], pal.homeRgb[1], pal.homeRgb[2], 0.96,
+        12.5,
+        pal.homeRgb[0], pal.homeRgb[1], pal.homeRgb[2], 0.98,
         2.0
       );
 
-      const segs = 28;
+      const segs = 24;
       const nowSec = now * 0.001;
       const arcCap = Math.min(items.length, MAX_ARCS);
 
       for (let idx = 0; idx < items.length; idx++) {
         const it = items[idx];
         const pVec = GlobeMath.latLonToVec(it.lat, it.lon);
-        const dim = this.selectedKey && this.selectedKey !== it.key ? 0.15 : 1.0;
+        const dim = this.selectedKey && this.selectedKey !== it.key ? 0.16 : 1.0;
 
-        // Peer or cluster node
         nodeFloats.push(
           pVec[0] * 1.006, pVec[1] * 1.006, pVec[2] * 1.006,
           it.nodeSize,
-          it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], (it.isCluster ? 0.95 : 0.88) * dim,
+          it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], (it.isCluster ? 0.96 : 0.90) * dim,
           0.0
         );
         if (it.isCluster || this.selectedKey === it.key || this.hoverKey === it.key) {
           nodeFloats.push(
             pVec[0] * 1.006, pVec[1] * 1.006, pVec[2] * 1.006,
             it.nodeSize * 1.85,
-            it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], 0.72 * dim,
+            it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], 0.78 * dim,
             1.0
           );
         }
@@ -1891,6 +2516,7 @@
         if (idx < arcCap && it.showArc) {
           const h = GlobeMath.arcHeight(homeVec, pVec);
           const lanes = it.state === 'bidirectional' ? [-0.009, 0.009] : [0];
+          const halfW = it.width * 0.72;
           for (let li = 0; li < lanes.length; li++) {
             const laneOff = lanes[li];
             const rgb = lanes.length === 2
@@ -1901,13 +2527,11 @@
               const t1 = (s + 1) / segs;
               const a = GlobeMath.slerpArcPoint(homeVec, pVec, t0, h, laneOff);
               const b = GlobeMath.slerpArcPoint(homeVec, pVec, t1, h, laneOff);
-              const env = 0.45 + 0.55 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
+              const env = 0.42 + 0.58 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
               const al = it.alpha * env * dim;
-              arcFloats.push(a[0], a[1], a[2], rgb[0], rgb[1], rgb[2], al);
-              arcFloats.push(b[0], b[1], b[2], rgb[0], rgb[1], rgb[2], al);
+              this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
             }
 
-            // Directional photon pulses
             if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
               const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
               const numPulses = it.strength > 0.6 ? 2 : 1;
@@ -1917,8 +2541,8 @@
                 const pt = GlobeMath.slerpArcPoint(homeVec, pVec, t, h, laneOff);
                 nodeFloats.push(
                   pt[0], pt[1], pt[2],
-                  4.5 + it.strength * 2.5,
-                  rgb[0], rgb[1], rgb[2], 0.95 * dim,
+                  4.8 + it.strength * 2.6,
+                  rgb[0], rgb[1], rgb[2], 0.96 * dim,
                   0.0
                 );
               }
@@ -1927,7 +2551,6 @@
         }
       }
 
-      // Expanding HAVE / Ban ripples
       if (this.layers.ripples) {
         const alive = [];
         for (const r of this.ripples) {
@@ -1951,6 +2574,38 @@
       this.glRenderer?.render(scene);
     }
 
+    _drawPillLabel(ctx, text, x, y, bgFill, borderCol, textCol) {
+      const padX = 7;
+      const boxH = 19;
+      const tw = ctx.measureText(text).width;
+      const boxW = tw + padX * 2;
+      const bx = x + 10;
+      const by = y - boxH * 0.5;
+      const r = 5;
+
+      ctx.beginPath();
+      ctx.moveTo(bx + r, by);
+      ctx.lineTo(bx + boxW - r, by);
+      ctx.quadraticCurveTo(bx + boxW, by, bx + boxW, by + r);
+      ctx.lineTo(bx + boxW, by + boxH - r);
+      ctx.quadraticCurveTo(bx + boxW, by + boxH, bx + boxW - r, by + boxH);
+      ctx.lineTo(bx + r, by + boxH);
+      ctx.quadraticCurveTo(bx, by + boxH, bx, by + boxH - r);
+      ctx.lineTo(bx, by + r);
+      ctx.quadraticCurveTo(bx, by, bx + r, by);
+      ctx.closePath();
+
+      ctx.fillStyle = bgFill;
+      ctx.fill();
+      if (borderCol) {
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.fillStyle = textCol;
+      ctx.fillText(text, bx + padX, y + 0.5);
+    }
+
     _renderOverlayLabels(scene, items) {
       const overlay = document.getElementById('globe-label-canvas');
       if (!overlay) return;
@@ -1962,39 +2617,109 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      if (!this.layers.labels) return;
       const pal = scene.palette;
-      ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
-      ctx.textBaseline = 'middle';
-
+      const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
       const project = (lat, lon) => {
-        if (this.proj === '2d' || this.use2DFallback || !this.glRenderer) {
+        if (use2D) {
           return this.c2dRenderer?.project2D(lat, lon, w, h) || null;
         }
         return this.glRenderer?.projectScreen(GlobeMath.latLonToVec(lat, lon), scene) || null;
       };
 
-      // Home label
-      const hp = project(this.home.lat, this.home.lon);
-      if (hp) {
-        const lbl = this.privacyMask ? 'Home (Masked)' : this.home.label;
-        ctx.fillStyle = pal.light ? 'rgba(15,23,42,0.85)' : 'rgba(255,255,255,0.92)';
-        ctx.fillText(lbl, hp.x + 11, hp.y);
+      // Reserve priority bounding boxes for Home & active peers before drawing geographic labels
+      const reserved = [];
+      const hp = this.layers.labels ? project(this.home.lat, this.home.lon) : null;
+      if (hp) reserved.push({ x: hp.x, y: hp.y, w: 120, h: 26 });
+
+      const peerDraws = [];
+      if (this.layers.labels) {
+        for (const it of items.slice(0, 18)) {
+          if (peerDraws.length >= 10 && it.key !== this.selectedKey && it.key !== this.hoverKey) continue;
+          const p = project(it.lat, it.lon);
+          if (!p) continue;
+          if (p.y < 105 || p.y > h - 75) continue;
+          if (reserved.some((q) => Math.abs(q.x - p.x) < 110 && Math.abs(q.y - p.y) < 24)) continue;
+          reserved.push({ x: p.x, y: p.y, w: 110, h: 24 });
+          peerDraws.push({ it, p });
+        }
       }
 
-      // Top 8 non-overlapping city/cluster labels
-      const placed = [];
-      for (const it of items.slice(0, 18)) {
-        if (placed.length >= 8 && it.key !== this.selectedKey && it.key !== this.hoverKey) continue;
-        const p = project(it.lat, it.lon);
-        if (!p) continue;
-        if (placed.some((q) => Math.abs(q.x - p.x) < 95 && Math.abs(q.y - p.y) < 18)) continue;
-        placed.push(p);
+      // 1. Geographic Continent & Country Labels (drawn behind Home/peer pills)
+      if (this.layers.geoLabels) {
+        const haloCol = pal.light ? 'rgba(241,245,249,0.85)' : 'rgba(6,10,18,0.85)';
+        const geoPlaced = [...reserved];
+
+        // Continents (visible at overview zoom)
+        if (use2D || this.dist >= 2.65) {
+          ctx.font = '700 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (const [cname, lat, lon] of GEO_CONTINENTS) {
+            const p = project(lat, lon);
+            if (!p || p.y < 95 || p.y > h - 68) continue;
+            if (!use2D && p.z < 0.22) continue;
+            if (geoPlaced.some((q) => Math.abs(q.x - p.x) < 92 && Math.abs(q.y - p.y) < 22)) continue;
+            geoPlaced.push({ x: p.x, y: p.y });
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = haloCol;
+            ctx.strokeText(cname, p.x, p.y);
+            ctx.fillStyle = pal.light ? 'rgba(51,65,85,0.52)' : 'rgba(148,163,184,0.54)';
+            ctx.fillText(cname, p.x, p.y);
+          }
+        }
+
+        // Countries (zoom-tiered LOD)
+        const maxTier = use2D ? 2 : (this.dist > 3.1 ? 1 : this.dist > 2.25 ? 2 : 3);
+        ctx.font = '500 10.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const [name, _iso, lat, lon, tier] of GEO_COUNTRIES) {
+          if (tier > maxTier) continue;
+          const p = project(lat, lon);
+          if (!p || p.y < 95 || p.y > h - 68) continue;
+          if (!use2D && p.z < 0.22) continue;
+          const minDx = tier === 1 ? 66 : 58;
+          const minDy = 17;
+          if (geoPlaced.some((q) => Math.abs(q.x - p.x) < minDx && Math.abs(q.y - p.y) < minDy)) continue;
+          geoPlaced.push({ x: p.x, y: p.y });
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = haloCol;
+          ctx.strokeText(name, p.x, p.y);
+          ctx.fillStyle = pal.light ? 'rgba(30,41,59,0.72)' : 'rgba(203,213,225,0.70)';
+          ctx.fillText(name, p.x, p.y);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 2. Home & Active Peer Pill Badges
+      if (!this.layers.labels) return;
+      ctx.font = '600 11px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+
+      const bgFill = pal.light ? 'rgba(255,255,255,0.90)' : 'rgba(9,13,22,0.86)';
+      const borderCol = pal.light ? 'rgba(100,116,139,0.34)' : 'rgba(148,163,184,0.30)';
+      const textCol = pal.light ? '#0f172a' : '#e2e8f0';
+
+      if (hp) {
+        const lbl = this.privacyMask ? 'Home (Masked)' : this.home.label;
+        this._drawPillLabel(
+          ctx,
+          lbl,
+          hp.x,
+          hp.y,
+          pal.light ? 'rgba(255,255,255,0.95)' : 'rgba(13,19,30,0.94)',
+          pal.inbound,
+          pal.light ? '#0f172a' : '#ffffff'
+        );
+      }
+
+      for (const { it, p } of peerDraws) {
         const text = this.privacyMask && !it.isCluster
           ? (it.peer?.country_code || 'Region')
           : it.area_label;
-        ctx.fillStyle = pal.light ? 'rgba(30,41,59,0.88)' : 'rgba(226,232,240,0.88)';
-        ctx.fillText(text, p.x + 9, p.y);
+        const activeBorder = (it.key === this.selectedKey || it.key === this.hoverKey) ? it.colorHex : borderCol;
+        this._drawPillLabel(ctx, text, p.x, p.y, bgFill, activeBorder, textCol);
       }
     }
 
@@ -2004,7 +2729,7 @@
       const rect = overlay.getBoundingClientRect();
       const scene = { quat: this.quat, dist: this.dist };
       let best = null;
-      let bestD = 18;
+      let bestD = 20;
       for (const it of this.renderedItems) {
         const pt =
           this.proj === '2d' || this.use2DFallback || !this.glRenderer
@@ -2043,13 +2768,14 @@
         lines.push(`In: ${fmtBytes(hit.downloaded_bytes)} · Out: ${fmtBytes(hit.uploaded_bytes)}`);
       } else if (hit.peer) {
         const p = hit.peer;
-        if (p.network_label) lines.push(p.network_label);
-        lines.push(`${p.client || 'Unknown'} · ↓ ${fmtRate(p.dl_bps)} · ↑ ${fmtRate(p.ul_bps)}`);
-        lines.push(`${Math.round((p.progress || 0) * 100)}% · ${p.rtt_ms != null ? p.rtt_ms + ' ms' : p.flags || '-'}`);
+        const bk = backendNiceName(p.backend);
+        lines.push(`${bk}${p.network_label ? ' · ' + p.network_label : ''}`);
+        lines.push(`${p.client || 'Peer'} · ↓ ${fmtRate(p.dl_bps)} · ↑ ${fmtRate(p.ul_bps)}`);
+        lines.push(`${Math.round((p.progress || 0) * 100)}% · ${p.rtt_ms != null ? p.rtt_ms + ' ms' : p.flags || 'Connected'}`);
       }
       tip.textContent = lines.join('\n');
-      tip.style.left = Math.min(window.innerWidth - 260, clientX + 14) + 'px';
-      tip.style.top = Math.min(window.innerHeight - 110, clientY + 14) + 'px';
+      tip.style.left = Math.min(window.innerWidth - 270, clientX + 14) + 'px';
+      tip.style.top = Math.min(window.innerHeight - 120, clientY + 14) + 'px';
       tip.classList.remove('hidden');
     }
 
@@ -2089,6 +2815,10 @@
         box.classList.add('hidden');
         return;
       }
+      this.settingsOpen = false;
+      const pop = document.getElementById('globe-settings-popover');
+      if (pop) pop.classList.add('hidden');
+
       box.classList.remove('hidden');
       const title = document.getElementById('globe-insp-title');
       const sub = document.getElementById('globe-insp-sub');
@@ -2099,7 +2829,7 @@
           ? `${it.count} colocated peers · Zero-IP privacy active`
           : it.isHistory
           ? `Historical Flow Bucket · ${it.peer?.geo_key || ''}`
-          : `${it.peer?.torrent_name || ''} · Token ${it.peer?.peer_token || ''}`;
+          : `${it.peer?.torrent_name || ''} · ${backendNiceName(it.peer?.backend)}`;
       }
       if (!body) return;
       body.replaceChildren();
@@ -2129,9 +2859,9 @@
           btn.type = 'button';
           btn.className = 'btn sm';
           btn.style.justifyContent = 'space-between';
-          btn.textContent = `${p.client || 'Peer'} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
+          btn.textContent = `${p.client || backendNiceName(p.backend)} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
           btn.onclick = () => {
-            this.flyToLatLon(it.lat, it.lon, 1.55);
+            this.flyToLatLon(it.lat, it.lon, 1.85);
             this.selectItem(`${p.torrent_hash}:${p.peer_token}`);
           };
           list.appendChild(btn);
@@ -2143,10 +2873,10 @@
         addRow('Swarm HAVE Pulses', String(it.peer?.have_rx_count || 0));
       } else if (it.peer) {
         const p = it.peer;
-        addRow('Privacy Mode', 'Zero-IP (City/District only)');
+        addRow('Privacy Mode', 'Zero-IP (No raw IP stored)');
+        addRow('Backend', backendNiceName(p.backend));
         if (p.network_label) addRow('Network / ASN', p.network_label);
         addRow('Client', p.client || 'Unknown');
-        addRow('Backend', p.backend || '-');
         addRow('Progress', Math.round((p.progress || 0) * 100) + '%');
         addRow('Download Rate', fmtRate(p.dl_bps));
         addRow('Upload Rate', fmtRate(p.ul_bps));
@@ -2161,7 +2891,7 @@
         const banBtn = document.createElement('button');
         banBtn.type = 'button';
         banBtn.className = 'btn sm bad';
-        banBtn.textContent = 'Ban Peer (via Token)';
+        banBtn.textContent = 'Ban Peer (Token)';
         banBtn.onclick = () => this.banPeerToken(p.peer_token);
         const filtBtn = document.createElement('button');
         filtBtn.type = 'button';
@@ -2176,7 +2906,7 @@
     _renderLeaderboard() {
       const card = document.getElementById('globe-leaderboard');
       if (!card) return;
-      if (this.mode !== 'cumulative' || !this.cumulative) {
+      if (this.mode !== 'cumulative' || !this.cumulative || (this.cumulative.flows || []).length === 0) {
         card.classList.add('hidden');
         return;
       }
@@ -2198,7 +2928,7 @@
           val.textContent = fmtBytes(isSrc ? r.bytes_in : r.bytes_out);
           btn.append(lbl, val);
           btn.onclick = () => {
-            this.flyToLatLon(r.lat, r.lon, 1.9);
+            this.flyToLatLon(r.lat, r.lon, 2.05);
             this.selectItem(`${this.hashFilter || 'all'}:${r.geo_key}`);
           };
           nodes.push(btn);
@@ -2229,9 +2959,9 @@
         const x = (i / buckets.length) * w;
         const hIn = ((b.total_in || 0) / maxVal) * (h * 0.48);
         const hOut = ((b.total_out || 0) / maxVal) * (h * 0.48);
-        ctx.fillStyle = i === this.tlIndex ? '#ffffff' : 'rgba(53, 197, 244, 0.78)';
+        ctx.fillStyle = i === this.tlIndex ? '#ffffff' : 'rgba(56, 189, 248, 0.80)';
         ctx.fillRect(x, h * 0.5 - hIn, barW - 0.5, hIn);
-        ctx.fillStyle = i === this.tlIndex ? '#fde68a' : 'rgba(245, 158, 11, 0.78)';
+        ctx.fillStyle = i === this.tlIndex ? '#fde68a' : 'rgba(245, 158, 11, 0.80)';
         ctx.fillRect(x, h * 0.5, barW - 0.5, hOut);
       }
     }
@@ -2245,27 +2975,155 @@
         if (this.selectedKey === it.key) tr.className = 'active-row';
         tr.style.cursor = 'pointer';
         tr.onclick = () => {
-          this.flyToLatLon(it.lat, it.lon, 1.9);
+          this.flyToLatLon(it.lat, it.lon, 2.05);
           this.selectItem(it.key);
         };
         const c1 = document.createElement('td');
         c1.textContent = this.privacyMask ? (it.peer?.country_code || 'Masked') : it.area_label;
         const c2 = document.createElement('td');
-        c2.className = 'small muted';
-        c2.textContent = it.isCluster ? `${it.count} peers` : (it.peer?.network_label || it.peer?.client || '-');
+        c2.className = 'small';
+        c2.textContent = it.isCluster
+          ? `${it.count} peers`
+          : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`;
         const c3 = document.createElement('td');
-        c3.className = 'mono small';
-        c3.textContent = it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps);
+        c3.className = 'small muted';
+        c3.textContent = it.isCluster ? 'Cluster' : (it.peer?.network_label || '-');
         const c4 = document.createElement('td');
         c4.className = 'mono small';
-        c4.textContent = it.isHistory ? fmtBytes(it.uploaded_bytes) : fmtRate(it.ul_bps);
+        c4.textContent = it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps);
         const c5 = document.createElement('td');
         c5.className = 'mono small';
-        c5.textContent = it.isHistory ? '-' : (it.peer?.rtt_ms != null ? it.peer.rtt_ms + 'ms' : (it.peer?.flags || '-'));
-        tr.append(c1, c2, c3, c4, c5);
+        c5.textContent = it.isHistory ? fmtBytes(it.uploaded_bytes) : fmtRate(it.ul_bps);
+        const c6 = document.createElement('td');
+        c6.className = 'mono small';
+        c6.textContent = it.isHistory
+          ? '-'
+          : `${it.state}${it.peer?.rtt_ms != null ? ' · ' + it.peer.rtt_ms + 'ms' : ''}`;
+        tr.append(c1, c2, c3, c4, c5, c6);
         return tr;
       });
       tb.replaceChildren(...rows);
+    }
+
+    _syncBackendPills() {
+      const totalAll = this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0);
+      const anyReachable = this.backends.some((b) => b.reachable);
+      document.querySelectorAll('[data-gbackend]').forEach((btn) => {
+        const key = btn.dataset.gbackend;
+        const isActive = key === this.backendFilter;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+
+        const dot = btn.querySelector('.globe-dot');
+        const cntEl = btn.querySelector('[data-gcount]');
+        if (key === 'all') {
+          if (dot) dot.className = 'globe-dot ' + (totalAll > 0 ? 'ok' : anyReachable ? 'idle' : 'bad');
+          if (cntEl) cntEl.textContent = String(totalAll);
+        } else {
+          const info = this.backends.find((b) => b.backend === key);
+          if (dot) {
+            if (!info) dot.className = 'globe-dot idle';
+            else if (!info.reachable) dot.className = 'globe-dot bad';
+            else if ((info.mapped_peers || 0) > 0) dot.className = 'globe-dot ok';
+            else dot.className = 'globe-dot idle';
+          }
+          if (cntEl) cntEl.textContent = String(info ? info.mapped_peers || 0 : 0);
+        }
+      });
+    }
+
+    _renderCallouts() {
+      const atlasBanner = document.getElementById('globe-atlas-banner');
+      if (atlasBanner) {
+        const showAtlas = Boolean(this.atlas && !this.atlas.city_loaded && !this.atlasBannerDismissed && this.mode === 'live');
+        atlasBanner.classList.toggle('hidden', !showAtlas);
+      }
+
+      const setupDot = document.getElementById('globe-setup-dot');
+      if (setupDot) {
+        const needsSetup = Boolean((this.atlas && !this.atlas.city_loaded) || !this.home?.configured);
+        setupDot.classList.toggle('hidden', !needsSetup);
+      }
+
+      const emptyCard = document.getElementById('globe-empty-banner');
+      if (!emptyCard) return;
+      const titleEl = document.getElementById('globe-empty-title');
+      const descEl = document.getElementById('globe-empty-desc');
+      const actEl = document.getElementById('globe-empty-actions');
+
+      let showEmpty = false;
+      let title = '';
+      let desc = '';
+      const actions = [];
+
+      if (this.mode === 'live') {
+        const visibleCount = this.renderedItems.length;
+        if (visibleCount === 0 && (this.backends.length > 0 || this.stats.total_peers === 0)) {
+          showEmpty = true;
+          const activeName = this.backendFilter === 'all' ? 'All clients' : backendNiceName(this.backendFilter);
+          if (this.dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
+            title = `No peers match "${this.dirFilter.replace('_', ' ')}" filter`;
+            desc = `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`;
+            actions.push({ label: 'Show All Directions', fn: () => this.setDirFilter('all'), primary: true });
+          } else {
+            const otherWithPeers = this.backends.find(
+              (b) => b.backend !== this.backendFilter && (b.mapped_peers || 0) > 0
+            );
+            if (this.backendFilter !== 'all' && otherWithPeers) {
+              title = `${activeName} has 0 connected peers right now`;
+              desc = `${otherWithPeers.label} currently has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`;
+              actions.push({
+                label: `Switch to ${otherWithPeers.label} (${otherWithPeers.mapped_peers})`,
+                fn: () => this.setBackendFilter(otherWithPeers.backend),
+                primary: true,
+              });
+              actions.push({ label: 'Show All Clients', fn: () => this.setBackendFilter('all'), primary: false });
+            } else if ((this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0) > 0) {
+              const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
+              title = `${hidden} peer(s) hidden or unmapped`;
+              desc = 'Private/LAN IPs are excluded by Zero-IP privacy, or peers lacked GeoIP location.';
+              if (this.atlas && !this.atlas.city_loaded) {
+                actions.push({ label: 'Install City Atlas', fn: () => this.downloadFreeAtlas(), primary: true });
+              }
+            } else {
+              title = `${activeName}: waiting for peer connections`;
+              desc = 'Transfers are idle right now. As soon as a torrent exchanges pieces or handshakes with remote peers, arcs and nodes will appear automatically.';
+            }
+          }
+        }
+      } else if (this.mode === 'timelapse') {
+        const buckets = this.timelapse?.buckets || [];
+        if (buckets.length === 0) {
+          showEmpty = true;
+          title = `No Time-Lapse samples in ${this.historyRange}`;
+          desc = 'Flow deltas flush to SQLite every 60 seconds while transfers exchange traffic.';
+          actions.push({ label: 'Back to Live View', fn: () => this.setMode('live'), primary: true });
+        }
+      } else if (this.mode === 'cumulative') {
+        const flows = this.cumulative?.flows || [];
+        if (flows.length === 0) {
+          showEmpty = true;
+          title = `No historical flows in ${this.historyRange}`;
+          desc = 'Historical city totals accumulate automatically while torrents transfer data.';
+          actions.push({ label: 'Back to Live View', fn: () => this.setMode('live'), primary: true });
+        }
+      }
+
+      emptyCard.classList.toggle('hidden', !showEmpty);
+      if (showEmpty) {
+        if (titleEl) titleEl.textContent = title;
+        if (descEl) descEl.textContent = desc;
+        if (actEl) {
+          actEl.replaceChildren(...actions.map((a) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = a.primary ? 'btn sm primary' : 'btn sm';
+            b.textContent = a.label;
+            b.onclick = a.fn;
+            return b;
+          }));
+        }
+      }
     }
 
     _syncStatsOnly() {
@@ -2276,12 +3134,16 @@
       const elDl = document.getElementById('globe-stat-dl');
       const elUl = document.getElementById('globe-stat-ul');
       const elPriv = document.getElementById('globe-stat-private');
-      if (elMapped) elMapped.textContent = `${s.mapped_peers ?? 0} mapped · ${s.candidate_peers ?? 0} swarm`;
+      if (elMapped) {
+        const mp = s.mapped_peers ?? 0;
+        const at = s.active_torrents ?? 0;
+        elMapped.textContent = `${mp} peer${mp === 1 ? '' : 's'} · ${at} torrent${at === 1 ? '' : 's'}`;
+      }
       if (elDl) elDl.textContent = '↓ ' + fmtRate(s.total_dl_bps || 0);
       if (elUl) elUl.textContent = '↑ ' + fmtRate(s.total_ul_bps || 0);
       if (elPriv) {
         const hid = (s.private_peers || 0) + (s.unmapped_peers || 0);
-        elPriv.textContent = `Local/Hidden: ${hid}`;
+        elPriv.textContent = `Local/Unmapped: ${hid}`;
         elPriv.classList.toggle('hidden', hid === 0);
       }
       const badge = document.getElementById('nav-badge-globe');
@@ -2294,9 +3156,14 @@
 
     _syncControls() {
       this._syncStatsOnly();
+      this._syncBackendPills();
+      this._syncOrbitBtn();
+      this._renderCallouts();
 
       document.querySelectorAll('[data-gmode]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.gmode === this.mode);
+        const act = b.dataset.gmode === this.mode;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-selected', act ? 'true' : 'false');
       });
       document.querySelectorAll('[data-gdir]').forEach((b) => {
         b.classList.toggle('active', b.dataset.gdir === this.dirFilter);
@@ -2309,31 +3176,36 @@
       });
 
       const projBtn = document.getElementById('globe-proj-btn');
-      if (projBtn) projBtn.textContent = this.proj === '3d' ? '2D Map' : '3D Globe';
+      if (projBtn) {
+        projBtn.textContent = this.proj === '3d' ? '2D Map' : '3D Globe';
+        projBtn.classList.toggle('active', this.proj === '2d');
+      }
       const privBtn = document.getElementById('globe-priv-btn');
-      if (privBtn) privBtn.classList.toggle('active', this.privacyMask);
+      if (privBtn) {
+        privBtn.classList.toggle('active', this.privacyMask);
+        privBtn.textContent = this.privacyMask ? 'Masked' : 'Zero-IP';
+      }
       const dropBtn = document.getElementById('globe-droppin-btn');
       if (dropBtn) dropBtn.classList.toggle('active', this.dropPinMode);
 
-      // Mode-specific bars
       const liveBar = document.getElementById('globe-live-bar');
       const tlBar = document.getElementById('globe-tl-bar');
-      const rangeBar = document.getElementById('globe-range-bar');
-      const lensBar = document.getElementById('globe-lens-bar');
+      const cumBar = document.getElementById('globe-cum-bar');
       if (liveBar) liveBar.classList.toggle('hidden', this.mode !== 'live');
       if (tlBar) tlBar.classList.toggle('hidden', this.mode !== 'timelapse');
-      if (rangeBar) rangeBar.classList.toggle('hidden', this.mode === 'live');
-      if (lensBar) lensBar.classList.toggle('hidden', this.mode !== 'cumulative');
+      if (cumBar) cumBar.classList.toggle('hidden', this.mode !== 'cumulative');
 
       const livePauseBtn = document.getElementById('globe-live-pause-btn');
-      if (livePauseBtn) livePauseBtn.textContent = this.livePaused ? 'Resume Live' : 'Pause';
+      if (livePauseBtn) livePauseBtn.textContent = this.livePaused ? 'Resume' : 'Pause';
       const liveStamp = document.getElementById('globe-replay-label');
       if (liveStamp) {
         if (this.replayIdx >= 0 && this.replayRing[this.replayIdx]) {
           const ago = Math.round((Date.now() - this.replayRing[this.replayIdx].ts) / 1000);
           liveStamp.textContent = `-${ago}s`;
+          liveStamp.classList.add('is-paused');
         } else {
-          liveStamp.textContent = 'LIVE';
+          liveStamp.textContent = this.livePaused ? 'PAUSED' : 'LIVE';
+          liveStamp.classList.toggle('is-paused', this.livePaused);
         }
       }
 
@@ -2361,15 +3233,17 @@
         }
       }
 
-      // Torrent scope dropdown
       const sel = document.getElementById('globe-torrent-select');
       if (sel) {
         const cur = this.hashFilter;
         const wantOpts = [['', `All Active Torrents (${this.torrents.length})`]];
         for (const t of this.torrents) {
-          wantOpts.push([t.info_hash, `${t.name.slice(0, 42)} (${t.peer_count})`]);
+          wantOpts.push([t.info_hash, `${t.name.slice(0, 40)} (${t.peer_count})`]);
         }
-        if (sel.options.length !== wantOpts.length) {
+        const needsRebuild =
+          sel.options.length !== wantOpts.length ||
+          wantOpts.some((w, i) => sel.options[i]?.value !== w[0] || sel.options[i]?.textContent !== w[1]);
+        if (needsRebuild) {
           sel.replaceChildren();
           for (const [val, txt] of wantOpts) {
             const o = document.createElement('option');
@@ -2381,7 +3255,6 @@
         sel.value = cur;
       }
 
-      // Atlas & Home settings status
       const atlasSt = document.getElementById('globe-atlas-status');
       if (atlasSt && this.atlas) {
         atlasSt.textContent = this.atlas.city_loaded

@@ -366,7 +366,7 @@ impl QbittorrentBackend {
         Ok(())
     }
 
-    fn map_state(s: &str) -> TransferState {
+    pub(crate) fn map_state(s: &str) -> TransferState {
         match s {
             "downloading" | "metaDL" | "forcedDL" | "stalledDL" => TransferState::Downloading,
             "uploading" | "forcedUP" | "stalledUP" => TransferState::Seeding,

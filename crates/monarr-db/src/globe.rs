@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 pub struct GlobeFlowDeltaRow {
     pub observed_at: DateTime<Utc>,
     pub info_hash: String,
+    pub backend: String,
     pub geo_key: String,
     pub area_label: String,
     pub country_code: Option<String>,
@@ -45,11 +46,12 @@ impl Database {
                 let mut stmt_h = tx
                     .prepare_cached(
                         "INSERT INTO globe_flow_hourly (
-                            bucket_hour, info_hash, geo_key, area_label, country_code,
+                            bucket_hour, info_hash, backend, geo_key, area_label, country_code,
                             lat, lon, bytes_in, bytes_out, peak_dl_bps, peak_ul_bps,
                             peer_samples, have_pulses
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                          ON CONFLICT(bucket_hour, info_hash, geo_key) DO UPDATE SET
+                            backend = CASE WHEN excluded.backend != '' THEN excluded.backend ELSE globe_flow_hourly.backend END,
                             area_label = excluded.area_label,
                             country_code = COALESCE(excluded.country_code, globe_flow_hourly.country_code),
                             bytes_in = globe_flow_hourly.bytes_in + excluded.bytes_in,
@@ -64,11 +66,12 @@ impl Database {
                 let mut stmt_d = tx
                     .prepare_cached(
                         "INSERT INTO globe_flow_daily (
-                            bucket_day, info_hash, geo_key, area_label, country_code,
+                            bucket_day, info_hash, backend, geo_key, area_label, country_code,
                             lat, lon, bytes_in, bytes_out, peak_dl_bps, peak_ul_bps,
                             peer_samples, have_pulses
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                          ON CONFLICT(bucket_day, info_hash, geo_key) DO UPDATE SET
+                            backend = CASE WHEN excluded.backend != '' THEN excluded.backend ELSE globe_flow_daily.backend END,
                             area_label = excluded.area_label,
                             country_code = COALESCE(excluded.country_code, globe_flow_daily.country_code),
                             bytes_in = globe_flow_daily.bytes_in + excluded.bytes_in,
@@ -84,6 +87,7 @@ impl Database {
                     let hour = bucket_hour_str(row.observed_at);
                     let day = bucket_day_str(row.observed_at);
                     let hash = row.info_hash.trim().to_ascii_lowercase();
+                    let backend = row.backend.trim().to_ascii_lowercase();
                     let bin = i64::try_from(row.bytes_in).unwrap_or(i64::MAX);
                     let bout = i64::try_from(row.bytes_out).unwrap_or(i64::MAX);
                     let pdl = i64::try_from(row.peak_dl_bps).unwrap_or(i64::MAX);
@@ -95,6 +99,7 @@ impl Database {
                         .execute(params![
                             hour,
                             hash,
+                            backend,
                             row.geo_key,
                             row.area_label,
                             row.country_code,
@@ -113,6 +118,7 @@ impl Database {
                         .execute(params![
                             day,
                             hash,
+                            backend,
                             row.geo_key,
                             row.area_label,
                             row.country_code,
@@ -152,6 +158,7 @@ impl Database {
         &self,
         range: &str,
         info_hash: Option<String>,
+        backend: Option<String>,
         home: GlobeHomeAnchor,
     ) -> Result<GlobeTimelapseResponse> {
         let range_norm = normalize_range(range);
@@ -161,6 +168,7 @@ impl Database {
         let hash_filter = info_hash
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty());
+        let backend_filter = normalize_backend(backend);
 
         let range_owned = range_norm.to_string();
         let hash_ret = hash_filter.clone();
@@ -181,6 +189,10 @@ impl Database {
             if let Some(ref h) = hash_filter {
                 where_parts.push(format!("info_hash = ?{}", bind_vals.len() + 1));
                 bind_vals.push(Value::Text(h.clone()));
+            }
+            if let Some(ref b) = backend_filter {
+                where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
+                bind_vals.push(Value::Text(b.clone()));
             }
             let where_sql = if where_parts.is_empty() {
                 String::new()
@@ -269,6 +281,7 @@ impl Database {
         &self,
         range: &str,
         info_hash: Option<String>,
+        backend: Option<String>,
         home: GlobeHomeAnchor,
     ) -> Result<GlobeCumulativeResponse> {
         let range_norm = normalize_range(range);
@@ -277,6 +290,7 @@ impl Database {
         let hash_filter = info_hash
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty());
+        let backend_filter = normalize_backend(backend);
 
         let range_owned = range_norm.to_string();
         let hash_ret = hash_filter.clone();
@@ -297,6 +311,10 @@ impl Database {
             if let Some(ref h) = hash_filter {
                 where_parts.push(format!("info_hash = ?{}", bind_vals.len() + 1));
                 bind_vals.push(Value::Text(h.clone()));
+            }
+            if let Some(ref b) = backend_filter {
+                where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
+                bind_vals.push(Value::Text(b.clone()));
             }
             let where_sql = if where_parts.is_empty() {
                 String::new()
@@ -400,6 +418,18 @@ impl Database {
     }
 }
 
+fn normalize_backend(raw: Option<String>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "all" {
+        return None;
+    }
+    match s.as_str() {
+        "qbit" | "qbittorrent" => Some("qbittorrent".to_string()),
+        "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" => Some("native_bt".to_string()),
+        _ => Some(s),
+    }
+}
+
 fn normalize_range(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1h" => "1h",
@@ -450,6 +480,7 @@ mod tests {
             GlobeFlowDeltaRow {
                 observed_at: now - Duration::hours(2),
                 info_hash: "ABCD1234".into(),
+                backend: "qbittorrent".into(),
                 geo_key: "NL:Amsterdam".into(),
                 area_label: "Amsterdam, NL".into(),
                 country_code: Some("NL".into()),
@@ -465,6 +496,7 @@ mod tests {
             GlobeFlowDeltaRow {
                 observed_at: now - Duration::hours(2),
                 info_hash: "ABCD1234".into(),
+                backend: "qbittorrent".into(),
                 geo_key: "NL:Amsterdam".into(),
                 area_label: "Amsterdam, NL".into(),
                 country_code: Some("NL".into()),
@@ -480,6 +512,7 @@ mod tests {
             GlobeFlowDeltaRow {
                 observed_at: now,
                 info_hash: "EFGH5678".into(),
+                backend: "native_bt".into(),
                 geo_key: "JP:Tokyo".into(),
                 area_label: "Tokyo, JP".into(),
                 country_code: Some("JP".into()),
@@ -495,6 +528,7 @@ mod tests {
             GlobeFlowDeltaRow {
                 observed_at: old,
                 info_hash: "ABCD1234".into(),
+                backend: "qbittorrent".into(),
                 geo_key: "DE:Frankfurt".into(),
                 area_label: "Frankfurt, DE".into(),
                 country_code: Some("DE".into()),
@@ -512,7 +546,7 @@ mod tests {
         .unwrap();
 
         let tl = db
-            .query_globe_timelapse("24h", None, test_home())
+            .query_globe_timelapse("24h", None, None, test_home())
             .await
             .unwrap();
         assert_eq!(tl.granularity, "hourly");
@@ -522,8 +556,15 @@ mod tests {
         assert_eq!(tl.buckets[0].flows[0].peak_dl_bps, 400_000);
         assert_eq!(tl.buckets[0].flows[0].have_pulses, 6);
 
+        let tl_native = db
+            .query_globe_timelapse("24h", None, Some("native_bt".into()), test_home())
+            .await
+            .unwrap();
+        assert_eq!(tl_native.buckets.len(), 1);
+        assert_eq!(tl_native.buckets[0].flows[0].geo_key, "JP:Tokyo");
+
         let cum_all = db
-            .query_globe_cumulative("all", None, test_home())
+            .query_globe_cumulative("all", None, None, test_home())
             .await
             .unwrap();
         assert_eq!(cum_all.total_bytes_in, 1_850_000);
@@ -531,8 +572,15 @@ mod tests {
         assert_eq!(cum_all.top_sources[0].geo_key, "DE:Frankfurt");
         assert_eq!(cum_all.top_destinations[0].geo_key, "JP:Tokyo");
 
+        let cum_qbit = db
+            .query_globe_cumulative("all", None, Some("qbittorrent".into()), test_home())
+            .await
+            .unwrap();
+        assert_eq!(cum_qbit.flows.len(), 2);
+        assert_eq!(cum_qbit.total_bytes_in, 1_750_000);
+
         let filtered = db
-            .query_globe_cumulative("24h", Some("abcd1234".into()), test_home())
+            .query_globe_cumulative("24h", Some("abcd1234".into()), None, test_home())
             .await
             .unwrap();
         assert_eq!(filtered.flows.len(), 1);
@@ -543,7 +591,7 @@ mod tests {
 
         // Daily table retains 45-day-old Frankfurt entry indefinitely.
         let cum_after = db
-            .query_globe_cumulative("all", None, test_home())
+            .query_globe_cumulative("all", None, None, test_home())
             .await
             .unwrap();
         assert_eq!(cum_after.flows.len(), 3);

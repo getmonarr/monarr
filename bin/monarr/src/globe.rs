@@ -1,9 +1,10 @@
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use flate2::read::GzDecoder;
 use monarr_core::{
-    GeoPrecision, GeoResolver, GlobeAtlasStatus, GlobeHomeAnchor, GlobePeerState, GlobePeerView,
-    GlobePulse, GlobePulseKind, GlobeSnapshot, GlobeStats, GlobeTorrentSummary, MmdbReader,
-    MonarrConfig, MonarrError, Result, TorrentPeerBatch,
+    ClientVersionInfo, GeoPrecision, GeoResolver, GlobeAtlasStatus, GlobeBackendSummary,
+    GlobeHomeAnchor, GlobePeerState, GlobePeerView, GlobePulse, GlobePulseKind, GlobeSnapshot,
+    GlobeStats, GlobeTorrentSummary, MmdbReader, MonarrConfig, MonarrError, Result,
+    TorrentPeerBatch, TransferBackendKind,
 };
 use monarr_db::{Database, GlobeFlowDeltaRow};
 use ring::hmac;
@@ -70,6 +71,38 @@ pub struct GlobeService {
     tokens: Mutex<TokenRegistry>,
     prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
     prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
+}
+
+pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "all" => None,
+        "qbittorrent" | "qbit" => Some(TransferBackendKind::Qbittorrent),
+        "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" | "monarrbt" => {
+            Some(TransferBackendKind::NativeBt)
+        }
+        "transmission" => Some(TransferBackendKind::Transmission),
+        "usenet" | "sabnzbd" | "nzbget" => Some(TransferBackendKind::Usenet),
+        _ => None,
+    }
+}
+
+pub fn backend_key(kind: TransferBackendKind) -> &'static str {
+    match kind {
+        TransferBackendKind::Qbittorrent => "qbittorrent",
+        TransferBackendKind::NativeBt => "native_bt",
+        TransferBackendKind::Transmission => "transmission",
+        TransferBackendKind::Usenet => "usenet",
+    }
+}
+
+fn backend_display_label(kind: TransferBackendKind) -> &'static str {
+    match kind {
+        TransferBackendKind::Qbittorrent => "qBittorrent",
+        TransferBackendKind::NativeBt => "Monarr BT",
+        TransferBackendKind::Transmission => "Transmission",
+        TransferBackendKind::Usenet => "Usenet",
+    }
 }
 
 impl GlobeService {
@@ -185,7 +218,9 @@ impl GlobeService {
         &self,
         cfg: &MonarrConfig,
         batches: &[TorrentPeerBatch],
+        clients: &[ClientVersionInfo],
         info_hash_filter: Option<&str>,
+        backend_filter: Option<TransferBackendKind>,
     ) -> GlobeSnapshot {
         let filter_norm = info_hash_filter
             .map(|s| s.trim().to_ascii_lowercase())
@@ -197,6 +232,29 @@ impl GlobeService {
         let mut peers_out = Vec::new();
         let mut pulses = Vec::new();
 
+        let mut backends_out: Vec<GlobeBackendSummary> = Vec::new();
+        let mut backend_idx: HashMap<String, usize> = HashMap::new();
+        for c in clients {
+            let k = backend_key(c.backend).to_string();
+            if let Some(&idx) = backend_idx.get(&k) {
+                backends_out[idx].reachable |= c.reachable;
+                backends_out[idx].read_only &= c.read_only;
+            } else {
+                backend_idx.insert(k, backends_out.len());
+                backends_out.push(GlobeBackendSummary {
+                    backend: c.backend,
+                    label: backend_display_label(c.backend).to_string(),
+                    reachable: c.reachable,
+                    read_only: c.read_only,
+                    active_torrents: 0,
+                    total_peers: 0,
+                    mapped_peers: 0,
+                    dl_bps: 0,
+                    ul_bps: 0,
+                });
+            }
+        }
+
         let mut next_live_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
         let prev_live = self
             .prev_live
@@ -205,13 +263,55 @@ impl GlobeService {
             .unwrap_or_default();
 
         for batch in batches {
+            let bk_key = backend_key(batch.backend).to_string();
+            let b_idx = if let Some(&idx) = backend_idx.get(&bk_key) {
+                idx
+            } else {
+                let idx = backends_out.len();
+                backend_idx.insert(bk_key, idx);
+                backends_out.push(GlobeBackendSummary {
+                    backend: batch.backend,
+                    label: backend_display_label(batch.backend).to_string(),
+                    reachable: true,
+                    read_only: false,
+                    active_torrents: 0,
+                    total_peers: 0,
+                    mapped_peers: 0,
+                    dl_bps: 0,
+                    ul_bps: 0,
+                });
+                idx
+            };
+
             let hash_low = batch.info_hash.to_ascii_lowercase();
             let mut batch_dl = 0u64;
             let mut batch_ul = 0u64;
+            let mut batch_mapped = 0usize;
             for p in &batch.peers {
                 batch_dl = batch_dl.saturating_add(p.download_rate_bps);
                 batch_ul = batch_ul.saturating_add(p.upload_rate_bps);
+                if let Ok(ip) = p.ip.trim().parse::<IpAddr>() {
+                    let loc = self.resolver.resolve(ip, p.country.as_deref());
+                    if matches!(loc.precision, GeoPrecision::City | GeoPrecision::CountryCentroid) {
+                        batch_mapped += 1;
+                    }
+                }
             }
+            {
+                let bsum = &mut backends_out[b_idx];
+                bsum.active_torrents += 1;
+                bsum.total_peers = bsum.total_peers.saturating_add(batch.peers.len());
+                bsum.mapped_peers = bsum.mapped_peers.saturating_add(batch_mapped);
+                bsum.dl_bps = bsum.dl_bps.saturating_add(batch_dl);
+                bsum.ul_bps = bsum.ul_bps.saturating_add(batch_ul);
+            }
+
+            if let Some(bf) = backend_filter {
+                if batch.backend != bf {
+                    continue;
+                }
+            }
+
             torrents.push(GlobeTorrentSummary {
                 info_hash: hash_low.clone(),
                 name: batch.name.clone(),
@@ -350,6 +450,8 @@ impl GlobeService {
             home: Self::home_anchor(cfg),
             atlas: self.atlas_status(),
             stats,
+            active_backend: backend_filter,
+            backends: backends_out,
             torrents,
             peers: peers_out,
             pulses,
@@ -423,6 +525,7 @@ impl GlobeService {
                 let entry = agg.entry(key).or_insert_with(|| GlobeFlowDeltaRow {
                     observed_at: now,
                     info_hash: hash_low.clone(),
+                    backend: backend_key(batch.backend).to_string(),
                     geo_key: loc.geo_key.clone(),
                     area_label: loc.area_label.clone(),
                     country_code: loc.country_code.clone(),
@@ -564,6 +667,117 @@ impl GlobeService {
 
         info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
         Ok(self.atlas_status())
+    }
+
+    pub async fn geocode_location(&self, query: &str) -> Result<Vec<serde_json::Value>> {
+        let q: String = query.trim().chars().take(120).collect();
+        if q.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .user_agent("Monarr/0.1.0 (https://getmonarr.com)")
+            .build()
+            .map_err(|e| MonarrError::Network(e.to_string()))?;
+
+        let resp = http
+            .get("https://nominatim.openstreetmap.org/search")
+            .query(&[
+                ("format", "jsonv2"),
+                ("limit", "6"),
+                ("addressdetails", "1"),
+                ("q", q.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("geocode lookup failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "geocode lookup HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let items: Vec<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid geocode response: {e}")))?;
+
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(lat) = item
+                .get("lat")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            else {
+                continue;
+            };
+            let Some(lon) = item
+                .get("lon")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            else {
+                continue;
+            };
+            if !lat.is_finite() || !lon.is_finite() {
+                continue;
+            }
+            let fuzzy_lat = (lat * 100.0).round() / 100.0;
+            let fuzzy_lon = (lon * 100.0).round() / 100.0;
+
+            let addr = item.get("address");
+            let city = addr.and_then(|a| {
+                a.get("city")
+                    .or_else(|| a.get("town"))
+                    .or_else(|| a.get("village"))
+                    .or_else(|| a.get("municipality"))
+                    .or_else(|| a.get("county"))
+                    .and_then(|v| v.as_str())
+            });
+            let state = addr.and_then(|a| a.get("state").and_then(|v| v.as_str()));
+            let cc = addr
+                .and_then(|a| a.get("country_code").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_ascii_uppercase());
+            let country = addr.and_then(|a| a.get("country").and_then(|v| v.as_str()));
+
+            let label = match (city, state, cc.as_deref(), country) {
+                (Some(c), Some(s), Some(code), _) if code == "US" || code == "CA" || code == "AU" => {
+                    format!("{c}, {s}, {code}")
+                }
+                (Some(c), _, Some(code), _) => format!("{c}, {code}"),
+                (Some(c), _, None, Some(co)) => format!("{c}, {co}"),
+                (None, Some(s), Some(code), _) => format!("{s}, {code}"),
+                _ => item
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .map(|dn| {
+                        dn.split(',')
+                            .take(2)
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| q.clone()),
+            };
+
+            let detail = item
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&label)
+                .to_string();
+
+            out.push(serde_json::json!({
+                "label": label,
+                "detail": detail,
+                "lat": fuzzy_lat,
+                "lon": fuzzy_lon,
+                "country_code": cc,
+            }));
+        }
+
+        Ok(out)
     }
 }
 
