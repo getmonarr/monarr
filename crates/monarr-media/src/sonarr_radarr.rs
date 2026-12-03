@@ -11,12 +11,12 @@ use monarr_core::{
 };
 use monarr_db::{
     BlocklistEntryRow, CustomFormatRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow,
-    MediaFileEntry, MovieCollectionRow, QualityProfileRow, ReleaseProfileRow,
+    MediaFileEntry, MovieCollectionRow, QualityDefinitionRow, QualityProfileRow, ReleaseProfileRow,
 };
 use monarr_scoring::{
     parse_episode_title, parse_movie_title, ArrQuality, ArrQualityProfile, CustomFormat,
-    DelayProfile, DownloadRejection, QualityModel, RadarrNamingConfig, ReleaseProfile, Revision,
-    SonarrNamingConfig, UpgradableSpecification,
+    DelayProfile, DownloadRejection, QualityDefinition, QualityModel, RadarrNamingConfig,
+    ReleaseProfile, Revision, SonarrNamingConfig, UpgradableSpecification,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
@@ -69,16 +69,26 @@ impl MediaManager {
         kind: MediaKind,
         profile_name: &str,
     ) -> ArrQualityProfile {
-        if let Ok(Some(row)) = self
+        let mut qp = if let Ok(Some(row)) = self
             .db
             .get_quality_profile_by_name(kind, profile_name)
             .await
         {
-            if let Ok(qp) = serde_json::from_value::<ArrQualityProfile>(row.profile_json) {
-                return qp;
+            serde_json::from_value::<ArrQualityProfile>(row.profile_json)
+                .unwrap_or_else(|_| ArrQualityProfile::preset(profile_name, kind))
+        } else {
+            ArrQualityProfile::preset(profile_name, kind)
+        };
+        if let Ok(def_rows) = self.db.list_quality_definitions(kind).await {
+            if !def_rows.is_empty() {
+                let defs: Vec<QualityDefinition> = def_rows
+                    .into_iter()
+                    .map(|r| quality_def_row_to_scoring(r, kind))
+                    .collect();
+                qp.apply_quality_definitions(&defs);
             }
         }
-        ArrQualityProfile::preset(profile_name, kind)
+        qp
     }
 
     pub async fn load_custom_formats_for(&self, kind: MediaKind) -> Vec<CustomFormat> {
@@ -292,7 +302,7 @@ impl MediaManager {
                         let p = parse_episode_title(&tb.release_title);
                         let snap = monarr_scoring::ExistingMediaSnapshot {
                             quality: p.quality,
-                            custom_format_score: tb.grab_score.unwrap_or(0),
+                            custom_format_score: tb.grab_cf_score,
                             release_group: p.release_group,
                         };
                         for nid in &tb.node_ids {
@@ -392,7 +402,7 @@ impl MediaManager {
                         let p = parse_movie_title(&tb.release_title);
                         monarr_scoring::ExistingMediaSnapshot {
                             quality: p.quality,
-                            custom_format_score: tb.grab_score.unwrap_or(0),
+                            custom_format_score: tb.grab_cf_score,
                             release_group: p.release_group,
                         }
                     })
@@ -951,50 +961,39 @@ impl MediaManager {
             }
         }
         if kind.is_none() || kind == Some(MediaKind::Movie) {
-            let movies = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
-            for m in movies {
-                if !m.monitored || m.status != "available" {
-                    continue;
-                }
-                let profile = self
-                    .resolve_arr_quality_profile(MediaKind::Movie, &m.quality_profile)
-                    .await;
-                let files = self
-                    .db
-                    .list_media_files(Some(m.id.clone()))
-                    .await
-                    .unwrap_or_default();
-                let details = self
-                    .db
-                    .list_media_file_details_for_item(&m.id)
-                    .await
-                    .unwrap_or_default();
-                if let Some(f) = files.first() {
-                    let det = details.iter().find(|d| d.media_file_id == f.id);
-                    let parsed = parse_movie_title(&f.path.to_string_lossy());
-                    let qm = det
-                        .and_then(|d| {
-                            serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok()
-                        })
-                        .unwrap_or(parsed.quality);
-                    if UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None) {
-                        #[cfg(feature = "movies")]
-                        let release_date = RadarrDomain::effective_release_date(
-                            &RadarrMovieMeta::from_catalog_item(&m),
-                        );
-                        #[cfg(not(feature = "movies"))]
-                        let release_date: Option<DateTime<Utc>> = None;
-                        records.push(json!({
-                            "kind": "movie",
-                            "catalog_item_id": m.id,
-                            "title": m.title,
-                            "year": m.year,
-                            "release_date": release_date,
-                            "current_quality": f.quality_label,
-                            "current_score": f.score,
-                            "quality_profile": m.quality_profile,
-                        }));
-                    }
+            let rows = self.db.list_wanted_cutoff_movies().await?;
+            for row in rows {
+                let m = row.item;
+                let f = row.media_file;
+                let profile = row
+                    .profile_json
+                    .and_then(|pj| serde_json::from_value::<ArrQualityProfile>(pj).ok())
+                    .unwrap_or_else(|| ArrQualityProfile::preset(&m.quality_profile, MediaKind::Movie));
+                let parsed = parse_movie_title(&f.path.to_string_lossy());
+                let qm = row
+                    .details
+                    .as_ref()
+                    .and_then(|d| {
+                        serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok()
+                    })
+                    .unwrap_or(parsed.quality);
+                if UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None) {
+                    #[cfg(feature = "movies")]
+                    let release_date = RadarrDomain::effective_release_date(
+                        &RadarrMovieMeta::from_catalog_item(&m),
+                    );
+                    #[cfg(not(feature = "movies"))]
+                    let release_date: Option<DateTime<Utc>> = None;
+                    records.push(json!({
+                        "kind": "movie",
+                        "catalog_item_id": m.id,
+                        "title": m.title,
+                        "year": m.year,
+                        "release_date": release_date,
+                        "current_quality": f.quality_label,
+                        "current_score": f.score,
+                        "quality_profile": m.quality_profile,
+                    }));
                 }
             }
         }
@@ -1357,6 +1356,7 @@ impl MediaManager {
         kind: MediaKind,
         tag_map: &HashMap<u64, String>,
         quality_profiles: &Value,
+        quality_definitions: &Value,
         custom_formats: &Value,
         delay_profiles: &Value,
         release_profiles: &Value,
@@ -1368,6 +1368,14 @@ impl MediaManager {
             self.db
                 .upsert_tag(&format!("{}:{id_num}", src.id), label)
                 .await?;
+        }
+
+        if let Some(arr) = quality_definitions.as_array() {
+            for qd_val in arr {
+                if let Some(row) = parse_quality_definition_v3(qd_val, kind, now) {
+                    self.db.upsert_quality_definition(&row).await?;
+                }
+            }
         }
 
         let mut cf_name_map: HashMap<u64, String> = HashMap::new();
@@ -1673,14 +1681,12 @@ impl MediaManager {
                         revision: qrev,
                     };
                     let mf_id = format!("sonarr:ef:{ef_id}");
-                    ep_file_map.insert(ef_id, mf_id.clone());
                     let cf_score = ef
                         .get("customFormatScore")
                         .and_then(Value::as_i64)
                         .unwrap_or(0) as i32;
-                    file_quality_map.insert(mf_id.clone(), (qm.clone(), cf_score));
                     let sz = ef.get("size").and_then(Value::as_u64).unwrap_or(0);
-                    let _ = self
+                    let persisted_mf_id = match self
                         .db
                         .insert_media_file(&MediaFileEntry {
                             id: mf_id.clone(),
@@ -1694,11 +1700,17 @@ impl MediaManager {
                             source_info_hash: None,
                             imported_at: now,
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(id) => id,
+                        Err(_) => continue,
+                    };
+                    ep_file_map.insert(ef_id, persisted_mf_id.clone());
+                    file_quality_map.insert(persisted_mf_id.clone(), (qm.clone(), cf_score));
                     let _ = self
                         .db
                         .upsert_media_file_details(&MediaFileDetailsRow {
-                            media_file_id: mf_id,
+                            media_file_id: persisted_mf_id,
                             node_ids: Vec::new(),
                             quality_json: serde_json::to_value(&qm).unwrap_or_default(),
                             custom_formats_json: ef
@@ -1894,7 +1906,7 @@ impl MediaManager {
                     quality: ArrQuality::from_radarr_id(qid),
                     revision: qrev,
                 };
-                let _ = self
+                if let Ok(persisted_mf_id) = self
                     .db
                     .insert_media_file(&MediaFileEntry {
                         id: mf_id.clone(),
@@ -1911,11 +1923,12 @@ impl MediaManager {
                         source_info_hash: None,
                         imported_at: now,
                     })
-                    .await;
-                let _ = self
-                    .db
-                    .upsert_media_file_details(&MediaFileDetailsRow {
-                        media_file_id: mf_id,
+                    .await
+                {
+                    let _ = self
+                        .db
+                        .upsert_media_file_details(&MediaFileDetailsRow {
+                            media_file_id: persisted_mf_id,
                         node_ids: Vec::new(),
                         quality_json: serde_json::to_value(&qm).unwrap_or_default(),
                         custom_formats_json: mf
@@ -1943,6 +1956,7 @@ impl MediaManager {
                         updated_at: now,
                     })
                     .await;
+                }
             }
         }
 
@@ -2193,6 +2207,8 @@ impl MediaManager {
                     let _ = std::fs::remove_file(&old_f.path);
                 }
                 let _ = self.db.delete_media_file(&old_f.id).await;
+            } else {
+                let _ = self.db.mark_media_file_superseded(&old_f.id).await;
             }
         }
 
@@ -2228,5 +2244,74 @@ impl MediaManager {
             res.score = res.score.max(cf_score);
         }
         Ok(res)
+    }
+}
+
+pub(crate) fn parse_quality_definition_v3(
+    v: &Value,
+    kind: MediaKind,
+    now: DateTime<Utc>,
+) -> Option<QualityDefinitionRow> {
+    let quality_id = v
+        .pointer("/quality/id")
+        .and_then(Value::as_u64)
+        .or_else(|| v.get("id").and_then(Value::as_u64))?;
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| v.pointer("/quality/name").and_then(Value::as_str))
+        .unwrap_or("Unknown")
+        .trim()
+        .to_string();
+    let min_size = v.get("minSize").and_then(Value::as_f64).unwrap_or(0.0);
+    let max_size = v.get("maxSize").and_then(Value::as_f64).unwrap_or(0.0);
+    let preferred_size = v
+        .get("preferredSize")
+        .and_then(Value::as_f64)
+        .unwrap_or(95.0);
+    Some(QualityDefinitionRow {
+        kind,
+        quality_id: u32::try_from(quality_id).ok()?,
+        title,
+        min_size,
+        max_size,
+        preferred_size,
+        updated_at: now,
+    })
+}
+
+pub(crate) fn quality_def_row_to_scoring(
+    r: QualityDefinitionRow,
+    kind: MediaKind,
+) -> QualityDefinition {
+    let q = match kind {
+        MediaKind::Movie => ArrQuality::from_radarr_id(r.quality_id),
+        _ => ArrQuality::from_sonarr_id(r.quality_id),
+    };
+    let quality = if q == ArrQuality::Unknown && !r.title.eq_ignore_ascii_case("unknown") {
+        ArrQuality::from_name(&r.title)
+    } else {
+        q
+    };
+    QualityDefinition {
+        quality,
+        title: if r.title.is_empty() {
+            quality.title().to_string()
+        } else {
+            r.title
+        },
+        weight: r.quality_id,
+        min_size: Some(r.min_size),
+        max_size: if r.max_size <= 0.0 {
+            None
+        } else {
+            Some(r.max_size)
+        },
+        preferred_size: if r.preferred_size <= 0.0 {
+            None
+        } else {
+            Some(r.preferred_size)
+        },
+        group_name: None,
     }
 }

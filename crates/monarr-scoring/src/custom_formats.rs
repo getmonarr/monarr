@@ -1,5 +1,7 @@
 use crate::parser::ReleaseType;
-use crate::quality::{IndexerFlags, Language, QualityModel, QualityModifier, QualitySource};
+use crate::quality::{
+    ArrQuality, IndexerFlags, Language, QualityModel, QualityModifier, QualitySource,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,7 +111,14 @@ impl CustomFormatSpecification {
                 .edition
                 .as_deref()
                 .is_some_and(|ed| ci_regex_is_match(pattern, ed)),
-            CustomFormatSpecKind::Source { source } => input.quality.quality.source() == *source,
+            CustomFormatSpecKind::Source { source } => {
+                input.quality.quality.source() == *source
+                    || (*source == QualitySource::BlurayRaw
+                        && matches!(
+                            input.quality.quality,
+                            ArrQuality::Remux1080p | ArrQuality::Remux2160p
+                        ))
+            }
             CustomFormatSpecKind::Resolution { resolution } => {
                 input.quality.quality.resolution_px() == *resolution
             }
@@ -142,18 +151,26 @@ fn eval_language_spec(
     except_language: bool,
     negate: bool,
 ) -> bool {
+    if target == Language::Any {
+        let raw = !except_language;
+        return if negate { !raw } else { raw };
+    }
+    let fallback_lang = input
+        .original_language
+        .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any))
+        .unwrap_or(Language::English);
+    let eff_langs: Vec<Language> = if input.languages.is_empty() {
+        vec![fallback_lang]
+    } else {
+        input.languages.clone()
+    };
     let compared = if target == Language::Original {
-        match input.original_language {
-            Some(orig) if !matches!(orig, Language::Unknown | Language::Original) => orig,
-            // Default unknown series original language to English so TRaSH "Language: Not Original"
-            // only rejects non-English dubbed releases instead of false-positiving on English titles.
-            _ => Language::English,
-        }
+        fallback_lang
     } else {
         target
     };
-    let contains = input.languages.contains(&compared);
-    let any_other = input.languages.iter().any(|l| *l != compared);
+    let contains = eff_langs.contains(&compared);
+    let any_other = eff_langs.iter().any(|l| *l != compared);
     match (negate, except_language) {
         (false, false) => contains,
         (false, true) => any_other,
@@ -401,6 +418,20 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
             let v = extract_field_value(fields, "value");
             let source = if let Some(s) = v.and_then(Value::as_str) {
                 QualitySource::parse_arr_str(s)
+            } else if is_movie {
+                match value_as_u64(v)? {
+                    0 => QualitySource::Unknown,
+                    1 => QualitySource::Cam,
+                    2 => QualitySource::Telesync,
+                    3 => QualitySource::Telecine,
+                    4 => QualitySource::Workprint,
+                    5 => QualitySource::Dvd,
+                    6 => QualitySource::Television,
+                    7 => QualitySource::Web,
+                    8 => QualitySource::WebRip,
+                    9 => QualitySource::Bluray,
+                    _ => QualitySource::Unknown,
+                }
             } else {
                 match value_as_u64(v)? {
                     0 => QualitySource::Unknown,
@@ -415,7 +446,6 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
                     9 => QualitySource::Cam,
                     10 => QualitySource::Telesync,
                     11 => QualitySource::Telecine,
-                    _ if is_movie => QualitySource::Unknown,
                     _ => QualitySource::Unknown,
                 }
             };
@@ -459,7 +489,8 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
             }
         }
         "indexerflagspecification" | "indexerflag" => {
-            let flag = value_as_u64(extract_field_value(fields, "value"))? as u32;
+            let raw_flag = value_as_u64(extract_field_value(fields, "value"))? as u32;
+            let flag = IndexerFlags::from_arr_flag_id(raw_flag, is_movie);
             CustomFormatSpecKind::IndexerFlag { flag }
         }
         "sizespecification" | "size" => {
@@ -527,7 +558,7 @@ mod tests {
             ]
         });
 
-        let cf = CustomFormat::from_arr_or_trash_json(&val, true).unwrap();
+        let cf = CustomFormat::from_arr_or_trash_json(&val, false).unwrap();
         let dv_web = parse_movie_title("Dune.2021.2160p.WEB-DL.DDP5.1.Atmos.DV.H265-GRP");
         let input_ok = CustomFormatInput {
             release_title: dv_web.release_title,
@@ -616,5 +647,66 @@ mod tests {
             ..Default::default()
         };
         assert!(not_orig_cf.matches(&fr));
+    }
+
+    #[test]
+    fn radarr_and_sonarr_source_ids_indexer_flags_and_language_any_work() {
+        let radarr_web = json!({
+            "name": "Radarr WEB",
+            "specifications": [{
+                "name": "WEB",
+                "implementation": "SourceSpecification",
+                "fields": { "value": 7 }
+            }]
+        });
+        let r_cf = CustomFormat::from_arr_or_trash_json(&radarr_web, true).unwrap();
+        let dune = parse_movie_title("Dune.2024.2160p.WEB-DL-GRP");
+        assert!(r_cf.matches(&CustomFormatInput {
+            release_title: dune.release_title.clone(),
+            quality: dune.quality.clone(),
+            languages: dune.languages.clone(),
+            ..Default::default()
+        }));
+
+        let radarr_bluray = json!({
+            "name": "Radarr Bluray Source matches Remux",
+            "specifications": [{
+                "name": "Bluray",
+                "implementation": "SourceSpecification",
+                "fields": { "value": 9 }
+            }]
+        });
+        let rb_cf = CustomFormat::from_arr_or_trash_json(&radarr_bluray, true).unwrap();
+        let remux = parse_movie_title("Dune.2024.2160p.UHD.BluRay.REMUX-GRP");
+        assert!(rb_cf.matches(&CustomFormatInput {
+            release_title: remux.release_title,
+            quality: remux.quality,
+            languages: remux.languages,
+            ..Default::default()
+        }));
+
+        // Sonarr Internal flag (8) -> canonical G_INTERNAL (32); empty languages falls back cleanly
+        let sonarr_flag = json!({
+            "name": "Sonarr Internal + Any Lang",
+            "specifications": [
+                {
+                    "name": "Internal",
+                    "implementation": "IndexerFlagSpecification",
+                    "fields": { "value": 8 }
+                },
+                {
+                    "name": "Any",
+                    "implementation": "LanguageSpecification",
+                    "fields": { "value": -1 }
+                }
+            ]
+        });
+        let sf_cf = CustomFormat::from_arr_or_trash_json(&sonarr_flag, false).unwrap();
+        assert!(sf_cf.matches(&CustomFormatInput {
+            release_title: "Show.S01E01.1080p.WEB-DL".into(),
+            indexer_flags: IndexerFlags::from_bitmask(IndexerFlags::G_INTERNAL),
+            languages: Vec::new(),
+            ..Default::default()
+        }));
     }
 }

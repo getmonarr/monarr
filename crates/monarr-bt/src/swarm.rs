@@ -1148,16 +1148,24 @@ impl SwarmCoordinator {
             match announce(&self.http, &params, timeout).await {
                 Ok(resp) => {
                     let latency_ms = t_start.elapsed().as_millis() as u64;
-                    entry.merge_peer_candidates_with_priority(&resp.peers, port, true);
-                    if let Ok(mut tr) = entry.tracker.lock() {
-                        tr.tier_index = idx;
-                        tr.commit_announce_success(
-                            &url,
-                            &prepared,
-                            &resp,
-                            latency_ms,
-                            Instant::now(),
-                        );
+                    let stale_stopped = prepared.event == AnnounceEvent::Stopped
+                        && entry
+                            .swarm_cancel
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false);
+                    if !stale_stopped {
+                        entry.merge_peer_candidates_with_priority(&resp.peers, port, true);
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.tier_index = idx;
+                            tr.commit_announce_success(
+                                &url,
+                                &prepared,
+                                &resp,
+                                latency_ms,
+                                Instant::now(),
+                            );
+                        }
                     }
                     self.telemetry.announces_ok.fetch_add(1, Ordering::Relaxed);
                     match prepared.event {
@@ -1188,8 +1196,10 @@ impl SwarmCoordinator {
                         resp.complete.unwrap_or(0),
                         resp.interval
                     );
-                    if let Ok(mut st) = entry.tracker_status.lock() {
-                        *st = Some(msg.clone());
+                    if !stale_stopped {
+                        if let Ok(mut st) = entry.tracker_status.lock() {
+                            *st = Some(msg.clone());
+                        }
                     }
                     return Some(msg);
                 }
@@ -1201,15 +1211,31 @@ impl SwarmCoordinator {
 
         let err_str = last_err.unwrap_or_else(|| "unknown".into());
         let latency_ms = t_start.elapsed().as_millis() as u64;
-        if let Ok(mut tr) = entry.tracker.lock() {
-            tr.commit_announce_failure(&last_url, &prepared, &err_str, latency_ms, Instant::now());
+        let stale_stopped = prepared.event == AnnounceEvent::Stopped
+            && entry
+                .swarm_cancel
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+        if !stale_stopped {
+            if let Ok(mut tr) = entry.tracker.lock() {
+                tr.commit_announce_failure(
+                    &last_url,
+                    &prepared,
+                    &err_str,
+                    latency_ms,
+                    Instant::now(),
+                );
+            }
         }
         self.telemetry
             .announces_failed
             .fetch_add(1, Ordering::Relaxed);
         let err_msg = format!("error: {err_str}");
-        if let Ok(mut st) = entry.tracker_status.lock() {
-            *st = Some(err_msg.clone());
+        if !stale_stopped {
+            if let Ok(mut st) = entry.tracker_status.lock() {
+                *st = Some(err_msg.clone());
+            }
         }
         Some(err_msg)
     }
@@ -1370,7 +1396,7 @@ impl SwarmCoordinator {
         }
     }
 
-    pub async fn stop_swarm(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
+    fn cancel_swarm_and_peers(entry: &Arc<TorrentRuntimeEntry>) {
         let prev = entry.swarm_cancel.lock().ok().and_then(|mut g| g.take());
         if let Some(tok) = prev {
             tok.cancel();
@@ -1382,10 +1408,38 @@ impl SwarmCoordinator {
             peers.clear();
         }
         entry.piece_buf_pool.clear();
+    }
+
+    pub async fn stop_swarm(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
+        Self::cancel_swarm_and_peers(entry);
         if flush_stopped {
             let _ = self
                 .announce_event(entry, AnnounceEvent::Stopped, true)
                 .await;
+        }
+    }
+
+    /// Stop the swarm and disconnect peers immediately, dispatching any `event=stopped`
+    /// tracker announce in a background task so interactive control requests do not block
+    /// on slow or unresponsive trackers.
+    pub fn stop_swarm_detached(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
+        Self::cancel_swarm_and_peers(entry);
+        if flush_stopped {
+            let coord = self.clone();
+            let entry = Arc::clone(entry);
+            tokio::spawn(async move {
+                if entry
+                    .swarm_cancel
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                let _ = coord
+                    .announce_event(&entry, AnnounceEvent::Stopped, true)
+                    .await;
+            });
         }
     }
 
@@ -3040,11 +3094,21 @@ impl SwarmCoordinator {
             name = %entry.metainfo.name,
             "native_bt transfer completed and verified"
         );
+        let completed_save_path = if entry.metainfo.is_single_file {
+            entry
+                .metainfo
+                .files
+                .first()
+                .map(|f| entry.save_path.join(&f.relative_path))
+                .unwrap_or_else(|| entry.save_path.join(&entry.metainfo.name))
+        } else {
+            entry.save_path.join(&entry.metainfo.name)
+        };
         self.events.publish(MonarrEvent::TransferCompleted {
             info_hash: entry.metainfo.info_hash_v1_hex.clone(),
             name: entry.metainfo.name.clone(),
             backend: TransferBackendKind::NativeBt,
-            save_path: entry.save_path.clone(),
+            save_path: completed_save_path,
             at: Utc::now(),
         });
     }

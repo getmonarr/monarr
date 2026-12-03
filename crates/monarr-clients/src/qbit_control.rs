@@ -133,11 +133,19 @@ impl QbittorrentBackend {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<String> {
-        if self.cfg.read_only {
+        if self.cfg().read_only {
             return Err(MonarrError::Policy(
                 "backend is configured read_only; mutation refused".into(),
             ));
         }
+        self.post_form_with_retry_checked(path, params).await
+    }
+
+    pub(crate) async fn post_form_with_retry_checked(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<String> {
         self.ensure_auth().await?;
         for attempt in 0..2 {
             let resp = self
@@ -151,6 +159,8 @@ impl QbittorrentBackend {
                     message: e.to_string(),
                 })?;
             if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+                self.authenticated
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.login().await?;
                 continue;
             }
@@ -171,16 +181,16 @@ impl QbittorrentBackend {
         })
     }
 
-    pub(crate) async fn post_form_with_404_fallback(
+    pub(crate) async fn post_form_with_404_fallback_checked(
         &self,
         primary: &str,
         fallback: &str,
         params: &[(&str, &str)],
     ) -> Result<()> {
-        match self.post_form_with_retry(primary, params).await {
+        match self.post_form_with_retry_checked(primary, params).await {
             Ok(_) => Ok(()),
             Err(MonarrError::Transfer { message, .. }) if message.contains("HTTP 404") => self
-                .post_form_with_retry(fallback, params)
+                .post_form_with_retry_checked(fallback, params)
                 .await
                 .map(|_| ()),
             Err(e) => Err(e),
@@ -344,10 +354,20 @@ impl QbittorrentBackend {
         info_hash: &str,
         patch: &TransferTuningPatch,
     ) -> Result<()> {
-        if self.cfg.read_only {
-            return Err(MonarrError::Policy(
-                "backend is configured read_only; mutation refused".into(),
-            ));
+        self.ensure_hash_mutation_allowed(info_hash).await?;
+        let cfg = self.cfg();
+        if cfg.read_only {
+            if let Some(ref category) = patch.category {
+                let cat_allowed = cfg
+                    .allowed_write_categories
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(category));
+                if !cat_allowed {
+                    return Err(MonarrError::Policy(
+                        "backend is configured read_only; target category is not in allowed_write_categories".into(),
+                    ));
+                }
+            }
         }
 
         let need_existing_flags = patch.ratio_limit.is_some()
@@ -363,7 +383,7 @@ impl QbittorrentBackend {
         };
 
         if let Some(ref category) = patch.category {
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setCategory",
                 &[("hashes", info_hash), ("category", category.as_str())],
             )
@@ -371,7 +391,7 @@ impl QbittorrentBackend {
         }
         if !patch.add_tags.is_empty() {
             let joined = patch.add_tags.join(",");
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/addTags",
                 &[("hashes", info_hash), ("tags", joined.as_str())],
             )
@@ -379,7 +399,7 @@ impl QbittorrentBackend {
         }
         if !patch.remove_tags.is_empty() {
             let joined = patch.remove_tags.join(",");
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/removeTags",
                 &[("hashes", info_hash), ("tags", joined.as_str())],
             )
@@ -387,7 +407,7 @@ impl QbittorrentBackend {
         }
         if let Some(dl) = patch.download_limit_bps {
             let v = dl.to_string();
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setDownloadLimit",
                 &[("hashes", info_hash), ("limit", v.as_str())],
             )
@@ -395,7 +415,7 @@ impl QbittorrentBackend {
         }
         if let Some(ul) = patch.upload_limit_bps {
             let v = ul.to_string();
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setUploadLimit",
                 &[("hashes", info_hash), ("limit", v.as_str())],
             )
@@ -424,7 +444,7 @@ impl QbittorrentBackend {
                     .map(|f| f.inactive_seeding_time_limit.to_string())
                     .unwrap_or_else(|| "-2".to_string()),
             };
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setShareLimits",
                 &[
                     ("hashes", info_hash),
@@ -437,7 +457,7 @@ impl QbittorrentBackend {
         }
         if let Some(force) = patch.force_start {
             let v = if force { "true" } else { "false" };
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setForceStart",
                 &[("hashes", info_hash), ("value", v)],
             )
@@ -445,7 +465,7 @@ impl QbittorrentBackend {
         }
         if let Some(super_seed) = patch.super_seeding {
             let v = if super_seed { "true" } else { "false" };
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setSuperSeeding",
                 &[("hashes", info_hash), ("value", v)],
             )
@@ -453,7 +473,7 @@ impl QbittorrentBackend {
         }
         if let Some(auto_tmm) = patch.auto_tmm {
             let v = if auto_tmm { "true" } else { "false" };
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/setAutoManagement",
                 &[("hashes", info_hash), ("enable", v)],
             )
@@ -466,7 +486,7 @@ impl QbittorrentBackend {
                 ));
             }
             if existing.as_ref().is_none_or(|f| f.seq_dl != want_seq) {
-                self.post_form_with_retry(
+                self.post_form_with_retry_checked(
                     "/api/v2/torrents/toggleSequentialDownload",
                     &[("hashes", info_hash)],
                 )
@@ -478,7 +498,7 @@ impl QbittorrentBackend {
                 .as_ref()
                 .is_none_or(|f| f.f_l_piece_prio != want_flp)
             {
-                self.post_form_with_retry(
+                self.post_form_with_retry_checked(
                     "/api/v2/torrents/toggleFirstLastPiecePrio",
                     &[("hashes", info_hash)],
                 )
@@ -504,8 +524,9 @@ impl QbittorrentBackend {
     }
 
     pub(crate) async fn set_location_impl(&self, info_hash: &str, new_path: &Path) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
         let loc = new_path.to_string_lossy();
-        self.post_form_with_retry(
+        self.post_form_with_retry_checked(
             "/api/v2/torrents/setLocation",
             &[("hashes", info_hash), ("location", loc.as_ref())],
         )
@@ -519,6 +540,7 @@ impl QbittorrentBackend {
         file_ids: &[usize],
         priority: TransferFilePriority,
     ) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
         if file_ids.is_empty() {
             return Err(MonarrError::Config(
                 "file_ids cannot be empty when setting file priority".into(),
@@ -560,7 +582,7 @@ impl QbittorrentBackend {
             .collect::<Vec<_>>()
             .join("|");
         let prio = priority.as_u8().to_string();
-        self.post_form_with_retry(
+        self.post_form_with_retry_checked(
             "/api/v2/torrents/filePrio",
             &[
                 ("hash", info_hash),
@@ -579,6 +601,7 @@ impl QbittorrentBackend {
         remove: &[String],
         replace: Option<(&str, &str)>,
     ) -> Result<()> {
+        self.ensure_hash_mutation_allowed(info_hash).await?;
         if !add.is_empty() {
             if self.is_torrent_private_impl(info_hash).await {
                 return Err(MonarrError::Policy(format!(
@@ -586,7 +609,7 @@ impl QbittorrentBackend {
                 )));
             }
             let urls = add.join("\n");
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/addTrackers",
                 &[("hash", info_hash), ("urls", urls.as_str())],
             )
@@ -594,14 +617,14 @@ impl QbittorrentBackend {
         }
         if !remove.is_empty() {
             let urls = remove.join("|");
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/removeTrackers",
                 &[("hash", info_hash), ("urls", urls.as_str())],
             )
             .await?;
         }
         if let Some((orig_url, new_url)) = replace {
-            self.post_form_with_retry(
+            self.post_form_with_retry_checked(
                 "/api/v2/torrents/editTracker",
                 &[
                     ("hash", info_hash),
@@ -655,7 +678,7 @@ impl QbittorrentBackend {
         ul_bps: Option<u64>,
         toggle_alt: Option<bool>,
     ) -> Result<GlobalSpeedLimits> {
-        if self.cfg.read_only {
+        if self.cfg().read_only {
             return Err(MonarrError::Policy(
                 "backend is configured read_only; mutation refused".into(),
             ));

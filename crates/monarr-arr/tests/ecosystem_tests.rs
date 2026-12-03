@@ -374,6 +374,7 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
         indexer_id: Some("ptp".into()),
         release_title: "Protected.Classic.1999.1080p.BluRay".into(),
         grab_score: Some(1500),
+        grab_cf_score: 0,
         grab_explanation: serde_json::json!({}),
         state: TransferBindingState::Seeding,
         hnr_protected: true,

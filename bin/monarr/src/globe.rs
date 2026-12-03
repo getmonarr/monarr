@@ -11,16 +11,18 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const MAX_TOKEN_CACHE: usize = 8192;
-const MAX_ATLAS_GZ_BYTES: usize = 120 * 1024 * 1024;
-const MAX_ATLAS_RAW_BYTES: usize = 220 * 1024 * 1024;
+const MAX_ATLAS_GZ_BYTES: usize = 160 * 1024 * 1024;
+const MAX_ATLAS_RAW_BYTES: usize = 320 * 1024 * 1024;
 const DBIP_ATTRIBUTION: &str = "IP Geolocation by DB-IP (https://db-ip.com, CC BY 4.0)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +73,9 @@ pub struct GlobeService {
     tokens: Mutex<TokenRegistry>,
     prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
     prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
+    atlas_download_lock: tokio::sync::Mutex<()>,
+    auto_home: Mutex<Option<GlobeHomeAnchor>>,
+    last_wan_probe: Mutex<Option<Instant>>,
 }
 
 pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
@@ -149,10 +154,13 @@ impl GlobeService {
             tokens: Mutex::new(TokenRegistry::default()),
             prev_live: Mutex::new(HashMap::new()),
             prev_history: Mutex::new(HashMap::new()),
+            atlas_download_lock: tokio::sync::Mutex::new(()),
+            auto_home: Mutex::new(None),
+            last_wan_probe: Mutex::new(None),
         })
     }
 
-    pub fn home_anchor(cfg: &MonarrConfig) -> GlobeHomeAnchor {
+    pub fn home_anchor(&self, cfg: &MonarrConfig) -> GlobeHomeAnchor {
         match (cfg.globe.home_lat, cfg.globe.home_lon) {
             (Some(lat), Some(lon))
                 if lat.is_finite()
@@ -167,14 +175,115 @@ impl GlobeService {
                     configured: true,
                 }
             }
-            _ => GlobeHomeAnchor {
-                // Default neutral Atlantic/Prime reference until user places their anchor
-                lat: 40.71,
-                lon: -74.01,
-                label: cfg.globe.home_label.clone(),
-                configured: false,
-            },
+            _ => {
+                if let Some(auto) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
+                    return auto;
+                }
+                GlobeHomeAnchor {
+                    // Fallback until WAN edge resolves or user sets a custom pin
+                    lat: 40.71,
+                    lon: -74.01,
+                    label: cfg.globe.home_label.clone(),
+                    configured: false,
+                }
+            }
         }
+    }
+
+    pub fn has_auto_home(&self) -> bool {
+        self.auto_home
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub async fn detect_wan_home(&self, force: bool) -> Option<GlobeHomeAnchor> {
+        if !force {
+            if let Some(existing) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
+                return Some(existing);
+            }
+            if let Ok(mut guard) = self.last_wan_probe.lock() {
+                if let Some(prev) = *guard {
+                    if prev.elapsed() < Duration::from_secs(300) {
+                        return None;
+                    }
+                }
+                *guard = Some(Instant::now());
+            }
+        } else if let Ok(mut guard) = self.last_wan_probe.lock() {
+            *guard = Some(Instant::now());
+        }
+
+        let http = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .user_agent("Monarr/0.1.0")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "failed constructing HTTP client for WAN home detection");
+                return None;
+            }
+        };
+
+        // Prefer local offline City MMDB when loaded so no geo coordinates are queried externally.
+        if self.resolver.info().city_loaded {
+            if let Some(ip) = fetch_public_wan_ip(&http).await {
+                let loc = self.resolver.resolve(ip, None);
+                if loc.precision == GeoPrecision::City
+                    && (loc.lat.abs() > 0.01 || loc.lon.abs() > 0.01)
+                {
+                    let anchor = GlobeHomeAnchor {
+                        lat: ((loc.lat as f64) * 100.0).round() / 100.0,
+                        lon: ((loc.lon as f64) * 100.0).round() / 100.0,
+                        label: loc.area_label,
+                        configured: true,
+                    };
+                    if let Ok(mut guard) = self.auto_home.lock() {
+                        *guard = Some(anchor.clone());
+                    }
+                    info!(
+                        label = %anchor.label,
+                        lat = anchor.lat,
+                        lon = anchor.lon,
+                        source = "local_mmdb",
+                        "auto-resolved WAN home anchor"
+                    );
+                    return Some(anchor);
+                }
+            }
+        }
+
+        // One-shot HTTPS city lookup when City MMDB is not yet installed or lacked a city record.
+        for url in ["https://ipwho.is/", "https://get.geojs.io/v1/ip/geo.json"] {
+            let Ok(resp) = http.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if let Some(anchor) = parse_wan_geo_json(&val) {
+                if let Ok(mut guard) = self.auto_home.lock() {
+                    *guard = Some(anchor.clone());
+                }
+                info!(
+                    label = %anchor.label,
+                    lat = anchor.lat,
+                    lon = anchor.lon,
+                    source = "wan_geo",
+                    "auto-resolved WAN home anchor"
+                );
+                return Some(anchor);
+            }
+        }
+
+        warn!("unable to auto-resolve WAN home anchor; keeping fallback");
+        None
     }
 
     pub fn atlas_status(&self) -> GlobeAtlasStatus {
@@ -447,7 +556,7 @@ impl GlobeService {
 
         GlobeSnapshot {
             captured_at: Utc::now(),
-            home: Self::home_anchor(cfg),
+            home: self.home_anchor(cfg),
             atlas: self.atlas_status(),
             stats,
             active_backend: backend_filter,
@@ -564,6 +673,10 @@ impl GlobeService {
         cfg_lock: &Arc<RwLock<MonarrConfig>>,
         db: &Database,
     ) -> Result<GlobeAtlasStatus> {
+        let _dl_guard = self.atlas_download_lock.try_lock().map_err(|_| {
+            MonarrError::Network("city atlas download already in progress; please wait".into())
+        })?;
+
         let data_dir = cfg_lock.read().await.general.data_dir.clone();
         let geoip_dir = data_dir.join("geoip");
         std::fs::create_dir_all(&geoip_dir)?;
@@ -589,11 +702,15 @@ impl GlobeService {
             ),
         ];
 
-        let mut gz_bytes: Option<Vec<u8>> = None;
+        let gz_tmp_path = geoip_dir.join("dbip-city-lite.mmdb.gz.part");
+        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
+        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
+
+        let mut downloaded_gz = false;
         let mut last_err = String::new();
         for url in &candidates {
             match http.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
+                Ok(mut resp) if resp.status().is_success() => {
                     if let Some(len) = resp.content_length() {
                         if len as usize > MAX_ATLAS_GZ_BYTES {
                             return Err(MonarrError::Network(format!(
@@ -602,16 +719,38 @@ impl GlobeService {
                             )));
                         }
                     }
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| MonarrError::Network(format!("atlas download failed: {e}")))?;
-                    if bytes.len() > MAX_ATLAS_GZ_BYTES {
-                        return Err(MonarrError::Network(
-                            "atlas compressed payload exceeded safety limit".into(),
-                        ));
+                    let file = tokio::fs::File::create(&gz_tmp_path).await.map_err(|e| {
+                        MonarrError::Internal(format!("failed creating atlas temp file: {e}"))
+                    })?;
+                    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+                    let mut total_written: usize = 0;
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        let _ = std::fs::remove_file(&gz_tmp_path);
+                        MonarrError::Network(format!("atlas download failed: {e}"))
+                    })? {
+                        total_written = total_written.saturating_add(chunk.len());
+                        if total_written > MAX_ATLAS_GZ_BYTES {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&gz_tmp_path);
+                            return Err(MonarrError::Network(
+                                "atlas compressed payload exceeded safety limit".into(),
+                            ));
+                        }
+                        if let Err(e) = writer.write_all(&chunk).await {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&gz_tmp_path);
+                            return Err(MonarrError::Internal(format!(
+                                "failed writing atlas download: {e}"
+                            )));
+                        }
                     }
-                    gz_bytes = Some(bytes.to_vec());
+                    if let Err(e) = writer.flush().await {
+                        let _ = std::fs::remove_file(&gz_tmp_path);
+                        return Err(MonarrError::Internal(format!(
+                            "failed flushing atlas download: {e}"
+                        )));
+                    }
+                    downloaded_gz = true;
                     break;
                 }
                 Ok(resp) => {
@@ -623,34 +762,37 @@ impl GlobeService {
             }
         }
 
-        let gz = gz_bytes.ok_or_else(|| {
-            MonarrError::Network(format!("failed downloading DB-IP Lite City atlas: {last_err}"))
-        })?;
+        if !downloaded_gz {
+            let _ = std::fs::remove_file(&gz_tmp_path);
+            return Err(MonarrError::Network(format!(
+                "failed downloading DB-IP Lite City atlas: {last_err}"
+            )));
+        }
 
-        let raw_mmdb = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut decoder = GzDecoder::new(&gz[..]);
-            let mut raw = Vec::with_capacity(64 * 1024 * 1024);
-            let mut limited = (&mut decoder).take((MAX_ATLAS_RAW_BYTES + 1) as u64);
-            limited
-                .read_to_end(&mut raw)
-                .map_err(|e| MonarrError::Parse(format!("failed decompressing MMDB: {e}")))?;
-            if raw.len() > MAX_ATLAS_RAW_BYTES {
-                return Err(MonarrError::Parse(
-                    "decompressed MMDB exceeds safety limit".into(),
-                ));
-            }
-            Ok(raw)
+        let gz_src = gz_tmp_path.clone();
+        let raw_dst = tmp_path.clone();
+        tokio::task::spawn_blocking(move || {
+            decompress_gz_file_bounded(&gz_src, &raw_dst, MAX_ATLAS_RAW_BYTES)
         })
         .await
-        .map_err(|e| MonarrError::Internal(format!("decompression task failed: {e}")))??;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&gz_tmp_path);
+            let _ = std::fs::remove_file(&tmp_path);
+            MonarrError::Internal(format!("decompression task failed: {e}"))
+        })??;
 
-        // Validate MMDB header & tree structure before touching disk.
-        let reader = MmdbReader::from_bytes(raw_mmdb.clone())?;
+        // Validate MMDB header & tree structure via file-backed pread without loading into RAM.
+        if let Err(e) = MmdbReader::from_file(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
 
-        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
-        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
-        write_atomic(&tmp_path, &target_path, &raw_mmdb)?;
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
 
+        let reader = MmdbReader::from_file(&target_path)?;
         self.resolver
             .reload_city_from_reader(reader, Some(target_path.display().to_string()));
 
@@ -660,9 +802,13 @@ impl GlobeService {
             &serde_json::Value::String(path_str.clone()),
         )
         .await?;
-        {
+        let is_auto_home = {
             let mut cfg = cfg_lock.write().await;
             cfg.globe.geoip_city_mmdb = Some(target_path);
+            cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()
+        };
+        if is_auto_home {
+            let _ = self.detect_wan_home(true).await;
         }
 
         info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
@@ -781,10 +927,35 @@ impl GlobeService {
     }
 }
 
-fn write_atomic(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(tmp_path, bytes)?;
-    std::fs::rename(tmp_path, final_path)?;
-    Ok(())
+fn decompress_gz_file_bounded(
+    gz_path: &Path,
+    out_path: &Path,
+    max_raw_bytes: usize,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let gz_file = std::fs::File::open(gz_path)?;
+        let reader = BufReader::with_capacity(64 * 1024, gz_file);
+        let decoder = GzDecoder::new(reader);
+        let mut limited = decoder.take((max_raw_bytes as u64).saturating_add(1));
+
+        let out_file = std::fs::File::create(out_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let copied = std::io::copy(&mut limited, &mut writer)
+            .map_err(|e| MonarrError::Parse(format!("failed decompressing MMDB: {e}")))?;
+        writer.flush()?;
+        if copied > max_raw_bytes as u64 {
+            return Err(MonarrError::Parse(
+                "decompressed MMDB exceeds safety limit".into(),
+            ));
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(gz_path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    result
 }
 
 fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState {
@@ -798,5 +969,194 @@ fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState 
         GlobePeerState::Snubbed
     } else {
         GlobePeerState::Choked
+    }
+}
+
+async fn fetch_public_wan_ip(http: &reqwest::Client) -> Option<IpAddr> {
+    if let Ok(resp) = http.get("https://1.1.1.1/cdn-cgi/trace").send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Some(ip) = parse_cloudflare_trace_ip(&body) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    if let Ok(resp) = http.get("https://api.ipify.org").send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Ok(ip) = body.trim().parse::<IpAddr>() {
+                    if !monarr_core::is_non_public_ip(ip) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cloudflare_trace_ip(body: &str) -> Option<IpAddr> {
+    for line in body.lines() {
+        if let Some(raw) = line.trim().strip_prefix("ip=") {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                if !monarr_core::is_non_public_ip(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_wan_geo_json(val: &serde_json::Value) -> Option<GlobeHomeAnchor> {
+    if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let parse_coord = |key: &str| -> Option<f64> {
+        let v = val.get(key)?;
+        v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok())
+    };
+    let lat = parse_coord("latitude")?;
+    let lon = parse_coord("longitude")?;
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat.abs() <= 0.01 && lon.abs() <= 0.01)
+    {
+        return None;
+    }
+
+    let city = val
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cc = val
+        .get("country_code")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let country = val
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let label = match (city, cc.as_deref(), country) {
+        (Some(c), Some(code), _) => format!("{c}, {code}"),
+        (Some(c), None, Some(co)) => format!("{c}, {co}"),
+        (Some(c), None, None) => c.to_string(),
+        (None, Some(code), Some(co)) => format!("{co} ({code})"),
+        (None, None, Some(co)) => co.to_string(),
+        _ => "WAN Edge".to_string(),
+    };
+
+    Some(GlobeHomeAnchor {
+        lat: (lat * 100.0).round() / 100.0,
+        lon: (lon * 100.0).round() / 100.0,
+        label,
+        configured: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use serde_json::json;
+
+    #[test]
+    fn decompress_gz_file_bounded_streams_and_cleans_up_temp_files() {
+        let base = std::env::temp_dir().join(format!("monarr_globe_gz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let gz_path = base.join("valid.mmdb.gz.part");
+        let out_path = base.join("valid.mmdb.tmp");
+        {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"hello-mmdb-stream-payload").unwrap();
+            std::fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        }
+        decompress_gz_file_bounded(&gz_path, &out_path, 1024).unwrap();
+        assert!(!gz_path.exists());
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"hello-mmdb-stream-payload");
+
+        // Oversize stream fails and removes both temp files.
+        let gz_over = base.join("over.mmdb.gz.part");
+        let out_over = base.join("over.mmdb.tmp");
+        {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&vec![0x42u8; 64]).unwrap();
+            std::fs::write(&gz_over, enc.finish().unwrap()).unwrap();
+        }
+        let err = decompress_gz_file_bounded(&gz_over, &out_over, 32).unwrap_err();
+        assert!(err.to_string().contains("safety limit"));
+        assert!(!gz_over.exists());
+        assert!(!out_over.exists());
+
+        // Corrupt gzip stream fails and removes both temp files.
+        let gz_bad = base.join("bad.mmdb.gz.part");
+        let out_bad = base.join("bad.mmdb.tmp");
+        std::fs::write(&gz_bad, b"not-a-gzip-stream").unwrap();
+        assert!(decompress_gz_file_bounded(&gz_bad, &out_bad, 1024).is_err());
+        assert!(!gz_bad.exists());
+        assert!(!out_bad.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_cloudflare_trace_ip_accepts_public_and_rejects_private() {
+        let body = "fl=21f1\nh=1.1.1.1\nip=181.53.12.90\nts=1700000000\n";
+        assert_eq!(
+            parse_cloudflare_trace_ip(body),
+            Some("181.53.12.90".parse().unwrap())
+        );
+
+        let priv_body = "ip=192.168.1.100\n";
+        assert_eq!(parse_cloudflare_trace_ip(priv_body), None);
+    }
+
+    #[test]
+    fn parse_wan_geo_json_parses_numeric_and_string_coords_and_rounds() {
+        let ipwho = json!({
+            "success": true,
+            "city": "Medellín",
+            "country": "Colombia",
+            "country_code": "CO",
+            "latitude": 6.2442,
+            "longitude": -75.5812
+        });
+        let anchor = parse_wan_geo_json(&ipwho).expect("valid ipwho payload");
+        assert_eq!(anchor.label, "Medellín, CO");
+        assert!((anchor.lat - 6.24).abs() < 1e-6);
+        assert!((anchor.lon - (-75.58)).abs() < 1e-6);
+        assert!(anchor.configured);
+
+        let geojs = json!({
+            "city": "Bogotá",
+            "country": "Colombia",
+            "country_code": "co",
+            "latitude": "4.7110",
+            "longitude": "-74.0721"
+        });
+        let anchor2 = parse_wan_geo_json(&geojs).expect("valid geojs payload");
+        assert_eq!(anchor2.label, "Bogotá, CO");
+        assert!((anchor2.lat - 4.71).abs() < 1e-6);
+        assert!((anchor2.lon - (-74.07)).abs() < 1e-6);
+
+        let null_island = json!({
+            "success": true,
+            "latitude": 0.0,
+            "longitude": 0.0
+        });
+        assert!(parse_wan_geo_json(&null_island).is_none());
+
+        let failed = json!({ "success": false, "latitude": 6.24, "longitude": -75.58 });
+        assert!(parse_wan_geo_json(&failed).is_none());
     }
 }

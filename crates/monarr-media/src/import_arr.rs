@@ -115,6 +115,7 @@ pub async fn import_from_arr(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
                     > 0;
+                let (poster_url, fanart_url) = crate::extract_arr_artwork_urls(&r);
                 items.push(CatalogItem {
                     id: Uuid::new_v4().to_string(),
                     kind: MediaKind::Tv,
@@ -131,6 +132,8 @@ pub async fn import_from_arr(
                     metadata_json: json!({
                         "imported_from": "sonarr",
                         "release_date": release_date,
+                        "poster_url": poster_url,
+                        "fanart_url": fanart_url,
                     }),
                     created_at: now,
                     updated_at: now,
@@ -159,6 +162,7 @@ pub async fn import_from_arr(
                     .and_then(|v| v.as_str())
                     .map(|s| s.chars().take(10).collect::<String>());
                 let has_file = r.get("hasFile").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (poster_url, fanart_url) = crate::extract_arr_artwork_urls(&r);
                 items.push(CatalogItem {
                     id: Uuid::new_v4().to_string(),
                     kind: MediaKind::Movie,
@@ -175,6 +179,8 @@ pub async fn import_from_arr(
                     metadata_json: json!({
                         "imported_from": "radarr",
                         "release_date": release_date,
+                        "poster_url": poster_url,
+                        "fanart_url": fanart_url,
                     }),
                     created_at: now,
                     updated_at: now,
@@ -263,7 +269,8 @@ mod tests {
                         "monitored": true,
                         "path": "/data/movies/Arrival (2016)",
                         "hasFile": false,
-                        "digitalRelease": "2017-01-31T00:00:00Z"
+                        "digitalRelease": "2017-01-31T00:00:00Z",
+                        "images": [{ "coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/arrival-poster.jpg" }]
                     }]))
                 }),
             )
@@ -307,6 +314,10 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].title, "Arrival");
         assert_eq!(stored[0].metadata_json["release_date"], "2017-01-31");
+        assert_eq!(
+            stored[0].metadata_json["poster_url"],
+            "https://image.tmdb.org/t/p/original/arrival-poster.jpg"
+        );
 
         // Prowlarr returns redacted Torznab config stub.
         let prowl = import_from_arr(ArrSourceKind::Prowlarr, &base, "arr-key", &db, true)

@@ -274,6 +274,7 @@ pub struct SonarrRenameContext {
     pub air_date: Option<String>,
     pub is_daily: bool,
     pub is_anime: bool,
+    pub flatten_season_folder: bool,
     pub quality: QualityModel,
     pub release_group: Option<String>,
     pub custom_formats: Vec<String>,
@@ -333,11 +334,50 @@ pub fn clean_filename_segment(
             })
             .collect();
     }
-    s.split_whitespace()
+    s = s
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .trim()
+        .to_string();
+    truncate_utf8_bytes(&s, 240)
+        .trim_end_matches([' ', '.'])
         .to_string()
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+fn original_filename_stem(raw: &str, ext: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let dot_ext = format!(".{ext}");
+    let stripped = if trimmed
+        .to_ascii_lowercase()
+        .ends_with(&dot_ext.to_ascii_lowercase())
+    {
+        &trimmed[..trimmed.len() - dot_ext.len()]
+    } else if let Some((stem, tail)) = trimmed.rsplit_once('.') {
+        if !tail.is_empty() && tail.len() <= 5 && tail.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            stem
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    stripped.to_string()
 }
 
 fn strip_leading_article(title: &str) -> String {
@@ -439,13 +479,22 @@ fn render_template(template: &str, tokens: &HashMap<&str, String>) -> String {
         }
     }
     out.push_str(&normalized[last..]);
-    out.split_whitespace()
+    while out.contains("[]") || out.contains("()") {
+        out = out.replace("[]", "").replace("()", "");
+    }
+    let cleaned = out
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .trim()
         .trim_matches('-')
         .trim()
-        .to_string()
+        .to_string();
+    cleaned
+        .replace("- -", "-")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn split_affixes(raw: &str) -> (&str, &str, &str) {
@@ -570,7 +619,9 @@ pub fn build_sonarr_episode_path(
         &cfg.custom_colon_replacement_format,
     );
 
-    let season_folder = if ctx.season_number == 0 {
+    let season_folder = if ctx.flatten_season_folder || cfg.season_folder_format.trim().is_empty() {
+        String::new()
+    } else if ctx.season_number == 0 {
         clean_filename_segment(
             &cfg.specials_folder_format,
             cfg.replace_illegal_characters,
@@ -586,39 +637,64 @@ pub fn build_sonarr_episode_path(
         )
     };
 
-    let raw_template = if ctx.is_daily {
-        &cfg.daily_episode_format
-    } else if ctx.is_anime {
-        &cfg.anime_episode_format
+    let rendered_name = if !cfg.rename_episodes && !ctx.original_filename.trim().is_empty() {
+        clean_filename_segment(
+            &original_filename_stem(&ctx.original_filename, ext),
+            cfg.replace_illegal_characters,
+            cfg.colon_replacement_format,
+            &cfg.custom_colon_replacement_format,
+        )
     } else {
-        &cfg.standard_episode_format
-    };
+        let raw_template = if ctx.is_daily {
+            &cfg.daily_episode_format
+        } else if ctx.is_anime {
+            &cfg.anime_episode_format
+        } else {
+            &cfg.standard_episode_format
+        };
 
-    // Expand multi-episode pattern if >1 episode
-    let multi_token = format_episode_block(
-        ctx.season_number,
-        &ctx.episode_numbers,
-        cfg.multi_episode_style,
-    );
-    let pre_rendered = if ctx.episode_numbers.len() > 1 {
-        Regex::new(r"(?i)S\{season(?::[^}]*)?\}E\{episode(?::[^}]*)?\}")
-            .unwrap()
-            .replace(raw_template, multi_token.as_str())
-            .to_string()
+        // Expand multi-episode pattern if >1 episode
+        let multi_token = format_episode_block(
+            ctx.season_number,
+            &ctx.episode_numbers,
+            cfg.multi_episode_style,
+        );
+        let mut pre_rendered = if ctx.episode_numbers.len() > 1 {
+            Regex::new(r"(?i)S\{season(?::[^}]*)?\}E\{episode(?::[^}]*)?\}")
+                .unwrap()
+                .replace(raw_template, multi_token.as_str())
+                .to_string()
+        } else {
+            raw_template.clone()
+        };
+        if ctx.is_anime && ctx.absolute_numbers.len() > 1 {
+            let a_first = ctx.absolute_numbers[0];
+            let a_last = *ctx.absolute_numbers.last().unwrap_or(&a_first);
+            let abs_block = format!("{a_first:03}-{a_last:03}");
+            pre_rendered = Regex::new(r"(?i)\{absolute(?::[^}]*)?\}")
+                .unwrap()
+                .replace(&pre_rendered, abs_block.as_str())
+                .to_string();
+        }
+
+        clean_filename_segment(
+            &render_template(&pre_rendered, &tokens),
+            cfg.replace_illegal_characters,
+            cfg.colon_replacement_format,
+            &cfg.custom_colon_replacement_format,
+        )
+    };
+    let series_dir = if series_folder.is_empty() {
+        library_root.to_path_buf()
     } else {
-        raw_template.clone()
+        library_root.join(series_folder)
     };
-
-    let rendered_name = clean_filename_segment(
-        &render_template(&pre_rendered, &tokens),
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-    );
-    library_root
-        .join(series_folder)
-        .join(season_folder)
-        .join(format!("{rendered_name}.{ext}"))
+    let parent_dir = if season_folder.is_empty() {
+        series_dir
+    } else {
+        series_dir.join(season_folder)
+    };
+    parent_dir.join(format!("{rendered_name}.{ext}"))
 }
 
 /// Build full target library path for a Radarr movie file.
@@ -696,12 +772,21 @@ pub fn build_radarr_movie_path(
         cfg.colon_replacement_format,
         &cfg.custom_colon_replacement_format,
     );
-    let file_stem = clean_filename_segment(
-        &render_template(&cfg.standard_movie_format, &tokens),
-        cfg.replace_illegal_characters,
-        cfg.colon_replacement_format,
-        &cfg.custom_colon_replacement_format,
-    );
+    let file_stem = if !cfg.rename_movies && !ctx.original_filename.trim().is_empty() {
+        clean_filename_segment(
+            &original_filename_stem(&ctx.original_filename, ext),
+            cfg.replace_illegal_characters,
+            cfg.colon_replacement_format,
+            &cfg.custom_colon_replacement_format,
+        )
+    } else {
+        clean_filename_segment(
+            &render_template(&cfg.standard_movie_format, &tokens),
+            cfg.replace_illegal_characters,
+            cfg.colon_replacement_format,
+            &cfg.custom_colon_replacement_format,
+        )
+    };
     library_root.join(folder).join(format!("{file_stem}.{ext}"))
 }
 
@@ -807,5 +892,34 @@ mod tests {
             special,
             PathBuf::from("/tv/Severance/Specials/Severance - S00E01 - Pilot Cut [WEBDL-720p].mkv")
         );
+
+        let no_rename_cfg = SonarrNamingConfig {
+            rename_episodes: false,
+            ..Default::default()
+        };
+        let keep_orig = build_sonarr_episode_path(
+            Path::new("/tv"),
+            &no_rename_cfg,
+            &SonarrRenameContext {
+                series_title: "Severance".into(),
+                season_number: 1,
+                flatten_season_folder: true,
+                original_filename: "Severance.S01E01.1080p.WEB-DL-GRP.mkv".into(),
+                ..Default::default()
+            },
+            "mkv",
+        );
+        assert_eq!(
+            keep_orig,
+            PathBuf::from("/tv/Severance/Severance.S01E01.1080p.WEB-DL-GRP.mkv")
+        );
+
+        let long_seg = clean_filename_segment(
+            &"x".repeat(300),
+            true,
+            ColonReplacementFormat::Smart,
+            "",
+        );
+        assert!(long_seg.len() <= 240);
     }
 }

@@ -114,6 +114,26 @@ pub enum MonarrEvent {
         completed: bool,
         at: DateTime<Utc>,
     },
+    PlexSessionUpdated {
+        active_count: usize,
+        transcode_count: usize,
+        sessions_summary: Vec<String>,
+        at: DateTime<Utc>,
+    },
+    PlexScanTriggered {
+        section_key: String,
+        path: Option<String>,
+        batched_files: usize,
+        dry_run: bool,
+        at: DateTime<Utc>,
+    },
+    MetadataBackfillUpdated {
+        processed: usize,
+        updated: usize,
+        remaining: usize,
+        failed: usize,
+        at: DateTime<Utc>,
+    },
     PolicyBundleSynced {
         bundle_id: String,
         dry_run: bool,

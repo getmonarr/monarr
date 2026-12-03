@@ -1,5 +1,5 @@
 use crate::types::{CatalogItem, MediaKind, ModuleId, TransferInfo};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -360,6 +360,8 @@ pub struct TransferBinding {
     pub indexer_id: Option<String>,
     pub release_title: String,
     pub grab_score: Option<i32>,
+    #[serde(default)]
+    pub grab_cf_score: i32,
     pub grab_explanation: serde_json::Value,
     pub state: TransferBindingState,
     pub hnr_protected: bool,
@@ -607,4 +609,203 @@ pub struct LiveChannelSpec {
     pub name: String,
     pub source_url: String,
     pub epg_id: Option<String>,
+}
+
+/// Canonical Radarr movie minimum availability / status types shared across domain scoring and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MovieAvailabilityStatus {
+    #[serde(alias = "Deleted")]
+    Deleted,
+    #[serde(alias = "TBA", alias = "Tba")]
+    Tba,
+    #[serde(alias = "Announced")]
+    Announced,
+    #[serde(alias = "inCinemas", alias = "in-cinemas", alias = "InCinemas")]
+    InCinemas,
+    #[default]
+    #[serde(alias = "Released")]
+    Released,
+}
+
+impl MovieAvailabilityStatus {
+    pub fn parse(s: &str) -> Self {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "deleted" => Self::Deleted,
+            "tba" => Self::Tba,
+            "announced" => Self::Announced,
+            "incinemas" => Self::InCinemas,
+            _ => Self::Released,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Tba => "tba",
+            Self::Announced => "announced",
+            Self::InCinemas => "in_cinemas",
+            Self::Released => "released",
+        }
+    }
+}
+
+fn parse_movie_date_value(v: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let s = v?.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .ok()
+        .or_else(|| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                .map(|ndt| ndt.and_utc())
+        })
+}
+
+/// Verbatim Radarr `Movie.cs::IsAvailable(int delay = 0)`.
+pub fn is_movie_available_dates(
+    minimum_availability: MovieAvailabilityStatus,
+    in_cinemas: Option<DateTime<Utc>>,
+    digital_release: Option<DateTime<Utc>>,
+    physical_release: Option<DateTime<Utc>>,
+    delay_days: i64,
+    now: DateTime<Utc>,
+) -> bool {
+    if matches!(
+        minimum_availability,
+        MovieAvailabilityStatus::Tba | MovieAvailabilityStatus::Announced
+    ) {
+        return true;
+    }
+    let min_date = if minimum_availability == MovieAvailabilityStatus::InCinemas {
+        if let Some(ic) = in_cinemas {
+            ic
+        } else {
+            match (physical_release, digital_release) {
+                (Some(p), Some(d)) => p.min(d),
+                (Some(p), None) => p,
+                (None, Some(d)) => d,
+                (None, None) => return false,
+            }
+        }
+    } else {
+        match (physical_release, digital_release) {
+            (Some(p), Some(d)) => p.min(d),
+            (Some(p), None) => p,
+            (None, Some(d)) => d,
+            (None, None) => match in_cinemas {
+                Some(ic) => ic + Duration::days(90),
+                None => return false,
+            },
+        }
+    };
+    now >= min_date + Duration::days(delay_days)
+}
+
+/// Effective release date matching Radarr availability semantics.
+pub fn effective_movie_release_date(
+    minimum_availability: MovieAvailabilityStatus,
+    in_cinemas: Option<DateTime<Utc>>,
+    digital_release: Option<DateTime<Utc>>,
+    physical_release: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if matches!(
+        minimum_availability,
+        MovieAvailabilityStatus::Tba | MovieAvailabilityStatus::Announced
+    ) {
+        return [in_cinemas, digital_release, physical_release]
+            .into_iter()
+            .flatten()
+            .min();
+    }
+    if minimum_availability == MovieAvailabilityStatus::InCinemas && in_cinemas.is_some() {
+        return in_cinemas;
+    }
+    match (digital_release, physical_release) {
+        (Some(d), Some(p)) => Some(d.min(p)),
+        (Some(d), None) => Some(d),
+        (None, Some(p)) => Some(p),
+        (None, None) => in_cinemas.map(|ic| ic + Duration::days(90)),
+    }
+}
+
+/// Canonical 6-state availability classification for UI badges & filtering,
+/// derived from `is_movie_available_dates` and `effective_movie_release_date`.
+pub fn classify_movie_availability_state(
+    item: &CatalogItem,
+    now: DateTime<Utc>,
+) -> (&'static str, Option<String>) {
+    if item.status == "available" {
+        return ("on_disk", None);
+    }
+    if !item.monitored {
+        return ("unmonitored", None);
+    }
+    if item.kind != MediaKind::Movie {
+        return ("missing_released", None);
+    }
+    if item.metadata_json.get("source_app").and_then(|v| v.as_str()) == Some("filesystem") {
+        return ("unmonitored", None);
+    }
+
+    let meta = &item.metadata_json;
+    let in_cinemas = parse_movie_date_value(meta.get("in_cinemas").or_else(|| meta.get("inCinemas")));
+    let digital_release =
+        parse_movie_date_value(meta.get("digital_release").or_else(|| meta.get("digitalRelease")));
+    let physical_release = parse_movie_date_value(
+        meta.get("physical_release")
+            .or_else(|| meta.get("physicalRelease")),
+    );
+    let min_avail = MovieAvailabilityStatus::parse(
+        meta.get("minimum_availability")
+            .and_then(|v| v.as_str())
+            .unwrap_or("released"),
+    );
+    let meta_status = meta
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("announced")
+        .to_ascii_lowercase()
+        .replace(['-', '_'], "");
+
+    let effective_release =
+        effective_movie_release_date(min_avail, in_cinemas, digital_release, physical_release);
+    let is_avail = is_movie_available_dates(
+        min_avail,
+        in_cinemas,
+        digital_release,
+        physical_release,
+        0,
+        now,
+    );
+
+    if is_avail {
+        return (
+            "missing_released",
+            effective_release.map(|d| d.to_rfc3339()),
+        );
+    }
+
+    let eff_or_cin = effective_release.or(in_cinemas).map(|d| d.to_rfc3339());
+    if meta_status == "incinemas" || in_cinemas.is_some_and(|ic| ic <= now) {
+        let dig_or_phys_or_cin = digital_release
+            .or(physical_release)
+            .or(effective_release)
+            .or(in_cinemas)
+            .map(|d| d.to_rfc3339());
+        ("in_cinemas", dig_or_phys_or_cin)
+    } else if eff_or_cin.is_some() {
+        ("upcoming", eff_or_cin)
+    } else {
+        ("tba", None)
+    }
 }

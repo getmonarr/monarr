@@ -1,13 +1,20 @@
+pub mod avistaz;
+pub mod bhd;
 pub mod btn_rpc;
+pub mod filelist;
+pub mod hdbits;
+pub mod presets;
+pub mod ptp;
+pub mod rss;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use monarr_core::config::{ArrAppKind, ArrSourceConfig, IndexerConfig, IndexerKind};
 use monarr_core::{
-    redact_url_secrets, EventBus, GrabHistoryRecord, IndexerCapabilities, IndexerClient,
-    IndexerSearchIntent, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, ReleaseCandidate,
-    Result, SearchQuery,
+    redact_url_secrets, EventBus, ExternalIdScheme, GrabHistoryRecord, IndexerCapabilities,
+    IndexerClient, IndexerSearchIntent, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
+    ReleaseCandidate, Result, SearchQuery,
 };
 use monarr_db::Database;
 use monarr_kernel::{CircuitBreaker, TokenBucket};
@@ -70,7 +77,10 @@ impl TorznabAdapter {
                 }
             }
             if let Some(imdb) = &query.imdb_id {
-                qp.append_pair("imdbid", imdb.trim_start_matches("tt"));
+                let digits = imdb.trim().trim_start_matches("tt");
+                if !digits.is_empty() && digits.chars().any(|c| c != '0') {
+                    qp.append_pair("imdbid", digits);
+                }
             }
             if let Some(tmdb) = query.tmdb_id {
                 qp.append_pair("tmdbid", &tmdb.to_string());
@@ -84,10 +94,22 @@ impl TorznabAdapter {
             if let Some(ep) = query.episode {
                 qp.append_pair("ep", &ep.to_string());
             }
-            let cats = if !query.categories.is_empty() {
-                &query.categories
+            let cats: Vec<u32> = if !query.categories.is_empty() && !self.cfg.categories.is_empty()
+            {
+                query
+                    .categories
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        self.cfg.categories.iter().any(|ic| {
+                            *ic == *c || (*ic % 1000 == 0 && *c / 1000 == *ic / 1000)
+                        })
+                    })
+                    .collect()
+            } else if !query.categories.is_empty() {
+                query.categories.clone()
             } else {
-                &self.cfg.categories
+                self.cfg.categories.clone()
             };
             if !cats.is_empty() {
                 let joined = cats
@@ -404,12 +426,16 @@ impl TorznabAdapter {
                 }
                 "infohash" => *cur_info_hash = Some(k_val.to_ascii_lowercase()),
                 "imdb" | "imdbid" => {
-                    let clean = if k_val.starts_with("tt") {
-                        k_val
-                    } else {
-                        format!("tt{k_val}")
-                    };
-                    *cur_imdb = Some(clean);
+                    let trimmed = k_val.trim();
+                    let digits = trimmed.trim_start_matches("tt");
+                    if !digits.is_empty() && digits.chars().any(|c| c != '0') {
+                        let clean = if trimmed.starts_with("tt") {
+                            trimmed.to_string()
+                        } else {
+                            format!("tt{digits}")
+                        };
+                        *cur_imdb = Some(clean);
+                    }
                 }
                 "tmdbid" | "tmdb" => *cur_tmdb = k_val.parse().ok(),
                 "tvdbid" | "tvdb" => *cur_tvdb = k_val.parse().ok(),
@@ -647,7 +673,10 @@ impl IndexerClient for Unit3dAdapter {
                 }
             }
             if let Some(imdb) = &query.imdb_id {
-                qp.append_pair("imdbId", imdb.trim_start_matches("tt"));
+                let digits = imdb.trim().trim_start_matches("tt");
+                if !digits.is_empty() && digits.chars().any(|c| c != '0') {
+                    qp.append_pair("imdbId", digits);
+                }
             }
             if let Some(tmdb) = query.tmdb_id {
                 qp.append_pair("tmdbId", &tmdb.to_string());
@@ -956,6 +985,7 @@ struct IndexerMeta {
     categories_count: usize,
     stats: Option<serde_json::Value>,
     searchable: bool,
+    supported_id_schemes: Vec<ExternalIdScheme>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1005,12 +1035,20 @@ pub struct FanoutSearchReport {
 }
 
 #[derive(Clone)]
+struct RuntimeIndexerEntry {
+    cfg: IndexerConfig,
+    source_app: String,
+    privacy: Option<String>,
+    implementation: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct IndexerHub {
     static_configs: Vec<IndexerConfig>,
     arr_sources: Arc<Vec<ArrSourceConfig>>,
     http: Client,
     http_no_proxy: Client,
-    runtime_configs: Arc<RwLock<HashMap<String, IndexerConfig>>>,
+    runtime_configs: Arc<RwLock<HashMap<String, RuntimeIndexerEntry>>>,
     indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
     last_synced_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
@@ -1072,13 +1110,31 @@ impl IndexerHub {
             || impl_low.contains("broadcasthenet")
             || impl_low.contains("btn")
             || url_low.contains("broadcasthe.net");
+        let is_native_private = matches!(
+            cfg.kind,
+            IndexerKind::BtnJsonRpc
+                | IndexerKind::Ptp
+                | IndexerKind::Hdbits
+                | IndexerKind::BeyondHd
+                | IndexerKind::FileList
+                | IndexerKind::Avistaz
+        );
         let is_private = is_btn
+            || is_native_private
             || cfg.ignore_env_proxy == Some(true)
             || meta
                 .privacy
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case("private"))
-            || url_low.contains("passthepopcorn.me");
+            || url_low.contains("passthepopcorn.me")
+            || url_low.contains("hdbits.org")
+            || url_low.contains("beyond-hd.me")
+            || url_low.contains("filelist.io")
+            || url_low.contains("avistaz.to")
+            || url_low.contains("cinemaz.to")
+            || url_low.contains("privatehd.to")
+            || url_low.contains("exoticaz.to")
+            || url_low.contains("animez.to");
         let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
         let custom_proxy_http = cfg.proxy_url.as_deref().and_then(|purl| {
             let trimmed = purl.trim();
@@ -1099,7 +1155,7 @@ impl IndexerHub {
             custom_proxy_http
                 .as_ref()
                 .unwrap_or(if use_no_proxy { http_no_proxy } else { http });
-        if is_btn {
+        if is_btn || is_native_private {
             let active_proxies = btn_rpc::detect_active_env_proxies();
             if !active_proxies.is_empty() && use_no_proxy && custom_proxy_http.is_none() {
                 warn!(
@@ -1120,17 +1176,58 @@ impl IndexerHub {
                     .expect("btn_rpc construction is infallible");
                 Arc::new(rpc)
             }
+            IndexerKind::Ptp => Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone())),
+            IndexerKind::Hdbits => {
+                Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
+            }
+            IndexerKind::BeyondHd => Arc::new(bhd::BeyondHdAdapter::new(
+                cfg.clone(),
+                active_http.clone(),
+            )),
+            IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
+                cfg.clone(),
+                active_http.clone(),
+            )),
+            IndexerKind::Avistaz => Arc::new(avistaz::AvistazAdapter::new(
+                cfg.clone(),
+                active_http.clone(),
+            )),
+            IndexerKind::TorrentRss => Arc::new(rss::TorrentRssAdapter::new(
+                cfg.clone(),
+                active_http.clone(),
+            )),
+            IndexerKind::Nyaa => Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone())),
         };
         let max_qph = cfg
             .max_queries_per_hour
             .unwrap_or(if is_btn { 150 } else { 300 });
         let reserve = cfg.interactive_reserve.unwrap_or(30);
         let supported_kinds = infer_supported_kinds(&cfg.categories);
+        let supported_id_schemes = if meta.supported_id_schemes.is_empty() {
+            match cfg.kind {
+                IndexerKind::Ptp | IndexerKind::FileList => vec![ExternalIdScheme::Imdb],
+                IndexerKind::Hdbits => vec![ExternalIdScheme::Imdb, ExternalIdScheme::Tvdb],
+                IndexerKind::BeyondHd | IndexerKind::Unit3d => {
+                    vec![ExternalIdScheme::Imdb, ExternalIdScheme::Tmdb]
+                }
+                IndexerKind::Avistaz => vec![
+                    ExternalIdScheme::Imdb,
+                    ExternalIdScheme::Tmdb,
+                    ExternalIdScheme::Tvdb,
+                ],
+                IndexerKind::BtnJsonRpc => {
+                    vec![ExternalIdScheme::Tvdb, ExternalIdScheme::Imdb]
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            meta.supported_id_schemes
+        };
         let capabilities = IndexerCapabilities {
             indexer_id: cfg.id.clone(),
             supported_kinds,
             categories: cfg.categories.clone(),
-            supported_id_schemes: Vec::new(),
+            supported_id_schemes,
             supports_freeleech: meta.protocol == "torrent",
             max_queries_per_hour: max_qph,
             interactive_reserve: reserve,
@@ -1181,6 +1278,7 @@ impl IndexerHub {
                         categories_count,
                         stats: None,
                         searchable: true,
+                        supported_id_schemes: Vec::new(),
                     },
                 )
             })
@@ -1190,12 +1288,36 @@ impl IndexerHub {
     fn build_runtime_managed(
         http: &Client,
         http_no_proxy: &Client,
-        cfg: IndexerConfig,
+        entry: RuntimeIndexerEntry,
     ) -> ManagedIndexer {
+        let cfg = entry.cfg;
         let protocol = if cfg.kind == IndexerKind::Newznab {
             "usenet".to_string()
         } else {
             "torrent".to_string()
+        };
+        let default_privacy = match cfg.kind {
+            IndexerKind::BtnJsonRpc
+            | IndexerKind::Ptp
+            | IndexerKind::Hdbits
+            | IndexerKind::BeyondHd
+            | IndexerKind::FileList
+            | IndexerKind::Avistaz
+            | IndexerKind::Unit3d
+            | IndexerKind::Gazelle => Some("private".to_string()),
+            IndexerKind::TorrentRss | IndexerKind::Nyaa => Some("public".to_string()),
+            IndexerKind::Torznab | IndexerKind::Newznab => None,
+        };
+        let default_impl = match cfg.kind {
+            IndexerKind::BtnJsonRpc => Some("BroadcastheNet".to_string()),
+            IndexerKind::Ptp => Some("PassThePopcorn".to_string()),
+            IndexerKind::Hdbits => Some("HDBits".to_string()),
+            IndexerKind::BeyondHd => Some("BeyondHD".to_string()),
+            IndexerKind::FileList => Some("FileList".to_string()),
+            IndexerKind::Avistaz => Some("AvistaZ".to_string()),
+            IndexerKind::Unit3d => Some("UNIT3D".to_string()),
+            IndexerKind::Gazelle => Some("Gazelle".to_string()),
+            _ => None,
         };
         let categories_count = cfg.categories.len();
         Self::build_managed_indexer(
@@ -1203,24 +1325,25 @@ impl IndexerHub {
             http_no_proxy,
             cfg,
             IndexerMeta {
-                source_app: "vault".to_string(),
+                source_app: entry.source_app,
                 protocol,
-                privacy: Some("private".to_string()),
-                implementation: Some("BroadcastheNet".to_string()),
+                privacy: entry.privacy.or(default_privacy),
+                implementation: entry.implementation.or(default_impl),
                 categories_count,
                 stats: None,
                 searchable: true,
+                supported_id_schemes: Vec::new(),
             },
         )
     }
 
-    fn is_btn_torznab_duplicate(m: &ManagedIndexer) -> bool {
-        if m.source_app == "config"
-            || m.source_app == "vault"
-            || m.cfg.kind == IndexerKind::BtnJsonRpc
-        {
-            return false;
-        }
+    fn has_word_token(haystack: &str, token: &str) -> bool {
+        haystack
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == token)
+    }
+
+    fn matches_tracker_identity(m: &ManagedIndexer, needle_substr: &str, needle_token: Option<&str>) -> bool {
         let name_l = m.cfg.name.to_ascii_lowercase();
         let id_l = m.cfg.id.to_ascii_lowercase();
         let url_l = m.cfg.url.to_ascii_lowercase();
@@ -1229,24 +1352,143 @@ impl IndexerHub {
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let has_btn_token = |s: &str| {
-            s.contains("broadcasthe")
-                || s.split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|tok| tok == "btn")
+        let check = |s: &str| {
+            (!needle_substr.is_empty() && s.contains(needle_substr))
+                || needle_token.is_some_and(|tok| Self::has_word_token(s, tok))
         };
-        has_btn_token(&name_l)
-            || has_btn_token(&id_l)
-            || has_btn_token(&url_l)
-            || has_btn_token(&impl_l)
+        check(&name_l) || check(&id_l) || check(&url_l) || check(&impl_l)
+    }
+
+    fn avistaz_site_tokens(m: &ManagedIndexer) -> Vec<&'static str> {
+        let name_l = m.cfg.name.to_ascii_lowercase();
+        let id_l = m.cfg.id.to_ascii_lowercase();
+        let url_l = m.cfg.url.to_ascii_lowercase();
+        let mut sites = Vec::new();
+        for site in ["cinemaz", "privatehd", "exoticaz", "animez"] {
+            if name_l.contains(site) || id_l.contains(site) || url_l.contains(site) {
+                sites.push(site);
+            }
+        }
+        if sites.is_empty() {
+            sites.push("avistaz");
+        }
+        sites
+    }
+
+    fn is_arr_torznab_duplicate(
+        m: &ManagedIndexer,
+        active_native_kinds: &[IndexerKind],
+        active_avistaz_sites: &[&'static str],
+    ) -> bool {
+        if m.source_app == "config"
+            || m.source_app == "vault"
+            || !matches!(m.cfg.kind, IndexerKind::Torznab | IndexerKind::Newznab)
+        {
+            return false;
+        }
+        for kind in active_native_kinds {
+            let matched = match kind {
+                IndexerKind::BtnJsonRpc => {
+                    Self::matches_tracker_identity(m, "broadcasthe", Some("btn"))
+                }
+                IndexerKind::Ptp => {
+                    Self::matches_tracker_identity(m, "passthepopcorn", Some("ptp"))
+                }
+                IndexerKind::Hdbits => {
+                    Self::matches_tracker_identity(m, "hdbits", Some("hdb"))
+                }
+                IndexerKind::BeyondHd => {
+                    Self::matches_tracker_identity(m, "beyond-hd", Some("bhd"))
+                        || Self::matches_tracker_identity(m, "beyondhd", None)
+                }
+                IndexerKind::FileList => Self::matches_tracker_identity(m, "filelist", None),
+                IndexerKind::Avistaz => active_avistaz_sites
+                    .iter()
+                    .any(|site| Self::matches_tracker_identity(m, site, Some(site))),
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn normalize_prowlarr_proxy_path(raw: &str) -> Option<String> {
+        let parsed = url::Url::parse(raw.trim()).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let port = parsed
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        let mut path = parsed.path().trim_end_matches('/').to_string();
+        if let Some(stripped) = path.strip_suffix("/api") {
+            path = stripped.trim_end_matches('/').to_string();
+        }
+        if path.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}://{host}{port}{}",
+            parsed.scheme().to_ascii_lowercase(),
+            path.to_ascii_lowercase()
+        ))
     }
 
     fn retain_active_indexers(list: &mut Vec<ManagedIndexer>) {
-        let has_direct_btn_rpc = list
-            .iter()
-            .any(|m| m.cfg.enabled && m.cfg.kind == IndexerKind::BtnJsonRpc);
-        if has_direct_btn_rpc {
-            list.retain(|m| !Self::is_btn_torznab_duplicate(m));
+        let native_kinds = [
+            IndexerKind::BtnJsonRpc,
+            IndexerKind::Ptp,
+            IndexerKind::Hdbits,
+            IndexerKind::BeyondHd,
+            IndexerKind::FileList,
+            IndexerKind::Avistaz,
+        ];
+        let mut active_native_kinds = Vec::new();
+        let mut active_avistaz_sites = Vec::new();
+        let mut prowlarr_paths = HashSet::new();
+
+        for m in list.iter() {
+            if m.cfg.enabled && native_kinds.contains(&m.cfg.kind) {
+                if !active_native_kinds.contains(&m.cfg.kind) {
+                    active_native_kinds.push(m.cfg.kind);
+                }
+                if m.cfg.kind == IndexerKind::Avistaz {
+                    for site in Self::avistaz_site_tokens(m) {
+                        if !active_avistaz_sites.contains(&site) {
+                            active_avistaz_sites.push(site);
+                        }
+                    }
+                }
+            }
+            if m.searchable && m.source_app != "config" && m.source_app != "vault" {
+                if let Some(norm) = Self::normalize_prowlarr_proxy_path(&m.cfg.url) {
+                    prowlarr_paths.insert(norm);
+                }
+            }
         }
+
+        if !active_native_kinds.is_empty() {
+            list.retain(|m| {
+                !Self::is_arr_torznab_duplicate(
+                    m,
+                    &active_native_kinds,
+                    &active_avistaz_sites,
+                )
+            });
+        }
+
+        if !prowlarr_paths.is_empty() {
+            list.retain(|m| {
+                if !m.searchable && m.source_app != "config" && m.source_app != "vault" {
+                    if let Some(norm) = Self::normalize_prowlarr_proxy_path(&m.cfg.url) {
+                        return !prowlarr_paths.contains(&norm);
+                    }
+                }
+                true
+            });
+        }
+
         Self::sort_managed(list);
     }
 
@@ -1353,6 +1595,56 @@ impl IndexerHub {
         cats
     }
 
+    fn extract_prowlarr_search_params(item: &serde_json::Value) -> Vec<ExternalIdScheme> {
+        let mut params = Vec::new();
+        for ptr in [
+            "/capabilities/searchParams",
+            "/capabilities/tvSearchParams",
+            "/capabilities/movieSearchParams",
+        ] {
+            if let Some(arr) = item.pointer(ptr).and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let scheme = match s.to_ascii_lowercase().as_str() {
+                            "imdb" | "imdbid" => Some(ExternalIdScheme::Imdb),
+                            "tmdb" | "tmdbid" => Some(ExternalIdScheme::Tmdb),
+                            "tvdb" | "tvdbid" => Some(ExternalIdScheme::Tvdb),
+                            "tvmaze" | "tvmazeid" => Some(ExternalIdScheme::TvMaze),
+                            "anilist" | "anilistid" => Some(ExternalIdScheme::AniList),
+                            "mal" | "malid" => Some(ExternalIdScheme::Mal),
+                            "anidb" | "anidbid" => Some(ExternalIdScheme::AniDb),
+                            _ => None,
+                        };
+                        if let Some(sc) = scheme {
+                            if !params.contains(&sc) {
+                                params.push(sc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        params
+    }
+
+    fn extract_prowlarr_flags(item: &serde_json::Value) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        if let Some(arr) = item
+            .pointer("/capabilities/flags")
+            .or_else(|| item.get("flags"))
+            .and_then(|v| v.as_array())
+        {
+            for entry in arr {
+                if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                } else if let Some(n) = entry.get("name").and_then(|v| v.as_str()) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     async fn fetch_prowlarr_indexers(
         http: &Client,
         http_no_proxy: &Client,
@@ -1452,11 +1744,17 @@ impl IndexerHub {
             let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(25) as i32;
             let categories = Self::extract_prowlarr_categories(item);
             let categories_count = categories.len();
+            let supported_id_schemes = Self::extract_prowlarr_search_params(item);
+            let flags = Self::extract_prowlarr_flags(item);
             let (rpm, burst) = Self::conservative_rate_limit(&name, implementation.as_deref());
 
-            let stats = match (stats_map.get(&idx_id), status_map.get(&idx_id)) {
-                (None, None) => None,
-                (stat_opt, disabled_opt) => {
+            let stats = match (
+                stats_map.get(&idx_id),
+                status_map.get(&idx_id),
+                flags.as_ref(),
+            ) {
+                (None, None, None) => None,
+                (stat_opt, disabled_opt, flags_opt) => {
                     let mut obj = serde_json::Map::new();
                     if let Some((queries, grabs, failed_queries)) = stat_opt {
                         obj.insert("queries".to_string(), serde_json::json!(queries));
@@ -1468,6 +1766,9 @@ impl IndexerHub {
                     }
                     if let Some(disabled_till) = disabled_opt {
                         obj.insert("disabledTill".to_string(), serde_json::json!(disabled_till));
+                    }
+                    if let Some(fl) = flags_opt {
+                        obj.insert("flags".to_string(), serde_json::json!(fl));
                     }
                     Some(serde_json::Value::Object(obj))
                 }
@@ -1483,19 +1784,13 @@ impl IndexerHub {
                 },
                 url: format!("{base}/{idx_id}/api"),
                 api_key: Some(src.api_key.clone()),
-                cookie: None,
                 enabled,
                 requests_per_minute: rpm,
                 burst,
                 priority,
                 categories,
-                rss_interval_secs: None,
-                max_queries_per_hour: None,
-                interactive_reserve: None,
                 hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: None,
-                egress_group: None,
+                ..Default::default()
             };
 
             out.push(Self::build_managed_indexer(
@@ -1510,6 +1805,7 @@ impl IndexerHub {
                     categories_count,
                     stats,
                     searchable: true,
+                    supported_id_schemes,
                 },
             ));
         }
@@ -1612,20 +1908,13 @@ impl IndexerHub {
                     IndexerKind::Torznab
                 },
                 url: base_url.unwrap_or_else(|| base.to_string()),
-                api_key: None,
-                cookie: None,
                 enabled,
                 requests_per_minute: 10,
                 burst: 3,
                 priority,
                 categories,
-                rss_interval_secs: None,
-                max_queries_per_hour: None,
-                interactive_reserve: None,
                 hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: None,
-                egress_group: None,
+                ..Default::default()
             };
 
             out.push(Self::build_managed_indexer(
@@ -1640,6 +1929,7 @@ impl IndexerHub {
                     categories_count,
                     stats: None,
                     searchable: false,
+                    supported_id_schemes: Vec::new(),
                 },
             ));
         }
@@ -1648,6 +1938,31 @@ impl IndexerHub {
     }
 
     pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
+        let prev_state: HashMap<
+            String,
+            (
+                IndexerConfig,
+                TokenBucket,
+                CircuitBreaker,
+                HourlyQuotaBudget,
+            ),
+        > = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .map(|m| {
+                    (
+                        m.cfg.id.clone(),
+                        (
+                            m.cfg.clone(),
+                            m.bucket.clone(),
+                            m.breaker.clone(),
+                            m.quota.clone(),
+                        ),
+                    )
+                })
+                .collect()
+        };
         let mut new_list =
             Self::build_static_managed(&self.http, &self.http_no_proxy, &self.static_configs);
         let mut sources = Vec::new();
@@ -1708,14 +2023,29 @@ impl IndexerHub {
             }
         }
 
-        for rt_cfg in self.runtime_configs.read().await.values() {
+        for rt_entry in self.runtime_configs.read().await.values() {
             new_list.push(Self::build_runtime_managed(
                 &self.http,
                 &self.http_no_proxy,
-                rt_cfg.clone(),
+                rt_entry.clone(),
             ));
         }
         Self::retain_active_indexers(&mut new_list);
+        for m in &mut new_list {
+            if let Some((old_cfg, old_bucket, old_breaker, old_quota)) = prev_state.get(&m.cfg.id) {
+                m.breaker = old_breaker.clone();
+                if old_cfg.requests_per_minute == m.cfg.requests_per_minute
+                    && old_cfg.burst == m.cfg.burst
+                {
+                    m.bucket = old_bucket.clone();
+                }
+                if old_cfg.max_queries_per_hour == m.cfg.max_queries_per_hour
+                    && old_cfg.interactive_reserve == m.cfg.interactive_reserve
+                {
+                    m.quota = old_quota.clone();
+                }
+            }
+        }
         let caps_to_persist: Vec<IndexerCapabilities> = new_list
             .iter()
             .filter(|m| m.searchable)
@@ -1750,12 +2080,30 @@ impl IndexerHub {
 
     /// Dynamically register or replace an indexer managed at runtime (e.g. from encrypted vault secrets).
     pub async fn upsert_runtime_indexer(&self, cfg: IndexerConfig) -> String {
+        self.upsert_runtime_indexer_with_meta(cfg, "vault", None, None)
+            .await
+    }
+
+    /// Dynamically register or replace a runtime indexer with explicit source/privacy/implementation metadata.
+    pub async fn upsert_runtime_indexer_with_meta(
+        &self,
+        cfg: IndexerConfig,
+        source_app: &str,
+        privacy: Option<String>,
+        implementation: Option<String>,
+    ) -> String {
         let id = cfg.id.clone();
+        let entry = RuntimeIndexerEntry {
+            cfg,
+            source_app: source_app.to_string(),
+            privacy,
+            implementation,
+        };
         self.runtime_configs
             .write()
             .await
-            .insert(id.clone(), cfg.clone());
-        let managed = Self::build_runtime_managed(&self.http, &self.http_no_proxy, cfg);
+            .insert(id.clone(), entry.clone());
+        let managed = Self::build_runtime_managed(&self.http, &self.http_no_proxy, entry);
         let mut guard = self.indexers.write().await;
         guard.retain(|m| m.cfg.id != id);
         guard.push(managed);
@@ -1929,22 +2277,31 @@ impl IndexerHub {
                         )),
                     );
                 }
-                if let Err(msg) = quota.try_acquire(intent) {
-                    return (id, Err(msg));
-                }
                 if let Err(wait) = bucket.try_acquire() {
                     return (
                         id,
                         Err(format!("rate limited (retry in {}ms)", wait.as_millis())),
                     );
                 }
+                if let Err(msg) = quota.try_acquire(intent) {
+                    return (id, Err(msg));
+                }
 
+                let was_unhealthy = breaker.snapshot().0 > 0;
                 let outcome =
                     tokio::time::timeout(Duration::from_secs(15), client.search(&q)).await;
                 match outcome {
                     Ok(Ok(items)) => {
                         breaker.record_success();
                         let _ = db.record_indexer_result(&id, true, None, None).await;
+                        if was_unhealthy {
+                            events.publish(MonarrEvent::IndexerHealthChanged {
+                                indexer_id: id.clone(),
+                                healthy: true,
+                                reason: None,
+                                at: Utc::now(),
+                            });
+                        }
                         (id, Ok(items))
                     }
                     Ok(Err(e)) => {
@@ -1967,6 +2324,12 @@ impl IndexerHub {
                         let _ = db
                             .record_indexer_result(&id, false, Some(msg.clone()), backoff)
                             .await;
+                        events.publish(MonarrEvent::IndexerHealthChanged {
+                            indexer_id: id.clone(),
+                            healthy: false,
+                            reason: Some(msg.clone()),
+                            at: Utc::now(),
+                        });
                         (id, Err(msg))
                     }
                 }
@@ -1983,7 +2346,7 @@ impl IndexerHub {
             queried.push(id.clone());
             match outcome {
                 Ok(items) => {
-                    for item in items {
+                    for item in items.into_iter().take(query.limit.unwrap_or(usize::MAX)) {
                         if let Some(ref h) = item.info_hash {
                             if !seen_hashes.insert(format!("{}:{h}", item.indexer_id)) {
                                 continue;
@@ -1997,9 +2360,6 @@ impl IndexerHub {
                     errors.insert(id, err);
                 }
             }
-        }
-        if let Some(limit) = query.limit {
-            results.truncate(limit);
         }
         FanoutSearchReport {
             results,
@@ -2168,19 +2528,12 @@ mod tests {
                 kind: IndexerKind::Torznab,
                 url: format!("http://{addr}/bad"),
                 api_key: Some(SecretString::new("secret123")),
-                cookie: None,
                 enabled: true,
                 requests_per_minute: 60,
                 burst: 5,
                 priority: 1,
-                categories: vec![],
-                rss_interval_secs: None,
-                max_queries_per_hour: None,
-                interactive_reserve: None,
                 hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: None,
-                egress_group: None,
+                ..Default::default()
             },
             IndexerConfig {
                 id: "good-tracker".into(),
@@ -2188,19 +2541,12 @@ mod tests {
                 kind: IndexerKind::Torznab,
                 url: format!("http://{addr}/good"),
                 api_key: Some(SecretString::new("secret456")),
-                cookie: None,
                 enabled: true,
                 requests_per_minute: 60,
                 burst: 5,
                 priority: 2,
-                categories: vec![],
-                rss_interval_secs: None,
-                max_queries_per_hour: None,
-                interactive_reserve: None,
                 hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: None,
-                egress_group: None,
+                ..Default::default()
             },
         ];
 
@@ -2582,20 +2928,15 @@ mod tests {
             name: "BTN".into(),
             kind: IndexerKind::Torznab,
             url: format!("http://{addr}/btn"),
-            api_key: None,
-            cookie: None,
             enabled: true,
             requests_per_minute: 600,
             burst: 20,
             priority: 1,
             categories: vec![5000],
-            rss_interval_secs: None,
             max_queries_per_hour: Some(3),
             interactive_reserve: Some(2),
             hunt_enabled: true,
-            proxy_url: None,
-            ignore_env_proxy: None,
-            egress_group: None,
+            ..Default::default()
         }];
         let db = Database::open_in_memory().unwrap();
         let hub = IndexerHub::from_configs(&cfgs, db, EventBus::default()).unwrap();
@@ -2637,20 +2978,13 @@ mod tests {
                 name: "BTN".into(),
                 kind: IndexerKind::Torznab,
                 url: "https://tracker.test/api".into(),
-                api_key: None,
-                cookie: None,
                 enabled: true,
                 requests_per_minute: 60,
                 burst: 5,
                 priority: 1,
                 categories: vec![5000],
-                rss_interval_secs: None,
-                max_queries_per_hour: None,
-                interactive_reserve: None,
                 hunt_enabled: true,
-                proxy_url: None,
-                ignore_env_proxy: None,
-                egress_group: None,
+                ..Default::default()
             },
             Client::new(),
         );
@@ -2779,19 +3113,16 @@ mod tests {
             kind: IndexerKind::BtnJsonRpc,
             url: "https://api.broadcasthe.net/".into(),
             api_key: Some(SecretString::new("btn-secret-key")),
-            cookie: None,
             enabled: true,
             requests_per_minute: 2,
             burst: 2,
             priority: 5,
             categories: vec![5000],
-            rss_interval_secs: None,
             max_queries_per_hour: Some(150),
             interactive_reserve: Some(30),
             hunt_enabled: true,
-            proxy_url: None,
             ignore_env_proxy: Some(true),
-            egress_group: None,
+            ..Default::default()
         };
         hub.upsert_runtime_indexer(btn_cfg).await;
 
@@ -2810,5 +3141,424 @@ mod tests {
             !ids.contains(&"prowlarr:2"),
             "duplicate Prowlarr BTN indexer should be suppressed when direct btn-rpc is enabled: {ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn search_applies_limit_per_indexer_checks_bucket_first_and_preserves_sync_state() {
+        let hits_idx1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_idx1_srv = Arc::clone(&hits_idx1);
+        let fail_idx1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_idx1_srv = Arc::clone(&fail_idx1);
+        let app = Router::new()
+            .route(
+                "/idx1/api",
+                get(move || {
+                    let hits_idx1_srv = Arc::clone(&hits_idx1_srv);
+                    let fail_idx1_srv = Arc::clone(&fail_idx1_srv);
+                    async move {
+                        let n = hits_idx1_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if fail_idx1_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                "boom".to_string(),
+                            )
+                        } else {
+                            let h1 = format!("{n:040x}");
+                            let h2 = format!("{:040x}", n + 100);
+                            (
+                                axum::http::StatusCode::OK,
+                                format!(
+                                    r#"<rss version="2.0"><channel>
+                                      <item><title>Idx1.Item1</title><guid>1</guid><enclosure url="https://e/1.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="{h1}" /></item>
+                                      <item><title>Idx1.Item2</title><guid>2</guid><enclosure url="https://e/2.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="{h2}" /></item>
+                                    </channel></rss>"#
+                                ),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/idx2/api",
+                get(|| async {
+                    r#"<rss version="2.0"><channel>
+                      <item><title>Idx2.Item1</title><guid>3</guid><enclosure url="https://e/3.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" /></item>
+                      <item><title>Idx2.Item2</title><guid>4</guid><enclosure url="https://e/4.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="cccccccccccccccccccccccccccccccccccccccc" /></item>
+                    </channel></rss>"#
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfgs = vec![
+            IndexerConfig {
+                id: "idx1".into(),
+                name: "Idx1".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}/idx1/api"),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 1,
+                priority: 1,
+                categories: vec![5000, 5030],
+                max_queries_per_hour: Some(5),
+                interactive_reserve: Some(1),
+                hunt_enabled: true,
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "idx2".into(),
+                name: "Idx2".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}/idx2/api"),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 2,
+                priority: 2,
+                categories: vec![5000],
+                max_queries_per_hour: Some(5),
+                interactive_reserve: Some(1),
+                hunt_enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        // 1. url builder skips imdb="0" and intersects categories
+        let adapter = TorznabAdapter::new(cfgs[0].clone(), Client::new());
+        let url = adapter
+            .build_search_url(&SearchQuery {
+                imdb_id: Some("0".into()),
+                categories: vec![2000, 5030, 5045],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!url.contains("imdbid="));
+        assert!(url.contains("cat=5030%2C5045") || url.contains("cat=5030,5045"));
+
+        // 2. per-indexer limit=1 keeps 1 item per indexer (2 total instead of 1)
+        // and bucket rate-limit triggers before consuming hourly quota.
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&cfgs, db, events).unwrap();
+        let res = hub
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("Show".into()),
+                    kind: Some(MediaKind::Tv),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                IndexerSearchIntent::Interactive,
+            )
+            .await;
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(hub.remaining_hourly_quota("idx1").await, Some(4));
+
+        // Second immediate call hits idx1 burst=1 limit BEFORE consuming idx1 hourly quota (remains 4)
+        let _ = hub
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("Show".into()),
+                    kind: Some(MediaKind::Tv),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                IndexerSearchIntent::Interactive,
+            )
+            .await;
+        assert_eq!(hub.remaining_hourly_quota("idx1").await, Some(4));
+
+        // 3. Failure + sync_from_arr preserves breaker state -> recovery emits healthy=true
+        let cfgs_no_burst = vec![IndexerConfig {
+            burst: 20,
+            requests_per_minute: 600,
+            ..cfgs[0].clone()
+        }];
+        let hub2 = IndexerHub::from_configs(&cfgs_no_burst, Database::open_in_memory().unwrap(), EventBus::default()).unwrap();
+        let mut rx2 = hub2.events.subscribe();
+        fail_idx1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = hub2
+            .search_with_intent(&SearchQuery::default(), IndexerSearchIntent::Interactive)
+            .await;
+        hub2.sync_from_arr().await.unwrap();
+        assert_eq!(hub2.list_status().await[0].consecutive_failures, 1);
+
+        fail_idx1.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = hub2
+            .search_with_intent(&SearchQuery::default(), IndexerSearchIntent::Interactive)
+            .await;
+        let mut saw_unhealthy = false;
+        let mut saw_healthy = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if let MonarrEvent::IndexerHealthChanged { indexer_id, healthy, .. } = ev {
+                if indexer_id == "idx1" {
+                    if healthy {
+                        saw_healthy = true;
+                    } else {
+                        saw_unhealthy = true;
+                    }
+                }
+            }
+        }
+        let _ = rx.try_recv();
+        assert!(saw_unhealthy && saw_healthy);
+    }
+
+    #[tokio::test]
+    async fn hub_wires_all_new_kinds_and_deduplicates_native_and_prowlarr_shadows() {
+        let cfgs = vec![
+            IndexerConfig {
+                id: "ptp-1".into(),
+                name: "PassThePopcorn".into(),
+                kind: IndexerKind::Ptp,
+                url: "https://passthepopcorn.me".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "hdb-1".into(),
+                name: "HDBits".into(),
+                kind: IndexerKind::Hdbits,
+                url: "https://hdbits.org".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "bhd-1".into(),
+                name: "BeyondHD".into(),
+                kind: IndexerKind::BeyondHd,
+                url: "https://beyond-hd.me".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "fl-1".into(),
+                name: "FileList".into(),
+                kind: IndexerKind::FileList,
+                url: "https://filelist.io".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "avz-1".into(),
+                name: "CinemaZ".into(),
+                kind: IndexerKind::Avistaz,
+                url: "https://cinemaz.to".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "rss-1".into(),
+                name: "Custom RSS".into(),
+                kind: IndexerKind::TorrentRss,
+                url: "https://example.org/rss.xml".into(),
+                ..Default::default()
+            },
+            IndexerConfig {
+                id: "nyaa-1".into(),
+                name: "Nyaa".into(),
+                kind: IndexerKind::Nyaa,
+                url: "https://nyaa.si".into(),
+                ..Default::default()
+            },
+        ];
+
+        let hub = IndexerHub::from_configs(&cfgs, Database::open_in_memory().unwrap(), EventBus::default()).unwrap();
+        let statuses = hub.list_status().await;
+        let kinds: HashMap<String, String> = statuses
+            .iter()
+            .map(|s| (s.id.clone(), s.kind.clone()))
+            .collect();
+        assert_eq!(kinds.get("ptp-1").map(String::as_str), Some("ptp"));
+        assert_eq!(kinds.get("hdb-1").map(String::as_str), Some("hdbits"));
+        assert_eq!(kinds.get("bhd-1").map(String::as_str), Some("beyond_hd"));
+        assert_eq!(kinds.get("fl-1").map(String::as_str), Some("filelist"));
+        assert_eq!(kinds.get("avz-1").map(String::as_str), Some("avistaz"));
+        assert_eq!(kinds.get("rss-1").map(String::as_str), Some("torrent_rss"));
+        assert_eq!(kinds.get("nyaa-1").map(String::as_str), Some("nyaa"));
+
+        // Verify default supported_id_schemes on native kinds.
+        {
+            let guard = hub.indexers.read().await;
+            let ptp_m = guard.iter().find(|m| m.cfg.id == "ptp-1").unwrap();
+            assert_eq!(ptp_m.capabilities.supported_id_schemes, vec![ExternalIdScheme::Imdb]);
+            let hdb_m = guard.iter().find(|m| m.cfg.id == "hdb-1").unwrap();
+            assert_eq!(
+                hdb_m.capabilities.supported_id_schemes,
+                vec![ExternalIdScheme::Imdb, ExternalIdScheme::Tvdb]
+            );
+            let avz_m = guard.iter().find(|m| m.cfg.id == "avz-1").unwrap();
+            assert_eq!(
+                avz_m.capabilities.supported_id_schemes,
+                vec![
+                    ExternalIdScheme::Imdb,
+                    ExternalIdScheme::Tmdb,
+                    ExternalIdScheme::Tvdb
+                ]
+            );
+        }
+
+        // Now test Prowlarr + Radarr shadow dedup + native suppression.
+        let prowlarr_app = Router::new()
+            .route(
+                "/api/v1/indexer",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 1,
+                            "name": "PassThePopcorn",
+                            "protocol": "torrent",
+                            "implementationName": "PassThePopcorn",
+                            "privacy": "private",
+                            "enable": true,
+                            "priority": 25
+                        },
+                        {
+                            "id": 2,
+                            "name": "CinemaZ",
+                            "protocol": "torrent",
+                            "implementationName": "CinemaZ",
+                            "privacy": "private",
+                            "enable": true,
+                            "priority": 25
+                        },
+                        {
+                            "id": 3,
+                            "name": "AvistaZ",
+                            "protocol": "torrent",
+                            "implementationName": "AvistaZ",
+                            "privacy": "private",
+                            "enable": true,
+                            "priority": 25
+                        },
+                        {
+                            "id": 4,
+                            "name": "TorrentLeech",
+                            "protocol": "torrent",
+                            "implementationName": "Torznab",
+                            "privacy": "private",
+                            "enable": true,
+                            "priority": 25
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/indexerstats",
+                get(|| async { Json(serde_json::json!({ "indexers": [] })) }),
+            );
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(p_listener, prowlarr_app).await;
+        });
+
+        let radarr_app = Router::new().route(
+            "/api/v3/indexer",
+            get(move || async move {
+                Json(serde_json::json!([
+                    {
+                        "id": 11,
+                        "name": "PassThePopcorn (Prowlarr)",
+                        "protocol": "torrent",
+                        "implementationName": "Torznab",
+                        "enableRss": true,
+                        "priority": 25,
+                        "fields": [{ "name": "baseUrl", "value": format!("http://{p_addr}/1/") }]
+                    },
+                    {
+                        "id": 12,
+                        "name": "TorrentLeech (Prowlarr)",
+                        "protocol": "torrent",
+                        "implementationName": "Torznab",
+                        "enableRss": true,
+                        "priority": 25,
+                        "fields": [{ "name": "baseUrl", "value": format!("http://{p_addr}/4/") }]
+                    }
+                ]))
+            }),
+        );
+        let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r_addr = r_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(r_listener, radarr_app).await;
+        });
+
+        let arr = vec![
+            ArrSourceConfig {
+                id: "prowlarr".into(),
+                name: "Prowlarr".into(),
+                kind: ArrAppKind::Prowlarr,
+                url: format!("http://{p_addr}"),
+                api_key: SecretString::new("p-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+            ArrSourceConfig {
+                id: "radarr".into(),
+                name: "Radarr".into(),
+                kind: ArrAppKind::Radarr,
+                url: format!("http://{r_addr}"),
+                api_key: SecretString::new("r-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+        ];
+
+        let hub2 = IndexerHub::from_configs_and_arr(
+            &[],
+            &arr,
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
+
+        hub2.upsert_runtime_indexer_with_meta(
+            IndexerConfig {
+                id: "ptp-vault".into(),
+                name: "PassThePopcorn".into(),
+                kind: IndexerKind::Ptp,
+                url: "https://passthepopcorn.me".into(),
+                ..Default::default()
+            },
+            "preset-wizard",
+            Some("private".into()),
+            Some("PTP Native".into()),
+        )
+        .await;
+        hub2.upsert_runtime_indexer(IndexerConfig {
+            id: "cinemaz-vault".into(),
+            name: "CinemaZ".into(),
+            kind: IndexerKind::Avistaz,
+            url: "https://cinemaz.to".into(),
+            ..Default::default()
+        })
+        .await;
+
+        hub2.sync_from_arr().await.unwrap();
+        let statuses2 = hub2.list_status().await;
+        let ids2: Vec<&str> = statuses2.iter().map(|s| s.id.as_str()).collect();
+
+        // Native vault indexers survive and preserve metadata.
+        let ptp_status = statuses2.iter().find(|s| s.id == "ptp-vault").unwrap();
+        assert_eq!(ptp_status.source_app, "preset-wizard");
+        assert_eq!(ptp_status.privacy.as_deref(), Some("private"));
+        assert_eq!(ptp_status.implementation.as_deref(), Some("PTP Native"));
+        assert!(ids2.contains(&"cinemaz-vault"));
+
+        // Prowlarr duplicates of active native trackers are suppressed.
+        assert!(!ids2.contains(&"prowlarr:1"), "Prowlarr PTP must be suppressed: {ids2:?}");
+        assert!(!ids2.contains(&"prowlarr:2"), "Prowlarr CinemaZ must be suppressed: {ids2:?}");
+        // Unconfigured AvistaZ sister site remains active.
+        assert!(ids2.contains(&"prowlarr:3"), "Prowlarr AvistaZ should remain: {ids2:?}");
+        assert!(ids2.contains(&"prowlarr:4"), "Prowlarr TorrentLeech should remain: {ids2:?}");
+
+        // Radarr shadow entries proxying Prowlarr base URL paths are suppressed.
+        assert!(!ids2.contains(&"radarr:11"), "Radarr PTP shadow must be suppressed: {ids2:?}");
+        assert!(!ids2.contains(&"radarr:12"), "Radarr TorrentLeech shadow must be suppressed: {ids2:?}");
+
+        assert!(hub2.remove_runtime_indexer("ptp-vault").await);
+        assert!(!hub2.remove_runtime_indexer("ptp-vault").await);
     }
 }

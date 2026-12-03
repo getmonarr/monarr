@@ -63,6 +63,8 @@ pub struct ArrQualityProfile {
     pub language: Option<Language>,
     #[serde(default)]
     pub source_app: Option<String>,
+    #[serde(default)]
+    pub quality_definitions: Vec<QualityDefinition>,
 }
 
 impl ArrQualityProfile {
@@ -202,8 +204,33 @@ impl ArrQualityProfile {
             .sum()
     }
 
-    /// Look up per-quality size bounds from the profile item or Sonarr/Radarr defaults.
+    pub fn apply_quality_definitions(&mut self, defs: &[QualityDefinition]) {
+        let defaults = match self.kind {
+            MediaKind::Movie => QualityDefinition::default_radarr_definitions(),
+            _ => QualityDefinition::default_sonarr_definitions(),
+        };
+        let merged = QualityDefinition::merge_overrides(defaults, defs);
+        self.quality_definitions = merged.clone();
+        for item in &mut self.items {
+            if let Some(q) = item.quality {
+                if let Some(d) = merged.iter().find(|d| d.quality == q) {
+                    item.min_size = d.min_size;
+                    item.max_size = d.max_size;
+                    item.preferred_size = d.preferred_size;
+                }
+            }
+        }
+    }
+
+    /// Look up per-quality size bounds from explicit definitions, profile item, or Sonarr/Radarr defaults.
     pub fn size_bounds_for(&self, quality: ArrQuality) -> (Option<f64>, Option<f64>, Option<f64>) {
+        if let Some(d) = self
+            .quality_definitions
+            .iter()
+            .find(|d| d.quality == quality)
+        {
+            return (d.min_size, d.max_size, d.preferred_size);
+        }
         let qi = self.get_index(quality, true);
         if qi.index >= 0 {
             if let Some(item) = self.items.get(qi.index as usize) {
@@ -336,6 +363,7 @@ impl ArrQualityProfile {
             format_scores,
             language,
             source_app: Some(source_app.to_string()),
+            quality_definitions: Vec::new(),
         })
     }
 
@@ -390,6 +418,7 @@ impl ArrQualityProfile {
                 format_scores: BTreeMap::new(),
                 language: Some(Language::English),
                 source_app: None,
+                quality_definitions: Vec::new(),
             },
             "hd-bluray-web" | "hd-1080p" => Self {
                 id: "preset:hd-bluray-web".into(),
@@ -409,6 +438,7 @@ impl ArrQualityProfile {
                 format_scores: BTreeMap::new(),
                 language: Some(Language::English),
                 source_app: None,
+                quality_definitions: Vec::new(),
             },
             _ => Self {
                 id: format!("preset:{name}"),
@@ -440,6 +470,7 @@ impl ArrQualityProfile {
                 format_scores: BTreeMap::new(),
                 language: Some(Language::English),
                 source_app: None,
+                quality_definitions: Vec::new(),
             },
         }
     }

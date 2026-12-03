@@ -1,5 +1,7 @@
+pub mod arr_compat;
 pub mod globe;
 pub mod qbit_compat;
+pub mod radarr_compat;
 pub mod sonarr_compat;
 
 use async_trait::async_trait;
@@ -54,8 +56,8 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
-const MAX_WANTED_CACHE_KEYS: usize = 8;
-const MAX_CONCURRENT_HEAVY_FETCHES: usize = 4;
+const MAX_WANTED_CACHE_KEYS: usize = 4;
+const MAX_CONCURRENT_HEAVY_FETCHES: usize = 2;
 
 /// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
 pub(crate) struct SingleFlightCache<T> {
@@ -231,10 +233,17 @@ impl WebReadCache {
         self.library_full_json
             .get_or_fetch(|| async {
                 let items = self.get_library_all(st).await?;
+                let art_enrich = st
+                    .control
+                    .library_artwork_enrichment()
+                    .await
+                    .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
-                    enriched.push(enrich_library_item_value(item, now));
+                    let mut val = enrich_library_item_value(item, now);
+                    apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                    enriched.push(val);
                 }
                 let raw = serde_json::to_vec(&LibraryPayload {
                     items: enriched.as_slice(),
@@ -252,7 +261,7 @@ impl WebReadCache {
         kind: Option<MediaKind>,
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_missing(kind).await
@@ -266,7 +275,7 @@ impl WebReadCache {
         kind: Option<MediaKind>,
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_cutoff(kind).await
@@ -282,18 +291,14 @@ impl WebReadCache {
     ) -> Result<Arc<Value>> {
         if !is_cacheable_unreleased_stage(stage) {
             let _permit = self.acquire_heavy().await?;
-            return st
-                .control
-                .wanted_unreleased(kind, stage)
-                .await
-                .map(Arc::new);
+            return st.control.wanted_unreleased(kind, stage).await.map(Arc::new);
         }
         let key = format!(
             "{}:{}",
             media_kind_cache_key(kind),
             stage.unwrap_or("").trim()
         );
-        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_unreleased(kind, stage).await
@@ -304,23 +309,26 @@ impl WebReadCache {
     pub(crate) async fn get_wanted_full_json<F, Fut>(
         &self,
         full_key: &str,
+        cacheable: bool,
         fetch_val: F,
     ) -> Result<Arc<Bytes>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Value>>>,
+        Fut: std::future::Future<Output = Result<Value>>,
     {
-        if full_key.len() > 40 {
+        if !cacheable || full_key.len() > 40 {
+            let _permit = self.acquire_heavy().await?;
             let val = fetch_val().await?;
             let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
         }
-        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
             let val = fetch_val().await?;
             let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         })
         .await
@@ -366,7 +374,9 @@ impl WebReadCache {
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned)
                                 .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
+                                .unwrap_or_else(|| {
+                                    item.updated_at.format("%Y-%m-%d").to_string()
+                                });
                             let row = json!({
                                 "id": item.id,
                                 "kind": item.kind,
@@ -446,7 +456,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn prune_expired(&self) {
-        let short = Duration::from_secs(12);
+        let short = Duration::from_secs(6);
         let tiny = Duration::from_secs(5);
         self.transfers.prune_if_expired(short).await;
         self.transfers_full_json.prune_if_expired(short).await;
@@ -470,10 +480,7 @@ impl WebReadCache {
     ) {
         let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
             let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
+            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
         };
         let mut evicted = Vec::new();
         for (k, slot) in entries {
@@ -537,14 +544,12 @@ fn is_cacheable_calendar_params(
     let valid_date = |opt: Option<&str>| {
         opt.is_none_or(|s| {
             let t = s.trim();
-            t.len() <= 24
-                && t.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
-                })
+            t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
         })
     };
-    valid_date(start) && valid_date(end) && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
+    valid_date(start)
+        && valid_date(end)
+        && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
 }
 
 fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
@@ -578,6 +583,78 @@ fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::U
         obj.insert("effective_release_date".into(), json!(eff_date));
     }
     val
+}
+
+fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &Value) {
+    let mode = art_enrich
+        .get("artwork_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fallback");
+    let Some(entry) = art_enrich.get("items").and_then(|m| m.get(item_id)) else {
+        return;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+
+    if let Some(px) = entry.get("plex") {
+        obj.insert("plex".to_string(), px.clone());
+    } else if entry.get("matched").is_some() {
+        obj.insert("plex".to_string(), entry.clone());
+    }
+
+    if let Some(signed_poster) = entry
+        .get("signed_poster_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+            meta.insert("poster_url".to_string(), json!(signed_poster));
+        }
+    } else if !mode.eq_ignore_ascii_case("off") {
+        if let Some(signed_legacy) = entry
+            .get("signed_artwork_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let has_native_poster = obj
+                .get("metadata_json")
+                .and_then(|m| m.get("poster_url"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if mode.eq_ignore_ascii_case("prefer_plex") || !has_native_poster {
+                if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+                    meta.insert("poster_url".to_string(), json!(signed_legacy));
+                }
+            }
+        }
+    }
+
+    if let Some(signed_fanart) = entry
+        .get("signed_fanart_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
+            meta.insert("fanart_url".to_string(), json!(signed_fanart));
+        }
+    }
+
+    if entry.get("poster_source").is_some()
+        || entry.get("fanart_source").is_some()
+        || entry.get("poster_pinned").is_some()
+        || entry.get("fanart_pinned").is_some()
+    {
+        obj.insert(
+            "artwork".to_string(),
+            json!({
+                "poster_source": entry.get("poster_source").cloned().unwrap_or(Value::Null),
+                "fanart_source": entry.get("fanart_source").cloned().unwrap_or(Value::Null),
+                "poster_pinned": entry.get("poster_pinned").and_then(Value::as_bool).unwrap_or(false),
+                "fanart_pinned": entry.get("fanart_pinned").and_then(Value::as_bool).unwrap_or(false),
+            }),
+        );
+    }
 }
 
 pub(crate) fn bytes_json_response(bytes: Bytes) -> Response {
@@ -749,12 +826,12 @@ impl WebTelemetryState {
         let norm_path = normalize_route_path(raw_path);
         let route_key = format!("{} {}", method, norm_path);
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let key =
-            if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES {
-                route_key
-            } else {
-                "other".to_string()
-            };
+        let key = if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES
+        {
+            route_key
+        } else {
+            "other".to_string()
+        };
         let entry = guard.routes.entry(key).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.total_ms = entry.total_ms.saturating_add(duration_ms);
@@ -861,13 +938,8 @@ impl WebTelemetryState {
         });
         routes.truncate(60);
 
-        let recent_http_errors: Vec<HttpErrorRecord> = guard
-            .recent_http_errors
-            .iter()
-            .rev()
-            .take(100)
-            .cloned()
-            .collect();
+        let recent_http_errors: Vec<HttpErrorRecord> =
+            guard.recent_http_errors.iter().rev().take(100).cloned().collect();
         let recent_client_errors: Vec<ClientErrorRecord> = guard
             .recent_client_errors
             .iter()
@@ -1057,10 +1129,7 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
-        let url = format!(
-            "{}/v1/auto-remediate",
-            tel.assistant_url.trim_end_matches('/')
-        );
+        let url = format!("{}/v1/auto-remediate", tel.assistant_url.trim_end_matches('/'));
         let recent_events = tel
             .events
             .as_ref()
@@ -1087,8 +1156,7 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true)
-                    {
+                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
                         "diagnosed".to_string()
                     } else {
                         "failed".to_string()
@@ -1300,11 +1368,7 @@ async fn web_telemetry_middleware(
             capture_site_error(
                 &tel,
                 sev,
-                if status >= 500 {
-                    "http_5xx"
-                } else {
-                    "http_slow"
-                },
+                if status >= 500 { "http_5xx" } else { "http_slow" },
                 "monarr-web",
                 &format!("{method} {norm_path}"),
                 &msg,
@@ -1734,7 +1798,15 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
         MonarrError::Policy(_) => StatusCode::FORBIDDEN,
         MonarrError::NotFound(_) => StatusCode::NOT_FOUND,
         MonarrError::ModuleUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::BAD_REQUEST,
+        MonarrError::Network(_) | MonarrError::Indexer { .. } | MonarrError::Transfer { .. } => {
+            StatusCode::BAD_GATEWAY
+        }
+        MonarrError::Database(_)
+        | MonarrError::Storage(_)
+        | MonarrError::Internal(_)
+        | MonarrError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        MonarrError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        MonarrError::Parse(_) | MonarrError::Config(_) => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -1771,8 +1843,13 @@ fn build_router_with_telemetry(
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
         .route("/api/v1/config", patch(api_config_patch))
-        .route("/api/v1/indexers", get(api_indexers_list))
+        .route(
+            "/api/v1/indexers",
+            get(api_indexers_list).post(api_indexers_upsert),
+        )
+        .route("/api/v1/indexers/presets", get(api_indexers_presets))
         .route("/api/v1/indexers/sync", post(api_indexers_sync))
+        .route("/api/v1/indexers/{id}", delete(api_indexers_delete))
         .route("/api/v1/indexers/{id}/test", post(api_indexer_test))
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
@@ -1878,11 +1955,32 @@ fn build_router_with_telemetry(
             "/api/v1/library/{id}/nodes/{node_id}",
             patch(api_library_node_monitor),
         )
+        .route("/api/v1/movies/rss-sync", post(api_movies_rss_sync))
+        .route(
+            "/api/v1/movies/refresh-metadata",
+            post(api_movies_refresh_metadata),
+        )
         .route("/api/v1/movies/collections", get(api_movies_collections))
+        .route(
+            "/api/v1/movies/collections/{id}",
+            patch(api_movies_collection_update).delete(api_movies_collection_delete),
+        )
+        .route(
+            "/api/v1/movies/exclusions",
+            get(api_movies_exclusions_list).post(api_movies_exclusion_add),
+        )
+        .route(
+            "/api/v1/movies/exclusions/{id}",
+            delete(api_movies_exclusion_delete),
+        )
         .route("/api/v1/movies/{id}", get(api_movie_detail))
         .route(
             "/api/v1/library/{id}/interactive-search",
             post(api_library_interactive_search),
+        )
+        .route(
+            "/api/v1/manual-import",
+            get(api_manual_import_preview).post(api_manual_import_execute),
         )
         .route("/api/v1/wanted/missing", get(api_wanted_missing))
         .route("/api/v1/wanted/unreleased", get(api_wanted_unreleased))
@@ -1905,6 +2003,11 @@ fn build_router_with_telemetry(
         .route(
             "/api/v1/profiles/quality",
             get(api_profiles_quality_list).post(api_profiles_quality_upsert),
+        )
+        .route(
+            "/api/v1/profiles/quality-definitions",
+            get(api_profiles_quality_definitions_list)
+                .put(api_profiles_quality_definitions_upsert),
         )
         .route(
             "/api/v1/profiles/custom-formats",
@@ -1939,6 +2042,26 @@ fn build_router_with_telemetry(
             post(api_secrets_set).delete(api_secrets_delete),
         )
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
+        .route("/api/v1/plex/status", get(api_plex_status))
+        .route("/api/v1/plex/sessions", get(api_plex_sessions))
+        .route("/api/v1/plex/drift", get(api_plex_drift))
+        .route("/api/v1/plex/sync", post(api_plex_sync))
+        .route("/api/v1/plex/scan", post(api_plex_scan))
+        .route("/api/v1/plex/test", post(api_plex_test))
+        .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
+        .route(
+            "/api/v1/plex/auth/pin/{id}",
+            get(api_plex_auth_pin_check),
+        )
+        .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
+        .route("/api/v1/metadata/status", get(api_metadata_status))
+        .route("/api/v1/metadata/lookup", get(api_metadata_lookup))
+        .route("/api/v1/metadata/refresh", post(api_metadata_refresh))
+        .route(
+            "/api/v1/library/{id}/artwork/candidates",
+            get(api_artwork_candidates),
+        )
+        .route("/api/v1/library/{id}/artwork/pin", post(api_artwork_pin))
         .route("/api/v1/horizon/status", get(api_horizon_status))
         .route("/api/v1/horizon/recent", get(api_horizon_recent))
         .route("/api/v1/horizon/premieres", get(api_horizon_premieres))
@@ -2120,7 +2243,10 @@ fn build_router_with_telemetry(
         app = app.nest("/qbit", qbit_compat::router().with_state(state.clone()));
     }
     if state.cfg.enable_sonarr_compat {
-        app = app.nest("/sonarr", sonarr_compat::router().with_state(state));
+        app = app.nest("/sonarr", sonarr_compat::router().with_state(state.clone()));
+    }
+    if state.cfg.enable_radarr_compat {
+        app = app.nest("/radarr", radarr_compat::router().with_state(state));
     }
 
     if let Some(media_router) = extra_media_router {
@@ -2131,7 +2257,7 @@ fn build_router_with_telemetry(
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let reaper_cache = Arc::clone(&read_cache);
         handle.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(8));
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
@@ -2339,6 +2465,39 @@ async fn api_indexers_list(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
 }
 
+async fn api_indexers_presets(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.indexer_presets().await)
+}
+
+async fn api_indexers_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid json body: {e}")),
+    };
+    json_control_result(st.control.upsert_native_indexer(payload).await)
+}
+
+async fn api_indexers_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.delete_native_indexer(&id).await)
+}
+
 async fn api_indexers_sync(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -2395,11 +2554,12 @@ async fn api_transfers_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let q_needle =
-        p.q.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+    let q_needle = p
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let cat_needle = p
         .category
         .as_deref()
@@ -2746,26 +2906,6 @@ async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
 }
 
-async fn api_bt_strict_mode_set(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "request body must contain boolean 'enabled'",
-        );
-    };
-    match st.control.bt_native_set_strict_mode(enabled).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
-}
-
 async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -2820,6 +2960,26 @@ async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap
     }
 }
 
+async fn api_bt_strict_mode_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must contain boolean 'enabled'",
+        );
+    };
+    match st.control.bt_native_set_strict_mode(enabled).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_transfer_routing_set(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2856,112 +3016,13 @@ fn parse_optional_json_body(body: &axum::body::Bytes) -> std::result::Result<Val
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
 }
 
-fn parse_meta_date(v: Option<&Value>) -> Option<chrono::DateTime<chrono::Utc>> {
-    let s = v?.as_str()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&chrono::Utc))
-        .ok()
-        .or_else(|| {
-            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .ok()
-                .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-                .map(|ndt| ndt.and_utc())
-        })
-}
-
 /// Canonical 6-state availability classification for UI badges & filtering,
-/// matching Radarr's `IsAvailable(delay=0)` semantics for movies.
+/// delegated to `monarr_core::classify_movie_availability_state`.
 fn classify_movie_availability(
     item: &CatalogItem,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (&'static str, Option<String>) {
-    if item.status == "available" {
-        return ("on_disk", None);
-    }
-    if !item.monitored {
-        return ("unmonitored", None);
-    }
-    if item.kind != MediaKind::Movie {
-        return ("missing_released", None);
-    }
-    if item.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem") {
-        return ("unmonitored", None);
-    }
-
-    let meta = &item.metadata_json;
-    let in_cinemas = parse_meta_date(meta.get("in_cinemas"));
-    let digital_release = parse_meta_date(meta.get("digital_release"));
-    let physical_release = parse_meta_date(meta.get("physical_release"));
-    let min_avail = meta
-        .get("minimum_availability")
-        .and_then(Value::as_str)
-        .unwrap_or("released")
-        .to_ascii_lowercase();
-    let meta_status = meta
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("announced")
-        .to_ascii_lowercase();
-
-    let effective_release = match min_avail.as_str() {
-        "tba" | "announced" => [in_cinemas, digital_release, physical_release]
-            .into_iter()
-            .flatten()
-            .min(),
-        "incinemas" | "in_cinemas" if in_cinemas.is_some() => in_cinemas,
-        _ => match (digital_release, physical_release) {
-            (Some(d), Some(p)) => Some(d.min(p)),
-            (Some(d), None) => Some(d),
-            (None, Some(p)) => Some(p),
-            (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
-        },
-    };
-
-    let is_avail = match min_avail.as_str() {
-        "tba" | "announced" => true,
-        "incinemas" | "in_cinemas" => {
-            let min_date = in_cinemas.or_else(|| match (physical_release, digital_release) {
-                (Some(p), Some(d)) => Some(p.min(d)),
-                (Some(p), None) => Some(p),
-                (None, Some(d)) => Some(d),
-                (None, None) => None,
-            });
-            min_date.is_some_and(|d| now >= d)
-        }
-        _ => {
-            let min_date = match (physical_release, digital_release) {
-                (Some(p), Some(d)) => Some(p.min(d)),
-                (Some(p), None) => Some(p),
-                (None, Some(d)) => Some(d),
-                (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
-            };
-            min_date.is_some_and(|d| now >= d)
-        }
-    };
-
-    if is_avail {
-        return (
-            "missing_released",
-            effective_release.map(|d| d.to_rfc3339()),
-        );
-    }
-
-    let eff_or_cin = effective_release.or(in_cinemas).map(|d| d.to_rfc3339());
-    if meta_status == "incinemas" || in_cinemas.is_some_and(|ic| ic <= now) {
-        let dig_or_phys_or_cin = digital_release
-            .or(physical_release)
-            .or(effective_release)
-            .or(in_cinemas)
-            .map(|d| d.to_rfc3339());
-        ("in_cinemas", dig_or_phys_or_cin)
-    } else if eff_or_cin.is_some() {
-        ("upcoming", eff_or_cin)
-    } else {
-        ("tba", None)
-    }
+    monarr_core::classify_movie_availability_state(item, now)
 }
 
 async fn api_library_list(
@@ -2974,11 +3035,12 @@ async fn api_library_list(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind = p.kind.as_deref().and_then(MediaKind::parse);
-    let q_needle =
-        p.q.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+    let q_needle = p
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let avail_filter = p
         .availability
         .as_deref()
@@ -3038,6 +3100,11 @@ async fn api_library_list(
         .collect();
 
     let total = matched.len();
+    let art_enrich = st
+        .control
+        .library_artwork_enrichment()
+        .await
+        .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
     if has_paging {
         let offset = p.offset.unwrap_or(0);
         let iter = matched.into_iter().skip(offset);
@@ -3047,7 +3114,11 @@ async fn api_library_list(
         };
         let enriched: Vec<Value> = paged_items
             .into_iter()
-            .map(|item| enrich_library_item_value(item, now))
+            .map(|item| {
+                let mut val = enrich_library_item_value(item, now);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                val
+            })
             .collect();
         Json(json!({
             "items": enriched,
@@ -3059,7 +3130,11 @@ async fn api_library_list(
     } else {
         let enriched: Vec<Value> = matched
             .into_iter()
-            .map(|item| enrich_library_item_value(item, now))
+            .map(|item| {
+                let mut val = enrich_library_item_value(item, now);
+                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                val
+            })
             .collect();
         Json(json!({
             "items": enriched,
@@ -3264,6 +3339,116 @@ async fn api_movies_collections(State(st): State<WebAppState>, headers: HeaderMa
     json_control_result(st.control.movie_collections_list().await)
 }
 
+async fn api_movies_rss_sync(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRssSyncQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_rss_sync(q.dry_run).await)
+}
+
+async fn api_movies_refresh_metadata(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRefreshQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_refresh_metadata(q.item_id.as_deref()).await)
+}
+
+async fn api_movies_collection_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let monitored = body
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    json_control_result(st.control.movie_collection_update(&id, monitored).await)
+}
+
+async fn api_movies_collection_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_collection_delete(&id).await)
+}
+
+async fn api_movies_exclusions_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusions_list().await)
+}
+
+async fn api_movies_exclusion_add(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusion_add(body).await)
+}
+
+async fn api_movies_exclusion_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusion_delete(&id).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeManualImportQuery {
+    folder: String,
+    kind: Option<String>,
+}
+
+async fn api_manual_import_preview(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<NativeManualImportQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.manual_import_preview(&q.folder, kind).await)
+}
+
+async fn api_manual_import_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.manual_import_execute(body).await)
+}
+
 async fn api_library_interactive_search(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -3280,15 +3465,19 @@ async fn api_library_interactive_search(
     json_control_result(st.control.interactive_search(&id, req).await)
 }
 
-async fn serve_wanted_cached<F, Fut>(
+async fn serve_wanted_cached<FCached, FutCached, FDirect, FutDirect>(
     cache: &WebReadCache,
     full_key: &str,
+    cacheable: bool,
     params: &WantedParams,
-    fetch_val: F,
+    fetch_cached: FCached,
+    fetch_direct: FDirect,
 ) -> Response
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Arc<Value>>>,
+    FCached: FnOnce() -> FutCached,
+    FutCached: std::future::Future<Output = Result<Arc<Value>>>,
+    FDirect: FnOnce() -> FutDirect,
+    FutDirect: std::future::Future<Output = Result<Value>>,
 {
     let q_str = params
         .q
@@ -3298,12 +3487,15 @@ where
         .map(str::to_ascii_lowercase);
     let has_paging = params.offset.is_some() || params.limit.is_some() || q_str.is_some();
     if !has_paging {
-        return match cache.get_wanted_full_json(full_key, fetch_val).await {
+        return match cache
+            .get_wanted_full_json(full_key, cacheable, fetch_direct)
+            .await
+        {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
             Err(e) => json_err(err_status(&e), e.to_string()),
         };
     }
-    match fetch_val().await {
+    match fetch_cached().await {
         Ok(val) => paginate_wanted_value(&val, params, q_str.as_deref()),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -3374,9 +3566,14 @@ async fn api_wanted_missing(
         Err(resp) => return resp,
     };
     let full_key = format!("missing:{}", media_kind_cache_key(kind));
-    serve_wanted_cached(&cache, &full_key, &q, || {
-        cache.get_wanted_missing(&st, kind)
-    })
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        true,
+        &q,
+        || cache.get_wanted_missing(&st, kind),
+        || st.control.wanted_missing(kind),
+    )
     .await
 }
 
@@ -3393,14 +3590,20 @@ async fn api_wanted_unreleased(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    let cacheable = is_cacheable_unreleased_stage(q.stage.as_deref());
     let full_key = format!(
         "unreleased:{}:{}",
         media_kind_cache_key(kind),
         q.stage.as_deref().unwrap_or("").trim()
     );
-    serve_wanted_cached(&cache, &full_key, &q, || {
-        cache.get_wanted_unreleased(&st, kind, q.stage.as_deref())
-    })
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        cacheable,
+        &q,
+        || cache.get_wanted_unreleased(&st, kind, q.stage.as_deref()),
+        || st.control.wanted_unreleased(kind, q.stage.as_deref()),
+    )
     .await
 }
 
@@ -3418,7 +3621,15 @@ async fn api_wanted_cutoff(
         Err(resp) => return resp,
     };
     let full_key = format!("cutoff:{}", media_kind_cache_key(kind));
-    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_cutoff(&st, kind)).await
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        true,
+        &q,
+        || cache.get_wanted_cutoff(&st, kind),
+        || st.control.wanted_cutoff(kind),
+    )
+    .await
 }
 
 async fn api_activity_queue(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -3559,6 +3770,32 @@ async fn api_profiles_quality_upsert(
     json_control_result(st.control.quality_profile_upsert(body).await)
 }
 
+async fn api_profiles_quality_definitions_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.quality_definitions_list(kind).await)
+}
+
+async fn api_profiles_quality_definitions_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.quality_definition_upsert(body).await)
+}
+
 async fn api_profiles_cf_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -3679,7 +3916,11 @@ async fn api_guardian_prune(
         _ => DeletePolicy::SafeHardlink,
     });
     let dry_run = body.dry_run.unwrap_or(true);
-    match st.control.guardian_prune(Some(dry_run), policy).await {
+    match st
+        .control
+        .guardian_prune(Some(dry_run), policy)
+        .await
+    {
         Ok(v) => {
             if !dry_run {
                 cache.invalidate_guardian_and_transfers().await;
@@ -3775,6 +4016,216 @@ async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMa
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct PlexPinCheckQuery {
+    apply: Option<bool>,
+    server_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtworkQuery {
+    kind: Option<String>,
+    season: Option<i32>,
+    source: Option<String>,
+    exp: i64,
+    sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataLookupQuery {
+    kind: Option<String>,
+    q: String,
+    year: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtworkCandidatesQuery {
+    kind: Option<String>,
+}
+
+async fn api_plex_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_status().await)
+}
+
+async fn api_plex_sessions(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_sessions().await)
+}
+
+async fn api_plex_drift(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_drift().await)
+}
+
+async fn api_plex_sync(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.plex_sync().await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+async fn api_plex_scan(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    json_control_result(st.control.plex_scan(payload).await)
+}
+
+async fn api_plex_test(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_test(body).await)
+}
+
+async fn api_plex_auth_pin_create(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.plex_auth_pin_create().await)
+}
+
+async fn api_plex_auth_pin_check(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<PlexPinCheckQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .plex_auth_pin_check(id, q.apply.unwrap_or(false), q.server_url)
+            .await,
+    )
+}
+
+async fn api_plex_artwork_signed(
+    State(st): State<WebAppState>,
+    AxumPath(item_id): AxumPath<String>,
+    Query(q): Query<ArtworkQuery>,
+) -> Response {
+    let kind = q.kind.as_deref().unwrap_or("poster");
+    let season = q.season.unwrap_or(-1);
+    match st
+        .control
+        .artwork_signed(&item_id, kind, season, q.source.as_deref(), q.exp, &q.sig)
+        .await
+    {
+        Ok((bytes, ct)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (
+                    header::HeaderName::from_static("x-content-type-options"),
+                    "nosniff".to_string(),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    "private, max-age=86400".to_string(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_metadata_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.metadata_status().await)
+}
+
+async fn api_metadata_lookup(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<MetadataLookupQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = q.kind.as_deref().unwrap_or("tv");
+    json_control_result(st.control.metadata_lookup(kind, &q.q, q.year).await)
+}
+
+async fn api_metadata_refresh(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let res = st.control.metadata_refresh(payload).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
+async fn api_artwork_candidates(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ArtworkCandidatesQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = q.kind.as_deref().unwrap_or("poster");
+    json_control_result(st.control.artwork_candidates(&id, kind).await)
+}
+
+async fn api_artwork_pin(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let res = st.control.artwork_pin(&id, body).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_ecosystem(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -5558,8 +6009,7 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app =
-            build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
+        let app = build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -5592,6 +6042,9 @@ mod tests {
         transfers: RwLock<Vec<TransferInfo>>,
         library: RwLock<Vec<monarr_core::CatalogItem>>,
         vault_hints: RwLock<HashMap<String, String>>,
+        native_indexers: RwLock<Vec<Value>>,
+        arr_commands: RwLock<Vec<Value>>,
+        arr_cmd_seq: AtomicU64,
     }
 
     impl TestControl {
@@ -5601,6 +6054,9 @@ mod tests {
                 transfers: RwLock::new(Vec::new()),
                 library: RwLock::new(Vec::new()),
                 vault_hints: RwLock::new(HashMap::new()),
+                native_indexers: RwLock::new(Vec::new()),
+                arr_commands: RwLock::new(Vec::new()),
+                arr_cmd_seq: AtomicU64::new(1),
             }
         }
     }
@@ -5649,6 +6105,159 @@ mod tests {
             let mut g = self.cfg.write().await;
             g.apply_json_patch(&patch)?;
             g.to_redacted_json()
+        }
+        async fn list_indexers(&self) -> Result<Value> {
+            let list = self.native_indexers.read().await.clone();
+            Ok(json!({ "indexers": list, "total": list.len() }))
+        }
+        async fn indexer_presets(&self) -> Result<Value> {
+            Ok(json!({
+                "groups": [
+                    { "id": "private_trackers", "label": "Private Tracker APIs" },
+                    { "id": "usenet_feeds", "label": "Usenet & Feeds" }
+                ],
+                "presets": [
+                    {
+                        "id": "ptp",
+                        "name": "PassThePopcorn (PTP)",
+                        "group": "private_trackers",
+                        "kind": "ptp",
+                        "privacy": "private",
+                        "default_url": "https://passthepopcorn.me",
+                        "default_priority": 10,
+                        "default_rpm": 12,
+                        "default_categories": [2000],
+                        "hint": "Movie private tracker — requires ApiUser + ApiKey",
+                        "fields": [
+                            { "key": "api_user", "label": "ApiUser", "secret": true, "required": true },
+                            { "key": "api_key", "label": "ApiKey", "secret": true, "required": true }
+                        ]
+                    },
+                    {
+                        "id": "btn",
+                        "name": "BroadcasTheNet (BTN)",
+                        "group": "private_trackers",
+                        "kind": "btn",
+                        "privacy": "private",
+                        "default_url": "https://api.broadcasthe.net",
+                        "default_priority": 10,
+                        "default_rpm": 2,
+                        "default_categories": [5000],
+                        "hint": "TV private tracker JSON-RPC v1 (150/hr quota)",
+                        "fields": [
+                            { "key": "api_key", "label": "JSON-RPC API Key", "secret": true, "required": true }
+                        ]
+                    },
+                    {
+                        "id": "newznab",
+                        "name": "Generic Newznab",
+                        "group": "usenet_feeds",
+                        "kind": "newznab",
+                        "privacy": "private",
+                        "default_url": "https://indexer.example.org",
+                        "default_priority": 25,
+                        "default_rpm": 30,
+                        "default_categories": [2000, 5000],
+                        "hint": "Standard Newznab API endpoint + API key",
+                        "fields": [
+                            { "key": "api_key", "label": "API Key", "secret": true, "required": true }
+                        ]
+                    }
+                ]
+            }))
+        }
+        async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            let name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("missing indexer name".into()))?
+                .to_string();
+            let kind = req
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("torznab")
+                .trim()
+                .to_string();
+            let preset_id = req
+                .get("preset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let url = req
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("missing indexer url".into()))?
+                .to_string();
+            let id = req
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let slug = preset_id.as_deref().unwrap_or(&kind);
+                    format!("{slug}-native")
+                });
+            if let Some(creds) = req.get("credentials").and_then(Value::as_object) {
+                let mut hints = self.vault_hints.write().await;
+                for (ck, cv) in creds {
+                    if let Some(raw) = cv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let slot = format!(
+                            "{}.{}",
+                            preset_id.as_deref().unwrap_or(&id),
+                            ck.trim()
+                        );
+                        hints.insert(slot, monarr_core::mask_secret_hint(raw));
+                    }
+                }
+            }
+            let entry = json!({
+                "id": id,
+                "name": name,
+                "preset_id": preset_id,
+                "kind": kind,
+                "source_app": "native",
+                "privacy": req.get("privacy").and_then(Value::as_str).unwrap_or("private"),
+                "priority": req.get("priority").and_then(Value::as_i64).unwrap_or(25),
+                "requests_per_minute": req.get("requests_per_minute").and_then(Value::as_u64).unwrap_or(10),
+                "categories": req.get("categories").cloned().unwrap_or_else(|| json!([])),
+                "enabled": req.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "hunt_enabled": req.get("hunt_enabled").and_then(Value::as_bool).unwrap_or(true),
+                "redacted_url": redact_url_secrets(&url),
+                "stats": { "queries": 0, "grabs": 0, "failedQueries": 0 },
+            });
+            let mut list = self.native_indexers.write().await;
+            if let Some(pos) = list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                list[pos] = entry.clone();
+            } else {
+                list.push(entry.clone());
+            }
+            let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({
+                "ok": true,
+                "indexer": entry,
+                "verify_result": if verify { json!({ "ok": true, "message": "verified" }) } else { Value::Null },
+            }))
+        }
+        async fn delete_native_indexer(&self, id: &str) -> Result<Value> {
+            if self.cfg.read().await.general.lock_runtime_mutations {
+                return Err(MonarrError::Policy("runtime mutations locked".into()));
+            }
+            let mut list = self.native_indexers.write().await;
+            let before = list.len();
+            list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
+            if list.len() == before {
+                return Err(MonarrError::NotFound(format!("native indexer '{id}' not found")));
+            }
+            Ok(json!({ "ok": true, "deleted": true, "id": id }))
         }
         async fn sync_indexers(&self) -> Result<Value> {
             Ok(json!({
@@ -5944,6 +6553,247 @@ mod tests {
         }
         async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
             Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn movie_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+            Ok(json!({ "dry_run": dry_run.unwrap_or(true), "grabbed": [] }))
+        }
+        async fn movie_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+            Ok(json!({ "refreshed": 1, "item_id": item_id }))
+        }
+        async fn movie_collection_update(&self, id: &str, monitored: bool) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": monitored, "updated": true }))
+        }
+        async fn movie_collection_delete(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "id": id, "deleted": true }))
+        }
+        async fn movie_exclusions_list(&self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn movie_exclusion_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({
+                "id": "monarr:ex:movie:329865",
+                "external_id": body["tmdb_id"].as_u64().or_else(|| body["tmdbId"].as_u64()).unwrap_or(329865).to_string(),
+                "title": body["title"],
+            }))
+        }
+        async fn movie_exclusion_delete(&self, _id: &str) -> Result<Value> {
+            Ok(json!({ "deleted": 1 }))
+        }
+        async fn quality_definitions_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{ "id": 3, "title": "WEBDL-1080p", "minSize": 0.0, "maxSize": 100.0 }]))
+        }
+        async fn quality_definition_upsert(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "updated": true, "title": body["title"] }))
+        }
+        async fn manual_import_preview(
+            &self,
+            folder: &str,
+            _kind: Option<MediaKind>,
+        ) -> Result<Value> {
+            Ok(json!([{ "id": 1, "path": format!("{folder}/Arrival.2016.mkv"), "rejections": [] }]))
+        }
+        async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
+            Ok(json!({ "imported": [{ "catalog_item_id": "radarr:329865" }], "failed": [] }))
+        }
+        async fn arr_compat_commands_list(&self, domain: &str) -> Result<Value> {
+            let guard = self.arr_commands.read().await;
+            let list: Vec<Value> = guard
+                .iter()
+                .rev()
+                .filter(|c| c.get("domain").and_then(Value::as_str) == Some(domain))
+                .cloned()
+                .collect();
+            Ok(Value::Array(list))
+        }
+        async fn arr_compat_command_get(&self, domain: &str, id: u64) -> Result<Value> {
+            let guard = self.arr_commands.read().await;
+            guard
+                .iter()
+                .find(|c| {
+                    c.get("domain").and_then(Value::as_str) == Some(domain)
+                        && c.get("id").and_then(Value::as_u64) == Some(id)
+                })
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("command {id} not found")))
+        }
+        async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
+            let id = self.arr_cmd_seq.fetch_add(1, Ordering::SeqCst);
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let now = chrono::Utc::now().to_rfc3339();
+            let entry = json!({
+                "id": id,
+                "domain": domain,
+                "name": name,
+                "commandName": name,
+                "message": "Completed",
+                "body": body,
+                "priority": "normal",
+                "status": "completed",
+                "result": "successful",
+                "queued": now,
+                "started": now,
+                "ended": now,
+                "trigger": "manual",
+            });
+            self.arr_commands.write().await.push(entry.clone());
+            Ok(entry)
+        }
+        async fn arr_compat_quality_definitions(&self, _kind: MediaKind) -> Result<Value> {
+            Ok(json!([{ "id": 3, "title": "WEBDL-1080p", "minSize": 0.0, "maxSize": 100.0 }]))
+        }
+        async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
+            Ok(json!([{ "id": 1, "name": "x265", "specifications": [] }]))
+        }
+        async fn radarr_compat_lookup(
+            &self,
+            term: &str,
+            tmdb_id: Option<u64>,
+            _imdb_id: Option<&str>,
+        ) -> Result<Value> {
+            Ok(json!([{ "title": term, "tmdbId": tmdb_id.unwrap_or(329865) }]))
+        }
+        async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
+            Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]))
+        }
+        async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
+            Ok(json!({ "id": id, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }))
+        }
+        async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "id": 329866, "title": body["title"], "tmdbId": body["tmdbId"] }))
+        }
+        async fn radarr_compat_movie_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn radarr_compat_movie_delete(
+            &self,
+            id: u64,
+            _delete_files: bool,
+            _add_import_exclusion: bool,
+        ) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": id }))
+        }
+        async fn radarr_compat_movie_files(
+            &self,
+            movie_id: Option<u64>,
+            _file_ids: Option<Vec<u64>>,
+        ) -> Result<Value> {
+            Ok(json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]))
+        }
+        async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": file_id }))
+        }
+        async fn radarr_compat_collections(&self) -> Result<Value> {
+            Ok(json!([{ "id": 10, "tmdbId": 10, "title": "Collection", "monitored": true }]))
+        }
+        async fn radarr_compat_collection_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+            Ok(json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]))
+        }
+        async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }))
+        }
+        async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": id }))
+        }
+        async fn radarr_compat_root_folders(&self) -> Result<Value> {
+            Ok(json!([{ "id": 1, "path": "/data/Library/movies", "accessible": true }]))
+        }
+        async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+            Ok(json!([{ "id": 6, "name": "UHD-Remux" }]))
+        }
+        async fn radarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+            Ok(json!([{ "approved": true, "rejections": [] }]))
+        }
+        async fn radarr_compat_queue(&self) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_calendar(
+            &self,
+            _start: Option<String>,
+            _end: Option<String>,
+        ) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn onboarding_status(&self) -> Result<Value> {
+            let secrets_val = self.secrets_list().await?;
+            let secrets_arr = secrets_val
+                .get("secrets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let configured_count = secrets_arr
+                .iter()
+                .filter(|s| s.get("configured").and_then(Value::as_bool) == Some(true))
+                .count();
+            let tmdb_configured = secrets_arr.iter().any(|s| {
+                s.get("key").and_then(Value::as_str) == Some("media.tmdb_api_key")
+                    && s.get("configured").and_then(Value::as_bool) == Some(true)
+            });
+            let idx_list = self.native_indexers.read().await.clone();
+            let idx_enabled = idx_list
+                .iter()
+                .filter(|x| x.get("enabled").and_then(Value::as_bool) != Some(false))
+                .count();
+            let vault_ready = configured_count > 0;
+            let metadata_ready = tmdb_configured;
+            let indexers_ready = idx_enabled > 0;
+            let plex_ready = false;
+            let email_ready = false;
+            let core_done = [vault_ready, metadata_ready, indexers_ready, plex_ready, email_ready]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+            Ok(json!({
+                "vault": {
+                    "secrets": secrets_arr,
+                    "configured_count": configured_count,
+                    "write_only": true,
+                },
+                "metadata": {
+                    "tmdb_configured": tmdb_configured,
+                    "sidecar_policy": "preserve_only",
+                    "coverage": {
+                        "total_items": self.library.read().await.len(),
+                        "missing_posters": 0,
+                        "missing_fanart": 0,
+                    }
+                },
+                "indexers": {
+                    "items": idx_list,
+                    "native_count": idx_list.len(),
+                    "enabled_count": idx_enabled,
+                },
+                "plex": {
+                    "connected": false,
+                    "sections_count": 0,
+                    "synced_items": 0,
+                },
+                "readiness": {
+                    "vault_ready": vault_ready,
+                    "metadata_ready": metadata_ready,
+                    "indexers_ready": indexers_ready,
+                    "plex_ready": plex_ready,
+                    "email_ready": email_ready,
+                    "irc_ready": false,
+                    "irc_bridge_ready": false,
+                    "assistant_ready": false,
+                    "core_done_count": core_done,
+                    "core_total_count": 5,
+                    "all_ready": core_done == 5,
+                }
+            }))
         }
         async fn youtube_status(&self) -> Result<Value> {
             Ok(json!({
@@ -7203,7 +8053,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-            async fn youtube_status(&self) -> Result<Value> {
+        async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -7277,7 +8127,7 @@ mod tests {
             Some("no-cache")
         );
         let html = String::from_utf8(
-            axum::body::to_bytes(ui.into_body(), 524_288)
+            axum::body::to_bytes(ui.into_body(), 2 * 1024 * 1024)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -7291,8 +8141,8 @@ mod tests {
             r#"data-tab="tv""#,
             r#"data-tab="movies""#,
             r#"data-tab="wanted""#,
-            "TV (Sonarr)",
-            "Movies (Radarr)",
+            "TV Series",
+            "Movies",
             "interactive-search-modal",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
@@ -7603,7 +8453,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-            async fn youtube_status(&self) -> Result<Value> {
+        async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -8162,6 +9012,17 @@ mod tests {
             "function renderHeatMeter",
             "window.stepUiScale",
             "window.openHelpAssistant",
+            r#"data-tab="youtube""#,
+            r#"id="yt-kpis""#,
+            r#"id="yt-onboarding-card""#,
+            r#"id="yt-bulk-bar""#,
+            r#"id="yt-view-cards""#,
+            r#"id="yt-view-table""#,
+            r#"role="tab""#,
+            "function openYoutubeChannelDrawer",
+            "function openYoutubeConfirmModal",
+            "kpi:yt-selected",
+            ".yt-switch",
         ] {
             assert!(
                 html.contains(marker),
@@ -8385,6 +9246,206 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rss_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn radarr_compat_disabled_by_default_and_serves_v3_routes_with_apikey_when_enabled() {
+        let disabled_app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r404 = disabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("main-token")),
+                    enable_radarr_compat: true,
+                    radarr_compat_api_key: Some(SecretString::new("radarr-shim-key")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (uri, header_key) in [
+            ("/radarr/api", true),
+            ("/radarr/api/v3/system/status", true),
+            ("/radarr/api/v3/rootfolder", true),
+            ("/radarr/api/v3/qualityprofile", true),
+            ("/radarr/api/v3/qualitydefinition", true),
+            ("/radarr/api/v3/customformat", true),
+            ("/radarr/api/v3/tag", true),
+            ("/radarr/api/v3/movie", true),
+            ("/radarr/api/v3/movie/329865", true),
+            ("/radarr/api/v3/movie/lookup?term=Arrival", true),
+            ("/radarr/api/v3/moviefile?movieId=329865", true),
+            ("/radarr/api/v3/collection", true),
+            ("/radarr/api/v3/exclusions", true),
+            ("/radarr/api/v3/queue?apikey=radarr-shim-key", false),
+            ("/radarr/api/v3/queue/status", true),
+            ("/radarr/api/v3/history", true),
+            ("/radarr/api/v3/wanted/missing?apikey=radarr-shim-key", false),
+            ("/radarr/api/v3/wanted/cutoff", true),
+            ("/radarr/api/v3/calendar", true),
+            ("/radarr/api/v3/manualimport?folder=/Inbox", true),
+            ("/radarr/api/v3/health", true),
+        ] {
+            let mut rb = Request::builder().uri(uri);
+            if header_key {
+                rb = rb.header("X-Api-Key", "radarr-shim-key");
+            }
+            let resp = app
+                .clone()
+                .oneshot(rb.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed GET {uri}");
+        }
+
+        let post_movie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/movie")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Dune", "tmdbId": 438631 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_movie.status(), StatusCode::CREATED);
+
+        let put_movie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/radarr/api/v3/movie")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "id": 329865, "monitored": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_movie.status(), StatusCode::OK);
+
+        let cmd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/command")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "name": "RssSync" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::CREATED);
+        let cmd_bytes = axum::body::to_bytes(cmd_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let cmd_json: Value = serde_json::from_slice(&cmd_bytes).unwrap();
+        let cmd_id = cmd_json["id"].as_u64().unwrap();
+        assert_eq!(cmd_json["status"], "completed");
+
+        let cmd_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/radarr/api/v3/command/{cmd_id}"))
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_get.status(), StatusCode::OK);
+
+        let push_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/release/push")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Arrival.2016.1080p.WEB-DL", "downloadUrl": "magnet:?xt=urn:btih:1234" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+
+        // Native Monarr endpoints for Movie RSS Sync, Exclusions, Quality Definitions & Manual Import
+        for (method, uri, body_opt) in [
+            ("POST", "/api/v1/movies/rss-sync?dry_run=true", None),
+            ("GET", "/api/v1/movies/exclusions", None),
+            ("GET", "/api/v1/profiles/quality-definitions?kind=movie", None),
+            ("GET", "/api/v1/manual-import?folder=/Inbox&kind=movie", None),
+            (
+                "POST",
+                "/api/v1/manual-import",
+                Some(json!({ "items": [] }).to_string()),
+            ),
+        ] {
+            let mut rb = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer main-token");
+            let req_body = if let Some(b) = body_opt {
+                rb = rb.header("content-type", "application/json");
+                Body::from(b)
+            } else {
+                Body::empty()
+            };
+            let resp = app
+                .clone()
+                .oneshot(rb.body(req_body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed {method} {uri}");
+        }
     }
 
     #[tokio::test]
@@ -8820,6 +9881,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_indexers_routes_enforce_auth_lock_and_never_echo_credentials() {
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-secret"));
+        let tc = Arc::new(TestControl::with_cfg(cfg.clone()));
+
+        let state = WebAppState {
+            cfg: cfg.web.clone(),
+            control: Arc::clone(&tc) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Unauthenticated requests are rejected with 401.
+        for (method, uri) in [
+            ("GET", "/api/v1/indexers/presets"),
+            ("POST", "/api/v1/indexers"),
+            ("DELETE", "/api/v1/indexers/ptp-native"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        // Authenticated GET /api/v1/indexers/presets returns groups and presets.
+        let presets_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/indexers/presets")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(presets_resp.status(), StatusCode::OK);
+        let presets_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(presets_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            presets_json["presets"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|p| p["id"] == "ptp")),
+            "expected ptp preset in /api/v1/indexers/presets"
+        );
+
+        // Authenticated POST /api/v1/indexers saves indexer without echoing credentials.
+        let secret_user = "ptp_super_secret_user_9988";
+        let secret_key = "ptp_super_secret_apikey_7766";
+        let upsert_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "preset_id": "ptp",
+                            "name": "PassThePopcorn",
+                            "kind": "ptp",
+                            "url": "https://passthepopcorn.me",
+                            "priority": 10,
+                            "requests_per_minute": 12,
+                            "categories": [2000],
+                            "enabled": true,
+                            "hunt_enabled": true,
+                            "privacy": "private",
+                            "credentials": {
+                                "api_user": secret_user,
+                                "api_key": secret_key
+                            },
+                            "extra_params": {},
+                            "verify": true
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_resp.status(), StatusCode::OK);
+        let upsert_text = String::from_utf8(
+            axum::body::to_bytes(upsert_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!upsert_text.contains(secret_user));
+        assert!(!upsert_text.contains(secret_key));
+        assert!(upsert_text.contains("PassThePopcorn"));
+
+        // Mutation lock blocks POST and DELETE with 403 FORBIDDEN.
+        tc.cfg.write().await.general.lock_runtime_mutations = true;
+        let locked_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset_id":"btn","name":"BTN","kind":"btn","url":"https://api.broadcasthe.net"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_post.status(), StatusCode::FORBIDDEN);
+        let locked_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_del.status(), StatusCode::FORBIDDEN);
+        tc.cfg.write().await.general.lock_runtime_mutations = false;
+
+        // Authenticated DELETE /api/v1/indexers/{id} removes it, then returns 404 on repeat.
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let del_missing = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/indexers/ptp-native")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn web_telemetry_enforces_auth_and_records_http_and_client_errors() {
         let control: Arc<dyn ControlPlane> =
             Arc::new(TestControl::with_cfg(MonarrConfig::default()));
@@ -9133,14 +10362,7 @@ mod tests {
 
         let tel_url = format!("http://{addr}/api/v1/web/telemetry");
         let client = reqwest::Client::new();
-        let before: Value = client
-            .get(&tel_url)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
         assert_eq!(before["websocket"]["ws_events_active"], 1);
 
         // Send masked RFC 6455 Close(1000) frame and verify clean Close echo (0x88) before TCP shutdown
@@ -9164,24 +10386,14 @@ mod tests {
         let mut released = false;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            let after: Value = client
-                .get(&tel_url)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let after: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
             if after["websocket"]["ws_events_active"] == 0 {
                 released = true;
                 break;
             }
         }
         server.abort();
-        assert!(
-            released,
-            "ws_events_active should return to 0 on client close"
-        );
+        assert!(released, "ws_events_active should return to 0 on client close");
     }
 
     #[tokio::test]
@@ -9208,5 +10420,436 @@ mod tests {
         assert!(cache.prune_if_expired(Duration::from_millis(10)).await);
         let v2 = cache.get_or_fetch(|| async { Ok(99usize) }).await.unwrap();
         assert_eq!(*v2, 99);
+    }
+
+    #[tokio::test]
+    async fn web_read_cache_library_enrichment_matches_and_wanted_full_skips_dom_cache() {
+        struct CompactCacheMock {
+            item: CatalogItem,
+        }
+        #[async_trait]
+        impl ControlPlane for CompactCacheMock {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![self.item.clone()])
+            }
+            async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!({ "count": 1, "items": [{ "id": "m1", "title": "Sample" }] }))
+            }
+        }
+
+        let now = chrono::Utc::now();
+        let item = CatalogItem {
+            id: "m1".into(),
+            kind: MediaKind::Movie,
+            title: "Sample Film".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::new(CompactCacheMock { item: item.clone() }),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = WebReadCache::new();
+        let full_lib_bytes = cache.get_library_full_json(&st).await.unwrap();
+        let parsed_lib: Value = serde_json::from_slice(&full_lib_bytes).unwrap();
+        assert_eq!(parsed_lib["total"], 1);
+        assert_eq!(parsed_lib["items"][0], enrich_library_item_value(&item, now));
+
+        let cache2 = Arc::new(WebReadCache::new());
+        let resp = api_wanted_missing(
+            State(st),
+            Extension(Arc::clone(&cache2)),
+            HeaderMap::new(),
+            Query(WantedParams {
+                kind: None,
+                stage: None,
+                q: None,
+                offset: None,
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(cache2.wanted_missing.lock().unwrap().is_empty());
+        assert_eq!(cache2.wanted_full_json.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn plex_routes_shadow_guard_and_signed_artwork_proxy_work() {
+        struct PlexWebMockControl {
+            locked: bool,
+        }
+        #[async_trait]
+        impl ControlPlane for PlexWebMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "p".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![CatalogItem {
+                    id: "sonarr:10".into(),
+                    kind: MediaKind::Tv,
+                    title: "Local Kids Show".into(),
+                    year: Some(2024),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: std::path::PathBuf::from("/tv/kids"),
+                    status: "available".into(),
+                    metadata_json: json!({}),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                }])
+            }
+            async fn plex_status(&self) -> Result<Value> {
+                Ok(json!({ "configured": true, "enabled": true }))
+            }
+            async fn plex_sessions(&self) -> Result<Value> {
+                Ok(json!({ "count": 0, "sessions": [] }))
+            }
+            async fn plex_drift(&self) -> Result<Value> {
+                Ok(json!({ "counts": { "missing_in_plex": 0 } }))
+            }
+            async fn plex_scan(&self, req: Value) -> Result<Value> {
+                let dry = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                if self.locked && !dry {
+                    return Err(MonarrError::Policy("mutations locked".into()));
+                }
+                Ok(json!({ "section_key": "2", "dry_run": dry }))
+            }
+            async fn plex_artwork_signed(
+                &self,
+                item_id: &str,
+                _exp: i64,
+                sig: &str,
+            ) -> Result<(Vec<u8>, String)> {
+                if sig != "good-sig" {
+                    return Err(MonarrError::Policy("invalid signature".into()));
+                }
+                Ok((
+                    format!("img-{item_id}").into_bytes(),
+                    "image/jpeg".to_string(),
+                ))
+            }
+            async fn plex_library_enrichment(&self) -> Result<Value> {
+                Ok(json!({
+                    "artwork_mode": "fallback",
+                    "items": {
+                        "sonarr:10": {
+                            "matched": true,
+                            "view_count": 2,
+                            "signed_artwork_url": "/api/v1/artwork/sonarr%3A10?exp=9999999999&sig=good-sig"
+                        }
+                    }
+                }))
+            }
+        }
+
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = Some(SecretString::new("plex-web-tok"));
+        let app = build_router(
+            WebAppState {
+                cfg,
+                control: Arc::new(PlexWebMockControl { locked: true }),
+                mcp: None,
+                events: monarr_core::EventBus::new(16),
+            },
+            None,
+        );
+
+        // 1. Authenticated GET /api/v1/plex/status & /api/v1/library enrichment
+        let st_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plex/status")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_res.status(), StatusCode::OK);
+
+        let lib_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library?kind=tv")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lib_res.status(), StatusCode::OK);
+        let lib_bytes = axum::body::to_bytes(lib_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let lib_json: Value = serde_json::from_slice(&lib_bytes).unwrap();
+        assert_eq!(
+            lib_json["items"][0]["metadata_json"]["poster_url"],
+            "/api/v1/artwork/sonarr%3A10?exp=9999999999&sig=good-sig"
+        );
+        assert_eq!(lib_json["items"][0]["plex"]["view_count"], 2);
+
+        // 2. Shadow lock returns 403 on live POST /api/v1/plex/scan
+        let scan_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plex/scan")
+                    .header(header::AUTHORIZATION, "Bearer plex-web-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/tv/kids"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Artwork proxy rejects bad signature with 403 and serves valid signature with 200 (no Bearer needed)
+        let bad_art = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/sonarr:10?exp=9999999999&sig=bad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_art.status(), StatusCode::FORBIDDEN);
+
+        let good_art = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/sonarr:10?exp=9999999999&sig=good-sig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_art.status(), StatusCode::OK);
+        assert_eq!(
+            good_art.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_metadata_routes_and_artwork_pin_work() {
+        struct MetaWebMockControl;
+        #[async_trait]
+        impl ControlPlane for MetaWebMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn metadata_status(&self) -> Result<Value> {
+                Ok(json!({
+                    "tmdb_configured": true,
+                    "coverage": { "total_items": 10, "missing_poster": 1, "missing_fanart": 2 }
+                }))
+            }
+            async fn metadata_lookup(&self, kind: &str, query: &str, _year: Option<i32>) -> Result<Value> {
+                Ok(json!({
+                    "kind": kind,
+                    "query": query,
+                    "tmdb_configured": true,
+                    "candidates": [{ "title": "Arrival", "year": 2016, "tmdb_id": 329865 }]
+                }))
+            }
+            async fn metadata_refresh(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "processed": 2, "updated": 2, "req": req }))
+            }
+            async fn artwork_candidates(&self, item_id: &str, kind: &str) -> Result<Value> {
+                Ok(json!({
+                    "item_id": item_id,
+                    "kind": kind,
+                    "candidates": [{ "source": "tmdb", "kind": kind, "source_ref": "https://image.tmdb.org/t/p/w1280/a.jpg" }]
+                }))
+            }
+            async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
+                Ok(json!({ "status": "pinned", "item_id": item_id, "kind": req["kind"] }))
+            }
+            async fn artwork_signed(
+                &self,
+                item_id: &str,
+                kind: &str,
+                _season: i32,
+                _source: Option<&str>,
+                _exp: i64,
+                sig: &str,
+            ) -> Result<(Vec<u8>, String)> {
+                if item_id == "mov:1" && kind == "fanart" && sig == "fanart-sig" {
+                    return Ok((vec![0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg".to_string()));
+                }
+                Err(MonarrError::Policy("bad sig".into()))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(monarr_core::SecretString::new("meta-tok")),
+                    ..WebConfig::default()
+                },
+                control: Arc::new(MetaWebMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let st = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metadata/status")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st.status(), StatusCode::OK);
+
+        let lk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metadata/lookup?kind=movie&q=Arrival")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lk.status(), StatusCode::OK);
+
+        let rf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/metadata/refresh")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rf.status(), StatusCode::OK);
+
+        let cand = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library/mov:1/artwork/candidates?kind=fanart")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cand.status(), StatusCode::OK);
+
+        let pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/mov:1/artwork/pin")
+                    .header(header::AUTHORIZATION, "Bearer meta-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"fanart","source":"tmdb","source_ref":"https://image.tmdb.org/t/p/w1280/a.jpg"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pin.status(), StatusCode::OK);
+
+        let fan = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/mov:1?kind=fanart&exp=9999999999&sig=fanart-sig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fan.status(), StatusCode::OK);
     }
 }

@@ -28,9 +28,10 @@ pub use organizer::{
     SonarrNamingConfig, SonarrRenameContext,
 };
 pub use parser::{
-    has_token, is_hashed_or_obfuscated_title, is_sample_filename, normalize_search_title,
-    parse_episode_title, parse_languages, parse_movie_edition, parse_movie_title, parse_quality,
-    parse_release_group, ParsedEpisodeInfo, ParsedMovieInfo, ReleaseType,
+    canonical_title_matches, has_token, is_hashed_or_obfuscated_title, is_sample_filename,
+    normalize_search_title, parse_episode_title, parse_languages, parse_movie_edition,
+    parse_movie_title, parse_quality, parse_release_group, ParsedEpisodeInfo, ParsedMovieInfo,
+    ReleaseType,
 };
 pub use profiles::{
     compare_quality_and_revision, ArrQualityProfile, DelayProfile, MediaKindDefaultWrapper,
@@ -674,26 +675,30 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
     };
 
     let lower = raw_title.to_ascii_lowercase();
-    let source = match q_model.quality.source() {
-        QualitySource::BlurayRaw => MediaSource::Remux,
-        QualitySource::Bluray => MediaSource::BluRay,
-        QualitySource::Web => MediaSource::WebDl,
-        QualitySource::WebRip => MediaSource::WebRip,
-        QualitySource::Television | QualitySource::TelevisionRaw => MediaSource::Hdtv,
-        QualitySource::Dvd => MediaSource::Dvd,
-        QualitySource::Cam
-        | QualitySource::Telesync
-        | QualitySource::Telecine
-        | QualitySource::Workprint => MediaSource::Cam,
-        QualitySource::Unknown => {
-            if has_token(raw_title, "vinyl") {
-                MediaSource::Vinyl
-            } else if has_token(raw_title, "cd") {
-                MediaSource::Cd
-            } else if has_token(raw_title, "flac") && has_token(raw_title, "web") {
-                MediaSource::WebAudio
-            } else {
-                MediaSource::Unknown
+    let source = if matches!(q_model.quality, ArrQuality::Remux1080p | ArrQuality::Remux2160p) {
+        MediaSource::Remux
+    } else {
+        match q_model.quality.source() {
+            QualitySource::BlurayRaw => MediaSource::Remux,
+            QualitySource::Bluray => MediaSource::BluRay,
+            QualitySource::Web => MediaSource::WebDl,
+            QualitySource::WebRip => MediaSource::WebRip,
+            QualitySource::Television | QualitySource::TelevisionRaw => MediaSource::Hdtv,
+            QualitySource::Dvd => MediaSource::Dvd,
+            QualitySource::Cam
+            | QualitySource::Telesync
+            | QualitySource::Telecine
+            | QualitySource::Workprint => MediaSource::Cam,
+            QualitySource::Unknown => {
+                if has_token(raw_title, "vinyl") {
+                    MediaSource::Vinyl
+                } else if has_token(raw_title, "cd") {
+                    MediaSource::Cd
+                } else if has_token(raw_title, "flac") && has_token(raw_title, "web") {
+                    MediaSource::WebAudio
+                } else {
+                    MediaSource::Unknown
+                }
             }
         }
     };

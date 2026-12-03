@@ -4,29 +4,20 @@
 //! Designed for zero coupling with core Monarr UI/API: can be disabled via a single config
 //! toggle or removed cleanly by deleting this file and its mount block in `lib.rs`.
 
-use crate::{check_auth, err_status, json_err, WebAppState};
+use crate::arr_compat::{
+    self, check_arr_auth, parse_csv_u64, unauth_response, ApiKeyQuery, ArrCompatDomain,
+    ManualImportQuery, PagingQuery,
+};
+use crate::{err_status, json_err, WebAppState};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
-use monarr_core::config::WebConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
-use tokio::sync::RwLock;
 
-static COMMAND_SEQ: AtomicU64 = AtomicU64::new(1);
-static COMMAND_LOG: LazyLock<RwLock<VecDeque<Value>>> =
-    LazyLock::new(|| RwLock::new(VecDeque::with_capacity(64)));
-
-#[derive(Debug, Default, Deserialize)]
-struct ApiKeyQuery {
-    apikey: Option<String>,
-}
+const DOMAIN: ArrCompatDomain = ArrCompatDomain::Sonarr;
 
 #[derive(Debug, Default, Deserialize)]
 struct SeriesQuery {
@@ -63,13 +54,6 @@ struct EpisodeFileQuery {
     apikey: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct PagingQuery {
-    #[serde(rename = "pageSize")]
-    page_size: Option<usize>,
-    apikey: Option<String>,
-}
-
 pub fn router() -> Router<WebAppState> {
     Router::new()
         .route("/api", get(api_versions))
@@ -79,6 +63,10 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/qualityprofile", get(quality_profiles))
         .route("/api/v3/qualityProfile", get(quality_profiles))
         .route("/api/v3/profile", get(quality_profiles))
+        .route("/api/v3/qualitydefinition", get(quality_definitions))
+        .route("/api/v3/qualityDefinition", get(quality_definitions))
+        .route("/api/v3/customformat", get(custom_formats))
+        .route("/api/v3/customFormat", get(custom_formats))
         .route("/api/v3/languageprofile", get(language_profiles))
         .route("/api/v3/languageProfile", get(language_profiles))
         .route("/api/v3/tag", get(tags_list).post(tags_create))
@@ -109,56 +97,19 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/history", get(history_list))
         .route("/api/v3/wanted/missing", get(wanted_missing))
         .route("/api/v3/wanted/cutoff", get(wanted_cutoff))
+        .route(
+            "/api/v3/manualimport",
+            get(manual_import_get).post(manual_import_post),
+        )
+        .route("/api/v3/health", get(health_list))
 }
 
-fn check_sonarr_auth(cfg: &WebConfig, headers: &HeaderMap, query_apikey: Option<&str>) -> bool {
-    if check_auth(cfg, headers) {
-        return true;
-    }
-    let expected = cfg
-        .sonarr_compat_api_key
-        .as_ref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.auth_token.as_ref().filter(|s| !s.is_empty()));
-    let Some(expected) = expected else {
-        return true;
-    };
-
-    if let Some(hdr_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        if monarr_core::SecretString::new(hdr_key.trim().to_string()) == *expected {
-            return true;
-        }
-    }
-    if let Some(q_key) = query_apikey {
-        if monarr_core::SecretString::new(q_key.trim().to_string()) == *expected {
-            return true;
-        }
-    }
-    false
-}
-
-fn unauth_response() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "unauthorized" })),
-    )
-        .into_response()
-}
-
-fn parse_csv_u64(raw: Option<&str>) -> Option<Vec<u64>> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let vals: Vec<u64> = raw
-        .split(',')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .collect();
-    if vals.is_empty() {
-        None
-    } else {
-        Some(vals)
-    }
+fn check_sonarr_auth(
+    cfg: &monarr_core::config::WebConfig,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> bool {
+    check_arr_auth(cfg, DOMAIN, headers, query_apikey)
 }
 
 async fn api_versions(
@@ -258,18 +209,28 @@ async fn language_profiles(
     .into_response()
 }
 
+async fn quality_definitions(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::quality_definitions_list(st, DOMAIN, headers, q).await
+}
+
+async fn custom_formats(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::custom_formats_list(st, DOMAIN, headers, q).await
+}
+
 async fn tags_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    match st.control.sonarr_compat_tags().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::tags_list(st, DOMAIN, headers, q).await
 }
 
 async fn tags_create(
@@ -278,18 +239,7 @@ async fn tags_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let label = body
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    match st.control.sonarr_compat_tag_create(&label).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::tags_create(st, DOMAIN, headers, q, body).await
 }
 
 async fn tags_update(
@@ -299,18 +249,7 @@ async fn tags_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let label = body
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    match st.control.sonarr_compat_tag_create(&label).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::tags_update(st, DOMAIN, headers, q, body).await
 }
 
 async fn series_list(
@@ -544,24 +483,12 @@ async fn episode_file_get(
     }
 }
 
-async fn record_command_entry(cmd: Value) {
-    let mut guard = COMMAND_LOG.write().await;
-    if guard.len() >= 64 {
-        guard.pop_front();
-    }
-    guard.push_back(cmd);
-}
-
 async fn command_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let items: Vec<Value> = COMMAND_LOG.read().await.iter().rev().cloned().collect();
-    Json(Value::Array(items)).into_response()
+    arr_compat::command_list(st, DOMAIN, headers, q).await
 }
 
 async fn command_get(
@@ -570,18 +497,7 @@ async fn command_get(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let guard = COMMAND_LOG.read().await;
-    if let Some(found) = guard
-        .iter()
-        .find(|c| c.get("id").and_then(Value::as_u64) == Some(id))
-    {
-        Json(found.clone()).into_response()
-    } else {
-        json_err(StatusCode::NOT_FOUND, format!("command {id} not found"))
-    }
+    arr_compat::command_get(st, DOMAIN, headers, id, q).await
 }
 
 async fn command_post(
@@ -590,40 +506,32 @@ async fn command_post(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let cmd_name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
-    let started = Utc::now();
-    let outcome = st.control.sonarr_compat_command(body.clone()).await;
-    let id = COMMAND_SEQ.fetch_add(1, Ordering::SeqCst);
-    match outcome {
-        Ok(res) => {
-            let ended = Utc::now();
-            let entry = json!({
-                "id": id,
-                "name": cmd_name,
-                "commandName": cmd_name,
-                "message": "Completed",
-                "body": body,
-                "priority": "normal",
-                "status": "completed",
-                "result": "successful",
-                "queued": started.to_rfc3339(),
-                "started": started.to_rfc3339(),
-                "ended": ended.to_rfc3339(),
-                "trigger": "manual",
-                "monarrResult": res,
-            });
-            record_command_entry(entry.clone()).await;
-            (StatusCode::CREATED, Json(entry)).into_response()
-        }
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::command_post(st, DOMAIN, headers, q, body).await
+}
+
+async fn manual_import_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ManualImportQuery>,
+) -> Response {
+    arr_compat::manual_import_get(st, DOMAIN, headers, q).await
+}
+
+async fn manual_import_post(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await
+}
+
+async fn health_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::health_list(st, DOMAIN, headers, q).await
 }
 
 async fn release_push(

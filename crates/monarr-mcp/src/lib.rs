@@ -188,7 +188,7 @@ impl McpServer {
             },
             {
                 "name": "monarr_library_add",
-                "description": "Add a new TV series, movie, music album, book, audiobook, comic, manga, adult scene, or feed to the unified catalog.",
+                "description": "Add a new TV series, movie, music album, book, audiobook, comic, manga, adult scene, or feed to the unified catalog (auto-hydrates native metadata & artwork when TMDB/TVMaze IDs or title match).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["kind", "title"],
@@ -197,6 +197,10 @@ impl McpServer {
                         "title": { "type": "string" },
                         "year": { "type": "integer" },
                         "external_id": { "type": "string" },
+                        "tmdb_id": { "type": "integer" },
+                        "tvdb_id": { "type": "integer" },
+                        "tvmaze_id": { "type": "integer" },
+                        "imdb_id": { "type": "string" },
                         "quality_profile": { "type": "string" },
                         "monitored": { "type": "boolean" }
                     }
@@ -246,6 +250,34 @@ impl McpServer {
                 "name": "monarr_mediaserver_status",
                 "description": "Inspect built-in MediaServer status (Web Player, Jellyfin-compat API, HW transcode mode, indexed playable files).",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_status",
+                "description": "Inspect connected Plex Media Server health, sections, active stream count, and recent coalesced scans.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_sessions",
+                "description": "List live active Plex playback sessions (Direct Play vs Transcode, user, player, progress).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_drift",
+                "description": "Run 3-way Plex drift audit across Disk, Monarr Catalog, and Plex Library (missing_in_plex, unmatched, plex_only, stale).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_plex_scan",
+                "description": "Trigger a targeted path-scoped Plex library scan (defaults to dry_run=true; pass dry_run=false with confirm_token when required).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Monarr or Plex folder path to scan" },
+                        "section_key": { "type": "string", "description": "Optional Plex library section key (auto-resolved from path if omitted)" },
+                        "dry_run": { "type": "boolean", "description": "Default true; set false to actually call Plex refresh" },
+                        "confirm_token": { "type": "string", "description": "Confirmation token returned when dry_run=false requires explicit confirm" }
+                    }
+                }
             },
             {
                 "name": "monarr_secrets_status",
@@ -331,6 +363,69 @@ impl McpServer {
             Value::Array(a) => a,
             _ => Vec::new(),
         };
+        if let Value::Array(meta_ops) = json!([
+            {
+                "name": "monarr_metadata_status",
+                "description": "Inspect Monarr native metadata & artwork coverage (TMDB key state, missing posters/fanart/overviews/external IDs, backfill queue, sidecar config).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_metadata_lookup",
+                "description": "Search TMDB/TVMaze for verified movies or TV shows (titles, years, IDs, overviews, posters, fanart, and whether already in Monarr library).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["kind", "query"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["movie", "tv"] },
+                        "query": { "type": "string", "description": "Movie or TV series search title" },
+                        "year": { "type": "integer", "description": "Optional release year filter" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_metadata_refresh",
+                "description": "Hydrate or backfill native TMDB/TVMaze/Plex/sidecar metadata and artwork for one catalog item or missing library items.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": { "type": "string", "description": "Optional specific catalog item ID to refresh" },
+                        "kind": { "type": "string", "enum": ["tv", "movie"], "description": "Optional media kind filter for batch backfill" },
+                        "missing_only": { "type": "boolean", "description": "Default true; only process items missing poster/fanart/overview" },
+                        "force": { "type": "boolean", "description": "Bypass retry backoff and re-fetch" },
+                        "limit": { "type": "integer", "description": "Maximum items per batch (default 50, max 250)" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_artwork_candidates",
+                "description": "List available poster or fanart artwork candidates for a catalog item across TMDB, Plex, local sidecars, and pinned sources.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id"],
+                    "properties": {
+                        "item_id": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["poster", "fanart"], "description": "Default poster" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_artwork_pin",
+                "description": "Pin a chosen poster/fanart source for a catalog item so automated refreshes never overwrite it, or unpin to restore auto selection.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["item_id", "kind"],
+                    "properties": {
+                        "item_id": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["poster", "fanart"] },
+                        "source": { "type": "string", "description": "tmdb | tvmaze | plex | sidecar | custom | arr_legacy" },
+                        "source_ref": { "type": "string", "description": "Candidate URL or local sidecar/Plex ref" },
+                        "unpin": { "type": "boolean", "description": "Set true to unpin and revert to automatic selection" }
+                    }
+                }
+            }
+        ]) {
+            base.extend(meta_ops);
+        }
         if let Value::Array(bt_ops) = json!([
             {
                 "name": "monarr_transfer_inspect",
@@ -1773,6 +1868,108 @@ impl McpServer {
                 })))
             }
             "monarr_mediaserver_status" => self.control.mediaserver_status().await,
+            "monarr_plex_status" => self.control.plex_status().await,
+            "monarr_plex_sessions" => {
+                let res = self.control.plex_sessions().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_plex_drift" => {
+                let res = self.control.plex_drift().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_plex_scan" => {
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let action_desc = format!(
+                    "plex_scan:section={:?}:path={:?}",
+                    args.get("section_key").and_then(|v| v.as_str()),
+                    args.get("path").and_then(|v| v.as_str()),
+                );
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                    if self.cfg.require_explicit_confirm_for_destructive {
+                        let provided = args.get("confirm_token").and_then(|v| v.as_str());
+                        if let Err(token) = self.check_or_issue_confirm(&action_desc, provided) {
+                            self.audit(
+                                name,
+                                &action_desc,
+                                true,
+                                false,
+                                "confirmation_required",
+                                &action_desc,
+                            )
+                            .await;
+                            return Ok(json!({
+                                "confirmation_required": true,
+                                "dry_run": true,
+                                "confirm_token": token,
+                                "expires_in_secs": 300,
+                                "tool": name,
+                                "planned_action": action_desc,
+                                "message": "Re-invoke with confirm_token to execute live Plex scan."
+                            }));
+                        }
+                    }
+                }
+                let res = self
+                    .control
+                    .plex_scan(json!({
+                        "path": args.get("path").and_then(|v| v.as_str()),
+                        "section_key": args.get("section_key").and_then(|v| v.as_str()),
+                        "dry_run": dry_run,
+                    }))
+                    .await?;
+                self.audit(name, &action_desc, dry_run, !dry_run, "ok", "plex_scan")
+                    .await;
+                Ok(res)
+            }
+            "monarr_metadata_status" => self.control.metadata_status().await,
+            "monarr_metadata_lookup" => {
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("tv");
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MonarrError::Parse("missing 'query'".into()))?;
+                let year = args.get("year").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let res = self.control.metadata_lookup(kind, query, year).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_metadata_refresh" => {
+                self.check_read_only(name, "metadata_refresh").await?;
+                let res = self.control.metadata_refresh(args).await?;
+                self.audit(name, "metadata_refresh", false, true, "ok", "refreshed")
+                    .await;
+                Ok(res)
+            }
+            "monarr_artwork_candidates" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("poster");
+                let res = self.control.artwork_candidates(item_id, kind).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_artwork_pin" => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                self.check_read_only(name, "artwork_pin").await?;
+                let res = self.control.artwork_pin(&item_id, args).await?;
+                self.audit(name, "artwork_pin", false, true, "ok", &item_id)
+                    .await;
+                Ok(res)
+            }
             "monarr_secrets_status" => self.control.secrets_list().await,
             "monarr_btn_intel" => {
                 let res = self.control.guardian_btn_intel().await?;
@@ -3111,6 +3308,15 @@ mod tests {
             "monarr_youtube_channel_add",
             "monarr_youtube_poll",
             "monarr_youtube_grab",
+            "monarr_plex_status",
+            "monarr_plex_sessions",
+            "monarr_plex_drift",
+            "monarr_plex_scan",
+            "monarr_metadata_status",
+            "monarr_metadata_lookup",
+            "monarr_metadata_refresh",
+            "monarr_artwork_candidates",
+            "monarr_artwork_pin",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
@@ -3179,6 +3385,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied_yt_grab["result"]["isError"], true);
+
+        let denied_meta_refresh = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_metadata_refresh",
+                    "arguments": { "missing_only": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_meta_refresh["result"]["isError"], true);
+
+        let denied_art_pin = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_artwork_pin",
+                    "arguments": {
+                        "item_id": "tv-1",
+                        "kind": "poster",
+                        "source": "tmdb",
+                        "source_ref": "https://image.tmdb.org/t/p/w342/x.jpg"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_art_pin["result"]["isError"], true);
 
         let allowed_yt_channels = mcp
             .handle_jsonrpc(json!({

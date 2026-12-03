@@ -1,6 +1,6 @@
 use crate::error::{MonarrError, Result};
 use crate::secret::SecretString;
-use crate::types::{DeletePolicy, ImportMode, ModuleId, TransferBackendKind};
+use crate::types::{DeletePolicy, ImportMode, MediaKind, ModuleId, TransferBackendKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ pub struct MonarrConfig {
     pub horizon: HorizonConfig,
     pub email: EmailConfig,
     pub globe: GlobeConfig,
+    pub plex: PlexConfig,
 }
 
 impl MonarrConfig {
@@ -54,6 +55,26 @@ impl MonarrConfig {
             .db_path
             .clone()
             .unwrap_or_else(|| self.general.data_dir.join("monarr.db"))
+    }
+
+    /// Resolve effective Plex configuration, transparently falling back to legacy
+    /// `media.plex_refresh_url` and `media.plex_token` when dedicated `[plex]` fields are unset.
+    /// Leaves `sections` empty when unconfigured so `PlexEngine` syncs and scans both TV and Movie libraries.
+    pub fn effective_plex_config(&self) -> PlexConfig {
+        let mut eff = self.plex.clone();
+        if eff.url.as_ref().is_none_or(|s| s.trim().is_empty()) {
+            eff.url = self.media.plex_refresh_url.clone();
+        }
+        if eff.token.as_ref().is_none_or(|s| s.is_empty()) {
+            eff.token = self.media.plex_token.clone();
+        }
+        if !eff.enabled
+            && eff.url.as_ref().is_some_and(|s| !s.trim().is_empty())
+            && eff.token.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            eff.enabled = true;
+        }
+        eff
     }
 
     /// Returns a JSON representation with all `SecretString` fields redacted automatically.
@@ -115,10 +136,15 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         &mut updated.web.sonarr_compat_api_key,
         &prev.web.sonarr_compat_api_key,
     );
+    keep_if_redacted(
+        &mut updated.web.radarr_compat_api_key,
+        &prev.web.radarr_compat_api_key,
+    );
     keep_if_redacted(&mut updated.mcp.auth_token, &prev.mcp.auth_token);
     keep_if_redacted(&mut updated.media.tmdb_api_key, &prev.media.tmdb_api_key);
     keep_if_redacted(&mut updated.media.tvdb_api_key, &prev.media.tvdb_api_key);
     keep_if_redacted(&mut updated.media.plex_token, &prev.media.plex_token);
+    keep_if_redacted(&mut updated.plex.token, &prev.plex.token);
     keep_if_redacted(
         &mut updated.media.opensubtitles_api_key,
         &prev.media.opensubtitles_api_key,
@@ -201,6 +227,35 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MutationPolicy {
+    pub lock_runtime_mutations: bool,
+    pub allow_tv_in_shadow: bool,
+    pub allow_movies_in_shadow: bool,
+}
+
+impl MutationPolicy {
+    pub fn allows_kind(&self, kind: MediaKind) -> bool {
+        if !self.lock_runtime_mutations {
+            return true;
+        }
+        match kind {
+            MediaKind::Tv => self.allow_tv_in_shadow,
+            MediaKind::Movie => self.allow_movies_in_shadow,
+            _ => false,
+        }
+    }
+
+    pub fn ensure_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
+        if !self.allows_kind(kind) {
+            return Err(MonarrError::Policy(format!(
+                "runtime mutations are locked in config; '{action}' refused"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -212,9 +267,23 @@ pub struct GeneralConfig {
     pub shutdown_timeout_secs: u64,
     /// When true, ControlPlane refuses runtime module toggles, config patches, and write operations.
     pub lock_runtime_mutations: bool,
-    /// When true, TV-domain mutations (`tv-sonarr` grabs/imports/monitoring/compat) are allowed
-    /// even while `lock_runtime_mutations` keeps Movies/Radarr, Guardian, and config patches locked.
+    /// When true, TV-domain mutations (`tv` grabs/imports/monitoring/compat) are allowed
+    /// even while `lock_runtime_mutations` keeps other domains, Guardian, and config patches locked.
     pub allow_tv_mutations_in_shadow: bool,
+    /// When true, Movie-domain mutations (`movies` grabs/imports/monitoring/compat) are allowed
+    /// even while `lock_runtime_mutations` is enabled.
+    #[serde(default)]
+    pub allow_movie_mutations_in_shadow: bool,
+}
+
+impl GeneralConfig {
+    pub fn mutation_policy(&self) -> MutationPolicy {
+        MutationPolicy {
+            lock_runtime_mutations: self.lock_runtime_mutations,
+            allow_tv_in_shadow: self.allow_tv_mutations_in_shadow,
+            allow_movies_in_shadow: self.allow_movie_mutations_in_shadow,
+        }
+    }
 }
 
 impl Default for GeneralConfig {
@@ -228,6 +297,7 @@ impl Default for GeneralConfig {
             shutdown_timeout_secs: 15,
             lock_runtime_mutations: false,
             allow_tv_mutations_in_shadow: false,
+            allow_movie_mutations_in_shadow: false,
         }
     }
 }
@@ -266,6 +336,7 @@ pub struct ModulesConfig {
     pub live_tv: bool,
     pub horizon: bool,
     pub mediaserver: bool,
+    pub plex: bool,
     pub web: bool,
     pub mcp: bool,
 }
@@ -304,6 +375,7 @@ impl Default for ModulesConfig {
             live_tv: false,
             horizon: true,
             mediaserver: true,
+            plex: true,
             web: true,
             mcp: true,
         }
@@ -344,6 +416,7 @@ impl ModulesConfig {
             ModuleId::LiveTv => self.live_tv,
             ModuleId::Horizon => self.horizon,
             ModuleId::MediaServer => self.mediaserver,
+            ModuleId::Plex => self.plex,
             ModuleId::Web => self.web,
             ModuleId::Mcp => self.mcp,
         }
@@ -382,6 +455,7 @@ impl ModulesConfig {
             ModuleId::LiveTv => self.live_tv = enabled,
             ModuleId::Horizon => self.horizon = enabled,
             ModuleId::MediaServer => self.mediaserver = enabled,
+            ModuleId::Plex => self.plex = enabled,
             ModuleId::Web => self.web = enabled,
             ModuleId::Mcp => self.mcp = enabled,
         }
@@ -408,6 +482,12 @@ pub struct WebConfig {
     pub enable_sonarr_compat: bool,
     /// Optional dedicated API key for `/sonarr/api/v3/*` (falls back to `web.auth_token` if unset).
     pub sonarr_compat_api_key: Option<SecretString>,
+    /// Opt-in Radarr v3/v5 API compatibility shim mounted at `/radarr/api/v3/...`.
+    #[serde(default)]
+    pub enable_radarr_compat: bool,
+    /// Optional dedicated API key for `/radarr/api/v3/*` (falls back to `web.auth_token` if unset).
+    #[serde(default)]
+    pub radarr_compat_api_key: Option<SecretString>,
     /// Optional URL of the local `monarr-assistant` sidecar (`http://127.0.0.1:8788`).
     pub assistant_url: Option<String>,
     /// Optional URL of the living-room TV gateway alert queue (`http://127.0.0.1:8765`).
@@ -446,6 +526,8 @@ impl Default for WebConfig {
             enable_qbit_compat: false,
             enable_sonarr_compat: false,
             sonarr_compat_api_key: None,
+            enable_radarr_compat: false,
+            radarr_compat_api_key: None,
             assistant_url: Some("http://127.0.0.1:8788".to_string()),
             tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
             assistant_auto_triage: true,
@@ -686,14 +768,22 @@ pub struct TransmissionConfig {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexerKind {
+    #[default]
     Torznab,
     Newznab,
     Gazelle,
     Unit3d,
     BtnJsonRpc,
+    Ptp,
+    Hdbits,
+    BeyondHd,
+    FileList,
+    Avistaz,
+    TorrentRss,
+    Nyaa,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,7 +795,13 @@ pub struct IndexerConfig {
     #[serde(default)]
     pub api_key: Option<SecretString>,
     #[serde(default)]
+    pub api_user: Option<SecretString>,
+    #[serde(default)]
+    pub passkey: Option<SecretString>,
+    #[serde(default)]
     pub cookie: Option<SecretString>,
+    #[serde(default)]
+    pub extra_params: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_rpm")]
@@ -736,6 +832,34 @@ pub struct IndexerConfig {
     /// Optional egress group tag for static-IP accountability.
     #[serde(default)]
     pub egress_group: Option<String>,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: IndexerKind::Torznab,
+            url: String::new(),
+            api_key: None,
+            api_user: None,
+            passkey: None,
+            cookie: None,
+            extra_params: BTreeMap::new(),
+            enabled: default_true(),
+            requests_per_minute: default_rpm(),
+            burst: default_burst(),
+            priority: default_priority(),
+            categories: Vec::new(),
+            rss_interval_secs: None,
+            max_queries_per_hour: None,
+            interactive_reserve: None,
+            hunt_enabled: default_true(),
+            proxy_url: None,
+            ignore_env_proxy: None,
+            egress_group: None,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -805,10 +929,20 @@ pub struct MediaConfig {
     pub tv_automation_dry_run: bool,
     /// When non-empty, restrict automated TV RSS grabs and unbound TV completion imports to these item IDs.
     pub tv_canary_item_ids: Vec<String>,
-    /// Category assigned to TV downloads in qBittorrent (e.g. `"tv-sonarr"`).
+    /// Category assigned to TV downloads in qBittorrent (e.g. `"tv"` or `"tv-sonarr"`).
     pub tv_download_category: String,
     /// Interval in seconds between periodic TV metadata/episode refreshes.
     pub tv_metadata_refresh_interval_secs: u64,
+    /// Master toggle for automated Movie RSS sync and backlog grabbing.
+    pub movie_automation_enabled: bool,
+    /// Safe default: simulate Movie RSS grabs until ready for canary/cutover.
+    pub movie_automation_dry_run: bool,
+    /// When non-empty, restrict automated Movie RSS grabs and unbound Movie completion imports to these item IDs.
+    pub movie_canary_item_ids: Vec<String>,
+    /// Category assigned to Movie downloads in qBittorrent (e.g. `"movies"` or `"radarr"`).
+    pub movie_download_category: String,
+    /// Interval in seconds between periodic Movie metadata/availability refreshes.
+    pub movie_metadata_refresh_interval_secs: u64,
     /// Optional Plex server base URL (e.g. `"http://127.0.0.1:32400"`).
     pub plex_refresh_url: Option<String>,
     /// Optional Plex authentication token (`X-Plex-Token`).
@@ -817,6 +951,12 @@ pub struct MediaConfig {
     pub plex_tv_section_id: Option<u32>,
     /// Optional list of Plex TV section IDs to refresh on TV import (e.g. `[2, 6]` for TV + Kids TV).
     pub plex_tv_section_ids: Vec<u32>,
+    /// Optional single Plex Movie section ID to refresh on Movie import.
+    #[serde(default)]
+    pub plex_movie_section_id: Option<u32>,
+    /// Optional list of Plex Movie section IDs to refresh on Movie import.
+    #[serde(default)]
+    pub plex_movie_section_ids: Vec<u32>,
     /// When true, scale TV RSS polling between `rss_hot_interval_secs` (near predicted air/drop windows)
     /// and `rss_quiet_interval_secs` (off-hours) using timezone/DST-aware release-lag history.
     #[serde(default = "default_true")]
@@ -827,6 +967,24 @@ pub struct MediaConfig {
     /// Hot-window TV RSS polling interval in seconds (default 10m).
     #[serde(default = "default_rss_hot_interval_secs")]
     pub rss_hot_interval_secs: u64,
+    /// Bounded on-disk LRU cache size in MiB for all locally cached posters & fanart.
+    #[serde(default = "default_artwork_cache_max_mb")]
+    pub artwork_cache_max_mb: u64,
+    /// Read existing `poster.jpg`/`fanart.jpg` sidecar files from local media folders when present.
+    #[serde(default = "default_true")]
+    pub artwork_sidecar_read: bool,
+    /// Opt-in: write cached `poster.jpg`/`fanart.jpg` sidecar files into local media folders.
+    #[serde(default)]
+    pub artwork_sidecar_write: bool,
+    /// Enable low-priority background metadata/artwork backfill for catalog items.
+    #[serde(default = "default_true")]
+    pub metadata_backfill_enabled: bool,
+    /// Minimum age in seconds between periodic full metadata refreshes per item (default 24h).
+    #[serde(default = "default_metadata_refresh_interval_secs")]
+    pub metadata_refresh_interval_secs: u64,
+    /// Optional TMDB API v3 base URL override (defaults to `https://api.themoviedb.org/3`).
+    #[serde(default)]
+    pub tmdb_base_url: Option<String>,
 }
 
 fn default_rss_quiet_interval_secs() -> u64 {
@@ -835,8 +993,49 @@ fn default_rss_quiet_interval_secs() -> u64 {
 fn default_rss_hot_interval_secs() -> u64 {
     600
 }
+fn default_artwork_cache_max_mb() -> u64 {
+    64
+}
+fn default_metadata_refresh_interval_secs() -> u64 {
+    86400
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainAutomationConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub canary_item_ids: Vec<String>,
+    pub download_category: String,
+    pub metadata_refresh_interval_secs: u64,
+}
 
 impl MediaConfig {
+    pub fn domain_automation(&self, kind: MediaKind) -> DomainAutomationConfig {
+        match kind {
+            MediaKind::Tv => DomainAutomationConfig {
+                enabled: self.tv_automation_enabled,
+                dry_run: self.tv_automation_dry_run,
+                canary_item_ids: self.tv_canary_item_ids.clone(),
+                download_category: self.tv_download_category.clone(),
+                metadata_refresh_interval_secs: self.tv_metadata_refresh_interval_secs,
+            },
+            MediaKind::Movie => DomainAutomationConfig {
+                enabled: self.movie_automation_enabled,
+                dry_run: self.movie_automation_dry_run,
+                canary_item_ids: self.movie_canary_item_ids.clone(),
+                download_category: self.movie_download_category.clone(),
+                metadata_refresh_interval_secs: self.movie_metadata_refresh_interval_secs,
+            },
+            _ => DomainAutomationConfig {
+                enabled: false,
+                dry_run: true,
+                canary_item_ids: Vec::new(),
+                download_category: String::new(),
+                metadata_refresh_interval_secs: self.metadata_refresh_interval_secs,
+            },
+        }
+    }
+
     pub fn resolved_plex_tv_section_ids(&self) -> Vec<u32> {
         let mut ids = self.plex_tv_section_ids.clone();
         if let Some(single) = self.plex_tv_section_id {
@@ -845,6 +1044,24 @@ impl MediaConfig {
             }
         }
         ids
+    }
+
+    pub fn resolved_plex_movie_section_ids(&self) -> Vec<u32> {
+        let mut ids = self.plex_movie_section_ids.clone();
+        if let Some(single) = self.plex_movie_section_id {
+            if !ids.contains(&single) {
+                ids.push(single);
+            }
+        }
+        ids
+    }
+
+    pub fn resolved_plex_section_ids(&self, kind: MediaKind) -> Vec<u32> {
+        match kind {
+            MediaKind::Tv => self.resolved_plex_tv_section_ids(),
+            MediaKind::Movie => self.resolved_plex_movie_section_ids(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -865,15 +1082,28 @@ impl Default for MediaConfig {
             tv_automation_enabled: false,
             tv_automation_dry_run: true,
             tv_canary_item_ids: Vec::new(),
-            tv_download_category: "tv-sonarr".to_string(),
+            tv_download_category: "tv".to_string(),
             tv_metadata_refresh_interval_secs: 21600,
+            movie_automation_enabled: false,
+            movie_automation_dry_run: true,
+            movie_canary_item_ids: Vec::new(),
+            movie_download_category: "movies".to_string(),
+            movie_metadata_refresh_interval_secs: 21600,
             plex_refresh_url: None,
             plex_token: None,
             plex_tv_section_id: None,
             plex_tv_section_ids: Vec::new(),
+            plex_movie_section_id: None,
+            plex_movie_section_ids: Vec::new(),
             adaptive_rss_windows: true,
             rss_quiet_interval_secs: 2700,
             rss_hot_interval_secs: 600,
+            artwork_cache_max_mb: 64,
+            artwork_sidecar_read: true,
+            artwork_sidecar_write: false,
+            metadata_backfill_enabled: true,
+            metadata_refresh_interval_secs: 86400,
+            tmdb_base_url: None,
         }
     }
 }
@@ -1841,6 +2071,56 @@ impl Default for GlobeConfig {
 impl GlobeConfig {
     pub fn clamped_tick_ms(&self) -> u64 {
         self.tick_ms.clamp(250, 5000)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlexPathMapping {
+    pub monarr_prefix: String,
+    pub plex_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlexConfig {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub token: Option<SecretString>,
+    pub machine_id: Option<String>,
+    pub client_identifier: Option<String>,
+    pub sections: Vec<u32>,
+    pub path_mappings: Vec<PlexPathMapping>,
+    pub scan_debounce_secs: u64,
+    pub sync_interval_secs: u64,
+    pub session_poll_fallback_secs: u64,
+    /// `"off"` | `"fallback"` | `"prefer_plex"`
+    pub artwork_mode: String,
+    pub artwork_cache_max_mb: u64,
+    pub defer_maintenance_during_streams: bool,
+    pub mask_usernames_in_ui: bool,
+    pub log_player_ips: bool,
+}
+
+impl Default for PlexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            token: None,
+            machine_id: None,
+            client_identifier: None,
+            sections: Vec::new(),
+            path_mappings: Vec::new(),
+            scan_debounce_secs: 8,
+            sync_interval_secs: 21600,
+            session_poll_fallback_secs: 30,
+            artwork_mode: "fallback".to_string(),
+            artwork_cache_max_mb: 64,
+            defer_maintenance_during_streams: true,
+            mask_usernames_in_ui: false,
+            log_player_ips: false,
+        }
     }
 }
 

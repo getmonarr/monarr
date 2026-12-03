@@ -1,7 +1,11 @@
 use crate::error::{MonarrError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -138,9 +142,82 @@ impl MmdbValue {
     }
 }
 
+const MAX_MMDB_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+enum MmdbBacking {
+    Memory(Vec<u8>),
+    #[cfg(unix)]
+    File {
+        file: std::fs::File,
+        len: usize,
+    },
+    #[cfg(not(unix))]
+    File {
+        file: Mutex<std::fs::File>,
+        len: usize,
+    },
+}
+
+impl MmdbBacking {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(v) => v.len(),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    fn read_exact_at(&self, start: usize, dst: &mut [u8]) -> Result<()> {
+        let end = start
+            .checked_add(dst.len())
+            .ok_or_else(|| MonarrError::Config("MMDB integer overflow".into()))?;
+        if end > self.len() {
+            return Err(MonarrError::Config("MMDB unexpected EOF".into()));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Memory(v) => {
+                dst.copy_from_slice(&v[start..end]);
+                Ok(())
+            }
+            #[cfg(unix)]
+            Self::File { file, .. } => file
+                .read_exact_at(dst, start as u64)
+                .map_err(|e| MonarrError::Config(format!("MMDB file read failed: {e}"))),
+            #[cfg(not(unix))]
+            Self::File { file, .. } => {
+                let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .seek(SeekFrom::Start(start as u64))
+                    .and_then(|_| guard.read_exact(dst))
+                    .map_err(|e| MonarrError::Config(format!("MMDB file read failed: {e}")))
+            }
+        }
+    }
+
+    fn read_u8_at(&self, pos: usize) -> Result<u8> {
+        let mut b = [0u8; 1];
+        self.read_exact_at(pos, &mut b)?;
+        Ok(b[0])
+    }
+
+    fn read_vec_at(&self, start: usize, len: usize) -> Result<Vec<u8>> {
+        if len > MAX_MMDB_VALUE_BYTES {
+            return Err(MonarrError::Config(
+                "MMDB value length exceeds 4 MB safety limit".into(),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact_at(start, &mut buf)?;
+        Ok(buf)
+    }
+}
+
 /// Pure-safe-Rust MaxMind DB v2 reader (`#[forbid(unsafe_code)]` compliant).
 pub struct MmdbReader {
-    data: Vec<u8>,
+    data: MmdbBacking,
     metadata: MmdbMetadata,
     tree_size: usize,
     data_start: usize,
@@ -158,15 +235,34 @@ impl std::fmt::Debug for MmdbReader {
 
 impl MmdbReader {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).map_err(|e| {
-            MonarrError::Config(format!("failed to read MMDB '{}': {e}", path.display()))
+        let file = std::fs::File::open(path).map_err(|e| {
+            MonarrError::Config(format!("failed to open MMDB '{}': {e}", path.display()))
         })?;
-        Self::from_bytes(bytes)
+        let len_u64 = file
+            .metadata()
+            .map_err(|e| MonarrError::Config(format!("failed to stat MMDB '{}': {e}", path.display())))?
+            .len();
+        let len = usize::try_from(len_u64)
+            .map_err(|_| MonarrError::Config("MMDB file too large for address space".into()))?;
+        #[cfg(unix)]
+        let backing = MmdbBacking::File { file, len };
+        #[cfg(not(unix))]
+        let backing = MmdbBacking::File {
+            file: Mutex::new(file),
+            len,
+        };
+        Self::from_backing(backing)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let tail_start = bytes.len().saturating_sub(128 * 1024);
-        let tail = &bytes[tail_start..];
+        Self::from_backing(MmdbBacking::Memory(bytes))
+    }
+
+    fn from_backing(data: MmdbBacking) -> Result<Self> {
+        let total_len = data.len();
+        let tail_start = total_len.saturating_sub(128 * 1024);
+        let tail_len = total_len - tail_start;
+        let tail = data.read_vec_at(tail_start, tail_len)?;
         let rel_pos = tail
             .windows(METADATA_MARKER.len())
             .rposition(|w| w == METADATA_MARKER)
@@ -174,7 +270,7 @@ impl MmdbReader {
                 MonarrError::Config("invalid MMDB file: MaxMind metadata marker not found".into())
             })?;
         let meta_offset = tail_start + rel_pos + METADATA_MARKER.len();
-        let (meta_val, _) = decode_data_value(&bytes, meta_offset, meta_offset, 0)?;
+        let (meta_val, _) = decode_data_value(&data, meta_offset, meta_offset, 0)?;
 
         let node_count = meta_val
             .get("node_count")
@@ -218,7 +314,7 @@ impl MmdbReader {
         }
 
         let mut reader = Self {
-            data: bytes,
+            data,
             metadata: MmdbMetadata {
                 node_count,
                 record_size,
@@ -256,10 +352,11 @@ impl MmdbReader {
         let rs = self.metadata.record_size as usize;
         let node_size = (rs * 2) / 8;
         let base = node as usize * node_size;
-        if base + node_size > self.tree_size {
+        if base + node_size > self.tree_size || node_size > 8 {
             return Err(MonarrError::Config("MMDB node index out of bounds".into()));
         }
-        let b = &self.data[base..base + node_size];
+        let mut b = [0u8; 8];
+        self.data.read_exact_at(base, &mut b[..node_size])?;
         let val = match self.metadata.record_size {
             24 => {
                 let off = if bit == 0 { 0 } else { 3 };
@@ -331,7 +428,7 @@ impl MmdbReader {
 }
 
 fn decode_data_value(
-    buf: &[u8],
+    src: &MmdbBacking,
     data_start: usize,
     pos: usize,
     depth: usize,
@@ -339,15 +436,15 @@ fn decode_data_value(
     if depth > MAX_DECODE_DEPTH {
         return Err(MonarrError::Config("MMDB data recursion depth exceeded".into()));
     }
-    let ctrl = *buf
-        .get(pos)
-        .ok_or_else(|| MonarrError::Config("MMDB unexpected EOF reading control byte".into()))?;
+    let ctrl = src
+        .read_u8_at(pos)
+        .map_err(|_| MonarrError::Config("MMDB unexpected EOF reading control byte".into()))?;
     let mut next = pos + 1;
     let mut ty = ctrl >> 5;
     if ty == 0 {
-        let ext = *buf
-            .get(next)
-            .ok_or_else(|| MonarrError::Config("MMDB unexpected EOF reading extended type".into()))?;
+        let ext = src
+            .read_u8_at(next)
+            .map_err(|_| MonarrError::Config("MMDB unexpected EOF reading extended type".into()))?;
         next += 1;
         ty = ext + 7;
     }
@@ -358,20 +455,22 @@ fn decode_data_value(
         let val_bits = (ctrl & 0x07) as usize;
         let ptr_rel = match ptr_size {
             0 => {
-                let b0 = *buf
-                    .get(next)
-                    .ok_or_else(|| MonarrError::Config("MMDB truncated pointer".into()))?
+                let b0 = src
+                    .read_u8_at(next)
+                    .map_err(|_| MonarrError::Config("MMDB truncated pointer".into()))?
                     as usize;
                 next += 1;
                 (val_bits << 8) | b0
             }
             1 => {
-                let b = read_slice(buf, next, 2)?;
+                let mut b = [0u8; 2];
+                src.read_exact_at(next, &mut b)?;
                 next += 2;
                 ((val_bits << 16) | ((b[0] as usize) << 8) | (b[1] as usize)) + 2048
             }
             2 => {
-                let b = read_slice(buf, next, 3)?;
+                let mut b = [0u8; 3];
+                src.read_exact_at(next, &mut b)?;
                 next += 3;
                 ((val_bits << 24)
                     | ((b[0] as usize) << 16)
@@ -380,14 +479,15 @@ fn decode_data_value(
                     + 526_336
             }
             3 => {
-                let b = read_slice(buf, next, 4)?;
+                let mut b = [0u8; 4];
+                src.read_exact_at(next, &mut b)?;
                 next += 4;
-                u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+                u32::from_be_bytes(b) as usize
             }
             _ => unreachable!(),
         };
         let target = data_start + ptr_rel;
-        let (val, _) = decode_data_value(buf, data_start, target, depth + 1)?;
+        let (val, _) = decode_data_value(src, data_start, target, depth + 1)?;
         return Ok((val, next));
     }
 
@@ -396,18 +496,20 @@ fn decode_data_value(
         if raw < 29 {
             raw
         } else if raw == 29 {
-            let b0 = *buf
-                .get(next)
-                .ok_or_else(|| MonarrError::Config("MMDB truncated length".into()))?
+            let b0 = src
+                .read_u8_at(next)
+                .map_err(|_| MonarrError::Config("MMDB truncated length".into()))?
                 as usize;
             next += 1;
             29 + b0
         } else if raw == 30 {
-            let b = read_slice(buf, next, 2)?;
+            let mut b = [0u8; 2];
+            src.read_exact_at(next, &mut b)?;
             next += 2;
             285 + (((b[0] as usize) << 8) | (b[1] as usize))
         } else {
-            let b = read_slice(buf, next, 3)?;
+            let mut b = [0u8; 3];
+            src.read_exact_at(next, &mut b)?;
             next += 3;
             65_821 + (((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize))
         }
@@ -415,26 +517,31 @@ fn decode_data_value(
 
     match ty {
         2 => {
-            let s = read_slice(buf, next, payload_len)?;
-            let text = String::from_utf8_lossy(s).into_owned();
+            let s = src.read_vec_at(next, payload_len)?;
+            let text = String::from_utf8_lossy(&s).into_owned();
             Ok((MmdbValue::Utf8String(text), next + payload_len))
         }
         3 => {
             if payload_len != 8 {
                 return Err(MonarrError::Config("MMDB invalid double length".into()));
             }
-            let b = read_slice(buf, next, 8)?;
-            let v = f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let mut b = [0u8; 8];
+            src.read_exact_at(next, &mut b)?;
+            let v = f64::from_be_bytes(b);
             Ok((MmdbValue::Double(v), next + 8))
         }
         4 => {
-            let b = read_slice(buf, next, payload_len)?;
-            Ok((MmdbValue::Bytes(b.to_vec()), next + payload_len))
+            let b = src.read_vec_at(next, payload_len)?;
+            Ok((MmdbValue::Bytes(b), next + payload_len))
         }
         5 | 6 | 9 => {
-            let b = read_slice(buf, next, payload_len)?;
+            if payload_len > 8 {
+                return Err(MonarrError::Config("MMDB invalid uint length".into()));
+            }
+            let mut b = [0u8; 8];
+            src.read_exact_at(next, &mut b[..payload_len])?;
             let mut acc = 0u64;
-            for &byte in b {
+            for &byte in &b[..payload_len] {
                 acc = (acc << 8) | byte as u64;
             }
             Ok((MmdbValue::Uint(acc), next + payload_len))
@@ -443,19 +550,19 @@ fn decode_data_value(
             let mut entries = Vec::with_capacity(payload_len.min(64));
             let mut cursor = next;
             for _ in 0..payload_len {
-                let (k_val, after_k) = decode_data_value(buf, data_start, cursor, depth + 1)?;
+                let (k_val, after_k) = decode_data_value(src, data_start, cursor, depth + 1)?;
                 let key = k_val
                     .as_str()
                     .ok_or_else(|| MonarrError::Config("MMDB map key must be UTF-8".into()))?
                     .to_string();
-                let (v_val, after_v) = decode_data_value(buf, data_start, after_k, depth + 1)?;
+                let (v_val, after_v) = decode_data_value(src, data_start, after_k, depth + 1)?;
                 entries.push((key, v_val));
                 cursor = after_v;
             }
             Ok((MmdbValue::Map(entries), cursor))
         }
         8 => {
-            let b = read_slice(buf, next, payload_len)?;
+            let b = src.read_vec_at(next, payload_len)?;
             let mut arr = [0u8; 4];
             let pad = 4usize.saturating_sub(b.len());
             if !b.is_empty() && (b[0] & 0x80) != 0 {
@@ -466,9 +573,13 @@ fn decode_data_value(
             Ok((MmdbValue::Int32(i32::from_be_bytes(arr)), next + payload_len))
         }
         10 => {
-            let b = read_slice(buf, next, payload_len)?;
+            if payload_len > 16 {
+                return Err(MonarrError::Config("MMDB invalid uint128 length".into()));
+            }
+            let mut b = [0u8; 16];
+            src.read_exact_at(next, &mut b[..payload_len])?;
             let mut acc = 0u128;
-            for &byte in b {
+            for &byte in &b[..payload_len] {
                 acc = (acc << 8) | byte as u128;
             }
             Ok((MmdbValue::Uint128(acc), next + payload_len))
@@ -477,7 +588,7 @@ fn decode_data_value(
             let mut items = Vec::with_capacity(payload_len.min(64));
             let mut cursor = next;
             for _ in 0..payload_len {
-                let (item, after) = decode_data_value(buf, data_start, cursor, depth + 1)?;
+                let (item, after) = decode_data_value(src, data_start, cursor, depth + 1)?;
                 items.push(item);
                 cursor = after;
             }
@@ -488,23 +599,16 @@ fn decode_data_value(
             if payload_len != 4 {
                 return Err(MonarrError::Config("MMDB invalid float length".into()));
             }
-            let b = read_slice(buf, next, 4)?;
-            let v = f32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            let mut b = [0u8; 4];
+            src.read_exact_at(next, &mut b)?;
+            let v = f32::from_be_bytes(b);
             Ok((MmdbValue::Float(v), next + 4))
         }
         _ => Ok((
-            MmdbValue::Bytes(read_slice(buf, next, payload_len)?.to_vec()),
+            MmdbValue::Bytes(src.read_vec_at(next, payload_len)?),
             next + payload_len,
         )),
     }
-}
-
-fn read_slice(buf: &[u8], start: usize, len: usize) -> Result<&[u8]> {
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| MonarrError::Config("MMDB integer overflow".into()))?;
-    buf.get(start..end)
-        .ok_or_else(|| MonarrError::Config("MMDB unexpected EOF".into()))
 }
 
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
@@ -1364,10 +1468,33 @@ mod tests {
         enc_str("longitude", &mut out);
         enc_f64(0.0, &mut out);
 
-        let (val, _) = decode_data_value(&out, 0, 0, 0).unwrap();
+        let (val, _) = decode_data_value(&MmdbBacking::Memory(out), 0, 0, 0).unwrap();
         let loc = extract_city_location(&val).unwrap();
         // Should fall back to US centroid instead of (0.0, 0.0)
         assert_eq!(loc.precision, GeoPrecision::CountryCentroid);
         assert!((loc.lat - 39.83).abs() < 0.1);
+    }
+
+    #[test]
+    fn mmdb_from_file_resolves_without_heap_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.mmdb");
+        let bytes = build_synthetic_mmdb(24, 4);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let reader = MmdbReader::from_file(&path).expect("file-backed mmdb should parse");
+        assert_eq!(reader.metadata().record_size, 24);
+
+        let resolver = GeoResolver::new();
+        resolver.reload_city_from_reader(reader, Some(path.display().to_string()));
+
+        let loc = resolver.resolve(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), None);
+        assert_eq!(loc.precision, GeoPrecision::City);
+        assert_eq!(loc.city.as_deref(), Some("Amsterdam"));
+        assert_eq!(loc.country_code.as_deref(), Some("NL"));
+        assert_eq!(loc.area_label, "Amsterdam, NL");
+
+        let miss = resolver.resolve(IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1)), None);
+        assert_eq!(miss.precision, GeoPrecision::Unknown);
     }
 }

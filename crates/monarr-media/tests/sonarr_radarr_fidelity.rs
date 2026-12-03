@@ -982,6 +982,7 @@ async fn interactive_search_ranks_candidates_and_explains_rejections() {
         proxy_url: None,
         ignore_env_proxy: None,
         egress_group: None,
+        ..Default::default()
     };
     let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone()).unwrap();
     let storage = StorageEngine::new(db.clone());

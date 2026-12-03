@@ -106,6 +106,16 @@ enum Commands {
         #[command(subcommand)]
         action: HorizonCommands,
     },
+    /// First-class Plex Media Server integration (status, sections, drift audit, path-scoped scan)
+    Plex {
+        #[command(subcommand)]
+        action: PlexCommands,
+    },
+    /// Native Monarr metadata & unified artwork tools (status, lookup, backfill refresh)
+    Metadata {
+        #[command(subcommand)]
+        action: MetadataCommands,
+    },
     /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs native_bt)
     BtRoute {
         /// Tracker domain pattern to route (e.g. passthepopcorn.me)
@@ -248,6 +258,52 @@ enum SecretsCommands {
 }
 
 #[derive(Subcommand)]
+enum PlexCommands {
+    /// Print Plex connection health, active sessions, sections, and recent scans as JSON
+    Status,
+    /// Print discovered Plex library sections and mapped locations
+    Sections,
+    /// Run 3-way drift audit across Disk, Monarr Catalog, and Plex Library
+    Drift,
+    /// Trigger a targeted path-scoped Plex scan (dry-run by default; pass --apply to execute)
+    Scan {
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetadataCommands {
+    /// Print native metadata coverage stats, TMDB key state, and cache configuration as JSON
+    Status,
+    /// Search native TMDB/TVMaze providers for movies or TV series
+    Lookup {
+        #[arg(long, default_value = "tv")]
+        kind: String,
+        query: String,
+        #[arg(long)]
+        year: Option<i32>,
+    },
+    /// Hydrate missing metadata and artwork (defaults to missing-only batch)
+    Refresh {
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum HorizonCommands {
     /// Print Horizon title/event/conflict stats and source health as JSON
     Status,
@@ -357,8 +413,29 @@ fn init_logging(level: &str, json: bool, stderr_only: bool) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn configured_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("TOKIO_WORKER_THREADS") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.clamp(1, 32);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(4)
+        .clamp(1, 32)
+}
+
+fn main() -> Result<()> {
+    let workers = configured_worker_threads();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -798,6 +875,60 @@ async fn main() -> Result<()> {
                             "reasoning": reason,
                         }),
                     )
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Plex { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                PlexCommands::Status => rt.plex_status().await?,
+                PlexCommands::Sections => {
+                    let st = rt.plex_status().await?;
+                    st.get("sections").cloned().unwrap_or_else(|| serde_json::json!([]))
+                }
+                PlexCommands::Drift => rt.plex_drift().await?,
+                PlexCommands::Scan {
+                    path,
+                    section,
+                    apply,
+                } => {
+                    rt.plex_scan(serde_json::json!({
+                        "path": path,
+                        "section_key": section,
+                        "dry_run": !apply,
+                    }))
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Metadata { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                MetadataCommands::Status => rt.metadata_status().await?,
+                MetadataCommands::Lookup { kind, query, year } => {
+                    rt.metadata_lookup(&kind, &query, year).await?
+                }
+                MetadataCommands::Refresh {
+                    item_id,
+                    kind,
+                    all,
+                    force,
+                    limit,
+                } => {
+                    rt.metadata_refresh(serde_json::json!({
+                        "item_id": item_id,
+                        "kind": kind,
+                        "missing_only": !all,
+                        "force": force,
+                        "limit": limit,
+                    }))
                     .await?
                 }
             };

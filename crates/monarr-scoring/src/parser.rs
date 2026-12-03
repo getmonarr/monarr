@@ -202,7 +202,7 @@ fn re_explicit_edition() -> &'static Regex {
 fn re_hardcoded_subs() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(])((?:kor|chi|jap|spa|fre|ger)?sub(?:s|bed)?|hc|hardcoded|korsub)(?:$|[\s._\-\]\)\[])").unwrap()
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])((?:kor|chi|jap|spa|fre|ger)sub(?:s|bed)?|hc|hardcoded|korsub)(?:$|[\s._\-\]\)\[])").unwrap()
     })
 }
 
@@ -309,7 +309,7 @@ fn strip_media_extension(raw: &str) -> &str {
 }
 
 /// Parse quality & revision using delimited token rules faithful to `QualityParser.cs`.
-pub fn parse_quality(raw_title: &str, _is_movie: bool) -> QualityModel {
+pub fn parse_quality(raw_title: &str, is_movie: bool) -> QualityModel {
     let title_no_ext = strip_media_extension(raw_title);
     let lower = title_no_ext.to_ascii_lowercase();
 
@@ -397,19 +397,19 @@ pub fn parse_quality(raw_title: &str, _is_movie: bool) -> QualityModel {
         && !(is_rawhd || is_bluray || is_webdl || is_webrip || is_hdtv);
     let is_telecine = has_any_token(&lower, &["telecine", "hdtc", "tc"]);
 
-    let quality = if is_workprint {
+    let quality = if is_movie && is_workprint {
         ArrQuality::Workprint
-    } else if is_cam {
+    } else if is_movie && is_cam {
         ArrQuality::Cam
-    } else if is_telesync {
+    } else if is_movie && is_telesync {
         ArrQuality::Telesync
-    } else if is_telecine {
+    } else if is_movie && is_telecine {
         ArrQuality::Telecine
-    } else if is_dvdscr {
+    } else if is_movie && is_dvdscr {
         ArrQuality::Dvdscr
-    } else if is_regional {
+    } else if is_movie && is_regional {
         ArrQuality::Regional
-    } else if is_brdisk {
+    } else if is_movie && is_brdisk {
         ArrQuality::BrDisk
     } else if is_remux {
         match res {
@@ -447,7 +447,7 @@ pub fn parse_quality(raw_title: &str, _is_movie: bool) -> QualityModel {
             720 => ArrQuality::Hdtv720p,
             _ => ArrQuality::Sdtv,
         }
-    } else if is_dvdr {
+    } else if is_movie && is_dvdr {
         ArrQuality::Dvdr
     } else if is_dvd {
         ArrQuality::Dvd
@@ -632,10 +632,76 @@ pub fn normalize_search_title(title: &str) -> String {
         .collect()
 }
 
+fn normalize_title_words(title: &str) -> String {
+    title
+        .to_ascii_lowercase()
+        .replace('&', " and ")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonical boundary-safe title matcher preventing empty-string matches and short
+/// substring false positives (e.g. `"Her"` matching `"Hero"`), while handling leading
+/// articles (`the`/`a`/`an`), trailing release years, `&` <-> `and`, and alternate titles.
+pub fn canonical_title_matches(
+    parsed_clean: &str,
+    item_title: &str,
+    alt_titles: &[String],
+) -> bool {
+    let p_compact = normalize_search_title(parsed_clean);
+    let p_words = normalize_title_words(parsed_clean);
+    if p_compact.is_empty() || p_words.is_empty() {
+        return false;
+    }
+    let strip_trailing_year = |s: &str| -> String {
+        let mut parts: Vec<&str> = s.split_whitespace().collect();
+        if let Some(last) = parts.last() {
+            if last.len() == 4 && last.chars().all(|c| c.is_ascii_digit()) && parts.len() > 1 {
+                parts.pop();
+            }
+        }
+        parts.join(" ")
+    };
+    fn strip_article(s: &str) -> &str {
+        s.strip_prefix("the ")
+            .or_else(|| s.strip_prefix("an "))
+            .or_else(|| s.strip_prefix("a "))
+            .unwrap_or(s)
+    }
+
+    let p_base = strip_trailing_year(&p_words);
+    let p_art = strip_article(&p_base);
+    let p_base_compact: String = p_base.chars().filter(|c| !c.is_whitespace()).collect();
+    let p_art_compact: String = p_art.chars().filter(|c| !c.is_whitespace()).collect();
+
+    let matches_one = |candidate: &str| -> bool {
+        let e_compact = normalize_search_title(candidate);
+        let e_words = normalize_title_words(candidate);
+        if e_compact.is_empty() || e_words.is_empty() {
+            return false;
+        }
+        let e_base = strip_trailing_year(&e_words);
+        let e_art = strip_article(&e_base);
+        let e_base_compact: String = e_base.chars().filter(|c| !c.is_whitespace()).collect();
+        let e_art_compact: String = e_art.chars().filter(|c| !c.is_whitespace()).collect();
+        p_compact == e_compact
+            || p_base == e_base
+            || p_base_compact == e_base_compact
+            || (!p_art_compact.is_empty() && p_art_compact == e_art_compact)
+    };
+
+    if matches_one(item_title) {
+        return true;
+    }
+    alt_titles.iter().any(|alt| matches_one(alt))
+}
+
 /// Parse TV release title into full Sonarr `ParsedEpisodeInfo`.
 pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
-    let quality = parse_quality(raw_title, false);
-    let languages = parse_languages(raw_title);
     let release_group = parse_release_group(raw_title);
     let release_hash = re_crc32_hash()
         .captures(raw_title)
@@ -784,20 +850,43 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             absolute_episode_numbers.push(e);
         }
     } else if let Some(cap) = re_anime_abs().captures(raw_title) {
-        let m = cap.get(0).unwrap();
-        title_cut = title_cut.min(m.start());
-        if let (Some(whole), Some(dec)) = (cap.get(1), cap.get(2)) {
-            if let Ok(val) = format!("{}.{}", whole.as_str(), dec.as_str()).parse::<f32>() {
-                special_absolute_episode_numbers.push(val);
+        let ep_opt = cap.get(1).and_then(|x| x.as_str().parse::<i32>().ok());
+        let is_bare_year = ep_opt.is_some_and(|ep| (1900..=2099).contains(&ep))
+            && cap.get(2).is_none()
+            && cap.get(3).is_none();
+        if !is_bare_year {
+            let m = cap.get(0).unwrap();
+            title_cut = title_cut.min(m.start());
+            if let (Some(whole), Some(dec)) = (cap.get(1), cap.get(2)) {
+                if let Ok(val) = format!("{}.{}", whole.as_str(), dec.as_str()).parse::<f32>() {
+                    special_absolute_episode_numbers.push(val);
+                }
+            } else if let Some(ep) = ep_opt.filter(|&ep| ep > 0) {
+                absolute_episode_numbers.push(ep);
             }
-        } else if let Some(ep) = cap.get(1).and_then(|x| x.as_str().parse::<i32>().ok()) {
-            absolute_episode_numbers.push(ep);
         }
     }
 
+    let meta_slice = if title_cut < raw_title.len() {
+        &raw_title[title_cut..]
+    } else {
+        raw_title
+    };
+    let mut quality = parse_quality(meta_slice, false);
+    if quality.quality == ArrQuality::Unknown && meta_slice.len() < raw_title.len() {
+        let full_q = parse_quality(raw_title, false);
+        if full_q.quality != ArrQuality::Unknown {
+            quality.quality = full_q.quality;
+        }
+        if quality.revision == Revision::default() {
+            quality.revision = full_q.revision;
+        }
+    }
+    let languages = parse_languages(meta_slice);
+
     let special = season_numbers.first() == Some(&0)
         || (episode_numbers.len() == 1 && episode_numbers[0] == 0)
-        || has_any_token(&raw_title.to_ascii_lowercase(), &["ova", "oav", "special"]);
+        || has_any_token(&meta_slice.to_ascii_lowercase(), &["ova", "oav", "special"]);
 
     let is_multi_season = season_numbers.len() > 1;
     let release_type = if episode_numbers.len() > 1 || absolute_episode_numbers.len() > 1 {
@@ -885,8 +974,6 @@ pub fn parse_movie_edition(raw_title: &str) -> Option<String> {
 
 /// Parse Movie release title into full Radarr `ParsedMovieInfo`.
 pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
-    let quality = parse_quality(raw_title, true);
-    let languages = parse_languages(raw_title);
     let release_group = parse_release_group(raw_title);
     let release_hash = re_crc32_hash()
         .captures(raw_title)
@@ -900,15 +987,6 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
         .captures(raw_title)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u64>().ok());
-    let edition = parse_movie_edition(raw_title);
-    let hardcoded_subs = re_hardcoded_subs()
-        .captures(raw_title)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string());
-    let is_3d = has_any_token(
-        &raw_title.to_ascii_lowercase(),
-        &["3d", "hsbs", "htab", "sbs"],
-    );
 
     // Year extraction: skip resolution tokens (`2160p`), prefer rightmost year before codecs.
     let mut year_cut = raw_title.len();
@@ -921,6 +999,32 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
             }
         }
     }
+
+    let meta_slice = if year.is_some() && year_cut < raw_title.len() {
+        &raw_title[year_cut..]
+    } else {
+        raw_title
+    };
+    let mut quality = parse_quality(meta_slice, true);
+    if quality.quality == ArrQuality::Unknown && meta_slice.len() < raw_title.len() {
+        let full_q = parse_quality(raw_title, true);
+        if full_q.quality != ArrQuality::Unknown {
+            quality.quality = full_q.quality;
+        }
+        if quality.revision == Revision::default() {
+            quality.revision = full_q.revision;
+        }
+    }
+    let languages = parse_languages(meta_slice);
+    let edition = parse_movie_edition(meta_slice);
+    let hardcoded_subs = re_hardcoded_subs()
+        .captures(meta_slice)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+    let is_3d = has_any_token(
+        &meta_slice.to_ascii_lowercase(),
+        &["3d", "hsbs", "htab", "sbs"],
+    );
 
     let raw_prefix = if year.is_some() {
         &raw_title[..year_cut]
@@ -1035,5 +1139,23 @@ mod tests {
 
         let hc = parse_movie_title("Oldboy.2003.1080p.WEB-DL.KORSUB.x264-GRP");
         assert_eq!(hc.hardcoded_subs.as_deref(), Some("KORSUB"));
+    }
+
+    #[test]
+    fn parser_slices_post_title_metadata_and_guards_anime_years() {
+        let ep_title_trap = parse_episode_title("Submarine.French.Cam.2024.S01E01.1080p.WEB-DL-GRP");
+        assert_eq!(ep_title_trap.quality.quality, ArrQuality::Webdl1080p);
+        assert_eq!(ep_title_trap.languages, vec![Language::English]);
+
+        let tv_cam_ignored = parse_quality("Show.S01E01.CAM.1080p.WEB-DL-GRP", false);
+        assert_eq!(tv_cam_ignored.quality, ArrQuality::Webdl1080p);
+
+        let year_not_anime = parse_episode_title("Show - 2024 [1080p]");
+        assert!(year_not_anime.absolute_episode_numbers.is_empty());
+
+        assert!(canonical_title_matches("Her", "Her", &[]));
+        assert!(!canonical_title_matches("Her", "Hero", &[]));
+        assert!(canonical_title_matches("Office", "The Office", &[]));
+        assert!(canonical_title_matches("Show 2022", "Show", &[]));
     }
 }

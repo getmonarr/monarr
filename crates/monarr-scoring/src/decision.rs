@@ -20,6 +20,7 @@ pub enum RejectionType {
 #[serde(rename_all = "snake_case")]
 pub enum DownloadRejectionReason {
     QualityNotWanted,
+    LanguageNotWanted,
     CustomFormatMinimumScore,
     BelowMinimumSize,
     AboveMaximumSize,
@@ -138,8 +139,9 @@ impl UpgradableSpecification {
     ) -> Result<(), DownloadRejection> {
         let quality_compare = profile.compare_quality(new_quality.quality, current_quality.quality);
 
-        // 1. Better quality AND quality cutoff not yet met -> immediate accept
-        if quality_compare == Ordering::Greater
+        // 1. Better quality AND quality cutoff not yet met (only when upgrades are allowed) -> immediate accept
+        if profile.upgrade_allowed
+            && quality_compare == Ordering::Greater
             && Self::quality_cutoff_not_met(profile, current_quality, Some(new_quality))
         {
             return Ok(());
@@ -157,9 +159,9 @@ impl UpgradableSpecification {
             ));
         }
 
-        // 3. Revision upgrade (PROPER/REPACK/REAL) when propers preferred -> accept
+        // 3. Revision upgrade (PROPER/REPACK/REAL) when propers preferred & upgrades allowed -> accept
         let rev_compare = new_quality.revision.cmp(&current_quality.revision);
-        if proper_pref != ProperDownloadTypes::DoNotPrefer && rev_compare == Ordering::Greater {
+        if proper_pref == ProperDownloadTypes::PreferAndUpgrade && rev_compare == Ordering::Greater {
             return Ok(());
         }
 
@@ -242,6 +244,7 @@ pub enum DomainDecisionContext<'a> {
         allow_multi_season: bool,
         allow_split_episode: bool,
         season_pack_only: bool,
+        original_language: Option<Language>,
     },
     Movie {
         parsed: &'a ParsedMovieInfo,
@@ -298,7 +301,11 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     let mut rejections = Vec::new();
 
     let (quality, cf_input) = match &input.domain {
-        DomainDecisionContext::Tv { parsed, .. } => (
+        DomainDecisionContext::Tv {
+            parsed,
+            original_language,
+            ..
+        } => (
             parsed.quality.clone(),
             CustomFormatInput {
                 release_title: input.release_title.clone(),
@@ -306,7 +313,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                 quality: parsed.quality.clone(),
                 edition: None,
                 languages: parsed.languages.clone(),
-                original_language: None,
+                original_language: *original_language,
                 indexer_flags: input.indexer_flags,
                 size_bytes: input.size_bytes,
                 release_type: parsed.release_type,
@@ -398,6 +405,37 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
         ));
     }
 
+    // 5b. LanguageAllowedByProfileSpecification
+    if let Some(req_lang) = input.profile.language {
+        if !matches!(req_lang, Language::Any | Language::Unknown) {
+            let target_lang = if req_lang == Language::Original {
+                cf_input
+                    .original_language
+                    .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any))
+                    .unwrap_or(Language::English)
+            } else {
+                req_lang
+            };
+            let eff_langs = if cf_input.languages.is_empty() {
+                vec![cf_input
+                    .original_language
+                    .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any))
+                    .unwrap_or(Language::English)]
+            } else {
+                cf_input.languages.clone()
+            };
+            if !eff_langs.contains(&target_lang) && !eff_langs.contains(&Language::Multi) {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::LanguageNotWanted,
+                    format!(
+                        "Language {:?} is not wanted in profile '{}' (required {:?})",
+                        eff_langs, input.profile.name, target_lang
+                    ),
+                ));
+            }
+        }
+    }
+
     // 6. CustomFormatAllowedByProfileSpecification
     if cf_score < input.profile.min_format_score {
         rejections.push(DownloadRejection::permanent(
@@ -461,6 +499,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             allow_multi_season,
             allow_split_episode,
             season_pack_only,
+            ..
         } => {
             if parsed.is_multi_season && !allow_multi_season {
                 rejections.push(DownloadRejection::permanent(
@@ -530,29 +569,43 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                 }
             }
 
-            // AcceptableSizeSpecification (skip specials or size == 0)
+            // AcceptableSizeSpecification (skip specials, size == 0, unknown zero runtime,
+            // or season packs lacking per-episode runtime breakdown)
             if input.size_bytes > 0 && !parsed.special {
-                let total_runtime: u32 = if episode_runtimes_mins.is_empty() {
-                    45 * parsed.episode_numbers.len().max(1) as u32
+                if parsed.full_season {
+                    let known_season_runtime: u32 =
+                        episode_runtimes_mins.iter().copied().filter(|&r| r > 0).sum();
+                    if !episode_runtimes_mins.is_empty() && known_season_runtime > 0 {
+                        check_size_bounds(
+                            input.size_bytes,
+                            known_season_runtime,
+                            input.profile,
+                            quality.quality,
+                            &mut rejections,
+                        );
+                    }
                 } else {
-                    episode_runtimes_mins
-                        .iter()
-                        .map(|&r| if r == 0 { 45 } else { r })
-                        .sum()
-                };
-                if total_runtime == 0 {
-                    rejections.push(DownloadRejection::permanent(
-                        DownloadRejectionReason::UnknownRuntime,
-                        "Episode runtime is 0; cannot validate size",
-                    ));
-                } else {
-                    check_size_bounds(
-                        input.size_bytes,
-                        total_runtime,
-                        input.profile,
-                        quality.quality,
-                        &mut rejections,
-                    );
+                    let all_zero_explicit = !episode_runtimes_mins.is_empty()
+                        && episode_runtimes_mins.iter().all(|&r| r == 0);
+                    if !all_zero_explicit {
+                        let total_runtime: u32 = if episode_runtimes_mins.is_empty() {
+                            45 * parsed.episode_numbers.len().max(1) as u32
+                        } else {
+                            episode_runtimes_mins
+                                .iter()
+                                .map(|&r| if r == 0 { 45 } else { r })
+                                .sum()
+                        };
+                        if total_runtime > 0 {
+                            check_size_bounds(
+                                input.size_bytes,
+                                total_runtime,
+                                input.profile,
+                                quality.quality,
+                                &mut rejections,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -599,15 +652,10 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                     }
                 }
             }
-            if input.size_bytes > 0 {
-                let effective_runtime = if *runtime_mins == 0 {
-                    110
-                } else {
-                    *runtime_mins
-                };
+            if input.size_bytes > 0 && *runtime_mins > 0 {
                 check_size_bounds(
                     input.size_bytes,
-                    effective_runtime,
+                    *runtime_mins,
                     input.profile,
                     quality.quality,
                     &mut rejections,
@@ -806,13 +854,17 @@ pub fn compare_decisions_descending(
                 left.indexer_priority
                     .cmp(&right.indexer_priority)
                     .then_with(|| {
-                        if left.prefer_indexer_flags {
-                            IndexerFlags(right.decision.indexer_flags)
-                                .score()
-                                .cmp(&IndexerFlags(left.decision.indexer_flags).score())
+                        let r_score = if right.prefer_indexer_flags {
+                            IndexerFlags(right.decision.indexer_flags).score()
                         } else {
-                            Ordering::Equal
-                        }
+                            0
+                        };
+                        let l_score = if left.prefer_indexer_flags {
+                            IndexerFlags(left.decision.indexer_flags).score()
+                        } else {
+                            0
+                        };
+                        r_score.cmp(&l_score)
                     })
             } else {
                 right
@@ -992,5 +1044,121 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.reason, DownloadRejectionReason::CustomFormatCutoffMet);
+
+        // 8. ProperDownloadTypes::DoNotUpgrade refuses revision upgrade even on same quality
+        let err_rev = UpgradableSpecification::is_upgradable(
+            &profile,
+            ProperDownloadTypes::DoNotUpgrade,
+            &web_1080,
+            0,
+            &web_1080_proper,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err_rev.reason, DownloadRejectionReason::CustomFormatScoreNotImproved);
+
+        // 9. Season pack with empty runtimes & movie with runtime == 0 skip size checks cleanly
+        let parsed_sp = crate::parser::parse_episode_title("Severance.S01.1080p.WEB-DL-GRP");
+        let parsed_mv = crate::parser::parse_movie_title("Arrival.2016.1080p.WEB-DL-GRP");
+        let delay = DelayProfile::default();
+        let tv_dec = evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: parsed_sp.release_title.clone(),
+            protocol: "torrent".into(),
+            size_bytes: 50_000_000_000,
+            seeders: Some(10),
+            peers: Some(1),
+            min_seeders: 1,
+            age_minutes: 60.0,
+            indexer_id: "idx".into(),
+            indexer_priority: 1,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: false,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            profile: &profile,
+            custom_formats: &[],
+            delay_profile: &delay,
+            release_profiles: &[],
+            item_tags: &[],
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Tv {
+                parsed: &parsed_sp,
+                is_anime: false,
+                episode_runtimes_mins: Vec::new(),
+                episode_air_dates: vec![Some(Utc::now() - Duration::days(30))],
+                allow_multi_season: true,
+                allow_split_episode: false,
+                season_pack_only: false,
+                original_language: Some(Language::English),
+            },
+        });
+        assert!(tv_dec.approved, "season pack skipped size limit: {:?}", tv_dec.rejections);
+
+        let mv_dec = evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: parsed_mv.release_title.clone(),
+            protocol: "torrent".into(),
+            size_bytes: 99_000_000_000,
+            seeders: Some(10),
+            peers: Some(1),
+            min_seeders: 1,
+            age_minutes: 60.0,
+            indexer_id: "idx".into(),
+            indexer_priority: 1,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: false,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            profile: &profile,
+            custom_formats: &[],
+            delay_profile: &delay,
+            release_profiles: &[],
+            item_tags: &[],
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Movie {
+                parsed: &parsed_mv,
+                runtime_mins: 0,
+                movie_is_available: true,
+                availability_label: "released",
+                allow_hardcoded_subs: false,
+                whitelisted_hardcoded_subs: Vec::new(),
+                original_language: Some(Language::English),
+            },
+        });
+        assert!(mv_dec.approved, "runtime=0 movie skipped size limit: {:?}", mv_dec.rejections);
+
+        // 10. Symmetry of compare_decisions_descending with prefer_indexer_flags
+        let left_flag = ComparableDecision {
+            decision: &DownloadDecision {
+                release_title: "A".into(),
+                approved: true,
+                temporarily_rejected: false,
+                quality: web_1080.clone(),
+                custom_format_score: 0,
+                matched_custom_formats: Vec::new(),
+                indexer_flags: IndexerFlags::G_FREELEECH,
+                rejections: Vec::new(),
+            },
+            protocol: "torrent",
+            is_full_season: false,
+            episode_count: 1,
+            first_episode_number: 1,
+            is_anime: false,
+            indexer_priority: 1,
+            seeders: 10,
+            peers: 1,
+            age_hours: 1.0,
+            size_bytes: 1_000_000,
+            prefer_indexer_flags: true,
+        };
+        let right_no_flag = ComparableDecision {
+            prefer_indexer_flags: false,
+            ..left_flag.clone()
+        };
+        assert_eq!(
+            compare_decisions_descending(&left_flag, &right_no_flag, &profile, &delay, ProperDownloadTypes::PreferAndUpgrade, true),
+            compare_decisions_descending(&right_no_flag, &left_flag, &profile, &delay, ProperDownloadTypes::PreferAndUpgrade, true).reverse()
+        );
     }
 }

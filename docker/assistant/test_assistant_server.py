@@ -240,14 +240,18 @@ class AssistantAutoRemediateTests(unittest.TestCase):
 
         with patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy"), \
              patch.object(assistant_server, "run_cmd", side_effect=fake_run):
+            ok_s, _, _, _, _, _ = assistant_server.run_backend_prompt("irc", mode="summarize")
             ok_d, _, _, _, _, _ = assistant_server.run_backend_prompt("diag", mode="diagnose")
             ok_r, _, _, _, _, _ = assistant_server.run_backend_prompt("fix", mode="repair")
 
+        self.assertTrue(ok_s)
         self.assertTrue(ok_d)
         self.assertTrue(ok_r)
         self.assertNotIn("--dangerously-skip-permissions", cmds[0])
+        self.assertIn("plan", cmds[1])
         self.assertIn("--dangerously-skip-permissions", cmds[1])
-        self.assertIn("accept-edits", cmds[1])
+        self.assertIn("--dangerously-skip-permissions", cmds[2])
+        self.assertIn("accept-edits", cmds[2])
 
 
 if __name__ == "__main__":

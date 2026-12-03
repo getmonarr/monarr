@@ -17,8 +17,9 @@ use monarr_core::{
 };
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -140,7 +141,9 @@ type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBat
 
 #[derive(Clone)]
 pub struct QbittorrentBackend {
-    cfg: QbittorrentConfig,
+    backend_name: String,
+    cfg: Arc<StdRwLock<QbittorrentConfig>>,
+    authenticated: Arc<AtomicBool>,
     http: Client,
     file_cache: QbitFileCache,
     version_cache: QbitVersionCache,
@@ -148,7 +151,7 @@ pub struct QbittorrentBackend {
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub(crate) struct QbitTorrentJson {
     hash: String,
     name: String,
@@ -183,6 +186,8 @@ pub(crate) struct QbitTorrentJson {
     completion_on: i64,
     #[serde(default)]
     tracker: String,
+    #[serde(default, rename = "private")]
+    is_private: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,8 +242,16 @@ impl QbittorrentBackend {
             .user_agent("Monarr/0.1.0")
             .build()
             .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let backend_name = cfg
+            .id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("qbittorrent")
+            .to_string();
         Ok(Self {
-            cfg,
+            backend_name,
+            cfg: Arc::new(StdRwLock::new(cfg)),
+            authenticated: Arc::new(AtomicBool::new(false)),
             http,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             version_cache: Arc::new(RwLock::new(None)),
@@ -247,12 +260,55 @@ impl QbittorrentBackend {
         })
     }
 
+    pub(crate) fn cfg(&self) -> QbittorrentConfig {
+        self.cfg.read().expect("qbit cfg read").clone()
+    }
+
+    pub fn update_config(&self, next: QbittorrentConfig) {
+        let mut g = self.cfg.write().expect("qbit cfg write");
+        if g.url != next.url
+            || g.username != next.username
+            || g.password.expose_secret() != next.password.expose_secret()
+        {
+            self.authenticated.store(false, AtomicOrdering::SeqCst);
+        }
+        *g = next;
+    }
+
+    pub(crate) async fn ensure_hash_mutation_allowed(&self, info_hash: &str) -> Result<()> {
+        let cfg = self.cfg();
+        if !cfg.read_only {
+            return Ok(());
+        }
+        if cfg.allowed_write_categories.is_empty() {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+        if let Ok(Some(t)) = self.get_transfer(info_hash).await {
+            if t.category.as_deref().is_some_and(|cat| {
+                cfg.allowed_write_categories
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(cat))
+            }) {
+                return Ok(());
+            }
+        }
+        Err(MonarrError::Policy(
+            "backend is configured read_only; mutation refused".into(),
+        ))
+    }
+
     fn endpoint(&self, path: &str) -> String {
-        format!("{}{path}", self.cfg.url.trim_end_matches('/'))
+        format!("{}{path}", self.cfg().url.trim_end_matches('/'))
     }
 
     async fn ensure_auth(&self) -> Result<()> {
-        if self.cfg.username.is_empty() && self.cfg.password.is_empty() {
+        let cfg = self.cfg();
+        if cfg.username.is_empty() && cfg.password.is_empty() {
+            return Ok(());
+        }
+        if self.authenticated.load(AtomicOrdering::SeqCst) {
             return Ok(());
         }
         self.login().await
@@ -271,6 +327,7 @@ impl QbittorrentBackend {
                     message: e.to_string(),
                 })?;
             if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+                self.authenticated.store(false, AtomicOrdering::SeqCst);
                 self.login().await?;
                 continue;
             }
@@ -316,7 +373,8 @@ impl QbittorrentBackend {
                 .map(|lt| format!("libtorrent {lt}")),
             Err(_) => None,
         };
-        let client_name = match &self.cfg.id {
+        let cfg = self.cfg();
+        let client_name = match &cfg.id {
             Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
             _ => "qBittorrent".to_string(),
         };
@@ -330,19 +388,21 @@ impl QbittorrentBackend {
             },
             api_version,
             engine_version,
-            read_only: self.cfg.read_only,
+            read_only: cfg.read_only,
             reachable: true,
             error: None,
         })
     }
 
     async fn login(&self) -> Result<()> {
+        self.authenticated.store(false, AtomicOrdering::SeqCst);
+        let cfg = self.cfg();
         let resp = self
             .http
             .post(self.endpoint("/api/v2/auth/login"))
             .form(&[
-                ("username", self.cfg.username.as_str()),
-                ("password", self.cfg.password.expose_secret()),
+                ("username", cfg.username.as_str()),
+                ("password", cfg.password.expose_secret()),
             ])
             .send()
             .await
@@ -363,6 +423,7 @@ impl QbittorrentBackend {
                 message: "invalid qBittorrent credentials".into(),
             });
         }
+        self.authenticated.store(true, AtomicOrdering::SeqCst);
         Ok(())
     }
 
@@ -402,7 +463,11 @@ impl QbittorrentBackend {
             name: q.name,
             backend: TransferBackendKind::Qbittorrent,
             state: Self::map_state(&q.state),
-            is_private: tracker_domain.is_some(),
+            is_private: q.is_private.unwrap_or_else(|| {
+                tracker_domain
+                    .as_deref()
+                    .is_some_and(is_strict_whitelist_tracker_domain)
+            }),
             tracker_domain,
             tracker_status: None,
             category: if q.category.is_empty() {
@@ -526,11 +591,7 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     fn name(&self) -> &str {
-        self.cfg
-            .id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("qbittorrent")
+        &self.backend_name
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
@@ -556,15 +617,12 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        let effective_category = req
-            .category
-            .as_deref()
-            .or(self.cfg.default_category.as_deref());
-        if self.cfg.read_only {
-            let category_allowed = !self.cfg.allowed_write_categories.is_empty()
-                && effective_category.is_some_and(|cat| {
-                    self.cfg
-                        .allowed_write_categories
+        let cfg = self.cfg();
+        let effective_category = req.category.clone().or_else(|| cfg.default_category.clone());
+        if cfg.read_only {
+            let category_allowed = !cfg.allowed_write_categories.is_empty()
+                && effective_category.as_deref().is_some_and(|cat| {
+                    cfg.allowed_write_categories
                         .iter()
                         .any(|allowed| allowed.eq_ignore_ascii_case(cat))
                 });
@@ -624,7 +682,7 @@ impl TransferBackend for QbittorrentBackend {
         if let Some(save) = &req.save_path {
             form = form.text("savepath", save.to_string_lossy().to_string());
         }
-        if let Some(cat) = req.category.as_ref().or(self.cfg.default_category.as_ref()) {
+        if let Some(cat) = effective_category.as_ref() {
             form = form.text("category", cat.clone());
         }
         if !req.tags.is_empty() {
@@ -668,7 +726,7 @@ impl TransferBackend for QbittorrentBackend {
             is_private,
             tracker_domain,
             tracker_status: None,
-            category: req.category,
+            category: effective_category,
             tags: req.tags,
             save_path: req.save_path.unwrap_or_default(),
             total_bytes: total_size,
@@ -691,15 +749,11 @@ impl TransferBackend for QbittorrentBackend {
         action: TransferAction,
         delete_policy: DeletePolicy,
     ) -> Result<()> {
-        if self.cfg.read_only {
-            return Err(MonarrError::Policy(
-                "backend is configured read_only; mutation refused".into(),
-            ));
-        }
+        self.ensure_hash_mutation_allowed(info_hash).await?;
         self.ensure_auth().await?;
         match action {
             TransferAction::Pause => {
-                self.post_form_with_404_fallback(
+                self.post_form_with_404_fallback_checked(
                     "/api/v2/torrents/pause",
                     "/api/v2/torrents/stop",
                     &[("hashes", info_hash)],
@@ -707,7 +761,7 @@ impl TransferBackend for QbittorrentBackend {
                 .await?;
             }
             TransferAction::Resume => {
-                self.post_form_with_404_fallback(
+                self.post_form_with_404_fallback_checked(
                     "/api/v2/torrents/resume",
                     "/api/v2/torrents/start",
                     &[("hashes", info_hash)],
@@ -715,8 +769,11 @@ impl TransferBackend for QbittorrentBackend {
                 .await?;
             }
             TransferAction::Recheck => {
-                self.post_form_with_retry("/api/v2/torrents/recheck", &[("hashes", info_hash)])
-                    .await?;
+                self.post_form_with_retry_checked(
+                    "/api/v2/torrents/recheck",
+                    &[("hashes", info_hash)],
+                )
+                .await?;
             }
             TransferAction::Remove => {
                 // SafeHardlink & TorrentOnly never ask qBittorrent to blindly delete files on disk;
@@ -725,7 +782,7 @@ impl TransferBackend for QbittorrentBackend {
                     DeletePolicy::ForceDelete => "true",
                     DeletePolicy::SafeHardlink | DeletePolicy::TorrentOnly => "false",
                 };
-                self.post_form_with_retry(
+                self.post_form_with_retry_checked(
                     "/api/v2/torrents/delete",
                     &[("hashes", info_hash), ("deleteFiles", del_files)],
                 )
@@ -737,11 +794,7 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn reannounce_transfer(&self, info_hash: &str) -> Result<()> {
-        if self.cfg.read_only {
-            return Err(MonarrError::Policy(
-                "backend is configured read_only; reannounce refused".into(),
-            ));
-        }
+        self.ensure_hash_mutation_allowed(info_hash).await?;
         self.ensure_auth().await?;
         for attempt in 0..2 {
             let resp = self
@@ -755,6 +808,7 @@ impl TransferBackend for QbittorrentBackend {
                     message: e.to_string(),
                 })?;
             if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+                self.authenticated.store(false, AtomicOrdering::SeqCst);
                 self.login().await?;
                 continue;
             }
@@ -792,7 +846,8 @@ impl TransferBackend for QbittorrentBackend {
                 Some(info)
             }
             Err(e) => {
-                let client_name = match &self.cfg.id {
+                let cfg = self.cfg();
+                let client_name = match &cfg.id {
                     Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
                     _ => "qBittorrent".to_string(),
                 };
@@ -802,7 +857,7 @@ impl TransferBackend for QbittorrentBackend {
                     app_version: "unknown".into(),
                     api_version: None,
                     engine_version: None,
-                    read_only: self.cfg.read_only,
+                    read_only: cfg.read_only,
                     reachable: false,
                     error: Some(e.to_string()),
                 })
@@ -823,7 +878,7 @@ impl TransferBackend for QbittorrentBackend {
 
         self.ensure_auth().await?;
 
-        let concurrency = self.cfg.audit_concurrency.clamp(1, 8);
+        let concurrency = self.cfg().audit_concurrency.clamp(1, 8);
         let results = stream::iter(items)
             .map(|(idx, info_hash, save_path, progress)| async move {
                 let files = if progress >= 1.0 {
@@ -861,6 +916,15 @@ impl TransferBackend for QbittorrentBackend {
                 t.tracker_status = Some(status);
             }
         }
+        let active_hashes: HashSet<&str> = transfers
+            .iter()
+            .filter(|t| t.backend == TransferBackendKind::Qbittorrent)
+            .map(|t| t.info_hash.as_str())
+            .collect();
+        self.file_cache
+            .write()
+            .await
+            .retain(|(h, _), _| active_hashes.contains(h.as_str()));
         Ok(())
     }
 
@@ -979,7 +1043,7 @@ impl QbittorrentBackend {
                     .into(),
             );
         }
-        let client_name = match &self.cfg.id {
+        let client_name = match &self.cfg().id {
             Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
             _ => "qBittorrent".to_string(),
         };
@@ -3671,5 +3735,215 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn read_only_category_allows_control_and_tune_and_blocks_other_categories() {
+        let info_rows = serde_json::json!([
+            {
+                "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "name": "Allowed.Show.S01E01",
+                "state": "stalledUP",
+                "category": "tv",
+                "progress": 1.0,
+                "save_path": "/downloads/tv"
+            },
+            {
+                "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "name": "Blocked.Movie.2024",
+                "state": "stalledUP",
+                "category": "movies",
+                "progress": 1.0,
+                "save_path": "/downloads/movies"
+            }
+        ]);
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/info",
+                get(move || {
+                    let body = info_rows.to_string();
+                    async move { body }
+                }),
+            )
+            .route("/api/v2/torrents/pause", post(|| async { "Ok." }))
+            .route("/api/v2/torrents/reannounce", post(|| async { "Ok." }))
+            .route("/api/v2/torrents/addTags", post(|| async { "Ok." }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("tv-cat".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: true,
+            allowed_write_categories: vec!["tv".into()],
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        qb.control_transfer(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            TransferAction::Pause,
+            DeletePolicy::TorrentOnly,
+        )
+        .await
+        .unwrap();
+        qb.reannounce_transfer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .await
+            .unwrap();
+        qb.tune_transfer_impl(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &TransferTuningPatch {
+                add_tags: vec!["monarr".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = qb
+            .control_transfer(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                TransferAction::Pause,
+                DeletePolicy::TorrentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn ensure_auth_caches_session_and_relogs_on_403() {
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let force_403 = Arc::new(AtomicBool::new(false));
+        let login_hits_srv = Arc::clone(&login_hits);
+        let force_403_srv = Arc::clone(&force_403);
+        let app = Router::new()
+            .route(
+                "/api/v2/auth/login",
+                post(move || {
+                    let login_hits_srv = Arc::clone(&login_hits_srv);
+                    async move {
+                        login_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        "Ok."
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/version",
+                get(move || {
+                    let force_403_srv = Arc::clone(&force_403_srv);
+                    async move {
+                        if force_403_srv.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            (axum::http::StatusCode::FORBIDDEN, "Forbidden")
+                        } else {
+                            (axum::http::StatusCode::OK, "v5.0.0")
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("auth-cache".into()),
+            url: format!("http://{addr}"),
+            username: "admin".into(),
+            password: SecretString::new("pass"),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        qb.health_check().await.unwrap();
+        qb.health_check().await.unwrap();
+        assert_eq!(login_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        force_403.store(true, std::sync::atomic::Ordering::SeqCst);
+        qb.health_check().await.unwrap();
+        assert_eq!(login_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn qbit_sync_skips_checking_and_moving_states_until_ready() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+        let app = Router::new().route(
+            "/api/v2/sync/maindata",
+            get(move || {
+                let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = match n {
+                    0 => serde_json::json!({
+                        "rid": 1,
+                        "full_update": true,
+                        "torrents": {
+                            "deadbeef01": {
+                                "name": "Test.Show.S01E01",
+                                "state": "downloading",
+                                "progress": 0.5,
+                                "save_path": "/downloads/tv"
+                            }
+                        }
+                    }),
+                    1 => serde_json::json!({
+                        "rid": 2,
+                        "torrents": {
+                            "deadbeef01": {
+                                "state": "checkingDL",
+                                "progress": 1.0
+                            }
+                        }
+                    }),
+                    _ => serde_json::json!({
+                        "rid": 3,
+                        "torrents": {
+                            "deadbeef01": {
+                                "state": "uploading",
+                                "progress": 1.0
+                            }
+                        }
+                    }),
+                };
+                async move { body.to_string() }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("sync-state".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        let d0 = qb.sync_maindata().await.unwrap();
+        assert!(d0.is_empty());
+        // checkingDL at 1.0 must NOT emit completion prematurely
+        let d1 = qb.sync_maindata().await.unwrap();
+        assert!(d1.is_empty());
+        // Transition to uploading at 1.0 DOES emit completion
+        let d2 = qb.sync_maindata().await.unwrap();
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].info_hash, "deadbeef01");
     }
 }

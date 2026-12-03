@@ -28,6 +28,15 @@ pub trait ControlPlane: Send + Sync {
     async fn search_indexers(&self, _query: SearchQuery) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
+    async fn indexer_presets(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "presets": [], "groups": [] }))
+    }
+    async fn upsert_native_indexer(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn delete_native_indexer(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         Err(MonarrError::ModuleUnavailable("transfers".into()))
@@ -465,6 +474,139 @@ pub trait ControlPlane: Send + Sync {
     }
 
     // -------------------------------------------------------------------------
+    // Native Movie Automation, Shared *arr Endpoints & Radarr v3 Compat
+    // -------------------------------------------------------------------------
+
+    async fn movie_rss_sync(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_refresh_metadata(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_collection_update(&self, _id: &str, _monitored: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_collection_delete(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusions_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusion_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusion_delete(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn quality_definitions_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn quality_definition_upsert(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn manual_import_preview(&self, _folder: &str, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+
+    async fn arr_compat_commands_list(&self, _domain: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_command_get(&self, _domain: &str, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_command_execute(&self, _domain: &str, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_quality_definitions(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+
+    async fn radarr_compat_lookup(
+        &self,
+        _term: &str,
+        _tmdb_id: Option<u64>,
+        _imdb_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_get(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_delete(
+        &self,
+        _id: u64,
+        _delete_files: bool,
+        _add_import_exclusion: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_files(
+        &self,
+        _movie_id: Option<u64>,
+        _file_ids: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_file_delete(&self, _file_id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_collections(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_collection_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusion_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusion_delete(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_root_folders(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_queue(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_calendar(
+        &self,
+        _start: Option<String>,
+        _end: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+
+    // -------------------------------------------------------------------------
     // Native Email (MuddleMail Self-Provisioning + IMAP/POP3/SMTP Notifications)
     // -------------------------------------------------------------------------
 
@@ -613,10 +755,95 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_set_home(&self, _lat: f64, _lon: f64, _label: String) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+    async fn globe_reset_home(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
     async fn globe_download_atlas(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
     async fn globe_geocode(&self, _query: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // First-Class Plex Integration
+    // -------------------------------------------------------------------------
+
+    async fn plex_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_sessions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_drift(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_sync(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_scan(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_test(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_auth_pin_create(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_auth_pin_check(
+        &self,
+        _pin_id: u64,
+        _apply: bool,
+        _server_url: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_artwork_signed(
+        &self,
+        _item_id: &str,
+        _exp: i64,
+        _sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        Err(MonarrError::ModuleUnavailable("plex".into()))
+    }
+    async fn plex_library_enrichment(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "artwork_mode": "off", "items": {} }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Monarr Metadata & Unified Artwork
+    // -------------------------------------------------------------------------
+
+    async fn metadata_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn metadata_lookup(&self, _kind: &str, _query: &str, _year: Option<i32>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn metadata_refresh(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_candidates(&self, _item_id: &str, _kind: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_pin(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("metadata".into()))
+    }
+    async fn artwork_signed(
+        &self,
+        item_id: &str,
+        kind: &str,
+        season: i32,
+        _source: Option<&str>,
+        exp: i64,
+        sig: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        if kind.eq_ignore_ascii_case("poster") && season < 0 {
+            return self.plex_artwork_signed(item_id, exp, sig).await;
+        }
+        Err(MonarrError::ModuleUnavailable("artwork".into()))
+    }
+    async fn library_artwork_enrichment(&self) -> Result<Value> {
+        self.plex_library_enrichment().await
     }
 }
