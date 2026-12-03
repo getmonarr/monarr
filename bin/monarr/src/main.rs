@@ -141,6 +141,42 @@ enum Commands {
         #[arg(long)]
         flip_route: bool,
     },
+    /// Manage encrypted write-only credentials in the SQLite vault (never prints plaintext)
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCommands {
+    /// List known & stored secret slots with masked hints (never prints plaintext)
+    List,
+    /// Encrypt and store a secret using hidden TTY input or --from-stdin
+    Set {
+        /// Secret slot key (e.g. btn.api_key, qbit.password, prowlarr.api_key)
+        key: String,
+        /// Optional human-readable label override
+        #[arg(long)]
+        label: Option<String>,
+        /// Read secret value from stdin (safe for pipes and minimal containers)
+        #[arg(long)]
+        from_stdin: bool,
+        /// Run live verification immediately after storing (for supported keys like btn.api_key)
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Delete a stored secret from the vault
+    Delete { key: String },
+    /// Extract BTN API key from configured Prowlarr and seal into vault as btn.api_key
+    ImportBtnFromProwlarr {
+        /// Probe Prowlarr and report masked hint without writing to the vault
+        #[arg(long)]
+        dry_run: bool,
+        /// Verify the imported BTN key live against BTN JSON-RPC v1 userInfo
+        #[arg(long)]
+        verify: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -683,7 +719,216 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
+        Commands::Secrets { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            match action {
+                SecretsCommands::List => {
+                    let res = rt.secrets_list().await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SecretsCommands::Set {
+                    key,
+                    label,
+                    from_stdin,
+                    verify,
+                } => {
+                    let key = monarr_core::validate_secret_key(&key)?;
+                    let secret_val = read_secret_input(&key, from_stdin)?;
+                    let res = rt
+                        .secrets_set(
+                            &key,
+                            serde_json::json!({
+                                "value": secret_val,
+                                "label": label,
+                                "verify": verify,
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SecretsCommands::Delete { key } => {
+                    let res = rt.secrets_delete(&key).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SecretsCommands::ImportBtnFromProwlarr { dry_run, verify } => {
+                    let out = import_btn_from_prowlarr(&rt, dry_run, verify).await?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+            return Ok(());
+        }
     }
+}
+
+fn read_secret_input(key: &str, from_stdin: bool) -> Result<String> {
+    use std::io::{IsTerminal as _, Read as _, Write as _};
+
+    if from_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("stdin provided an empty secret value for '{key}'");
+        }
+        return Ok(trimmed);
+    }
+
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "stdin is not an interactive terminal; pass `--from-stdin` to set secret '{key}' cleanly"
+        );
+    }
+
+    struct EchoGuard(bool);
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = std::process::Command::new("stty")
+                    .arg("echo")
+                    .stdin(std::process::Stdio::inherit())
+                    .status();
+                eprintln!();
+            }
+        }
+    }
+
+    let stty_ok = std::process::Command::new("stty")
+        .arg("-echo")
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !stty_ok {
+        anyhow::bail!(
+            "hidden TTY echo is unavailable (`stty -echo` failed); pass `--from-stdin` instead"
+        );
+    }
+    let _guard = EchoGuard(true);
+    eprint!("Enter secret value for '{key}' (input hidden): ");
+    let _ = std::io::stderr().flush();
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty secret value entered for '{key}'");
+    }
+    Ok(trimmed)
+}
+
+async fn import_btn_from_prowlarr(
+    rt: &MonarrRuntime,
+    dry_run: bool,
+    verify: bool,
+) -> Result<serde_json::Value> {
+    let prowlarr = {
+        let cfg = rt.config.read().await;
+        cfg.arr_sync
+            .iter()
+            .find(|s| s.enabled && s.kind == monarr_core::config::ArrAppKind::Prowlarr)
+            .cloned()
+    }
+    .ok_or_else(|| anyhow::anyhow!("no enabled Prowlarr source configured in [arr_sync]"))?;
+
+    let base = prowlarr.url.trim_end_matches('/');
+    let endpoint = format!("{base}/api/v1/indexer");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("Monarr/0.1.0")
+        .build()?;
+    let resp = http
+        .get(&endpoint)
+        .header("X-Api-Key", prowlarr.api_key.expose_secret())
+        .send()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed querying Prowlarr indexers ({}): {}",
+                monarr_core::redact_url_secrets(&endpoint),
+                e
+            )
+        })?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "Prowlarr returned HTTP {} for /api/v1/indexer",
+            resp.status()
+        );
+    }
+    let items: Vec<serde_json::Value> = resp.json().await?;
+    let mut matched: Option<(String, String)> = None;
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let impl_name = item
+            .get("implementation")
+            .or_else(|| item.get("implementationName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let is_btn = |s: &str| {
+            let l = s.to_ascii_lowercase();
+            l.contains("broadcasthe")
+                || l.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == "btn")
+        };
+        if !is_btn(name) && !is_btn(impl_name) {
+            continue;
+        }
+        let api_key = item
+            .get("fields")
+            .and_then(|v| v.as_array())
+            .and_then(|fields| {
+                fields.iter().find_map(|f| {
+                    let fname = f.get("name").and_then(|v| v.as_str())?;
+                    if fname.eq_ignore_ascii_case("apiKey") {
+                        f.get("value")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(key_val) = api_key {
+            matched = Some((name.to_string(), key_val));
+            break;
+        }
+    }
+
+    let Some((prowlarr_name, raw_key)) = matched else {
+        anyhow::bail!("BroadcastheNet indexer or non-empty apiKey field was not found in Prowlarr");
+    };
+    let hint = monarr_core::mask_secret_hint(&raw_key);
+    if dry_run {
+        return Ok(serde_json::json!({
+            "status": "dry_run",
+            "found": true,
+            "prowlarr_indexer": prowlarr_name,
+            "key": "btn.api_key",
+            "hint": hint,
+        }));
+    }
+
+    let mut stored = rt
+        .secrets_set(
+            "btn.api_key",
+            serde_json::json!({
+                "value": raw_key,
+                "verify": verify,
+            }),
+        )
+        .await?;
+    if let Some(obj) = stored.as_object_mut() {
+        obj.insert(
+            "prowlarr_indexer".to_string(),
+            serde_json::Value::String(prowlarr_name),
+        );
+    }
+    Ok(stored)
 }
 
 async fn shutdown_signal() {

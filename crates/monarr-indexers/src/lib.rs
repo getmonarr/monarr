@@ -1010,6 +1010,7 @@ pub struct IndexerHub {
     arr_sources: Arc<Vec<ArrSourceConfig>>,
     http: Client,
     http_no_proxy: Client,
+    runtime_configs: Arc<RwLock<HashMap<String, IndexerConfig>>>,
     indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
     last_synced_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
@@ -1043,6 +1044,7 @@ impl IndexerHub {
             arr_sources: Arc::new(arr_sources.to_vec()),
             http,
             http_no_proxy,
+            runtime_configs: Arc::new(RwLock::new(HashMap::new())),
             indexers: Arc::new(RwLock::new(list)),
             last_synced_at: Arc::new(RwLock::new(None)),
             last_sync_sources: Arc::new(RwLock::new(Vec::new())),
@@ -1183,6 +1185,69 @@ impl IndexerHub {
                 )
             })
             .collect()
+    }
+
+    fn build_runtime_managed(
+        http: &Client,
+        http_no_proxy: &Client,
+        cfg: IndexerConfig,
+    ) -> ManagedIndexer {
+        let protocol = if cfg.kind == IndexerKind::Newznab {
+            "usenet".to_string()
+        } else {
+            "torrent".to_string()
+        };
+        let categories_count = cfg.categories.len();
+        Self::build_managed_indexer(
+            http,
+            http_no_proxy,
+            cfg,
+            IndexerMeta {
+                source_app: "vault".to_string(),
+                protocol,
+                privacy: Some("private".to_string()),
+                implementation: Some("BroadcastheNet".to_string()),
+                categories_count,
+                stats: None,
+                searchable: true,
+            },
+        )
+    }
+
+    fn is_btn_torznab_duplicate(m: &ManagedIndexer) -> bool {
+        if m.source_app == "config"
+            || m.source_app == "vault"
+            || m.cfg.kind == IndexerKind::BtnJsonRpc
+        {
+            return false;
+        }
+        let name_l = m.cfg.name.to_ascii_lowercase();
+        let id_l = m.cfg.id.to_ascii_lowercase();
+        let url_l = m.cfg.url.to_ascii_lowercase();
+        let impl_l = m
+            .implementation
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_btn_token = |s: &str| {
+            s.contains("broadcasthe")
+                || s.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == "btn")
+        };
+        has_btn_token(&name_l)
+            || has_btn_token(&id_l)
+            || has_btn_token(&url_l)
+            || has_btn_token(&impl_l)
+    }
+
+    fn retain_active_indexers(list: &mut Vec<ManagedIndexer>) {
+        let has_direct_btn_rpc = list
+            .iter()
+            .any(|m| m.cfg.enabled && m.cfg.kind == IndexerKind::BtnJsonRpc);
+        if has_direct_btn_rpc {
+            list.retain(|m| !Self::is_btn_torznab_duplicate(m));
+        }
+        Self::sort_managed(list);
     }
 
     fn sort_managed(list: &mut [ManagedIndexer]) {
@@ -1643,7 +1708,14 @@ impl IndexerHub {
             }
         }
 
-        Self::sort_managed(&mut new_list);
+        for rt_cfg in self.runtime_configs.read().await.values() {
+            new_list.push(Self::build_runtime_managed(
+                &self.http,
+                &self.http_no_proxy,
+                rt_cfg.clone(),
+            ));
+        }
+        Self::retain_active_indexers(&mut new_list);
         let caps_to_persist: Vec<IndexerCapabilities> = new_list
             .iter()
             .filter(|m| m.searchable)
@@ -1674,6 +1746,29 @@ impl IndexerHub {
             sources,
             errors,
         })
+    }
+
+    /// Dynamically register or replace an indexer managed at runtime (e.g. from encrypted vault secrets).
+    pub async fn upsert_runtime_indexer(&self, cfg: IndexerConfig) -> String {
+        let id = cfg.id.clone();
+        self.runtime_configs
+            .write()
+            .await
+            .insert(id.clone(), cfg.clone());
+        let managed = Self::build_runtime_managed(&self.http, &self.http_no_proxy, cfg);
+        let mut guard = self.indexers.write().await;
+        guard.retain(|m| m.cfg.id != id);
+        guard.push(managed);
+        Self::retain_active_indexers(&mut guard);
+        id
+    }
+
+    pub async fn remove_runtime_indexer(&self, id: &str) -> bool {
+        self.runtime_configs.write().await.remove(id);
+        let mut guard = self.indexers.write().await;
+        let before = guard.len();
+        guard.retain(|m| m.cfg.id != id);
+        guard.len() != before
     }
 
     pub async fn list_status(&self) -> Vec<IndexerStatusView> {
@@ -2614,6 +2709,106 @@ mod tests {
         assert_eq!(
             parsed[1].download_url,
             "http://127.0.0.1:9696/2/download?apikey=secret&link=only&file=test2"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_btn_rpc_survives_sync_from_arr_and_suppresses_prowlarr_btn_duplicate() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/api/v1/indexer",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 2,
+                            "name": "BroadcastheNet",
+                            "protocol": "torrent",
+                            "implementationName": "BroadcastheNet",
+                            "privacy": "private",
+                            "priority": 25,
+                            "enable": true,
+                            "fields": []
+                        },
+                        {
+                            "id": 3,
+                            "name": "NZBgeek",
+                            "protocol": "usenet",
+                            "implementationName": "Newznab",
+                            "privacy": "private",
+                            "priority": 25,
+                            "enable": true,
+                            "fields": []
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/indexerstats",
+                get(|| async { Json(serde_json::json!({ "indexers": [] })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let arr = vec![ArrSourceConfig {
+            id: "prowlarr".into(),
+            name: "Prowlarr".into(),
+            kind: ArrAppKind::Prowlarr,
+            url: format!("http://{addr}"),
+            api_key: SecretString::new("prowlarr-secret"),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: false,
+        }];
+        let hub = IndexerHub::from_configs_and_arr(
+            &[],
+            &arr,
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
+
+        let btn_cfg = IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BroadcastheNet (JSON-RPC)".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: "https://api.broadcasthe.net/".into(),
+            api_key: Some(SecretString::new("btn-secret-key")),
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 2,
+            burst: 2,
+            priority: 5,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: Some(true),
+            egress_group: None,
+        };
+        hub.upsert_runtime_indexer(btn_cfg).await;
+
+        hub.sync_from_arr().await.unwrap();
+        let list = hub.list_status().await;
+        let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
+        assert!(
+            ids.contains(&"btn-rpc"),
+            "runtime btn-rpc must survive sync_from_arr: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"prowlarr:3"),
+            "non-BTN synced indexer preserved: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"prowlarr:2"),
+            "duplicate Prowlarr BTN indexer should be suppressed when direct btn-rpc is enabled: {ids:?}"
         );
     }
 }

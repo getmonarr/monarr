@@ -262,11 +262,10 @@ pub fn parse_btn_snatch_time(raw: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-fn de_torrents_map_or_empty<'de, D>(
-    deserializer: D,
-) -> std::result::Result<HashMap<String, BtnTorrent>, D::Error>
+fn de_map_or_empty<'de, D, V>(deserializer: D) -> std::result::Result<HashMap<String, V>, D::Error>
 where
     D: Deserializer<'de>,
+    V: serde::de::DeserializeOwned,
 {
     let val = Option::<serde_json::Value>::deserialize(deserializer)?;
     match val {
@@ -279,9 +278,14 @@ where
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BtnTorrent {
-    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TorrentID")]
+    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "GroupId")]
     pub group_id: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TorrentId")]
+    #[serde(
+        default,
+        rename = "TorrentID",
+        alias = "TorrentId",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
     pub torrent_id: Option<u64>,
     #[serde(default)]
     pub series: String,
@@ -329,8 +333,61 @@ pub struct BtnTorrent {
 pub struct BtnGetTorrentsResult {
     #[serde(default, deserialize_with = "de_u64_lenient")]
     pub results: u64,
-    #[serde(default, deserialize_with = "de_torrents_map_or_empty")]
+    #[serde(default, deserialize_with = "de_map_or_empty")]
     pub torrents: HashMap<String, BtnTorrent>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BtnSnatchlistTorrentInfo {
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default)]
+    pub series: String,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub container: String,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub resolution: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BtnSnatchlistEntry {
+    #[serde(
+        default,
+        rename = "TorrentID",
+        alias = "TorrentId",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    pub torrent_id: Option<u64>,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub downloaded: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub uploaded: u64,
+    #[serde(default, deserialize_with = "de_opt_ratio_lenient")]
+    pub ratio: Option<f64>,
+    #[serde(default, deserialize_with = "de_u64_lenient", alias = "SeedTime")]
+    pub seedtime: u64,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    pub is_seeding: Option<u32>,
+    #[serde(default)]
+    pub snatch_time: Option<String>,
+    #[serde(default)]
+    pub torrent_info: Option<BtnSnatchlistTorrentInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BtnSnatchlistResult {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub results: u64,
+    #[serde(default, deserialize_with = "de_map_or_empty")]
+    pub torrents: HashMap<String, BtnSnatchlistEntry>,
 }
 
 /// Sanitized `userInfo` projection: PII (`Username`, `Email`) is held behind `SecretString`
@@ -627,6 +684,27 @@ impl BtnJsonRpcClient {
         })
     }
 
+    pub async fn get_user_snatchlist(
+        &self,
+        results_limit: usize,
+        offset: usize,
+    ) -> Result<BtnSnatchlistResult> {
+        let raw = self
+            .call_raw(
+                "getUserSnatchlist",
+                vec![
+                    serde_json::json!(results_limit.clamp(1, 250)),
+                    serde_json::json!(offset),
+                ],
+                IndexerSearchIntent::Interactive,
+            )
+            .await?;
+        serde_json::from_value::<BtnSnatchlistResult>(raw).map_err(|e| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: format!("failed to decode BTN getUserSnatchlist payload: {e}"),
+        })
+    }
+
     fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
         let mut filter = BtnSearchFilter::default();
         if let Some(tvdb) = query.tvdb_id {
@@ -913,6 +991,29 @@ mod tests {
                             },
                             "error": null
                         })),
+                        "getUserSnatchlist" => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "results": "1",
+                                "torrents": {
+                                    "888123": {
+                                        "TorrentID": "888123",
+                                        "Downloaded": "4500000000",
+                                        "Uploaded": "9000000000",
+                                        "Ratio": "2.00",
+                                        "SeedTime": "172800",
+                                        "IsSeeding": "1",
+                                        "SnatchTime": "2025-02-14 08:30:00",
+                                        "TorrentInfo": {
+                                            "Series": "Severance",
+                                            "GroupName": "NTb",
+                                            "Resolution": "2160p"
+                                        }
+                                    }
+                                }
+                            },
+                            "error": null
+                        })),
                         _ => Json(serde_json::json!({
                             "id": body["id"],
                             "result": null,
@@ -1001,6 +1102,18 @@ mod tests {
         let msg = client.test_connection().await.unwrap();
         assert!(msg.contains("Guru"));
         assert!(!msg.contains("member@example.com"));
+
+        // 6. get_user_snatchlist parses snatch rows cleanly.
+        let snatch = client.get_user_snatchlist(50, 0).await.unwrap();
+        assert_eq!(snatch.results, 1);
+        let row = snatch.torrents.get("888123").unwrap();
+        assert_eq!(row.torrent_id, Some(888123));
+        assert_eq!(row.ratio, Some(2.0));
+        assert_eq!(row.seedtime, 172800);
+        assert_eq!(
+            row.torrent_info.as_ref().map(|t| t.series.as_str()),
+            Some("Severance")
+        );
     }
 
     #[tokio::test]

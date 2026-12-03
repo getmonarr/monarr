@@ -21,6 +21,7 @@ const MIGRATION_0004: &str = include_str!("../migrations/0004_horizon.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_horizon_heat_flags.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_youtube_feeds.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_tracker_snatch_ledger.sql");
+const MIGRATION_0008: &str = include_str!("../migrations/0008_secrets_vault.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -397,6 +398,25 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("migration 0007 failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v8: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 8",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v8.is_none() {
+            conn.execute_batch(MIGRATION_0008)
+                .map_err(|e| MonarrError::Database(format!("migration 0008 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3618,6 +3638,102 @@ impl Database {
         })
         .await
     }
+
+    pub async fn upsert_vault_secret(
+        &self,
+        key: &str,
+        ciphertext: &[u8],
+        nonce: &[u8],
+        label: &str,
+        hint: &str,
+    ) -> Result<()> {
+        let k = key.to_string();
+        let ct = ciphertext.to_vec();
+        let n = nonce.to_vec();
+        let l = label.to_string();
+        let h = hint.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO secrets_vault (key, ciphertext, nonce, label, hint, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                    ciphertext = excluded.ciphertext,
+                    nonce = excluded.nonce,
+                    label = excluded.label,
+                    hint = excluded.hint,
+                    updated_at = excluded.updated_at",
+                params![k, ct, n, l, h, now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_vault_secret_blob(&self, key: &str) -> Result<Option<VaultSecretBlob>> {
+        let k = key.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT key, ciphertext, nonce, label, hint, updated_at FROM secrets_vault WHERE key = ?1",
+                params![k],
+                |row| {
+                    let up_s: String = row.get(5)?;
+                    Ok(VaultSecretBlob {
+                        key: row.get(0)?,
+                        ciphertext: row.get(1)?,
+                        nonce: row.get(2)?,
+                        label: row.get(3)?,
+                        hint: row.get(4)?,
+                        updated_at: DateTime::parse_from_rfc3339(&up_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn list_vault_secrets_meta(&self) -> Result<Vec<VaultSecretMeta>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT key, label, hint, updated_at FROM secrets_vault ORDER BY key ASC")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |row| {
+                    let up_s: String = row.get(3)?;
+                    Ok(VaultSecretMeta {
+                        key: row.get(0)?,
+                        label: row.get(1)?,
+                        hint: row.get(2)?,
+                        updated_at: DateTime::parse_from_rfc3339(&up_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn delete_vault_secret(&self, key: &str) -> Result<bool> {
+        let k = key.to_string();
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute("DELETE FROM secrets_vault WHERE key = ?1", params![k])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(affected > 0)
+        })
+        .await
+    }
 }
 
 fn map_catalog_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
@@ -3733,6 +3849,24 @@ pub struct TrackerAccountStateRecord {
     pub user_class: String,
     pub last_web_login_at: Option<DateTime<Utc>>,
     pub synced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultSecretMeta {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultSecretBlob {
+    pub key: String,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub label: String,
+    pub hint: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
@@ -4353,5 +4487,38 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.user_class, "Power User");
         assert_eq!(loaded.hnr_count, 0);
+    }
+
+    #[tokio::test]
+    async fn secrets_vault_migration_and_crud_work() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_vault_secret(
+            "btn.api_key",
+            b"cipher_1",
+            &[1u8; 12],
+            "BTN API Key",
+            "••••9999",
+        )
+        .await
+        .unwrap();
+        let meta = db.list_vault_secrets_meta().await.unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].key, "btn.api_key");
+        assert_eq!(meta[0].hint, "••••9999");
+
+        let blob = db
+            .get_vault_secret_blob("btn.api_key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob.ciphertext, b"cipher_1");
+        assert_eq!(blob.nonce, vec![1u8; 12]);
+
+        assert!(db.delete_vault_secret("btn.api_key").await.unwrap());
+        assert!(db
+            .get_vault_secret_blob("btn.api_key")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

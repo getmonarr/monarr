@@ -546,4 +546,19 @@ pub trait ControlPlane: Send + Sync {
     async fn youtube_process_queue(&self, _max_items: Option<usize>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-feeds".into()))
     }
+    async fn secrets_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("secrets".into()))
+    }
+    async fn secrets_set(&self, _key: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("secrets".into()))
+    }
+    async fn secrets_delete(&self, _key: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("secrets".into()))
+    }
+    async fn guardian_btn_sync(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_btn_account(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
 }

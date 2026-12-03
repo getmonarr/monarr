@@ -5101,13 +5101,153 @@
   btn.disabled = false;
   btn.textContent = 'Port Everything (Read-Only)';
  };
- // ---- CONFIG ----
+ // ---- CONFIG & SECRETS VAULT ----
+ let activeVaultKey = null;
+ window.openVaultModal = (entry) => {
+  activeVaultKey = entry.key;
+  document.getElementById('vault-modal-title').textContent = (entry.configured ? 'Rotate: ' : 'Set: ') + (entry.label || entry.key);
+  document.getElementById('vault-modal-key').textContent = entry.key;
+  document.getElementById('vault-modal-hint').textContent = entry.setup_hint || '';
+  document.getElementById('vault-modal-value').value = '';
+  document.getElementById('vault-modal-label').value = entry.label || '';
+  document.getElementById('vault-modal-result').textContent = '';
+  const testBtn = document.getElementById('vault-save-test-btn');
+  if (entry.verifies_live) testBtn.classList.remove('hidden');
+  else testBtn.classList.add('hidden');
+  document.getElementById('vault-secret-modal').classList.remove('hidden');
+  document.getElementById('vault-modal-value').focus();
+ };
+ window.closeVaultModal = () => {
+  activeVaultKey = null;
+  document.getElementById('vault-modal-value').value = '';
+  document.getElementById('vault-secret-modal').classList.add('hidden');
+ };
+ window.submitVaultSecret = async (verify) => {
+  if (!activeVaultKey) return;
+  const valEl = document.getElementById('vault-modal-value');
+  const raw = valEl.value.trim();
+  const label = document.getElementById('vault-modal-label').value.trim();
+  if (!raw) {
+   toast('Enter a secret value first', 'warn');
+   return;
+  }
+  valEl.value = '';
+  try {
+   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(activeVaultKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value: raw, label: label || null, verify: !!verify }),
+   });
+   const out = document.getElementById('vault-modal-result');
+   if (res.verify_result && !res.verify_result.ok) {
+    out.textContent = `Saved (${res.hint}). Verify failed: ${res.verify_result.error || 'unknown error'}`;
+    toast('Secret saved; live verify failed (see note)', 'warn');
+   } else if (res.verify_result && res.verify_result.ok) {
+    out.textContent = `Saved (${res.hint}) & verified: ${res.verify_result.message}`;
+    toast('Secret saved and verified live', 'ok');
+    window.closeVaultModal();
+   } else {
+    toast(`Stored encrypted secret (${res.hint})`, 'ok');
+    window.closeVaultModal();
+   }
+   await loadConfig();
+  } catch (_) {}
+ };
+ window.deleteVaultSecret = async (key) => {
+  if (!key) return;
+  try {
+   await apiJson(`/api/v1/secrets/${encodeURIComponent(key)}`, { method: 'DELETE' });
+   toast(`Removed secret ${key}`, 'ok');
+   await loadConfig();
+  } catch (_) {}
+ };
+ window.syncBtnAccountNow = async () => {
+  const btn = document.getElementById('btn-sync-now-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
+  try {
+   const rep = await apiJson('/api/v1/guardian/btn-sync', { method: 'POST', body: '{}' });
+   renderBtnAccount(rep, true);
+   toast(`BTN synced (${rep.synced_snatches ?? 0} snatches)`, 'ok');
+  } catch (_) {}
+  if (btn) { btn.disabled = false; btn.textContent = 'Sync Now'; }
+ };
+ function renderVaultSecrets(data) {
+  const box = document.getElementById('vault-secrets-list');
+  if (!box) return;
+  const rows = (data && data.secrets) || [];
+  if (!rows.length) {
+   box.replaceChildren(el('div', { class: 'small muted', text: 'No vault slots registered.' }));
+   return;
+  }
+  box.replaceChildren(...rows.map((entry) => {
+   const left = el('div', { style: 'min-width:0;flex:1;' },
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     el('strong', { text: entry.label || entry.key }),
+     el('span', { class: 'small mono muted', text: entry.key }),
+     entry.configured ? pill(`Configured ${entry.hint || ''}`, 'ok') : pill('Not set', 'warn')
+    ),
+    el('div', { class: 'small muted', style: 'margin-top:2px;', text: entry.description || '' })
+   );
+   const actions = el('div', { class: 'flex', style: 'gap:6px;flex-shrink:0;' },
+    el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: entry.configured ? 'Rotate / Update' : 'Set Secret',
+     onclick: () => window.openVaultModal(entry),
+    }),
+    entry.configured
+     ? el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Delete',
+        onclick: () => window.deleteVaultSecret(entry.key),
+       })
+     : null
+   );
+   return el('div', { class: 'subbox flex', style: 'justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;' }, left, actions);
+  }));
+ }
+ function renderBtnAccount(data, isLiveReport = false) {
+  const box = document.getElementById('btn-account-summary');
+  const pillEl = document.getElementById('btn-sync-pill');
+  if (!box || !pillEl) return;
+  const acct = isLiveReport ? data : (data && data.account);
+  const configured = isLiveReport ? true : !!(data && data.configured);
+  pillEl.className = 'pill ' + (configured ? 'ok' : 'warn');
+  pillEl.textContent = configured ? 'BTN RPC Ready' : 'Set btn.api_key First';
+  if (!acct) {
+   box.textContent = configured
+    ? 'BTN JSON-RPC client is wired. Click "Sync Now" to fetch class, H&Rs, Bonus Points, Lumens, and recent snatchlist.'
+    : 'Store `btn.api_key` in the Secrets Vault above to enable live BTN account & H&R sync.';
+   return;
+  }
+  const alerts = (acct.active_alerts || []);
+  box.replaceChildren(
+   el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;margin-bottom:6px;' },
+    pill(`Class: ${acct.user_class || 'Member'}`, 'info'),
+    pill(`H&Rs: ${acct.hnr_count ?? 0}`, (acct.hnr_count || 0) > 0 ? 'bad' : 'ok'),
+    pill(`BP: ${Math.round(acct.bonus_points || 0).toLocaleString()}`, 'info'),
+    pill(`Lumens: ${Math.round(acct.lumens || 0).toLocaleString()}`, 'info'),
+    acct.synced_snatches != null ? pill(`Snatches: ${acct.synced_snatches}`, 'ok') : null,
+    acct.synced_at ? el('span', { class: 'small muted', text: 'Synced: ' + acct.synced_at }) : null
+   ),
+   alerts.length
+    ? el('div', { class: 'small', style: 'color:var(--warn);', text: alerts.join(' | ') })
+    : el('div', { class: 'small muted', text: 'No active BTN H&R, heartbeat, or inactivity warnings.' })
+  );
+ }
  async function loadConfig() {
   document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
-  try {
-   const d = await apiJson('/api/v1/config');
-   document.getElementById('config-out').textContent = JSON.stringify(d, null, 2);
-  } catch (_) {}
+  const [cfgRes, secRes, btnRes] = await Promise.allSettled([
+   apiJson('/api/v1/config'),
+   apiJson('/api/v1/secrets'),
+   apiJson('/api/v1/guardian/btn-account'),
+  ]);
+  if (cfgRes.status === 'fulfilled') {
+   document.getElementById('config-out').textContent = JSON.stringify(cfgRes.value, null, 2);
+  }
+  if (secRes.status === 'fulfilled') renderVaultSecrets(secRes.value);
+  if (btnRes.status === 'fulfilled') renderBtnAccount(btnRes.value, false);
  }
  window.loadConfig = loadConfig;
  window.copyMcpEndpoint = async () => {

@@ -816,6 +816,27 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 </div>
 </div>
 <div class="arr-page-body">
+<div class="card" style="margin-bottom:16px;">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>Secrets &amp; Credentials Vault (AES-256-GCM)</h2>
+<span class="pill info">Write-Only · Never Re-Exposed</span>
+</div>
+<button class="btn sm" type="button" onclick="loadConfig()">Refresh</button>
+</div>
+<p class="small muted" style="margin:6px 0 12px;">Credentials entered here are sealed with AES-256-GCM in SQLite and never returned by any API, log, or MCP tool.</p>
+<div id="vault-secrets-list" class="view-stack" style="gap:8px;"></div>
+</div>
+<div class="card" style="margin-bottom:16px;">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<h2>BTN Account &amp; H&amp;R Live Sync</h2>
+<span class="pill info" id="btn-sync-pill">Checking...</span>
+</div>
+<button id="btn-sync-now-btn" class="btn sm primary" type="button" onclick="syncBtnAccountNow()">Sync Now</button>
+</div>
+<div id="btn-account-summary" class="small muted">Loading BTN account state...</div>
+</div>
 <div class="card">
 <div class="card-head"><h2>Active Configuration (Secrets Redacted)</h2></div>
 <pre id="config-out" class="code-out"></pre>
@@ -959,6 +980,34 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div id="onb-stepper" class="onb-stepper" role="tablist" aria-label="Setup Steps"></div>
 <div id="onb-body" class="modal-body onb-body"></div>
 <div id="onb-footer" class="onb-footer"></div>
+</div>
+</div>
+<!-- VAULT WRITE-ONLY SECRET ENTRY MODAL -->
+<div id="vault-secret-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeVaultModal()">
+<div class="modal-card narrow" style="width:min(520px,100%);" role="dialog" aria-modal="true">
+<div class="modal-head">
+<div style="min-width:0;">
+<h3 id="vault-modal-title" style="margin:0;font-size:15.5px;">Set Secret</h3>
+<div id="vault-modal-key" class="small mono muted" style="margin-top:2px;"></div>
+</div>
+<button class="btn sm" type="button" onclick="closeVaultModal()">Close</button>
+</div>
+<div class="modal-body" style="gap:10px;">
+<div id="vault-modal-hint" class="small muted"></div>
+<div class="view-stack" style="gap:4px;">
+<label for="vault-modal-value" class="small soft">Secret Value (write-only)</label>
+<input id="vault-modal-value" type="password" autocomplete="new-password" placeholder="Paste API key or password (never displayed again)" />
+</div>
+<div class="view-stack" style="gap:4px;">
+<label for="vault-modal-label" class="small soft">Optional Label</label>
+<input id="vault-modal-label" type="text" placeholder="Human-friendly label" />
+</div>
+<div id="vault-modal-result" class="small"></div>
+<div class="flex" style="gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+<button class="btn" type="button" onclick="submitVaultSecret(false)">Save</button>
+<button id="vault-save-test-btn" class="btn primary" type="button" onclick="submitVaultSecret(true)">Save &amp; Test</button>
+</div>
+</div>
 </div>
 </div>
 <div id="toast-stack" class="toast-stack" aria-live="polite"></div>

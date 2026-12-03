@@ -5,6 +5,7 @@ pub mod events;
 pub mod secret;
 pub mod traits;
 pub mod types;
+pub mod vault;
 
 pub use arr::*;
 pub use config::MonarrConfig;
@@ -16,3 +17,7 @@ pub use traits::{
     PostImportProcessor, TransferBackend,
 };
 pub use types::*;
+pub use vault::{
+    lookup_known_secret, mask_secret_hint, validate_secret_key, KnownSecretSpec,
+    SecretCatalogEntry, SecretVault, KNOWN_SECRETS,
+};

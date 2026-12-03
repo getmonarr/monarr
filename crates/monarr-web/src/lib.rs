@@ -616,6 +616,16 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         )
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
+        .route(
+            "/api/v1/guardian/btn-account",
+            get(api_guardian_btn_account),
+        )
+        .route("/api/v1/guardian/btn-sync", post(api_guardian_btn_sync))
+        .route("/api/v1/secrets", get(api_secrets_list))
+        .route(
+            "/api/v1/secrets/{key}",
+            post(api_secrets_set).delete(api_secrets_delete),
+        )
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
         .route("/api/v1/horizon/status", get(api_horizon_status))
         .route("/api/v1/horizon/recent", get(api_horizon_recent))
@@ -2074,6 +2084,50 @@ async fn api_guardian_prune(
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_guardian_btn_account(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.guardian_btn_account().await)
+}
+
+async fn api_guardian_btn_sync(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.guardian_btn_sync().await)
+}
+
+async fn api_secrets_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_list().await)
+}
+
+async fn api_secrets_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_set(&key, payload).await)
+}
+
+async fn api_secrets_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_delete(&key).await)
 }
 
 async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -3760,6 +3814,7 @@ mod tests {
         cfg: RwLock<MonarrConfig>,
         transfers: RwLock<Vec<TransferInfo>>,
         library: RwLock<Vec<monarr_core::CatalogItem>>,
+        vault_hints: RwLock<HashMap<String, String>>,
     }
 
     impl TestControl {
@@ -3768,6 +3823,7 @@ mod tests {
                 cfg: RwLock::new(cfg),
                 transfers: RwLock::new(Vec::new()),
                 library: RwLock::new(Vec::new()),
+                vault_hints: RwLock::new(HashMap::new()),
             }
         }
     }
@@ -3921,6 +3977,50 @@ mod tests {
                 ));
             }
             Ok(json!({ "dry_run": dry_run.unwrap_or(true) }))
+        }
+        async fn secrets_list(&self) -> Result<Value> {
+            let hints = self.vault_hints.read().await;
+            let entries: Vec<Value> = monarr_core::KNOWN_SECRETS
+                .iter()
+                .map(|s| {
+                    let h = hints.get(s.key);
+                    json!({
+                        "key": s.key,
+                        "label": s.label,
+                        "configured": h.is_some(),
+                        "hint": h,
+                        "verifies_live": s.verifies_live,
+                    })
+                })
+                .collect();
+            Ok(json!({ "secrets": entries, "write_only": true }))
+        }
+        async fn secrets_set(&self, key: &str, req: Value) -> Result<Value> {
+            let k = monarr_core::validate_secret_key(key)?;
+            let val = req
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let hint = monarr_core::mask_secret_hint(val);
+            self.vault_hints
+                .write()
+                .await
+                .insert(k.clone(), hint.clone());
+            Ok(json!({ "status": "stored", "key": k, "hint": hint }))
+        }
+        async fn secrets_delete(&self, key: &str) -> Result<Value> {
+            let k = monarr_core::validate_secret_key(key)?;
+            let deleted = self.vault_hints.write().await.remove(&k).is_some();
+            Ok(json!({ "status": "deleted", "key": k, "deleted": deleted }))
+        }
+        async fn guardian_btn_account(&self) -> Result<Value> {
+            let configured = self.vault_hints.read().await.contains_key("btn.api_key");
+            Ok(
+                json!({ "tracker_domain": "broadcasthe.net", "configured": configured, "account": null }),
+            )
+        }
+        async fn guardian_btn_sync(&self) -> Result<Value> {
+            Ok(json!({ "tracker_domain": "broadcasthe.net", "user_class": "Guru", "hnr_count": 0 }))
         }
         async fn tv_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
             Ok(json!({ "dry_run": dry_run.unwrap_or(true), "grabbed": [] }))
@@ -6693,5 +6793,80 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 5555))));
         let media_auth = app.oneshot(media_auth_req).await.unwrap();
         assert_eq!(media_auth.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn secrets_and_btn_guardian_routes_enforce_auth_and_never_echo_plaintext() {
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-secret"));
+        let tc = Arc::new(TestControl::with_cfg(cfg.clone()));
+
+        let state = WebAppState {
+            cfg: cfg.web.clone(),
+            control: tc as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let set_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/btn.api_key")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"value":"super_secret_btn_key_123456","verify":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), StatusCode::OK);
+        let set_bytes = axum::body::to_bytes(set_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let set_text = String::from_utf8_lossy(&set_bytes);
+        assert!(set_text.contains("btn.api_key"));
+        assert!(!set_text.contains("super_secret_btn_key"));
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        let btn_acct = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/guardian/btn-account")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(btn_acct.status(), StatusCode::OK);
     }
 }

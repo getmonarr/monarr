@@ -6,7 +6,8 @@ use monarr_core::{
     DeletePolicy, EventBus, GuardianAuditEntry, GuardianClassification, Module, ModuleId,
     MonarrError, MonarrEvent, Result, TransferAction, TransferBackend, TransferInfo, TransferState,
 };
-use monarr_db::Database;
+use monarr_db::{Database, TrackerAccountStateRecord, TrackerSnatchRecord};
+use monarr_indexers::btn_rpc::{parse_btn_snatch_time, BtnJsonRpcClient};
 use monarr_storage::StorageEngine;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +47,18 @@ pub struct GuardianPruneResult {
     pub skipped: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BtnSyncReport {
+    pub tracker_domain: String,
+    pub user_class: String,
+    pub hnr_count: i64,
+    pub bonus_points: f64,
+    pub lumens: f64,
+    pub synced_snatches: usize,
+    pub active_alerts: Vec<String>,
+    pub synced_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct GuardianEngine {
     cfg: GuardianConfig,
@@ -55,6 +68,7 @@ pub struct GuardianEngine {
     events: EventBus,
     audit_lock: Arc<Mutex<()>>,
     last_report: Arc<RwLock<Option<GuardianAuditReport>>>,
+    btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
 }
 
 impl GuardianEngine {
@@ -73,7 +87,206 @@ impl GuardianEngine {
             events,
             audit_lock: Arc::new(Mutex::new(())),
             last_report: Arc::new(RwLock::new(None)),
+            btn_rpc: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub async fn set_btn_rpc_client(&self, client: Option<Arc<BtnJsonRpcClient>>) {
+        *self.btn_rpc.write().await = client;
+    }
+
+    pub async fn has_btn_rpc_client(&self) -> bool {
+        self.btn_rpc.read().await.is_some()
+    }
+
+    pub async fn get_btn_account_state(&self) -> Result<Option<TrackerAccountStateRecord>> {
+        self.db.get_tracker_account_state("broadcasthe.net").await
+    }
+
+    pub async fn sync_btn_account_state(&self) -> Result<BtnSyncReport> {
+        let client = self.btn_rpc.read().await.clone().ok_or_else(|| {
+            MonarrError::Config(
+                "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
+            )
+        })?;
+
+        let info = client.user_info().await?;
+        let snatch = client.get_user_snatchlist(250, 0).await?;
+        let now = Utc::now();
+
+        let existing_account = self.db.get_tracker_account_state("broadcasthe.net").await?;
+        let last_web_login_at = existing_account.and_then(|a| a.last_web_login_at);
+
+        let active_hnr_u32 = info.hn_r.unwrap_or(0);
+        let hnr_count = i64::from(active_hnr_u32);
+        let bonus_points = info.bonus.unwrap_or(0) as f64;
+        let lumens = info.lumens.unwrap_or(0) as f64;
+        let user_class = if info.class.trim().is_empty() {
+            "Member".to_string()
+        } else {
+            info.class.trim().to_string()
+        };
+
+        self.db
+            .upsert_tracker_account_state(&TrackerAccountStateRecord {
+                tracker_domain: "broadcasthe.net".into(),
+                hnr_count,
+                bonus_points,
+                lumens,
+                user_class: user_class.clone(),
+                last_web_login_at,
+                synced_at: now,
+            })
+            .await?;
+
+        let existing_snatches = self.db.list_tracker_snatches("broadcasthe.net").await?;
+        let tid_to_hash: HashMap<String, String> = existing_snatches
+            .into_iter()
+            .filter_map(|row| row.torrent_id.map(|tid| (tid, row.info_hash)))
+            .collect();
+
+        let mut active_alerts = Vec::new();
+        if let Some(inactivity_alert) = check_btn_inactivity_reminder(last_web_login_at, now) {
+            active_alerts.push(inactivity_alert);
+        }
+        if active_hnr_u32 > 15 {
+            active_alerts.push(format!(
+                "CRITICAL: {active_hnr_u32} active BTN H&Rs (>15 disables account); restore seeding immediately"
+            ));
+        } else if active_hnr_u32 >= 1 {
+            active_alerts.push(format!(
+                "BTN H&R warning: {active_hnr_u32} active H&R(s) halt Bonus Point earning and class promotion"
+            ));
+        }
+
+        let mut synced_snatches = 0usize;
+        for (map_key, entry) in &snatch.torrents {
+            let tid = entry
+                .torrent_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| map_key.clone());
+            let info_hash = tid_to_hash
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| format!("btn-tid-{tid}"));
+            let release_title = match entry.torrent_info.as_ref() {
+                Some(t) if !t.series.trim().is_empty() && !t.group_name.trim().is_empty() => {
+                    format!("{} [{}]", t.series.trim(), t.group_name.trim())
+                }
+                Some(t) if !t.group_name.trim().is_empty() => t.group_name.trim().to_string(),
+                Some(t) if !t.series.trim().is_empty() => t.series.trim().to_string(),
+                _ => format!("btn-torrent-{tid}"),
+            };
+            let snatched_at = entry
+                .snatch_time
+                .as_deref()
+                .and_then(parse_btn_snatch_time)
+                .unwrap_or(now);
+
+            let kind = if release_title.to_ascii_lowercase().contains("season") {
+                BtnTorrentKind::SeasonPack
+            } else {
+                BtnTorrentKind::Episode
+            };
+            let age_secs = (now - snatched_at).num_seconds();
+            let ratio_satisfied = entry.ratio.is_some_and(|r| r >= 1.0)
+                || (entry.downloaded > 0 && entry.uploaded >= entry.downloaded);
+            let seed_satisfied = (entry.seedtime as f64 / 3600.0) >= kind.required_seed_hours();
+            let satisfied = ratio_satisfied || seed_satisfied;
+            let is_seeding = entry.is_seeding.unwrap_or(0) > 0;
+            let hnr_active = !satisfied && !is_seeding && age_secs >= 0;
+
+            let progress = 1.0;
+            let eval = evaluate_btn_hnr(
+                kind,
+                progress,
+                entry.uploaded,
+                entry.downloaded,
+                entry.seedtime,
+                age_secs,
+                0,
+            );
+            if !satisfied && !is_seeding {
+                for alert in eval.alerts {
+                    active_alerts.push(format!("{release_title} (tid {tid}): {alert}"));
+                }
+            }
+
+            self.db
+                .upsert_tracker_snatch(&TrackerSnatchRecord {
+                    tracker_domain: "broadcasthe.net".into(),
+                    torrent_id: Some(tid),
+                    info_hash,
+                    release_title,
+                    size_bytes: entry.downloaded,
+                    release_kind: match kind {
+                        BtnTorrentKind::Episode => "episode".into(),
+                        BtnTorrentKind::SeasonPack => "season".into(),
+                    },
+                    origin: "btn_snatchlist".into(),
+                    snatched_at,
+                    seed_time_secs: entry.seedtime,
+                    uploaded_bytes: entry.uploaded,
+                    downloaded_bytes: entry.downloaded,
+                    hnr_active,
+                    satisfied,
+                })
+                .await?;
+            synced_snatches += 1;
+        }
+
+        if let Ok(transfers) = self.transfers.list_transfers().await {
+            for t in transfers {
+                if !is_btn_tracker_domain(t.tracker_domain.as_deref()) {
+                    continue;
+                }
+                let kind = if t.files.len() > 3 {
+                    BtnTorrentKind::SeasonPack
+                } else {
+                    BtnTorrentKind::Episode
+                };
+                let age_secs = (now - t.added_at).num_seconds();
+                let eval = evaluate_btn_hnr(
+                    kind,
+                    t.progress,
+                    t.uploaded_bytes,
+                    t.downloaded_bytes,
+                    t.seed_time_secs,
+                    age_secs,
+                    0,
+                );
+                if matches!(
+                    eval.status,
+                    BtnHnrStatus::PartialPackTrap | BtnHnrStatus::HitAndRun
+                ) || !eval.alerts.is_empty()
+                {
+                    for alert in eval.alerts {
+                        active_alerts.push(format!("{}: {alert}", t.name));
+                    }
+                }
+            }
+        }
+
+        if !active_alerts.is_empty() {
+            self.events.publish(MonarrEvent::GuardianAction {
+                info_hash: "broadcasthe.net".into(),
+                action: "btn_account_alert".into(),
+                dry_run: self.cfg.dry_run,
+                reason: active_alerts.join("; "),
+                at: now,
+            });
+        }
+
+        Ok(BtnSyncReport {
+            tracker_domain: "broadcasthe.net".into(),
+            user_class,
+            hnr_count,
+            bonus_points,
+            lumens,
+            synced_snatches,
+            active_alerts,
+            synced_at: now,
+        })
     }
 
     pub async fn last_report(&self) -> Option<GuardianAuditReport> {
@@ -153,13 +366,7 @@ impl GuardianEngine {
                     .any(|p| s_low.contains(&p.to_ascii_lowercase()))
                 {
                     let age_secs = (Utc::now() - t.added_at).num_seconds();
-                    let min_btn_grace = if t.tracker_domain.as_deref().is_some_and(|d| {
-                        let dl = d.trim().to_ascii_lowercase();
-                        dl == "broadcasthe.net"
-                            || dl.ends_with(".broadcasthe.net")
-                            || dl == "landof.tv"
-                            || dl.ends_with(".landof.tv")
-                    }) {
+                    let min_btn_grace = if is_btn_tracker_domain(t.tracker_domain.as_deref()) {
                         900
                     } else {
                         0
@@ -538,6 +745,16 @@ pub struct BtnHnrEvaluation {
     pub alerts: Vec<String>,
 }
 
+fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
+    domain.is_some_and(|d| {
+        let dl = d.trim().to_ascii_lowercase();
+        dl == "broadcasthe.net"
+            || dl.ends_with(".broadcasthe.net")
+            || dl == "landof.tv"
+            || dl.ends_with(".landof.tv")
+    })
+}
+
 const BTN_HNR_WINDOW_HOURS: f64 = 14.0 * 24.0;
 const BTN_SOLE_SEEDER_PRUNE_WARNING_DAYS: f64 = 42.0;
 const BTN_INACTIVITY_REMINDER_DAYS: i64 = 75;
@@ -687,12 +904,24 @@ impl Module for GuardianEngine {
             interval,
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut btn_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(90),
+            Duration::from_secs(6 * 3600),
+        );
+        btn_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
                     if let Err(e) = self.prune(None, None).await {
                         warn!(error = %e, "scheduled guardian pass failed");
+                    }
+                }
+                _ = btn_ticker.tick() => {
+                    if self.has_btn_rpc_client().await {
+                        if let Err(e) = self.sync_btn_account_state().await {
+                            warn!(error = %e, "scheduled BTN account/snatchlist sync failed");
+                        }
                     }
                 }
             }
@@ -1079,5 +1308,153 @@ mod tests {
         assert!(
             check_btn_inactivity_reminder(Some(now - chrono::Duration::days(30)), now).is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn sync_btn_account_state_persists_account_snatches_and_alerts() {
+        use axum::{routing::post, Json, Router};
+        use monarr_core::config::IndexerKind;
+        use monarr_core::SecretString;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "userInfo" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "UserID": "99",
+                            "Username": "hidden_user",
+                            "Email": "hidden@example.com",
+                            "Class": "Overlord",
+                            "Ratio": "--",
+                            "Bonus": "42000",
+                            "Lumens": "150",
+                            "HnR": "1"
+                        },
+                        "error": null
+                    })),
+                    "getUserSnatchlist" => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {
+                            "results": "1",
+                            "torrents": {
+                                "555111": {
+                                    "TorrentID": "555111",
+                                    "Downloaded": "1073741824",
+                                    "Uploaded": "0",
+                                    "Ratio": "-0.00",
+                                    "SeedTime": "36000",
+                                    "IsSeeding": "0",
+                                    "SnatchTime": "2020-01-01 00:00:00",
+                                    "TorrentInfo": {
+                                        "Series": "Andor",
+                                        "GroupName": "NTb",
+                                        "Resolution": "2160p"
+                                    }
+                                }
+                            }
+                        },
+                        "error": null
+                    })),
+                    _ => Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": null,
+                        "error": { "code": -32601, "message": "Method not found" }
+                    })),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut trap = sample_transfer(10, 0.0, None);
+        trap.id = "partial_trap".into();
+        trap.info_hash = "partial_trap".into();
+        trap.name = "Andor.S01.Season.Pack".into();
+        trap.tracker_domain = Some("broadcasthe.net".into());
+        trap.progress = 0.45;
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(MockBackend {
+                transfers: vec![trap],
+            }))
+            .await;
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![],
+            db.clone(),
+            router,
+            events,
+        );
+
+        let cfg = monarr_core::config::IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_key_0123456789abcdef")),
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 2,
+            burst: 2,
+            priority: 10,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: Some(true),
+            egress_group: None,
+        };
+        let client = Arc::new(BtnJsonRpcClient::from_config(&cfg).unwrap());
+        g.set_btn_rpc_client(Some(client)).await;
+
+        let report = g.sync_btn_account_state().await.unwrap();
+        assert_eq!(report.user_class, "Overlord");
+        assert_eq!(report.hnr_count, 1);
+        assert_eq!(report.bonus_points, 42000.0);
+        assert_eq!(report.lumens, 150.0);
+        assert_eq!(report.synced_snatches, 1);
+        assert!(report
+            .active_alerts
+            .iter()
+            .any(|a| a.contains("partial-pack trap")));
+        assert!(report
+            .active_alerts
+            .iter()
+            .any(|a| a.contains("1 active H&R")));
+
+        let acct = db
+            .get_tracker_account_state("broadcasthe.net")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acct.user_class, "Overlord");
+        assert_eq!(acct.hnr_count, 1);
+
+        let snatches = db.list_tracker_snatches("broadcasthe.net").await.unwrap();
+        assert_eq!(snatches.len(), 1);
+        assert_eq!(snatches[0].torrent_id.as_deref(), Some("555111"));
+        assert!(snatches[0].hnr_active);
+
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            MonarrEvent::GuardianAction { action, reason, .. } => {
+                assert_eq!(action, "btn_account_alert");
+                assert!(!reason.contains("hidden_user"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

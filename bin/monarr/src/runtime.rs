@@ -10,6 +10,11 @@ use monarr_core::config::ArrAppKind;
 use monarr_core::DeletePolicy;
 #[cfg(feature = "indexers")]
 use monarr_core::SearchQuery;
+use monarr_core::{
+    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, ModuleDescriptor,
+    ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry, SecretString,
+    SecretVault, KNOWN_SECRETS,
+};
 #[cfg(any(
     feature = "bt-native",
     feature = "bt-external",
@@ -29,9 +34,6 @@ use monarr_core::{
     feature = "media-subtitles"
 ))]
 use monarr_core::{CatalogItem, MediaKind};
-use monarr_core::{
-    EventBus, ModuleDescriptor, ModuleId, ModuleState, MonarrConfig, MonarrError, Result,
-};
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, ModuleRegistry};
 use monarr_storage::StorageEngine;
@@ -126,6 +128,7 @@ pub struct IrcBridgeTelemetry {
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
+    pub vault: SecretVault,
     pub storage: StorageEngine,
     pub registry: ModuleRegistry,
     pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
@@ -191,6 +194,18 @@ pub struct MonarrRuntime {
 impl MonarrRuntime {
     pub async fn build(mut cfg: MonarrConfig) -> Result<Arc<Self>> {
         let db = Database::open(&cfg.resolved_db_path())?;
+        let vault = match SecretVault::load_or_init(&cfg.general.data_dir) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    data_dir = %cfg.general.data_dir.display(),
+                    "failed initializing persistent vault key; falling back to ephemeral process vault key"
+                );
+                SecretVault::ephemeral()
+            }
+        };
+        resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
         if let Ok(Some(val)) = db.get_kv("clients:tracker_routes").await {
             if let Ok(routes) = serde_json::from_value::<
                 std::collections::BTreeMap<String, monarr_core::TransferBackendKind>,
@@ -609,6 +624,7 @@ impl MonarrRuntime {
         let runtime = Arc::new(Self {
             config: shared_cfg,
             db,
+            vault,
             storage,
             registry: registry.clone(),
             irc_bridge_telemetry,
@@ -1088,7 +1104,74 @@ impl MonarrRuntime {
             });
         }
 
+        match runtime.wire_btn_secret().await {
+            Ok(true) => {
+                tracing::info!(
+                    "vault: wired btn.api_key -> btn-rpc indexer & guardian BTN live sync"
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(error = %err, "failed wiring btn.api_key from vault at startup");
+            }
+        }
+
         Ok(runtime)
+    }
+
+    /// Reads `btn.api_key` from the encrypted vault (if present) and wires both the
+    /// direct `btn_json_rpc` indexer and Guardian BTN live sync client without mutating `monarr.toml`.
+    pub async fn wire_btn_secret(&self) -> Result<bool> {
+        let Some(blob) = self.db.get_vault_secret_blob("btn.api_key").await? else {
+            #[cfg(feature = "indexers")]
+            let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
+            #[cfg(feature = "guardian")]
+            self.guardian.set_btn_rpc_client(None).await;
+            return Ok(false);
+        };
+        let secret = self
+            .vault
+            .open("btn.api_key", &blob.ciphertext, &blob.nonce)?;
+        if secret.expose_secret().trim().is_empty() {
+            #[cfg(feature = "indexers")]
+            let _ = self.indexers.remove_runtime_indexer("btn-rpc").await;
+            #[cfg(feature = "guardian")]
+            self.guardian.set_btn_rpc_client(None).await;
+            return Ok(false);
+        }
+
+        #[cfg(feature = "indexers")]
+        {
+            let btn_cfg = monarr_core::config::IndexerConfig {
+                id: "btn-rpc".into(),
+                name: "BroadcastheNet (JSON-RPC)".into(),
+                kind: monarr_core::config::IndexerKind::BtnJsonRpc,
+                url: "https://api.broadcasthe.net/".into(),
+                api_key: Some(secret),
+                cookie: None,
+                enabled: true,
+                requests_per_minute: 2,
+                burst: 2,
+                priority: 5,
+                categories: vec![5000],
+                rss_interval_secs: None,
+                max_queries_per_hour: Some(150),
+                interactive_reserve: Some(30),
+                hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: Some(true),
+                egress_group: None,
+            };
+            self.indexers.upsert_runtime_indexer(btn_cfg.clone()).await;
+            #[cfg(feature = "guardian")]
+            {
+                let client = monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(&btn_cfg)?;
+                self.guardian
+                    .set_btn_rpc_client(Some(Arc::new(client)))
+                    .await;
+            }
+        }
+        Ok(true)
     }
 
     pub async fn configured_scan_roots(&self) -> Vec<std::path::PathBuf> {
@@ -2245,6 +2328,30 @@ impl ControlPlane for MonarrRuntime {
     ) -> Result<Value> {
         let rep = self.guardian.prune(dry_run, policy).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_btn_sync(&self) -> Result<Value> {
+        let rep = self.guardian.sync_btn_account_state().await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_btn_account(&self) -> Result<Value> {
+        let configured = self.guardian.has_btn_rpc_client().await;
+        let account = self.guardian.get_btn_account_state().await?;
+        let recent_snatches_count = self
+            .db
+            .list_tracker_snatches("broadcasthe.net")
+            .await
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        Ok(json!({
+            "tracker_domain": "broadcasthe.net",
+            "configured": configured,
+            "account": account,
+            "recent_snatches_count": recent_snatches_count,
+        }))
     }
 
     #[cfg(feature = "mediaserver")]
@@ -4267,5 +4374,197 @@ impl ControlPlane for MonarrRuntime {
         self.youtube
             .process_queue_batch(max_items.unwrap_or(8))
             .await
+    }
+
+    async fn secrets_list(&self) -> Result<Value> {
+        let stored = self.db.list_vault_secrets_meta().await?;
+        let mut by_key: std::collections::HashMap<String, monarr_db::VaultSecretMeta> =
+            stored.into_iter().map(|m| (m.key.clone(), m)).collect();
+
+        let mut entries = Vec::new();
+        for spec in KNOWN_SECRETS {
+            let meta = by_key.remove(spec.key);
+            entries.push(SecretCatalogEntry {
+                key: spec.key.to_string(),
+                label: meta
+                    .as_ref()
+                    .map(|m| m.label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| spec.label.to_string()),
+                description: spec.description.to_string(),
+                setup_hint: spec.setup_hint.to_string(),
+                configured: meta.is_some(),
+                hint: meta.as_ref().map(|m| m.hint.clone()),
+                updated_at: meta.map(|m| m.updated_at.to_rfc3339()),
+                verifies_live: spec.verifies_live,
+                known: true,
+            });
+        }
+        let mut custom: Vec<_> = by_key.into_values().collect();
+        custom.sort_by(|a, b| a.key.cmp(&b.key));
+        for meta in custom {
+            entries.push(SecretCatalogEntry {
+                key: meta.key,
+                label: meta.label,
+                description: "Custom vault credential".to_string(),
+                setup_hint: "Referenced via `${secret:<key>}` or API.".to_string(),
+                configured: true,
+                hint: Some(meta.hint),
+                updated_at: Some(meta.updated_at.to_rfc3339()),
+                verifies_live: false,
+                known: false,
+            });
+        }
+        let btn_wired = {
+            #[cfg(feature = "guardian")]
+            {
+                self.guardian.has_btn_rpc_client().await
+            }
+            #[cfg(not(feature = "guardian"))]
+            {
+                false
+            }
+        };
+        Ok(json!({
+            "secrets": entries,
+            "encryption": "aes-256-gcm",
+            "write_only": true,
+            "btn_rpc_wired": btn_wired,
+        }))
+    }
+
+    async fn secrets_set(&self, key: &str, req: Value) -> Result<Value> {
+        let key = validate_secret_key(key)?;
+        let raw_value = req
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MonarrError::Parse("missing or empty `value` field in secret request".into())
+            })?;
+        let label = req
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                lookup_known_secret(&key)
+                    .map(|s| s.label.to_string())
+                    .unwrap_or_else(|| key.clone())
+            });
+        let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
+
+        let hint = mask_secret_hint(raw_value);
+        let (ciphertext, nonce) = self.vault.seal(&key, raw_value)?;
+        self.db
+            .upsert_vault_secret(&key, &ciphertext, &nonce, &label, &hint)
+            .await?;
+
+        let wired = if key == "btn.api_key" {
+            self.wire_btn_secret().await?
+        } else {
+            false
+        };
+
+        let verify_result = if verify && key == "btn.api_key" {
+            #[cfg(feature = "indexers")]
+            {
+                match self.indexers.test_indexer("btn-rpc").await {
+                    Ok(msg) => Some(json!({ "ok": true, "message": msg })),
+                    Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
+                }
+            }
+            #[cfg(not(feature = "indexers"))]
+            {
+                Some(json!({ "ok": false, "error": "indexers feature disabled in build" }))
+            }
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "status": "stored",
+            "key": key,
+            "label": label,
+            "hint": hint,
+            "wired": wired,
+            "verify_result": verify_result,
+        }))
+    }
+
+    async fn secrets_delete(&self, key: &str) -> Result<Value> {
+        let key = validate_secret_key(key)?;
+        let deleted = self.db.delete_vault_secret(&key).await?;
+        if key == "btn.api_key" {
+            let _ = self.wire_btn_secret().await;
+        }
+        Ok(json!({
+            "status": if deleted { "deleted" } else { "not_found" },
+            "key": key,
+            "deleted": deleted,
+        }))
+    }
+}
+
+async fn resolve_secret_string_placeholder(
+    db: &Database,
+    vault: &SecretVault,
+    field: &mut SecretString,
+) {
+    let raw = field.expose_secret().trim().to_string();
+    let Some(key_raw) = raw
+        .strip_prefix("${secret:")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return;
+    };
+    let Ok(key) = validate_secret_key(key_raw) else {
+        return;
+    };
+    match db.get_vault_secret_blob(&key).await {
+        Ok(Some(blob)) => match vault.open(&key, &blob.ciphertext, &blob.nonce) {
+            Ok(secret) => *field = secret,
+            Err(err) => warn!(key = %key, error = %err, "failed decrypting vault placeholder"),
+        },
+        Ok(None) => warn!(key = %key, "vault secret referenced in config is not set yet"),
+        Err(err) => warn!(key = %key, error = %err, "failed reading vault placeholder from DB"),
+    }
+}
+
+async fn resolve_opt_secret_placeholder(
+    db: &Database,
+    vault: &SecretVault,
+    field: &mut Option<SecretString>,
+) {
+    if let Some(ref mut s) = field {
+        resolve_secret_string_placeholder(db, vault, s).await;
+    }
+}
+
+async fn resolve_config_vault_placeholders(
+    db: &Database,
+    vault: &SecretVault,
+    cfg: &mut MonarrConfig,
+) {
+    for src in &mut cfg.arr_sync {
+        resolve_secret_string_placeholder(db, vault, &mut src.api_key).await;
+    }
+    for idx in &mut cfg.indexers {
+        resolve_opt_secret_placeholder(db, vault, &mut idx.api_key).await;
+        resolve_opt_secret_placeholder(db, vault, &mut idx.cookie).await;
+    }
+    if let Some(ref mut qb) = cfg.clients.qbittorrent {
+        resolve_secret_string_placeholder(db, vault, &mut qb.password).await;
+    }
+    if let Some(ref mut tr) = cfg.clients.transmission {
+        resolve_opt_secret_placeholder(db, vault, &mut tr.password).await;
+    }
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.media.plex_token).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.web.auth_token).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
+    for net in &mut cfg.racer.irc_networks {
+        resolve_opt_secret_placeholder(db, vault, &mut net.nickserv_password).await;
     }
 }

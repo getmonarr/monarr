@@ -1272,10 +1272,14 @@ name = "monarr-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "hex",
  "regex",
+ "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -1326,12 +1330,15 @@ name = "monarr-guardian"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "chrono",
  "monarr-clients",
  "monarr-core",
  "monarr-db",
+ "monarr-indexers",
  "monarr-storage",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",

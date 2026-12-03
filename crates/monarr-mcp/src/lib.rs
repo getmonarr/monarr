@@ -248,6 +248,23 @@ impl McpServer {
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
+                "name": "monarr_secrets_status",
+                "description": "Inspect write-only encrypted vault status (configured secret slots and masked hints; never returns plaintext secret values).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "monarr_secret_request",
+                "description": "Request a credential/secret from the human operator via the secure Web UI #config vault modal or CLI `monarr secrets set`. Never pass or echo raw secret values through MCP.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["key", "reason"],
+                    "properties": {
+                        "key": { "type": "string", "description": "Vault secret slot key (e.g. btn.api_key, qbit.password, prowlarr.api_key, plex.token)" },
+                        "reason": { "type": "string", "description": "Concise explanation of why the credential is needed" }
+                    }
+                }
+            },
+            {
                 "name": "monarr_arr_discover",
                 "description": "Probe the local *arr and media stack on loopback ports, match configured arr_sync sources, and report recommended Monarr modules.",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -1613,6 +1630,52 @@ impl McpServer {
                 })))
             }
             "monarr_mediaserver_status" => self.control.mediaserver_status().await,
+            "monarr_secrets_status" => self.control.secrets_list().await,
+            "monarr_secret_request" => {
+                let raw_key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'key'".into()))?;
+                let key = monarr_core::validate_secret_key(raw_key)?;
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Required for Monarr service integration");
+                let status_val = self.control.secrets_list().await.unwrap_or_default();
+                let current = status_val
+                    .get("secrets")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|e| e.get("key").and_then(|k| k.as_str()) == Some(&key))
+                    })
+                    .cloned();
+                let configured = current
+                    .as_ref()
+                    .and_then(|e| e.get("configured"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let hint = current
+                    .as_ref()
+                    .and_then(|e| e.get("hint"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let spec = monarr_core::lookup_known_secret(&key);
+                Ok(json!({
+                    "action": "operator_secret_entry_required",
+                    "key": key,
+                    "label": spec.map(|s| s.label).unwrap_or(key.as_str()),
+                    "setup_hint": spec.map(|s| s.setup_hint).unwrap_or("Store secret via Web UI or CLI vault."),
+                    "configured": configured,
+                    "hint": hint,
+                    "reason": reason,
+                    "web_ui_path": "/#config",
+                    "cli_command": format!("monarr secrets set {key} --verify"),
+                    "security_notice": "Do NOT paste plaintext secrets into AI chat; enter them directly in the Monarr Web UI Secrets Vault (#config) or hidden-echo CLI."
+                }))
+            }
             "monarr_arr_discover" => {
                 let res = self.control.discover_local_arr().await?;
                 Ok(self.fence_payload(res))
@@ -2292,6 +2355,17 @@ mod tests {
                 json!({ "provisioned": true, "address": body.get("address").cloned().unwrap_or(json!("monarr@getmonarr.com")) }),
             )
         }
+        async fn secrets_list(&self) -> Result<Value> {
+            Ok(json!({
+                "secrets": [{
+                    "key": "btn.api_key",
+                    "label": "BTN JSON-RPC v1 API Key",
+                    "configured": false,
+                    "hint": null
+                }],
+                "write_only": true
+            }))
+        }
         async fn email_test(&self) -> Result<Value> {
             Ok(json!({ "ok": true, "protocol": "imap" }))
         }
@@ -2878,5 +2952,52 @@ mod tests {
         assert!(!out.contains("0123456789abcdef0123456789abcdef"));
         assert!(!out.contains("ak123"));
         assert!(!out.contains("tp456"));
+    }
+
+    #[tokio::test]
+    async fn mcp_secrets_tools_expose_status_and_handoff_without_secret_values() {
+        let cfg = MonarrConfig::default();
+        let mcp = McpServer::with_config_and_db(
+            Arc::new(DummyControl::new(cfg.clone())),
+            cfg.mcp.clone(),
+            Database::open_in_memory().unwrap(),
+        );
+
+        let st = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_secrets_status",
+                    "arguments": {}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(st["result"]["isError"], false);
+        let st_txt = st["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(st_txt.contains("btn.api_key"));
+        assert!(st_txt.contains("write_only"));
+
+        let req = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_secret_request",
+                    "arguments": {
+                        "key": "btn.api_key",
+                        "reason": "Enable direct native BTN JSON-RPC search"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(req["result"]["isError"], false);
+        let req_txt = req["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(req_txt.contains("monarr secrets set btn.api_key --verify"));
+        assert!(req_txt.contains("/#config"));
     }
 }
