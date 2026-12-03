@@ -29,6 +29,8 @@ pub struct LeashEnvelope {
     pub max_dht_upload_rate_limit_bps: Option<u64>,
     pub min_peer_turnover_interval_secs: Option<u64>,
     pub max_peers_per_torrent: Option<usize>,
+    #[serde(default)]
+    pub max_global_peers: Option<usize>,
 }
 
 /// Compile-time metadata registry for all live-tunable `monarr_bt` dials.
@@ -158,6 +160,18 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         tier: "macro",
         paired_sensors: &["evictions_slow_turnover", "snubbed_peers_evicted"],
         description: "Maximum simultaneous peer connections per torrent.",
+    },
+    DialSpec {
+        key: "max_global_peers",
+        subsystem: "hygiene",
+        unit: "peers",
+        default: 500,
+        hard_min: 50,
+        hard_max: 2000,
+        regime: "all",
+        tier: "macro",
+        paired_sensors: &["snubbed_peers_evicted", "half_open_saturated_count"],
+        description: "Maximum simultaneous peer connections across all torrents.",
     },
     DialSpec {
         key: "dead_uninterested_evict_ms",
@@ -381,7 +395,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "max_in_flight_pieces_cap",
         subsystem: "picker",
         unit: "pieces",
-        default: 416,
+        default: 384,
         hard_min: 64,
         hard_max: 512,
         regime: "steady_state",
@@ -615,6 +629,7 @@ pub struct BtTuningDials {
 
     // Hygiene
     pub max_peers_per_torrent: AtomicU64,
+    pub max_global_peers: AtomicU64,
     pub dead_uninterested_evict_ms: AtomicU64,
     pub dead_choked_idle_evict_ms: AtomicU64,
     pub dead_unchoked_snub_evict_ms: AtomicU64,
@@ -680,6 +695,7 @@ impl BtTuningDials {
             dht_interleave_front_k: AtomicU64::new(4),
             start_swarm_init_wait_ms: AtomicU64::new(100),
             max_peers_per_torrent: AtomicU64::new(cfg.max_peers_per_torrent.clamp(1, 500) as u64),
+            max_global_peers: AtomicU64::new(500),
             dead_uninterested_evict_ms: AtomicU64::new(8000),
             dead_choked_idle_evict_ms: AtomicU64::new(10_000),
             dead_unchoked_snub_evict_ms: AtomicU64::new(12_000),
@@ -700,7 +716,7 @@ impl BtTuningDials {
             msg_burst_drain_limit: AtomicU64::new(16),
             pump_tick_ms: AtomicU64::new(250),
             rate_meter_mid_window_ms: AtomicU64::new(500),
-            max_in_flight_pieces_cap: AtomicU64::new(416),
+            max_in_flight_pieces_cap: AtomicU64::new(384),
             in_flight_mem_budget_mib: AtomicU64::new(128),
             owner_quota_fast_8m: AtomicU64::new(56),
             owner_quota_med_3m: AtomicU64::new(36),
@@ -752,6 +768,7 @@ impl BtTuningDials {
             "dht_interleave_front_k" => &self.dht_interleave_front_k,
             "start_swarm_init_wait_ms" => &self.start_swarm_init_wait_ms,
             "max_peers_per_torrent" => &self.max_peers_per_torrent,
+            "max_global_peers" => &self.max_global_peers,
             "dead_uninterested_evict_ms" => &self.dead_uninterested_evict_ms,
             "dead_choked_idle_evict_ms" => &self.dead_choked_idle_evict_ms,
             "dead_unchoked_snub_evict_ms" => &self.dead_unchoked_snub_evict_ms,
@@ -929,6 +946,15 @@ impl BtTuningDials {
                     }
                 }
             }
+            "max_global_peers" => {
+                if let Some(cap) = leash.max_global_peers {
+                    if val > cap as u64 {
+                        return Err(MonarrError::Policy(format!(
+                            "dial '{key}'={val} violates active leash cap <= {cap}"
+                        )));
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -957,7 +983,8 @@ mod tests {
         assert_eq!(snap.get("dht_upload_rate_limit_bps"), Some(&8000));
         assert_eq!(snap.get("peer_turnover_interval_secs"), Some(&300));
         assert_eq!(snap.get("max_peers_per_torrent"), Some(&50));
-        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&416));
+        assert_eq!(snap.get("max_global_peers"), Some(&500));
+        assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&384));
         assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2800));
         assert_eq!(snap.get("default_peer_reqq"), Some(&500));
         assert_eq!(snap.get("max_pipeline_depth"), Some(&1024));
@@ -1000,6 +1027,7 @@ mod tests {
                 max_dht_upload_rate_limit_bps: Some(8000),
                 min_peer_turnover_interval_secs: Some(300),
                 max_peers_per_torrent: Some(50),
+                max_global_peers: Some(500),
             })
             .unwrap();
 
@@ -1010,6 +1038,7 @@ mod tests {
             ("dht_upload_rate_limit_bps", 9000),
             ("peer_turnover_interval_secs", 60),
             ("max_peers_per_torrent", 80),
+            ("max_global_peers", 600),
         ] {
             let mut p = BTreeMap::new();
             p.insert(k.to_string(), v);

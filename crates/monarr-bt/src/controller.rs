@@ -440,7 +440,7 @@ impl BtTuningController {
                 current.get("max_in_flight_pieces_cap"),
                 spec_by_key("max_in_flight_pieces_cap"),
             ) {
-                let ceiling = cap_spec.hard_max.min(416);
+                let ceiling = cap_spec.hard_max.min(384);
                 let next = cap_cur.saturating_add(32).min(ceiling);
                 if next != cap_cur {
                     patch.insert("max_in_flight_pieces_cap".to_string(), next);
@@ -785,7 +785,10 @@ mod tests {
             strict_private_mode_active: false,
             dht_socket_running: true,
             active_torrents: 1,
+            downloading_torrents: 1,
+            seeding_torrents: 0,
             connected_peers_total: 10,
+            global_active_peers: 10,
             banned_ips_count: 0,
             process_rss_bytes: Some(120 * 1024 * 1024),
             disk_cache: DiskCacheStats {
@@ -908,8 +911,8 @@ mod tests {
         let d2 = ctrl
             .tick(&s2, t0 + Duration::from_secs(16))
             .expect("should step down in_flight cap on disk pressure");
-        assert_eq!(d2.patch.get("max_in_flight_pieces_cap"), Some(&384));
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
+        assert_eq!(d2.patch.get("max_in_flight_pieces_cap"), Some(&352));
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
     }
 
     #[test]
@@ -940,7 +943,7 @@ mod tests {
             .tick(&s2, t0 + Duration::from_secs(35))
             .expect("5% regression after 30s must auto-rollback");
         assert_eq!(rb.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 416);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 2. Corrupt piece tripwire triggers immediate rollback even before 30s.
         ctrl.start_canary_patch_at(
@@ -956,7 +959,7 @@ mod tests {
             .tick(&s3, t0 + Duration::from_secs(40))
             .expect("corrupt piece must trigger immediate rollback");
         assert_eq!(rb2.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 416);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 3. TTL expiry reverts if not explicitly committed.
         ctrl.start_canary_patch_at(
@@ -971,7 +974,7 @@ mod tests {
             .tick(&s4, t0 + Duration::from_secs(60))
             .expect("expired TTL must revert canary");
         assert_eq!(rb3.source, "canary_rollback");
-        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 416);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 4. Manual commit promotes canary permanently.
         ctrl.start_canary_patch_at(

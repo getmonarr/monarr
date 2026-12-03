@@ -310,7 +310,13 @@ pub struct BtEngineTelemetry {
     #[serde(default)]
     pub dht_socket_running: bool,
     pub active_torrents: usize,
+    #[serde(default)]
+    pub downloading_torrents: usize,
+    #[serde(default)]
+    pub seeding_torrents: usize,
     pub connected_peers_total: usize,
+    #[serde(default)]
+    pub global_active_peers: usize,
     pub banned_ips_count: usize,
     pub process_rss_bytes: Option<u64>,
     pub disk_cache: DiskCacheStats,

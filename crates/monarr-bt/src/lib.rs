@@ -358,9 +358,17 @@ impl NativeBtEngine {
         }
 
         let mut connected_peers_total = 0usize;
+        let mut downloading_torrents = 0usize;
+        let mut seeding_torrents = 0usize;
         let mut torrents = Vec::with_capacity(entries.len());
 
         for entry in entries {
+            let entry_state = entry.current_state();
+            match entry_state {
+                TransferState::Downloading => downloading_torrents += 1,
+                TransferState::Seeding => seeding_torrents += 1,
+                _ => {}
+            }
             let total_bytes = entry.metainfo.total_size;
             let total_pieces = entry.metainfo.pieces_v1.len();
             let downloaded_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
@@ -508,7 +516,7 @@ impl NativeBtEngine {
             torrents.push(BtTorrentTelemetry {
                 info_hash: entry.metainfo.info_hash_v1_hex.clone(),
                 name: entry.metainfo.name.clone(),
-                state: entry.current_state(),
+                state: entry_state,
                 is_private: entry.metainfo.is_private,
                 dht_enabled: entry.policy.dht_enabled,
                 pex_enabled: entry.policy.pex_enabled,
@@ -570,7 +578,10 @@ impl NativeBtEngine {
             strict_private_mode_active: strict_active,
             dht_socket_running: dht_running,
             active_torrents: torrents.len(),
+            downloading_torrents,
+            seeding_torrents,
             connected_peers_total,
+            global_active_peers: self.coordinator.global_active_peers.load(Ordering::Relaxed),
             banned_ips_count,
             process_rss_bytes: read_process_rss_bytes(),
             disk_cache: self.disk.cache_stats(),
@@ -1198,14 +1209,32 @@ impl TransferBackend for NativeBtEngine {
 
                 self.coordinator.stop_swarm(&removed, true).await;
 
+                let resolved_paths: Vec<std::path::PathBuf> = removed
+                    .metainfo
+                    .resolved_file_paths(&removed.save_path)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect();
+                self.disk
+                    .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
+
                 if delete_policy != DeletePolicy::TorrentOnly {
-                    for (path, _) in removed.metainfo.resolved_file_paths(&removed.save_path) {
+                    for path in &resolved_paths {
                         let _ = self
                             .storage
-                            .delete_with_policy(&path, delete_policy, false)
+                            .delete_with_policy(path, delete_policy, false)
                             .await;
                     }
+                    if removed.metainfo.files.len() > 1 {
+                        let root_dir = removed.save_path.join(&removed.metainfo.name);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cleanup_empty_torrent_dirs(&root_dir);
+                        })
+                        .await;
+                    }
                 }
+                self.disk
+                    .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
                 delete_compact_state(&self.cfg.resume_dir, &key);
             }
         }
@@ -1257,8 +1286,14 @@ impl Module for NativeBtEngine {
                 .cloned()
                 .collect()
         };
-        for entry in to_resume {
-            self.coordinator.start_swarm(entry).await;
+        let total_resume = to_resume.len();
+        for (idx, entry) in to_resume.into_iter().enumerate() {
+            let delay = if total_resume > 5 {
+                Duration::from_millis(((idx as u64) * 30_000) / (total_resume as u64))
+            } else {
+                Duration::ZERO
+            };
+            self.coordinator.start_swarm_with_delay(entry, delay).await;
         }
 
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -1266,6 +1301,7 @@ impl Module for NativeBtEngine {
             self.cfg.telemetry_interval_secs.max(10),
         ));
         let mut controller_ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut save_tick: u64 = 0;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1276,12 +1312,25 @@ impl Module for NativeBtEngine {
                     break;
                 }
                 _ = ticker.tick() => {
+                    save_tick = save_tick.wrapping_add(1);
                     let entries: Vec<Arc<TorrentRuntimeEntry>> = self.entries.read().await.values().cloned().collect();
+                    let mut snapshots = Vec::new();
                     for entry in entries {
-                        if entry.current_state() == TransferState::Seeding {
+                        let st = entry.current_state();
+                        if st == TransferState::Seeding {
                             entry.seed_time_secs.fetch_add(60, Ordering::Relaxed);
                         }
-                        let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+                        if st != TransferState::Seeding || save_tick % 5 == 0 {
+                            snapshots.push(entry.to_compact_state());
+                        }
+                    }
+                    if !snapshots.is_empty() {
+                        let resume_dir = self.cfg.resume_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            for st in snapshots {
+                                let _ = save_compact_state(&resume_dir, &st);
+                            }
+                        });
                     }
                 }
                 _ = controller_ticker.tick() => {
@@ -1305,6 +1354,21 @@ impl Module for NativeBtEngine {
         }
         Ok(())
     }
+}
+
+fn cleanup_empty_torrent_dirs(dir: &std::path::Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                cleanup_empty_torrent_dirs(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn parse_magnet_stub(uri: &str) -> Result<TorrentMetainfo> {

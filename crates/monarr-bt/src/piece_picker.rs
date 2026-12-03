@@ -657,9 +657,17 @@ impl PiecePicker {
             if wide_tail && peer_rate_bps > 0 && peer_rate_bps < 2 * 1024 * 1024 {
                 return out;
             }
+            let very_wide_tail = self.in_flight.len() > 48;
             let medium_tail = !wide_tail && self.in_flight.len() > 4;
             let min_age = if self.piece_sizes.len() <= 2 {
                 Duration::ZERO
+            } else if very_wide_tail {
+                Duration::from_millis(
+                    self.dials
+                        .endgame_wide_age_gate_ms
+                        .load(Ordering::Relaxed)
+                        .max(4000),
+                )
             } else if wide_tail {
                 Duration::from_millis(self.dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed))
             } else if self.in_flight.len() <= 4 {
@@ -702,6 +710,8 @@ impl PiecePicker {
                         Duration::ZERO
                     } else if self.in_flight.len() <= 4 {
                         Duration::from_millis(300)
+                    } else if very_wide_tail {
+                        Duration::from_millis(4000)
                     } else if wide_tail {
                         Duration::from_millis(1800)
                     } else {
@@ -726,7 +736,9 @@ impl PiecePicker {
                     {
                         continue;
                     }
-                    let max_fanout = if wide_tail {
+                    let max_fanout = if very_wide_tail {
+                        2
+                    } else if wide_tail {
                         if age >= Duration::from_secs(4) {
                             max_fanout_dial.min(3)
                         } else {
@@ -1421,13 +1433,13 @@ mod tests {
     #[test]
     fn endgame_wide_tail_caps_per_peer_hedges_and_escalates_fanout_at_4s() {
         let now = Instant::now();
-        let map = dummy_map(60, 16_384, 60 * 16_384);
-        let mut picker = PiecePicker::new(Bitfield::new(60), &map);
-        let bf = Bitfield::full(60);
+        let map = dummy_map(40, 16_384, 40 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(40), &map);
+        let bf = Bitfield::full(40);
         picker.on_peer_bitfield(&bf);
         picker.on_peer_bitfield(&bf);
 
-        assert_eq!(picker.next_requests(1, &bf, 60, now).len(), 60);
+        assert_eq!(picker.next_requests(1, &bf, 40, now).len(), 40);
         // Calling 40 times for Peer 2 at +2900ms yields strictly 32 total hedged blocks (capped by wide_tail 32-block cap).
         let mut total_peer2 = 0usize;
         for _ in 0..40 {
@@ -1556,5 +1568,59 @@ mod tests {
         let cancels = exp_picker.take_timeout_cancels();
         assert_eq!(cancels.len(), 2);
         assert!(cancels.iter().all(|(p, _, _, _)| *p == 1));
+    }
+
+    #[test]
+    fn very_wide_tail_above_48_pieces_holds_4000ms_gate_and_fanout_2() {
+        let now = Instant::now();
+        let n_pieces = 50usize;
+        let map = dummy_map(n_pieces, 16_384, n_pieces as u64 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(n_pieces), &map);
+        let bf = Bitfield::full(n_pieces);
+        for _ in 0..4 {
+            picker.on_peer_bitfield(&bf);
+        }
+
+        // Peer 1 opens all 50 in-flight pieces (> 48 very_wide_tail).
+        assert_eq!(picker.next_requests(1, &bf, 50, now).len(), 50);
+        assert_eq!(picker.in_flight_count(), 50);
+
+        // At +3500ms (< 4000ms gate), Peer 2 must NOT duplicate any block.
+        assert_eq!(
+            picker
+                .next_requests_with_rate(
+                    2,
+                    &bf,
+                    8,
+                    now + Duration::from_millis(3500),
+                    2 * 1024 * 1024,
+                )
+                .len(),
+            0
+        );
+
+        // At +4100ms (>= 4000ms gate), Peer 2 can hedge 1 block (fanout=2), while Peer 3 is blocked (max_fanout=2).
+        assert_eq!(
+            picker
+                .next_requests_with_rate(
+                    2,
+                    &bf,
+                    8,
+                    now + Duration::from_millis(4100),
+                    2 * 1024 * 1024,
+                )
+                .len(),
+            1
+        );
+        // Peer 3 tries to push the same oldest block to fanout=3 at +4100ms -> gets another fanout-1 block instead (not fanout=3).
+        let p3_reqs = picker.next_requests_with_rate(
+            3,
+            &bf,
+            8,
+            now + Duration::from_millis(4100),
+            2 * 1024 * 1024,
+        );
+        assert_eq!(p3_reqs.len(), 1);
+        assert_eq!(p3_reqs[0].index, 1, "must not exceed fanout=2 on piece 0");
     }
 }

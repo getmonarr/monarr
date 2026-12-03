@@ -328,6 +328,11 @@ impl BlockCache {
             }
         }
     }
+
+    fn invalidate_info_hash(&mut self, info_hash: &[u8; 20]) {
+        self.entries.retain(|k, _| &k.info_hash != info_hash);
+        self.used_bytes = self.entries.values().map(|e| e.data.len()).sum();
+    }
 }
 
 #[derive(Debug)]
@@ -413,6 +418,17 @@ impl FileHandlePool {
         }
 
         Ok(arc_file)
+    }
+
+    fn evict_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            for p in paths {
+                g.handles.remove(p);
+            }
+        }
     }
 }
 
@@ -581,6 +597,15 @@ impl DiskIoEngine {
             hits: g.hits,
             misses: g.misses,
         }
+    }
+
+    /// Evict cached blocks and open OS file handles for a deleted or recycled torrent
+    /// so subsequent re-downloads cannot write into unlinked inodes or read stale cache blocks.
+    pub fn invalidate_torrent(&self, info_hash: &[u8; 20], paths: &[PathBuf]) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.invalidate_info_hash(info_hash);
+        }
+        self.pool.evict_paths(paths);
     }
 
     pub async fn read_block(
@@ -1002,5 +1027,44 @@ mod tests {
         pool.release(reused_a);
         pool.clear();
         assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidate_torrent_evicts_cached_fd_and_blocks_for_redownload() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..262_144usize).map(|i| (i % 241) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..131_072], &data[131_072..], 262_144);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(1024 * 1024);
+
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data.clone())
+            .await
+            .unwrap();
+        let blk = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(blk.as_ref(), &data[..16_384]);
+        assert!(disk.cache_stats().entry_count > 0);
+
+        let paths: Vec<PathBuf> = map.files.iter().map(|f| f.path.clone()).collect();
+        disk.invalidate_torrent(&meta.info_hash_v1, &paths);
+        assert_eq!(disk.cache_stats().entry_count, 0);
+        for p in &paths {
+            std::fs::remove_file(p).unwrap();
+        }
+
+        // Re-download onto the same path must create new files on disk, not write to unlinked inodes.
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("Test.Release/disc1.mkv")).unwrap(),
+            &data[..131_072]
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("Test.Release/extras/sub.srt")).unwrap(),
+            &data[131_072..]
+        );
     }
 }
