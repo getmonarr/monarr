@@ -231,6 +231,24 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(payload["branch"], "agent/fix-sync")
         self.assertEqual(payload["pr_url"], "https://github.com/getmonarr/monarr/pull/100")
 
+    def test_agy_repair_mode_enables_headless_permissions(self):
+        cmds = []
+
+        def fake_run(cmd, cwd=None, timeout=90):
+            cmds.append(cmd)
+            return 0, "ok", ""
+
+        with patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy"), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_run):
+            ok_d, _, _, _, _, _ = assistant_server.run_backend_prompt("diag", mode="diagnose")
+            ok_r, _, _, _, _, _ = assistant_server.run_backend_prompt("fix", mode="repair")
+
+        self.assertTrue(ok_d)
+        self.assertTrue(ok_r)
+        self.assertNotIn("--dangerously-skip-permissions", cmds[0])
+        self.assertIn("--dangerously-skip-permissions", cmds[1])
+        self.assertIn("accept-edits", cmds[1])
+
 
 if __name__ == "__main__":
     unittest.main()

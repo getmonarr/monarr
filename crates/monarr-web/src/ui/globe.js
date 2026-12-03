@@ -906,6 +906,7 @@
       this.glRenderer = null;
       this.c2dRenderer = null;
       this.use2DFallback = false;
+      this._mountPromise = null;
     }
 
     _authHeader() {
@@ -952,10 +953,17 @@
         this.hashFilter = filterHash.trim().toLowerCase();
       }
       if (!this.mounted) {
-        this.mounted = true;
-        this._bindDom();
-        await this._ensureLand();
-        this._initRenderers();
+        if (!this._mountPromise) {
+          this._mountPromise = (async () => {
+            await this._ensureLand();
+            this._initRenderers();
+            this._bindDom();
+            this.mounted = true;
+          })().finally(() => {
+            this._mountPromise = null;
+          });
+        }
+        await this._mountPromise;
       }
       this._resize();
       this.running = true;
@@ -1940,7 +1948,7 @@
 
       scene.arcVerts = new Float32Array(arcFloats);
       scene.nodeData = new Float32Array(nodeFloats);
-      this.glRenderer.render(scene);
+      this.glRenderer?.render(scene);
     }
 
     _renderOverlayLabels(scene, items) {
@@ -1961,9 +1969,9 @@
 
       const project = (lat, lon) => {
         if (this.proj === '2d' || this.use2DFallback || !this.glRenderer) {
-          return this.c2dRenderer.project2D(lat, lon, w, h);
+          return this.c2dRenderer?.project2D(lat, lon, w, h) || null;
         }
-        return this.glRenderer.projectScreen(GlobeMath.latLonToVec(lat, lon), scene);
+        return this.glRenderer?.projectScreen(GlobeMath.latLonToVec(lat, lon), scene) || null;
       };
 
       // Home label
@@ -2000,8 +2008,8 @@
       for (const it of this.renderedItems) {
         const pt =
           this.proj === '2d' || this.use2DFallback || !this.glRenderer
-            ? this.c2dRenderer.project2D(it.lat, it.lon, rect.width, rect.height)
-            : this.glRenderer.projectScreen(GlobeMath.latLonToVec(it.lat, it.lon), scene);
+            ? this.c2dRenderer?.project2D(it.lat, it.lon, rect.width, rect.height)
+            : this.glRenderer?.projectScreen(GlobeMath.latLonToVec(it.lat, it.lon), scene);
         if (!pt) continue;
         const d = Math.hypot(pt.x - cssX, pt.y - cssY);
         if (d < bestD) {
@@ -2049,8 +2057,8 @@
       if (this.dropPinMode) {
         const coords =
           this.proj === '2d' || this.use2DFallback || !this.glRenderer
-            ? this.c2dRenderer.unproject2D(cssX, cssY)
-            : this.glRenderer.unprojectScreen(cssX, cssY, { quat: this.quat, dist: this.dist });
+            ? this.c2dRenderer?.unproject2D(cssX, cssY)
+            : this.glRenderer?.unprojectScreen(cssX, cssY, { quat: this.quat, dist: this.dist });
         if (coords) {
           this.saveHome(coords.lat, coords.lon, this.home.label || 'Local Node');
         }

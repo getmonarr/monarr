@@ -526,7 +526,7 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
             model,
         ]
         if mode == "repair":
-            cmd.extend(["--mode", "accept-edits"])
+            cmd.extend(["--mode", "accept-edits", "--dangerously-skip-permissions"])
         cmd.extend(["-p", prompt])
         rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
         combined = redact_text(f"{out}\n{err}".strip())
