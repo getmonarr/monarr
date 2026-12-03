@@ -14,6 +14,7 @@
   calendar: 'Calendar',
   wanted: 'Wanted & Activity',
   transfers: 'Transfers',
+  globe: 'Swarm Globe',
   indexers: 'Indexers & Scorer',
   guardian: 'HnR Guardian',
   automation: 'Automation & Ops',
@@ -31,6 +32,7 @@
  };
  const TAB_GROUPS = {
   transfers: 'activity',
+  globe: 'activity',
   rules: 'settings',
   indexers: 'settings',
   guardian: 'settings',
@@ -237,6 +239,7 @@
    q: '',
   },
   transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
+  globePendingHash: '',
   guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
   rules: { kind: 'tv', cfs: [] },
   modules: { list: [], eco: null, arch: 'all' },
@@ -305,6 +308,7 @@
   download: [['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }], ['polyline', { points: '7 10 12 15 17 10' }], ['line', { x1: 12, y1: 15, x2: 12, y2: 3 }]],
   copy: [['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]],
   brand: [['path', { d: 'M7 23V9l5.5 7.5L18 9v14' }], ['circle', { cx: 24, cy: 16, r: 3 }]],
+  globe: [['circle', { cx: 12, cy: 12, r: 10 }], ['line', { x1: 2, y1: 12, x2: 22, y2: 12 }], ['path', { d: 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' }]],
  };
  function svgIcon(name, size = 14) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -727,17 +731,28 @@
   attachHelpBubbles();
   window.setWantedSub(sub);
  };
+ window.openTorrentOnGlobe = (infoHash) => {
+  state.globePendingHash = infoHash || '';
+  window.showTab('globe');
+ };
  window.showTab = (tab) => {
   if (tab === 'horizon') {
    window.showTab('calendar');
    window.openHorizonDrawer('recent');
    return;
   }
+  const prevTab = state.activeTab;
+  if (prevTab === 'globe' && tab !== 'globe' && window.MonarrGlobe) {
+   window.MonarrGlobe.pause();
+  }
   state.activeTab = tab;
   window.toggleMobileSidebar(false);
   document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
   const mainContent = document.querySelector('main.content');
-  if (mainContent) mainContent.classList.toggle('cal-wide', tab === 'calendar');
+  if (mainContent) {
+   mainContent.classList.toggle('cal-wide', tab === 'calendar');
+   mainContent.classList.toggle('globe-wide', tab === 'globe');
+  }
   const target = document.getElementById('tab-' + tab);
   if (target) target.classList.remove('hidden');
   syncNavTree();
@@ -758,6 +773,11 @@
   if (t === 'calendar') loadCalendar(includeBadges);
   if (t === 'wanted') loadWanted();
   if (t === 'transfers') loadTransfers();
+  if (t === 'globe' && window.MonarrGlobe) {
+   const h = state.globePendingHash;
+   state.globePendingHash = '';
+   window.MonarrGlobe.mount(h);
+  }
   if (t === 'indexers') loadIndexers();
   if (t === 'guardian') loadGuardian();
   if (t === 'automation') loadAutomationOps();
@@ -4466,7 +4486,16 @@
      return el('tr', {},
       el('td', { style: 'max-width:420px;' },
        el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
-       el('div', { class: 'small muted trunc', text: `${t.tracker_domain || t.backend || '-'} · ${(t.info_hash || '').slice(0, 12)}` })
+       el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+        el('span', { class: 'small muted trunc', text: `${t.tracker_domain || t.backend || '-'} · ${(t.info_hash || '').slice(0, 12)}` }),
+        t.info_hash ? el('button', {
+         class: 'btn sm',
+         type: 'button',
+         style: 'padding:1px 7px;font-size:11px;',
+         title: 'Open this torrent on the Swarm Globe',
+         onclick: () => window.openTorrentOnGlobe(t.info_hash),
+        }, 'Globe') : null
+       )
       ),
       el('td', {}, pill(t.state || '-', stTone)),
       el('td', { style: 'min-width:110px;' },
@@ -6139,9 +6168,14 @@
 
   const overallPill = document.getElementById('onb-overall-pill');
   if (overallPill) {
-   const cnt = [readiness.email_ready, readiness.irc_ready, readiness.irc_bridge_ready, readiness.assistant_ready].filter(Boolean).length;
-   overallPill.className = `pill ${readiness.all_ready ? 'ok' : 'info'}`;
-   overallPill.textContent = readiness.all_ready ? 'All Systems Ready (4/4)' : `${cnt}/4 Ready`;
+   const aiDone = Boolean((onbState.aiCfg && onbState.aiCfg.active_ready) || (aHealth && aHealth.active_ready));
+   const coreDone = Boolean(readiness.email_ready && readiness.irc_ready && readiness.irc_bridge_ready);
+   const cnt = [readiness.email_ready, readiness.irc_ready, readiness.irc_bridge_ready, aiDone].filter(Boolean).length;
+   const allReady = Boolean(coreDone && aiDone);
+   overallPill.className = `pill ${allReady ? 'ok' : 'info'}`;
+   overallPill.textContent = allReady
+    ? 'All Systems Ready (4/4)'
+    : (coreDone ? 'Core Ready (3/4 · AI Optional)' : `${cnt}/4 Ready`);
   }
 
    const stepsMeta = [
@@ -6187,6 +6221,35 @@
    const smtpHostInp = el('input', { id: 'onb-em-smtphost', type: 'text', value: emailCfg.smtp_host || 'mail.muddlemail.com' });
    const addrInp = el('input', { id: 'onb-em-addr', type: 'email', value: emailCfg.address || '' });
    const passInp = el('input', { id: 'onb-em-pass', type: 'password', value: emailCfg.has_password ? '[REDACTED]' : '' });
+   const evtNotifyChk = el('input', {
+    id: 'onb-em-notify-events',
+    type: 'checkbox',
+    checked: emailCfg.notify_on_events !== false,
+    onchange: async () => {
+     const enabled = Boolean(evtNotifyChk.checked);
+     evtNotifyChk.disabled = true;
+     try {
+      await apiJson('/api/v1/email/config', {
+       method: 'PUT',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ notify_on_events: enabled }),
+      });
+      await fetchOnboardingStatus();
+      onbState.inlineNotice = {
+       kind: 'ok',
+       text: enabled
+        ? 'Automatic event alert emails enabled (imports, degraded indexers, blocklists, Guardian).'
+        : 'Automatic event alert emails paused. Two-way IRC bridge (irc@) remains controlled separately.',
+      };
+     } catch (e) {
+      evtNotifyChk.checked = !enabled;
+      onbState.inlineNotice = { kind: 'err', text: `Failed updating event alert toggle: ${e.message}` };
+     } finally {
+      evtNotifyChk.disabled = false;
+     }
+     renderOnboardingWizard();
+    },
+   });
 
    children.push(
     el('div', { class: 'onb-card' },
@@ -6196,6 +6259,13 @@
        el('div', { class: 'small muted', text: 'Sends episode imports, degraded indexers, and blocklist alerts straight to your inbox.' })
       ),
       pill(readiness.email_ready ? `Active: ${emailCfg.address}` : 'Not Configured', readiness.email_ready ? 'ok' : 'warn')
+     ),
+     el('div', { class: 'view-stack', style: 'gap:3px;margin:8px 0 4px;' },
+      el('label', { class: 'check-label' },
+       evtNotifyChk,
+       el('span', { text: 'Send automatic event alert emails (imports, degraded indexers, blocklists, Guardian)' })
+      ),
+      el('div', { class: 'small muted', text: 'Turning this off stops media import & alert emails from monarr@ without affecting the two-way IRC email bridge (irc@).' })
      ),
      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
       el('button', {

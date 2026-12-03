@@ -361,3 +361,20 @@ timeout_secs = 45
 #   backend = "ollama"
 #   http_url = "http://127.0.0.1:11434/api/chat"
 #   model = "qwen2.5:7b"
+
+# ---- Swarm Globe (Zero-IP Privacy + Live & Time-Lapse Geography) ----
+
+[globe]
+enabled = true
+# Optional paths to local MaxMind/DB-IP .mmdb files (or click "Download Free City Atlas" in the UI):
+# geoip_city_mmdb = "./monarr-data/geoip/dbip-city-lite.mmdb"
+# geoip_asn_mmdb = "./monarr-data/geoip/GeoLite2-ASN.mmdb"
+# Optional fuzzy home anchor (never auto-detected via external API):
+# home_lat = 40.71
+# home_lon = -74.01
+home_label = "Local Node"
+tick_ms = 500
+max_peers_per_frame = 400
+history_enabled = true
+history_flush_secs = 60
+history_hourly_retention_days = 30

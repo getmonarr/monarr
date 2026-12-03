@@ -1,0 +1,588 @@
+use chrono::{Datelike, Duration as ChronoDuration, Utc};
+use flate2::read::GzDecoder;
+use monarr_core::{
+    GeoPrecision, GeoResolver, GlobeAtlasStatus, GlobeHomeAnchor, GlobePeerState, GlobePeerView,
+    GlobePulse, GlobePulseKind, GlobeSnapshot, GlobeStats, GlobeTorrentSummary, MmdbReader,
+    MonarrConfig, MonarrError, Result, TorrentPeerBatch,
+};
+use monarr_db::{Database, GlobeFlowDeltaRow};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+
+const MAX_TOKEN_CACHE: usize = 8192;
+const MAX_ATLAS_GZ_BYTES: usize = 120 * 1024 * 1024;
+const MAX_ATLAS_RAW_BYTES: usize = 220 * 1024 * 1024;
+const DBIP_ATTRIBUTION: &str = "IP Geolocation by DB-IP (https://db-ip.com, CC BY 4.0)";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedHomeAnchor {
+    pub lat: f64,
+    pub lon: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Default)]
+struct TokenRegistry {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl TokenRegistry {
+    fn insert(&mut self, token: String, endpoint: String) {
+        if self.map.contains_key(&token) {
+            self.map.insert(token, endpoint);
+            return;
+        }
+        while self.map.len() >= MAX_TOKEN_CACHE {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(token.clone());
+        self.map.insert(token, endpoint);
+    }
+
+    fn get(&self, token: &str) -> Option<String> {
+        self.map.get(token).cloned()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrevCounter {
+    downloaded: u64,
+    uploaded: u64,
+    have_rx_count: u64,
+}
+
+pub struct GlobeService {
+    pub resolver: Arc<GeoResolver>,
+    token_key: hmac::Key,
+    tokens: Mutex<TokenRegistry>,
+    prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
+    prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
+}
+
+impl GlobeService {
+    pub fn init(cfg: &MonarrConfig) -> Arc<Self> {
+        let resolver = Arc::new(GeoResolver::new());
+        let city_candidates: Vec<PathBuf> = [
+            cfg.globe.geoip_city_mmdb.clone(),
+            Some(cfg.general.data_dir.join("geoip").join("dbip-city-lite.mmdb")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for path in city_candidates {
+            if path.is_file() {
+                match resolver.reload_city_from_path(&path) {
+                    Ok(()) => {
+                        info!(path = %path.display(), "loaded offline GeoIP city database");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(path = %path.display(), error = %e, "failed loading GeoIP city database");
+                    }
+                }
+            }
+        }
+
+        if let Some(ref asn_path) = cfg.globe.geoip_asn_mmdb {
+            if asn_path.is_file() {
+                if let Err(e) = resolver.reload_asn_from_path(asn_path) {
+                    warn!(path = %asn_path.display(), error = %e, "failed loading GeoIP ASN database");
+                }
+            }
+        }
+
+        let mut key_bytes = [0u8; 32];
+        let rng = SystemRandom::new();
+        let _ = rng.fill(&mut key_bytes);
+        let token_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+
+        Arc::new(Self {
+            resolver,
+            token_key,
+            tokens: Mutex::new(TokenRegistry::default()),
+            prev_live: Mutex::new(HashMap::new()),
+            prev_history: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn home_anchor(cfg: &MonarrConfig) -> GlobeHomeAnchor {
+        match (cfg.globe.home_lat, cfg.globe.home_lon) {
+            (Some(lat), Some(lon))
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon) =>
+            {
+                GlobeHomeAnchor {
+                    lat,
+                    lon,
+                    label: cfg.globe.home_label.clone(),
+                    configured: true,
+                }
+            }
+            _ => GlobeHomeAnchor {
+                // Default neutral Atlantic/Prime reference until user places their anchor
+                lat: 40.71,
+                lon: -74.01,
+                label: cfg.globe.home_label.clone(),
+                configured: false,
+            },
+        }
+    }
+
+    pub fn atlas_status(&self) -> GlobeAtlasStatus {
+        let info = self.resolver.info();
+        GlobeAtlasStatus {
+            city_loaded: info.city_loaded,
+            city_path: info.city_path,
+            city_db_type: info.city_db_type,
+            city_build_epoch: info.city_build_epoch,
+            asn_loaded: info.asn_loaded,
+            asn_path: info.asn_path,
+            attribution: if info.city_loaded {
+                DBIP_ATTRIBUTION.to_string()
+            } else {
+                "Built-in ISO-2 Country Centroid Fallback (no City MMDB loaded)".to_string()
+            },
+            fallback_mode: if info.city_loaded {
+                "city".to_string()
+            } else {
+                "country_centroid".to_string()
+            },
+        }
+    }
+
+    fn derive_peer_token(&self, ip: IpAddr, port: u16) -> String {
+        let endpoint = format!("{ip}:{port}");
+        let tag = hmac::sign(&self.token_key, endpoint.as_bytes());
+        let hex_full = hex::encode(tag.as_ref());
+        let token = format!("p_{}", &hex_full[..12]);
+        if let Ok(mut reg) = self.tokens.lock() {
+            reg.insert(token.clone(), endpoint);
+        }
+        token
+    }
+
+    pub fn resolve_token_endpoint(&self, token: &str) -> Option<String> {
+        self.tokens.lock().ok().and_then(|g| g.get(token))
+    }
+
+    pub fn build_snapshot(
+        &self,
+        cfg: &MonarrConfig,
+        batches: &[TorrentPeerBatch],
+        info_hash_filter: Option<&str>,
+    ) -> GlobeSnapshot {
+        let filter_norm = info_hash_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let max_peers = cfg.globe.max_peers_per_frame.clamp(50, 2000);
+        let mut stats = GlobeStats::default();
+        let mut torrents = Vec::new();
+        let mut peers_out = Vec::new();
+        let mut pulses = Vec::new();
+
+        let mut next_live_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
+        let prev_live = self
+            .prev_live
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        for batch in batches {
+            let hash_low = batch.info_hash.to_ascii_lowercase();
+            let mut batch_dl = 0u64;
+            let mut batch_ul = 0u64;
+            for p in &batch.peers {
+                batch_dl = batch_dl.saturating_add(p.download_rate_bps);
+                batch_ul = batch_ul.saturating_add(p.upload_rate_bps);
+            }
+            torrents.push(GlobeTorrentSummary {
+                info_hash: hash_low.clone(),
+                name: batch.name.clone(),
+                backend: batch.backend,
+                peer_count: batch.peers.len(),
+                dl_bps: batch_dl,
+                ul_bps: batch_ul,
+            });
+
+            if let Some(ref f) = filter_norm {
+                if &hash_low != f {
+                    continue;
+                }
+            }
+
+            stats.active_torrents += 1;
+            stats.candidate_peers = stats.candidate_peers.saturating_add(batch.candidate_peers);
+
+            for p in &batch.peers {
+                stats.total_peers += 1;
+                stats.total_dl_bps = stats.total_dl_bps.saturating_add(p.download_rate_bps);
+                stats.total_ul_bps = stats.total_ul_bps.saturating_add(p.upload_rate_bps);
+
+                let Ok(ip) = p.ip.trim().parse::<IpAddr>() else {
+                    stats.unmapped_peers += 1;
+                    continue;
+                };
+                let loc = self.resolver.resolve(ip, p.country.as_deref());
+                match loc.precision {
+                    GeoPrecision::Private => {
+                        stats.private_peers += 1;
+                        continue;
+                    }
+                    GeoPrecision::Unknown => {
+                        stats.unmapped_peers += 1;
+                        continue;
+                    }
+                    GeoPrecision::City | GeoPrecision::CountryCentroid => {}
+                }
+                stats.mapped_peers += 1;
+
+                let peer_token = self.derive_peer_token(ip, p.port);
+                let state = classify_peer_state(p.download_rate_bps, p.upload_rate_bps, &p.flags);
+                match state {
+                    GlobePeerState::FeedingUs => stats.feeding_us_peers += 1,
+                    GlobePeerState::WeFeed => stats.we_feed_peers += 1,
+                    GlobePeerState::Bidirectional => stats.bidirectional_peers += 1,
+                    GlobePeerState::Choked | GlobePeerState::Snubbed => {}
+                }
+
+                let counter_key = (hash_low.clone(), peer_token.clone());
+                let prev = prev_live.get(&counter_key);
+                if let Some(prev_c) = prev {
+                    if p.have_rx_count > prev_c.have_rx_count && pulses.len() < 120 {
+                        pulses.push(GlobePulse {
+                            kind: GlobePulseKind::Have,
+                            peer_token: peer_token.clone(),
+                            torrent_hash: hash_low.clone(),
+                            lat: loc.lat,
+                            lon: loc.lon,
+                            area_label: loc.area_label.clone(),
+                        });
+                    }
+                } else if pulses.len() < 80 {
+                    pulses.push(GlobePulse {
+                        kind: GlobePulseKind::Connected,
+                        peer_token: peer_token.clone(),
+                        torrent_hash: hash_low.clone(),
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        area_label: loc.area_label.clone(),
+                    });
+                }
+
+                next_live_counters.insert(
+                    counter_key,
+                    PrevCounter {
+                        downloaded: p.downloaded_bytes,
+                        uploaded: p.uploaded_bytes,
+                        have_rx_count: p.have_rx_count,
+                    },
+                );
+
+                let network_label = loc.asn_org.clone().or_else(|| {
+                    loc.asn.map(|n| format!("AS{n}"))
+                });
+
+                peers_out.push(GlobePeerView {
+                    peer_token,
+                    torrent_hash: hash_low.clone(),
+                    torrent_name: batch.name.clone(),
+                    backend: batch.backend,
+                    area_label: loc.area_label,
+                    country_code: loc.country_code,
+                    geo_key: loc.geo_key,
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    precision: loc.precision,
+                    network_label,
+                    client: p.client.clone(),
+                    progress: p.progress,
+                    dl_bps: p.download_rate_bps,
+                    ul_bps: p.upload_rate_bps,
+                    downloaded_bytes: p.downloaded_bytes,
+                    uploaded_bytes: p.uploaded_bytes,
+                    flags: p.flags.clone(),
+                    rtt_ms: p.rtt_ms,
+                    is_inbound: p.is_inbound,
+                    have_rx_count: p.have_rx_count,
+                    state,
+                });
+            }
+        }
+
+        if let Ok(mut g) = self.prev_live.lock() {
+            *g = next_live_counters;
+        }
+
+        peers_out.sort_by(|a, b| {
+            let ra = a.dl_bps.saturating_add(a.ul_bps);
+            let rb = b.dl_bps.saturating_add(b.ul_bps);
+            rb.cmp(&ra)
+                .then_with(|| b.downloaded_bytes.cmp(&a.downloaded_bytes))
+                .then_with(|| a.peer_token.cmp(&b.peer_token))
+        });
+        peers_out.truncate(max_peers);
+
+        torrents.sort_by(|a, b| {
+            let ra = a.dl_bps.saturating_add(a.ul_bps);
+            let rb = b.dl_bps.saturating_add(b.ul_bps);
+            rb.cmp(&ra).then_with(|| b.peer_count.cmp(&a.peer_count))
+        });
+
+        GlobeSnapshot {
+            captured_at: Utc::now(),
+            home: Self::home_anchor(cfg),
+            atlas: self.atlas_status(),
+            stats,
+            torrents,
+            peers: peers_out,
+            pulses,
+        }
+    }
+
+    pub async fn flush_history_tick(
+        &self,
+        batches: &[TorrentPeerBatch],
+        db: &Database,
+    ) -> Result<usize> {
+        let now = Utc::now();
+        let mut agg: HashMap<(String, String), GlobeFlowDeltaRow> = HashMap::new();
+        let mut next_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
+
+        let prev_map = self
+            .prev_history
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        for batch in batches {
+            let hash_low = batch.info_hash.to_ascii_lowercase();
+            for p in &batch.peers {
+                let Ok(ip) = p.ip.trim().parse::<IpAddr>() else {
+                    continue;
+                };
+                let loc = self.resolver.resolve(ip, p.country.as_deref());
+                if !matches!(
+                    loc.precision,
+                    GeoPrecision::City | GeoPrecision::CountryCentroid
+                ) {
+                    continue;
+                }
+                let token = self.derive_peer_token(ip, p.port);
+                let ckey = (hash_low.clone(), token);
+                let prev = prev_map.get(&ckey).cloned().unwrap_or_default();
+
+                // Guard against reconnect counter resets.
+                let delta_in = if p.downloaded_bytes >= prev.downloaded {
+                    p.downloaded_bytes - prev.downloaded
+                } else {
+                    p.downloaded_bytes
+                };
+                let delta_out = if p.uploaded_bytes >= prev.uploaded {
+                    p.uploaded_bytes - prev.uploaded
+                } else {
+                    p.uploaded_bytes
+                };
+                let delta_have = p.have_rx_count.saturating_sub(prev.have_rx_count);
+
+                next_counters.insert(
+                    ckey,
+                    PrevCounter {
+                        downloaded: p.downloaded_bytes,
+                        uploaded: p.uploaded_bytes,
+                        have_rx_count: p.have_rx_count,
+                    },
+                );
+
+                if delta_in == 0
+                    && delta_out == 0
+                    && delta_have == 0
+                    && p.download_rate_bps == 0
+                    && p.upload_rate_bps == 0
+                {
+                    continue;
+                }
+
+                let key = (hash_low.clone(), loc.geo_key.clone());
+                let entry = agg.entry(key).or_insert_with(|| GlobeFlowDeltaRow {
+                    observed_at: now,
+                    info_hash: hash_low.clone(),
+                    geo_key: loc.geo_key.clone(),
+                    area_label: loc.area_label.clone(),
+                    country_code: loc.country_code.clone(),
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    peak_dl_bps: 0,
+                    peak_ul_bps: 0,
+                    peer_samples: 0,
+                    have_pulses: 0,
+                });
+                entry.bytes_in = entry.bytes_in.saturating_add(delta_in);
+                entry.bytes_out = entry.bytes_out.saturating_add(delta_out);
+                entry.peak_dl_bps = entry.peak_dl_bps.max(p.download_rate_bps);
+                entry.peak_ul_bps = entry.peak_ul_bps.max(p.upload_rate_bps);
+                entry.peer_samples = entry.peer_samples.saturating_add(1);
+                entry.have_pulses = entry.have_pulses.saturating_add(delta_have);
+            }
+        }
+
+        if let Ok(mut g) = self.prev_history.lock() {
+            *g = next_counters;
+        }
+
+        let rows: Vec<GlobeFlowDeltaRow> = agg.into_values().collect();
+        let count = rows.len();
+        if !rows.is_empty() {
+            db.record_globe_flow_deltas(rows).await?;
+        }
+        Ok(count)
+    }
+
+    pub async fn download_free_city_atlas(
+        &self,
+        cfg_lock: &Arc<RwLock<MonarrConfig>>,
+        db: &Database,
+    ) -> Result<GlobeAtlasStatus> {
+        let data_dir = cfg_lock.read().await.general.data_dir.clone();
+        let geoip_dir = data_dir.join("geoip");
+        std::fs::create_dir_all(&geoip_dir)?;
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent("Monarr/0.1.0")
+            .build()
+            .map_err(|e| MonarrError::Network(e.to_string()))?;
+
+        let now = Utc::now();
+        let prev_month = now - ChronoDuration::days(now.day() as i64 + 1);
+        let candidates = [
+            format!(
+                "https://download.db-ip.com/free/dbip-city-lite-{:04}-{:02}.mmdb.gz",
+                now.year(),
+                now.month()
+            ),
+            format!(
+                "https://download.db-ip.com/free/dbip-city-lite-{:04}-{:02}.mmdb.gz",
+                prev_month.year(),
+                prev_month.month()
+            ),
+        ];
+
+        let mut gz_bytes: Option<Vec<u8>> = None;
+        let mut last_err = String::new();
+        for url in &candidates {
+            match http.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Some(len) = resp.content_length() {
+                        if len as usize > MAX_ATLAS_GZ_BYTES {
+                            return Err(MonarrError::Network(format!(
+                                "atlas download exceeds {} MB safety limit",
+                                MAX_ATLAS_GZ_BYTES / (1024 * 1024)
+                            )));
+                        }
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| MonarrError::Network(format!("atlas download failed: {e}")))?;
+                    if bytes.len() > MAX_ATLAS_GZ_BYTES {
+                        return Err(MonarrError::Network(
+                            "atlas compressed payload exceeded safety limit".into(),
+                        ));
+                    }
+                    gz_bytes = Some(bytes.to_vec());
+                    break;
+                }
+                Ok(resp) => {
+                    last_err = format!("{url} -> HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = format!("{url} -> {e}");
+                }
+            }
+        }
+
+        let gz = gz_bytes.ok_or_else(|| {
+            MonarrError::Network(format!("failed downloading DB-IP Lite City atlas: {last_err}"))
+        })?;
+
+        let raw_mmdb = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut decoder = GzDecoder::new(&gz[..]);
+            let mut raw = Vec::with_capacity(64 * 1024 * 1024);
+            let mut limited = (&mut decoder).take((MAX_ATLAS_RAW_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut raw)
+                .map_err(|e| MonarrError::Parse(format!("failed decompressing MMDB: {e}")))?;
+            if raw.len() > MAX_ATLAS_RAW_BYTES {
+                return Err(MonarrError::Parse(
+                    "decompressed MMDB exceeds safety limit".into(),
+                ));
+            }
+            Ok(raw)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("decompression task failed: {e}")))??;
+
+        // Validate MMDB header & tree structure before touching disk.
+        let reader = MmdbReader::from_bytes(raw_mmdb.clone())?;
+
+        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
+        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
+        write_atomic(&tmp_path, &target_path, &raw_mmdb)?;
+
+        self.resolver
+            .reload_city_from_reader(reader, Some(target_path.display().to_string()));
+
+        let path_str = target_path.display().to_string();
+        db.set_kv(
+            "globe:city_mmdb_path",
+            &serde_json::Value::String(path_str.clone()),
+        )
+        .await?;
+        {
+            let mut cfg = cfg_lock.write().await;
+            cfg.globe.geoip_city_mmdb = Some(target_path);
+        }
+
+        info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
+        Ok(self.atlas_status())
+    }
+}
+
+fn write_atomic(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(tmp_path, bytes)?;
+    std::fs::rename(tmp_path, final_path)?;
+    Ok(())
+}
+
+fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState {
+    if dl_bps > 0 && ul_bps > 0 {
+        GlobePeerState::Bidirectional
+    } else if dl_bps > 0 {
+        GlobePeerState::FeedingUs
+    } else if ul_bps > 0 {
+        GlobePeerState::WeFeed
+    } else if flags.contains('S') {
+        GlobePeerState::Snubbed
+    } else {
+        GlobePeerState::Choked
+    }
+}

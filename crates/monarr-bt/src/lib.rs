@@ -18,9 +18,9 @@ use metainfo::TorrentMetainfo;
 use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits,
-    MigratedSeedStats, Module, ModuleId, MonarrError, MonarrEvent, Result, TransferAction,
-    TransferBackend, TransferBackendKind, TransferDetailView, TransferFile, TransferInfo,
-    TransferSource, TransferState, TransferTrackerInfo, TransferTuningPatch,
+    MigratedSeedStats, Module, ModuleId, MonarrError, MonarrEvent, Result, TorrentPeerBatch,
+    TransferAction, TransferBackend, TransferBackendKind, TransferDetailView, TransferFile,
+    TransferInfo, TransferSource, TransferState, TransferTrackerInfo, TransferTuningPatch,
 };
 use monarr_db::Database;
 use monarr_storage::StorageEngine;
@@ -778,6 +778,31 @@ impl TransferBackend for NativeBtEngine {
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         let guard = self.entries.read().await;
         Ok(guard.values().map(|e| Self::to_transfer_info(e)).collect())
+    }
+
+    async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
+        let entries: Vec<_> = {
+            let guard = self.entries.read().await;
+            guard.values().cloned().collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let peers = entry.peer_infos();
+            let candidate_peers = entry.candidate_peers_count();
+            let state = entry.current_state();
+            if peers.is_empty() && candidate_peers == 0 {
+                continue;
+            }
+            out.push(TorrentPeerBatch {
+                info_hash: entry.metainfo.info_hash_v1_hex.clone(),
+                name: entry.metainfo.name.clone(),
+                backend: TransferBackendKind::NativeBt,
+                state,
+                candidate_peers,
+                peers,
+            });
+        }
+        Ok(out)
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {

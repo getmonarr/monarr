@@ -131,6 +131,7 @@ pub struct MonarrRuntime {
     pub vault: SecretVault,
     pub storage: StorageEngine,
     pub registry: ModuleRegistry,
+    pub globe: Arc<crate::globe::GlobeService>,
     pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
 
     #[cfg(feature = "indexers")]
@@ -221,6 +222,29 @@ impl MonarrRuntime {
                 cfg.clients.default_backend = kind;
             }
         }
+        if let Ok(Some(val)) = db.get_kv("globe:home").await {
+            if let Ok(home) = serde_json::from_value::<crate::globe::PersistedHomeAnchor>(val) {
+                if home.lat.is_finite()
+                    && home.lon.is_finite()
+                    && (-90.0..=90.0).contains(&home.lat)
+                    && (-180.0..=180.0).contains(&home.lon)
+                {
+                    cfg.globe.home_lat = Some(home.lat);
+                    cfg.globe.home_lon = Some(home.lon);
+                    if !home.label.trim().is_empty() {
+                        cfg.globe.home_label = home.label;
+                    }
+                }
+            }
+        }
+        if let Ok(Some(val)) = db.get_kv("globe:city_mmdb_path").await {
+            if let Some(p) = val.as_str() {
+                let pb = std::path::PathBuf::from(p);
+                if pb.is_file() {
+                    cfg.globe.geoip_city_mmdb = Some(pb);
+                }
+            }
+        }
         match crate::email::load_email_config_from_db(&db).await {
             Ok(Some(saved_email)) => {
                 cfg.email = saved_email;
@@ -244,7 +268,9 @@ impl MonarrRuntime {
         let cancel = CancellationToken::new();
         let email_cancel = cancel.clone();
         let bridge_cancel = cancel.clone();
+        let globe_cancel = cancel.clone();
         let email_events = events.clone();
+        let globe = crate::globe::GlobeService::init(&cfg);
         let registry = ModuleRegistry::new(events.clone(), cancel);
 
         #[cfg(feature = "indexers")]
@@ -629,6 +655,7 @@ impl MonarrRuntime {
             vault,
             storage,
             registry: registry.clone(),
+            globe,
             irc_bridge_telemetry,
             #[cfg(feature = "indexers")]
             indexers,
@@ -842,8 +869,8 @@ impl MonarrRuntime {
                                                     None
                                                 };
 
-                                                let (subject, body) =
-                                                    crate::email::format_irc_bridge_email(
+                                                let rendered =
+                                                    crate::email_template::render_irc_bridge_email(
                                                         &network,
                                                         &channel,
                                                         &sender,
@@ -863,7 +890,7 @@ impl MonarrRuntime {
                                                     .as_deref()
                                                     .unwrap_or(&from_addr);
                                                 if let Err(err) =
-                                                    crate::email::send_smtp_email_custom(
+                                                    crate::email::send_smtp_email_custom_html(
                                                         &smtp_host,
                                                         bcfg.smtp_port,
                                                         bcfg.smtp_tls,
@@ -872,14 +899,15 @@ impl MonarrRuntime {
                                                         username,
                                                         &password,
                                                         &recipients,
-                                                        &subject,
-                                                        &body,
+                                                        &rendered.subject,
+                                                        &rendered.text,
+                                                        Some(&rendered.html),
                                                         Some(&from_addr),
                                                         Some(&msg_id),
                                                     )
                                                     .await
                                                 {
-                                                    warn!(error = %err, subject = %subject, "failed to send IRC bridge notification email");
+                                                    warn!(error = %err, subject = %rendered.subject, "failed to send IRC bridge notification email");
                                                 }
                                             });
                                             continue;
@@ -888,6 +916,10 @@ impl MonarrRuntime {
                                 }
 
                                 // Fallback to general email notifier if dedicated IRC bridge is disabled
+                                let email_cfg = cfg_snapshot.email;
+                                if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
+                                    continue;
+                                }
                                 let ev = monarr_core::MonarrEvent::IrcMentioned {
                                     network,
                                     channel,
@@ -897,30 +929,63 @@ impl MonarrRuntime {
                                     context_lines,
                                     at,
                                 };
-                                let Some((subject, body)) = crate::email::format_event_notification(&ev) else {
+                                let Some(rendered) = crate::email_template::render_event_notification(&ev, None) else {
                                     continue;
                                 };
-                                let email_cfg = cfg_snapshot.email;
-                                if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
-                                    continue;
-                                }
                                 tokio::spawn(async move {
-                                    if let Err(err) = crate::email::send_smtp_email(&email_cfg, None, &subject, &body).await {
-                                        warn!(error = %err, subject = %subject, "failed to send event notification email");
+                                    if let Err(err) = crate::email::send_smtp_email_html(
+                                        &email_cfg,
+                                        None,
+                                        &rendered.subject,
+                                        &rendered.text,
+                                        Some(&rendered.html),
+                                    )
+                                    .await
+                                    {
+                                        warn!(error = %err, subject = %rendered.subject, "failed to send event notification email");
                                     }
                                 });
                             }
                             Ok(ev) => {
-                                let Some((subject, body)) = crate::email::format_event_notification(&ev) else {
+                                if !matches!(
+                                    ev,
+                                    monarr_core::MonarrEvent::FileImported { .. }
+                                        | monarr_core::MonarrEvent::IndexerHealthChanged {
+                                            healthy: false,
+                                            ..
+                                        }
+                                        | monarr_core::MonarrEvent::ReleaseBlocklisted { .. }
+                                        | monarr_core::MonarrEvent::GuardianAction {
+                                            dry_run: false,
+                                            ..
+                                        }
+                                        | monarr_core::MonarrEvent::IrcMentioned { .. }
+                                ) {
                                     continue;
-                                };
+                                }
                                 let email_cfg = email_cfg_handle.read().await.email.clone();
                                 if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
                                     continue;
                                 }
+                                let db_clone = email_db.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = crate::email::send_smtp_email(&email_cfg, None, &subject, &body).await {
-                                        warn!(error = %err, subject = %subject, "failed to send event notification email");
+                                    let ctx = load_email_event_context(&db_clone, &ev).await;
+                                    let Some(rendered) = crate::email_template::render_event_notification(
+                                        &ev,
+                                        ctx.as_ref(),
+                                    ) else {
+                                        return;
+                                    };
+                                    if let Err(err) = crate::email::send_smtp_email_html(
+                                        &email_cfg,
+                                        None,
+                                        &rendered.subject,
+                                        &rendered.text,
+                                        Some(&rendered.html),
+                                    )
+                                    .await
+                                    {
+                                        warn!(error = %err, subject = %rendered.subject, "failed to send event notification email");
                                     }
                                 });
                             }
@@ -1118,6 +1183,51 @@ impl MonarrRuntime {
             Err(err) => {
                 warn!(error = %err, "failed wiring btn.api_key from vault at startup");
             }
+        }
+
+        // Background Swarm Globe privacy-preserving flow history collector (zero IPs stored).
+        #[cfg(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        {
+            let g_cfg = Arc::clone(&runtime.config);
+            let g_db = runtime.db.clone();
+            let g_svc = Arc::clone(&runtime.globe);
+            let g_transfers = runtime.transfers.clone();
+            tokio::spawn(async move {
+                let mut ticks = 0u64;
+                loop {
+                    let (enabled, flush_secs, retain_days) = {
+                        let c = g_cfg.read().await;
+                        (
+                            c.globe.enabled && c.globe.history_enabled,
+                            c.globe.history_flush_secs.clamp(15, 600),
+                            c.globe.history_hourly_retention_days.max(1),
+                        )
+                    };
+                    if enabled {
+                        if let Ok(batches) = g_transfers.list_all_peers().await {
+                            if let Err(e) = g_svc.flush_history_tick(&batches, &g_db).await {
+                                warn!(error = %e, "globe history flush failed");
+                            }
+                        }
+                        ticks = ticks.wrapping_add(1);
+                        if ticks % 60 == 0 {
+                            if let Err(e) = g_db.prune_globe_hourly(retain_days).await {
+                                warn!(error = %e, "globe hourly prune failed");
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = globe_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(flush_secs)) => {}
+                    }
+                }
+            });
         }
 
         Ok(runtime)
@@ -3981,7 +4091,16 @@ impl ControlPlane for MonarrRuntime {
             .get("body")
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing 'body'".into()))?;
-        crate::email::send_smtp_email(&email_cfg, recipients, subject, text_body).await
+        let html_override = body
+            .get("html")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let html_body = html_override.unwrap_or_else(|| {
+            crate::email_template::render_generic_email(subject, text_body).html
+        });
+        crate::email::send_smtp_email_html(&email_cfg, recipients, subject, text_body, Some(&html_body)).await
     }
 
     #[cfg(feature = "racer")]
@@ -4781,6 +4900,139 @@ impl ControlPlane for MonarrRuntime {
             "results": results,
         }))
     }
+
+    async fn globe_snapshot(&self, info_hash: Option<&str>) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        #[cfg(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        let batches = self.transfers.list_all_peers().await.unwrap_or_default();
+        #[cfg(not(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        )))]
+        let batches: Vec<monarr_core::TorrentPeerBatch> = Vec::new();
+
+        let snap = self.globe.build_snapshot(&cfg, &batches, info_hash);
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn globe_status(&self) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        let home = crate::globe::GlobeService::home_anchor(&cfg);
+        let atlas = self.globe.atlas_status();
+        Ok(json!({
+            "enabled": cfg.globe.enabled,
+            "tick_ms": cfg.globe.clamped_tick_ms(),
+            "history_enabled": cfg.globe.history_enabled,
+            "home": home,
+            "atlas": atlas,
+        }))
+    }
+
+    async fn globe_history(
+        &self,
+        mode: &str,
+        range: &str,
+        info_hash: Option<&str>,
+    ) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        let home = crate::globe::GlobeService::home_anchor(&cfg);
+        let hash_opt = info_hash.map(|s| s.to_string());
+        if mode.eq_ignore_ascii_case("timelapse") {
+            let res = self.db.query_globe_timelapse(range, hash_opt, home).await?;
+            serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+        } else {
+            let res = self.db.query_globe_cumulative(range, hash_opt, home).await?;
+            serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+        }
+    }
+
+    async fn globe_ban_peer(&self, peer_token: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("globe_ban_peer").await?;
+        let token = peer_token.trim();
+        let endpoint = self
+            .globe
+            .resolve_token_endpoint(token)
+            .ok_or_else(|| MonarrError::NotFound(format!("unknown or expired peer token '{token}'")))?;
+        #[cfg(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        {
+            self.transfers.ban_peers(&[endpoint]).await?;
+            Ok(json!({ "ok": true, "peer_token": token }))
+        }
+        #[cfg(not(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        )))]
+        {
+            Err(MonarrError::ModuleUnavailable("transfers".into()))
+        }
+    }
+
+    async fn globe_set_home(&self, lat: f64, lon: f64, label: String) -> Result<Value> {
+        self.ensure_mutations_allowed("globe_set_home").await?;
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            return Err(MonarrError::Parse(
+                "lat must be in [-90, 90] and lon in [-180, 180]".into(),
+            ));
+        }
+        let clean_label: String = label.trim().chars().take(64).collect();
+        let final_label = if clean_label.is_empty() {
+            "Local Node".to_string()
+        } else {
+            clean_label
+        };
+        let persisted = crate::globe::PersistedHomeAnchor {
+            lat: (lat * 100.0).round() / 100.0,
+            lon: (lon * 100.0).round() / 100.0,
+            label: final_label.clone(),
+        };
+        self.db
+            .set_kv(
+                "globe:home",
+                &serde_json::to_value(&persisted)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?,
+            )
+            .await?;
+        {
+            let mut cfg = self.config.write().await;
+            cfg.globe.home_lat = Some(persisted.lat);
+            cfg.globe.home_lon = Some(persisted.lon);
+            cfg.globe.home_label = final_label;
+        }
+        let cfg = self.config.read().await.clone();
+        serde_json::to_value(crate::globe::GlobeService::home_anchor(&cfg))
+            .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn globe_download_atlas(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("globe_download_atlas").await?;
+        let status = self
+            .globe
+            .download_free_city_atlas(&self.config, &self.db)
+            .await?;
+        serde_json::to_value(status).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
 }
 
 impl MonarrRuntime {
@@ -4957,4 +5209,77 @@ async fn resolve_config_vault_placeholders(
     for net in &mut cfg.racer.irc_networks {
         resolve_opt_secret_placeholder(db, vault, &mut net.nickserv_password).await;
     }
+}
+
+async fn load_email_event_context(
+    db: &Database,
+    ev: &monarr_core::MonarrEvent,
+) -> Option<crate::email_template::EmailEventContext> {
+    let monarr_core::MonarrEvent::FileImported {
+        catalog_item_id,
+        dest_path,
+        ..
+    } = ev
+    else {
+        return None;
+    };
+
+    let mut ctx = crate::email_template::EmailEventContext {
+        file_size_bytes: tokio::fs::metadata(dest_path).await.ok().map(|m| m.len()),
+        ..Default::default()
+    };
+
+    if let Ok(Some(item)) = db.get_catalog_item(catalog_item_id).await {
+        ctx.item_title = Some(item.title);
+        ctx.item_year = item.year;
+        if !item.quality_profile.trim().is_empty() {
+            ctx.quality_profile = Some(item.quality_profile);
+        }
+        ctx.network_or_studio = item
+            .metadata_json
+            .get("network")
+            .or_else(|| item.metadata_json.get("studio"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        ctx.overview = item
+            .metadata_json
+            .get("overview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        ctx.poster_url = item
+            .metadata_json
+            .get("poster_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                item.metadata_json
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .and_then(|imgs| {
+                        imgs.iter().find_map(|img| {
+                            let is_poster = img
+                                .get("coverType")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.eq_ignore_ascii_case("poster"));
+                            if !is_poster {
+                                return None;
+                            }
+                            img.get("remoteUrl")
+                                .or_else(|| img.get("url"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                    })
+            });
+    }
+
+    Some(ctx)
 }

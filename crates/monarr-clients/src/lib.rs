@@ -10,7 +10,7 @@ use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::config::{ExternalClientsConfig, QbittorrentConfig, TransmissionConfig};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits, Module,
-    ModuleId, MonarrError, MonarrEvent, Result, TransferAction, TransferBackend,
+    ModuleId, MonarrError, MonarrEvent, Result, TorrentPeerBatch, TransferAction, TransferBackend,
     TransferBackendKind, TransferDeltaCompletion, TransferDetailView, TransferFile,
     TransferFilePriority, TransferInfo, TransferMigrationReport, TransferMigrationRequest,
     TransferSource, TransferState, TransferTuningPatch,
@@ -134,6 +134,7 @@ pub fn validate_btn_external_client(client_name: &str, version: &str) -> Result<
 
 type QbitFileCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<TransferFile>>>>;
 type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
+type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
 
 // ---- qBittorrent WebUI API v2 Adapter ----
 
@@ -143,6 +144,7 @@ pub struct QbittorrentBackend {
     http: Client,
     file_cache: QbitFileCache,
     version_cache: QbitVersionCache,
+    globe_peers_cache: QbitPeersCache,
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
 
@@ -240,6 +242,7 @@ impl QbittorrentBackend {
             http,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             version_cache: Arc::new(RwLock::new(None)),
+            globe_peers_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sync_state: Arc::new(RwLock::new(qbit_sync::QbitSyncState::default())),
         })
     }
@@ -923,6 +926,10 @@ impl TransferBackend for QbittorrentBackend {
     async fn poll_delta_completions(&self) -> Result<Vec<TransferDeltaCompletion>> {
         self.sync_maindata().await
     }
+
+    async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
+        self.list_all_peers_impl().await
+    }
 }
 
 impl QbittorrentBackend {
@@ -1601,6 +1608,20 @@ impl TransferBackend for TransferRouter {
                 Ok(mut items) => all.append(&mut items),
                 Err(e) => {
                     warn!(backend = %b.name(), error = %e, "backend list_transfers failed (isolated)");
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
+        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let mut all = Vec::new();
+        for b in backends {
+            match b.list_all_peers().await {
+                Ok(mut batches) => all.append(&mut batches),
+                Err(e) => {
+                    warn!(backend = %b.name(), error = %e, "backend list_all_peers failed (isolated)");
                 }
             }
         }

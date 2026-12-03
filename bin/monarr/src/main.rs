@@ -1,4 +1,6 @@
 mod email;
+mod email_template;
+mod globe;
 mod runtime;
 
 use anyhow::Result;
@@ -157,6 +159,28 @@ enum Commands {
         /// Maximum active transfers to scan when --hash is omitted (1..=250)
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Inspect, checkpoint, or compactly back up the SQLite database using bundled SQLite
+    Db {
+        #[command(subcommand)]
+        action: DbCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommands {
+    /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full)
+    Check {
+        /// Run full B-tree / index PRAGMA integrity_check instead of quick_check
+        #[arg(long)]
+        full: bool,
+    },
+    /// Flush WAL frames cleanly into the main database file (PRAGMA wal_checkpoint(TRUNCATE))
+    Checkpoint,
+    /// Create a compacted, zero-WAL consistent snapshot using VACUUM INTO
+    Backup {
+        /// Destination file path for the snapshot DB
+        output: PathBuf,
     },
 }
 
@@ -419,6 +443,8 @@ async fn main() -> Result<()> {
             let dl_roots = cfg.storage.download_roots.clone();
             let media_roots = cfg.storage.media_roots.clone();
             let rt = MonarrRuntime::build(cfg).await?;
+            let quick_check = rt.db.quick_check().await?;
+            let db_healthy = quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
             let mut status = rt.status_json().await?;
             let mut preflight = Vec::new();
             if !dl_roots.is_empty() && !media_roots.is_empty() {
@@ -447,6 +473,8 @@ async fn main() -> Result<()> {
                     "hardlink_preflight".into(),
                     serde_json::Value::Array(preflight),
                 );
+                obj.insert("db_healthy".into(), serde_json::Value::Bool(db_healthy));
+                obj.insert("quick_check".into(), serde_json::json!(quick_check));
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
@@ -660,6 +688,19 @@ async fn main() -> Result<()> {
             shutdown_signal().await;
             info!("shutdown signal received; flushing active modules and announces");
             rt.registry.shutdown_all(shutdown_timeout).await;
+            match rt.db.checkpoint_truncate().await {
+                Ok((busy, log, checkpointed)) => {
+                    info!(
+                        busy,
+                        log,
+                        checkpointed,
+                        "SQLite WAL truncated on graceful shutdown"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "SQLite WAL checkpoint on shutdown failed");
+                }
+            }
             info!("monarr exited cleanly");
             return Ok(());
         }
@@ -876,6 +917,57 @@ async fn main() -> Result<()> {
                 let _ = (hashes, tracker, limit);
                 anyhow::bail!("'crossseed' Cargo feature is not compiled in this binary");
             }
+        }
+        Commands::Db { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let db_path = cfg.resolved_db_path();
+            let db = monarr_db::Database::open(&db_path)?;
+            match action {
+                DbCommands::Check { full } => {
+                    let rows = if full {
+                        db.integrity_check().await?
+                    } else {
+                        db.quick_check().await?
+                    };
+                    let ok = rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok");
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "db_path": db_path,
+                            "mode": if full { "integrity_check" } else { "quick_check" },
+                            "ok": ok,
+                            "results": rows,
+                        }))?
+                    );
+                    if !ok {
+                        anyhow::bail!("SQLite check reported issues");
+                    }
+                }
+                DbCommands::Checkpoint => {
+                    let (busy, log, checkpointed) = db.checkpoint_truncate().await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "db_path": db_path,
+                            "busy": busy,
+                            "log_frames": log,
+                            "checkpointed_frames": checkpointed,
+                        }))?
+                    );
+                }
+                DbCommands::Backup { output } => {
+                    db.backup_into(&output).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "db_path": db_path,
+                            "backup_path": output,
+                            "ok": true,
+                        }))?
+                    );
+                }
+            }
+            return Ok(());
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod globe;
 pub mod qbit_compat;
 pub mod sonarr_compat;
 
@@ -447,7 +448,7 @@ pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool {
+pub(crate) fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool {
     let Some(ref expected) = cfg.auth_token else {
         return true;
     };
@@ -771,6 +772,18 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             post(api_youtube_video_action),
         )
         .route("/api/v1/youtube/queue/run", post(api_youtube_queue_run))
+        .route("/assets/world-land.bin", get(globe::asset_world_land))
+        .route("/assets/globe.js", get(globe::asset_globe_js))
+        .route("/api/v1/globe/status", get(globe::api_globe_status))
+        .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
+        .route("/api/v1/globe/history", get(globe::api_globe_history))
+        .route("/api/v1/globe/ban-peer", post(globe::api_globe_ban_peer))
+        .route("/api/v1/globe/home", post(globe::api_globe_set_home))
+        .route(
+            "/api/v1/globe/atlas/download",
+            post(globe::api_globe_download_atlas),
+        )
+        .route("/ws/globe", get(globe::ws_globe))
         .route("/ws/events", get(ws_events))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());

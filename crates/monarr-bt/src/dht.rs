@@ -22,7 +22,7 @@ const BOOTSTRAP_NODES: &[&str] = &[
 ];
 const MAX_ROUTING_NODES: usize = 512;
 const MAX_PENDING_TX: usize = 512;
-const MAX_QUERIES_PER_ROUND: usize = 120;
+const MAX_QUERIES_PER_ROUND: usize = 200;
 const MAX_LOOKUP_CANDIDATES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl ActiveLookup {
         if !self.candidates.is_empty() && self.queries_sent < MAX_QUERIES_PER_ROUND {
             return false;
         }
-        now.saturating_duration_since(self.started_at) >= Duration::from_secs(3)
+        now.saturating_duration_since(self.started_at) >= Duration::from_millis(1500)
             || !pending
                 .values()
                 .any(|p| p.info_hash == Some(self.info_hash))
@@ -253,6 +253,12 @@ pub fn spawn_dht_loop(
     tokio::spawn(async move {
         let _guard = guard;
         let mut bootstrap_addrs: Vec<SocketAddr> = Vec::new();
+        let mut routing: HashMap<SocketAddr, CompactNode> = HashMap::new();
+        let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
+        let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
+        let mut tx_seq: u32 = 1;
+        let mut bootstrap_sent: usize = 0;
+
         if !strict_private_mode.load(Ordering::SeqCst) && !cancel.is_cancelled() {
             let mut dns_set: tokio::task::JoinSet<Vec<SocketAddr>> = tokio::task::JoinSet::new();
             for &host in BOOTSTRAP_NODES {
@@ -263,7 +269,8 @@ pub fn spawn_dht_loop(
                     }
                 });
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            let mut deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            let mut shortened = false;
             while !dns_set.is_empty() {
                 if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
                     dns_set.abort_all();
@@ -282,9 +289,36 @@ pub fn spawn_dht_loop(
                     joined = tokio::time::timeout(remaining, dns_set.join_next()) => {
                         match joined {
                             Ok(Some(Ok(addrs))) => {
+                                let now_dns = Instant::now();
                                 for addr in addrs {
                                     if !bootstrap_addrs.contains(&addr) {
                                         bootstrap_addrs.push(addr);
+                                        if bootstrap_sent < 5 {
+                                            bootstrap_sent += 1;
+                                            tx_seq = tx_seq.wrapping_add(1);
+                                            let tx = tx_seq.to_be_bytes().to_vec();
+                                            let pkt = encode_find_node(&tx, &node_id, &random_node_id());
+                                            if pending.len() < MAX_PENDING_TX {
+                                                pending.insert(
+                                                    tx,
+                                                    PendingDhtQuery {
+                                                        info_hash: None,
+                                                        info_hash_hex: None,
+                                                        created_at: now_dns,
+                                                    },
+                                                );
+                                            }
+                                            if sock.send_to(&pkt, addr).await.is_ok() {
+                                                telemetry.dht_queries_sent.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !shortened && bootstrap_addrs.len() >= 2 {
+                                    shortened = true;
+                                    let quick_cap = tokio::time::Instant::now() + Duration::from_millis(400);
+                                    if quick_cap < deadline {
+                                        deadline = quick_cap;
                                     }
                                 }
                             }
@@ -300,16 +334,11 @@ pub fn spawn_dht_loop(
             }
         }
 
-        let mut routing: HashMap<SocketAddr, CompactNode> = HashMap::new();
-        let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
-        let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
-
         let mut buf = vec![0u8; 4096];
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pump_tick = tokio::time::interval(Duration::from_millis(500));
+        let mut pump_tick = tokio::time::interval(Duration::from_millis(250));
         pump_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tx_seq: u32 = 1;
         let mut tick_count: u64 = 0;
 
         loop {
@@ -424,7 +453,7 @@ pub fn spawn_dht_loop(
                             && !l.is_exhausted(now, &pending)
                     });
 
-                    if tick_count == 1 || routing.len() < 128 {
+                    if routing.len() < 128 && tick_count % 4 == 1 {
                         let skip_off = (tick_count as usize * 6) % routing.len().max(1);
                         let mut targets: Vec<SocketAddr> = bootstrap_addrs.iter().copied().take(5).collect();
                         targets.extend(routing.keys().copied().skip(skip_off).take(6));

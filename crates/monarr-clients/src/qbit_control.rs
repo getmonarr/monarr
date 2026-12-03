@@ -2,9 +2,11 @@ use crate::qbit_sync::parse_qbit_tracker_rows;
 use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
 use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::{
-    GlobalSpeedLimits, MonarrError, Result, TransferDetailView, TransferFile, TransferFilePriority,
-    TransferPeerInfo, TransferTuningPatch,
+    GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackend, TransferBackendKind,
+    TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferState,
+    TransferTuningPatch,
 };
+use futures::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -238,6 +240,9 @@ impl QbittorrentBackend {
                             flags: p.flags,
                             connection: p.connection,
                             country: p.country,
+                            rtt_ms: None,
+                            is_inbound: None,
+                            have_rx_count: 0,
                         })
                         .collect()
                 })
@@ -643,5 +648,77 @@ impl QbittorrentBackend {
             }
         }
         self.get_global_limits_impl().await
+    }
+
+    pub(crate) async fn list_all_peers_impl(&self) -> Result<Vec<TorrentPeerBatch>> {
+        {
+            let guard = self.globe_peers_cache.lock().await;
+            if let Some((at, ref cached)) = *guard {
+                if at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut transfers = self.list_transfers().await?;
+        transfers.retain(|t| {
+            matches!(
+                t.state,
+                TransferState::Downloading | TransferState::Seeding
+            ) || t.download_rate_bps > 0
+                || t.upload_rate_bps > 0
+        });
+        transfers.sort_by(|a, b| {
+            let ra = a.download_rate_bps.saturating_add(a.upload_rate_bps);
+            let rb = b.download_rate_bps.saturating_add(b.upload_rate_bps);
+            rb.cmp(&ra)
+        });
+        transfers.truncate(25);
+
+        let batches: Vec<Option<TorrentPeerBatch>> = stream::iter(transfers)
+            .map(|t| async move {
+                let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.info_hash);
+                let body = self.get_json_or_text_with_retry(&path).await.ok()?;
+                let parsed: QbitPeersResponse = serde_json::from_str(&body).ok()?;
+                let peers: Vec<TransferPeerInfo> = parsed
+                    .peers
+                    .into_values()
+                    .map(|p| TransferPeerInfo {
+                        ip: p.ip,
+                        port: p.port,
+                        client: p.client,
+                        progress: p.progress,
+                        download_rate_bps: p.dl_speed,
+                        upload_rate_bps: p.up_speed,
+                        downloaded_bytes: p.downloaded,
+                        uploaded_bytes: p.uploaded,
+                        flags: p.flags,
+                        connection: p.connection,
+                        country: p.country,
+                        rtt_ms: None,
+                        is_inbound: None,
+                        have_rx_count: 0,
+                    })
+                    .collect();
+                if peers.is_empty() {
+                    return None;
+                }
+                Some(TorrentPeerBatch {
+                    info_hash: t.info_hash,
+                    name: t.name,
+                    backend: TransferBackendKind::Qbittorrent,
+                    state: t.state,
+                    candidate_peers: 0,
+                    peers,
+                })
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        let out: Vec<TorrentPeerBatch> = batches.into_iter().flatten().collect();
+        let mut guard = self.globe_peers_cache.lock().await;
+        *guard = Some((std::time::Instant::now(), out.clone()));
+        Ok(out)
     }
 }

@@ -5,7 +5,7 @@ use crate::arr::{
 use crate::error::{MonarrError, Result};
 use crate::types::{
     AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, GlobalSpeedLimits,
-    MigratedSeedStats, ModuleId, ReleaseCandidate, SearchQuery, TransferAction,
+    MigratedSeedStats, ModuleId, ReleaseCandidate, SearchQuery, TorrentPeerBatch, TransferAction,
     TransferBackendKind, TransferDeltaCompletion, TransferDetailView, TransferFilePriority,
     TransferInfo, TransferTuningPatch,
 };
@@ -176,6 +176,11 @@ pub trait TransferBackend: Send + Sync {
 
     /// Poll incremental delta sync and return newly completed transfers since last poll.
     async fn poll_delta_completions(&self) -> Result<Vec<TransferDeltaCompletion>> {
+        Ok(Vec::new())
+    }
+
+    /// Collect live peer telemetry batches across active torrents for the Swarm Globe.
+    async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
         Ok(Vec::new())
     }
 }

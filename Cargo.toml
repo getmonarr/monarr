@@ -91,6 +91,7 @@ fancy-regex = "0.14"
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Crypto, secrets & IDs
 zeroize = { version = "1", features = ["derive"] }

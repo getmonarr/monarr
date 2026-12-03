@@ -1,5 +1,8 @@
+pub mod globe;
 pub mod horizon;
 pub mod youtube;
+
+pub use globe::GlobeFlowDeltaRow;
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
@@ -22,6 +25,7 @@ const MIGRATION_0005: &str = include_str!("../migrations/0005_horizon_heat_flags
 const MIGRATION_0006: &str = include_str!("../migrations/0006_youtube_feeds.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_tracker_snatch_ledger.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_secrets_vault.sql");
+const MIGRATION_0009: &str = include_str!("../migrations/0009_globe_history.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -242,12 +246,28 @@ pub struct ReleaseTimingMetric {
     pub is_dst: bool,
 }
 
-/// Thread-safe embedded SQLite database handle configured in WAL mode.
+struct ManagedConn {
+    conn: Connection,
+    is_file_backed: bool,
+}
+
+impl Drop for ManagedConn {
+    fn drop(&mut self) {
+        if self.is_file_backed {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+}
+
+/// Thread-safe embedded SQLite database handle configured in exclusive WAL mode.
 /// All blocking SQLite operations are dispatched through `spawn_blocking` on a
-/// single serialized connection to eliminate `SQLITE_BUSY` write contention.
+/// single serialized connection to eliminate `SQLITE_BUSY` write contention and
+/// isolate file-backed databases from incompatible external SQLite processes.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<ManagedConn>>,
 }
 
 impl Database {
@@ -258,19 +278,26 @@ impl Database {
             }
         }
         let conn = Connection::open(path).map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn)
+        Self::configure_and_migrate(conn, true)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn =
             Connection::open_in_memory().map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn)
+        Self::configure_and_migrate(conn, false)
     }
 
-    fn configure_and_migrate(conn: Connection) -> Result<Self> {
+    fn configure_and_migrate(conn: Connection, is_file_backed: bool) -> Result<Self> {
+        if is_file_backed {
+            // Acquire EXCLUSIVE locking before entering WAL so SQLite never exposes a
+            // shared `-shm` file to incompatible external tools on the host.
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+                .map_err(|e| MonarrError::Database(format!("exclusive lock setup failed: {e}")))?;
+        }
+
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
@@ -280,18 +307,45 @@ impl Database {
         )
         .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
 
+        if is_file_backed {
+            let mut stmt = conn
+                .prepare("PRAGMA quick_check(1);")
+                .map_err(|e| MonarrError::Database(format!("quick_check prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(format!("quick_check query failed: {e}")))?;
+            let mut issues = Vec::new();
+            for row in rows {
+                let msg = row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                if !msg.eq_ignore_ascii_case("ok") {
+                    issues.push(msg);
+                }
+            }
+            if !issues.is_empty() {
+                let joined = issues.join("; ");
+                tracing::error!(
+                    detail = %joined,
+                    "SQLite quick_check detected database corruption; run offline recovery before further writes"
+                );
+            }
+        }
+
         let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(ManagedConn {
+                conn,
+                is_file_backed,
+            })),
         };
         db.run_migrations()?;
         Ok(db)
     }
 
     fn run_migrations(&self) -> Result<()> {
-        let conn = self
+        let guard = self
             .conn
             .lock()
             .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
+        let conn = &guard.conn;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
         )
@@ -449,6 +503,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
+        let applied_v9: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 9",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v9.is_none() {
+            conn.execute_batch(MIGRATION_0009)
+                .map_err(|e| MonarrError::Database(format!("migration 0009 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -498,7 +571,7 @@ impl Database {
             let mut guard = conn
                 .lock()
                 .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
-            f(&mut guard)
+            f(&mut guard.conn)
         })
         .await
         .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
@@ -508,6 +581,78 @@ impl Database {
         self.with_conn(|conn| {
             conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn quick_check(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA quick_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn integrity_check(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
+        self.with_conn(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn backup_into(&self, dest: &Path) -> Result<()> {
+        if dest.is_dir() {
+            return Err(MonarrError::Database(format!(
+                "backup destination '{}' is a directory",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        let dest_str = dest.to_string_lossy().into_owned();
+        self.with_conn(move |conn| {
+            conn.execute("VACUUM INTO ?1", params![dest_str])
+                .map_err(|e| MonarrError::Database(format!("VACUUM INTO failed: {e}")))?;
+            Ok(())
         })
         .await
     }
@@ -4649,5 +4794,59 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn file_backed_db_enforces_exclusive_full_wal_checks_and_backup() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hardened.db");
+        let shm_path = dir.path().join("hardened.db-shm");
+        let backup_path = dir.path().join("backups/snapshot.db");
+
+        let db = Database::open(&db_path).unwrap();
+        let (locking_mode, synchronous, journal_mode) = db
+            .with_conn(|conn| {
+                let lm: String = conn
+                    .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let sync_val: i64 = conn
+                    .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let jm: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((lm, sync_val, jm))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
+        assert_eq!(synchronous, 2); // FULL
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert!(!shm_path.exists(), "exclusive WAL must not create -shm");
+
+        assert_eq!(db.quick_check().await.unwrap(), vec!["ok".to_string()]);
+        assert_eq!(db.integrity_check().await.unwrap(), vec!["ok".to_string()]);
+
+        let (busy, _log, _ckpt) = db.checkpoint_truncate().await.unwrap();
+        assert_eq!(busy, 0);
+
+        db.backup_into(&backup_path).await.unwrap();
+        assert!(backup_path.exists());
+
+        // Dropping the Database must release the EXCLUSIVE file lock so reopening succeeds.
+        drop(db);
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.quick_check().await.unwrap(),
+            vec!["ok".to_string()]
+        );
+        drop(reopened);
+
+        let restored = Database::open(&backup_path).unwrap();
+        assert_eq!(
+            restored.integrity_check().await.unwrap(),
+            vec!["ok".to_string()]
+        );
     }
 }

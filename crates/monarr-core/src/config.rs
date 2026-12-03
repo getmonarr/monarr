@@ -28,6 +28,7 @@ pub struct MonarrConfig {
     pub arr: ArrEcosystemConfig,
     pub horizon: HorizonConfig,
     pub email: EmailConfig,
+    pub globe: GlobeConfig,
 }
 
 impl MonarrConfig {
@@ -1756,6 +1757,46 @@ impl Default for EmailConfig {
             username: None,
             password: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobeConfig {
+    pub enabled: bool,
+    pub geoip_city_mmdb: Option<PathBuf>,
+    pub geoip_asn_mmdb: Option<PathBuf>,
+    pub home_lat: Option<f64>,
+    pub home_lon: Option<f64>,
+    pub home_label: String,
+    pub tick_ms: u64,
+    pub max_peers_per_frame: usize,
+    pub history_enabled: bool,
+    pub history_flush_secs: u64,
+    pub history_hourly_retention_days: u32,
+}
+
+impl Default for GlobeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            geoip_city_mmdb: None,
+            geoip_asn_mmdb: None,
+            home_lat: None,
+            home_lon: None,
+            home_label: "Local Node".to_string(),
+            tick_ms: 500,
+            max_peers_per_frame: 400,
+            history_enabled: true,
+            history_flush_secs: 60,
+            history_hourly_retention_days: 30,
+        }
+    }
+}
+
+impl GlobeConfig {
+    pub fn clamped_tick_ms(&self) -> u64 {
+        self.tick_ms.clamp(250, 5000)
     }
 }
 

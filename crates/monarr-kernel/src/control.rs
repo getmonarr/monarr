@@ -573,4 +573,27 @@ pub trait ControlPlane: Send + Sync {
     async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("crossseed".into()))
     }
+    async fn globe_snapshot(&self, _info_hash: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_history(
+        &self,
+        _mode: &str,
+        _range: &str,
+        _info_hash: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_ban_peer(&self, _peer_token: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_set_home(&self, _lat: f64, _lon: f64, _label: String) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn globe_download_atlas(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
 }

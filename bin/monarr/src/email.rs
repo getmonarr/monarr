@@ -3,6 +3,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use monarr_core::config::{EmailConfig, IrcEmailBridgeConfig};
 use monarr_core::error::{MonarrError, Result};
+#[cfg(test)]
 use monarr_core::events::MonarrEvent;
 use monarr_core::secret::SecretString;
 use monarr_db::Database;
@@ -1212,7 +1213,51 @@ pub fn encode_auth_plain(username: &str, password: &str) -> String {
     B64.encode(raw)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+pub fn encode_rfc2047_header_if_needed(s: &str) -> String {
+    let clean = s.replace(['\r', '\n'], " ");
+    if clean.is_ascii() {
+        return clean;
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < clean.len() {
+        let mut end = (start + 45).min(clean.len());
+        while end > start && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Single char > 45 bytes cannot happen in UTF-8, but advance safely.
+            end = clean[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(clean.len());
+        }
+        let b64 = B64.encode(&clean.as_bytes()[start..end]);
+        chunks.push(format!("=?UTF-8?B?{b64}?="));
+        start = end;
+    }
+    chunks.join("\r\n ")
+}
+
+pub fn wrap_base64_76(bytes: &[u8]) -> String {
+    let encoded = B64.encode(bytes);
+    if encoded.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(encoded.len() + (encoded.len() / 76) * 2 + 2);
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn build_rfc5322_message(
     display_name: Option<&str>,
     from_addr: &str,
@@ -1220,7 +1265,7 @@ pub fn build_rfc5322_message(
     subject: &str,
     body: &str,
 ) -> String {
-    build_rfc5322_message_ext(
+    build_rfc5322_message_with_html(
         display_name,
         from_addr,
         recipients,
@@ -1228,15 +1273,18 @@ pub fn build_rfc5322_message(
         body,
         None,
         None,
+        None,
     )
 }
 
-pub fn build_rfc5322_message_ext(
+#[allow(clippy::too_many_arguments)]
+pub fn build_rfc5322_message_with_html(
     display_name: Option<&str>,
     from_addr: &str,
     recipients: &[String],
     subject: &str,
-    body: &str,
+    text_body: &str,
+    html_body: Option<&str>,
     reply_to: Option<&str>,
     message_id: Option<&str>,
 ) -> String {
@@ -1259,7 +1307,7 @@ pub fn build_rfc5322_message_ext(
             }
         })
         .unwrap_or_else(|| format!("<{}@{domain}>", Uuid::new_v4()));
-    let clean_subj = subject.replace(['\r', '\n'], " ");
+    let clean_subj = encode_rfc2047_header_if_needed(subject);
     let date = Utc::now().to_rfc2822();
     let to_header = recipients.join(", ");
     let reply_to_line = reply_to
@@ -1268,11 +1316,21 @@ pub fn build_rfc5322_message_ext(
         .map(|rt| format!("Reply-To: {}\r\n", rt.replace(['\r', '\n'], " ")))
         .unwrap_or_default();
 
+    if let Some(html) = html_body {
+        let boundary = format!("monarr-alt-{}", Uuid::new_v4().simple());
+        let text_norm = text_body.replace("\r\n", "\n").replace('\n', "\r\n");
+        let text_b64 = wrap_base64_76(text_norm.as_bytes());
+        let html_b64 = wrap_base64_76(html.as_bytes());
+        return format!(
+            "From: {from_header}\r\nTo: {to_header}\r\n{reply_to_line}Subject: {clean_subj}\r\nDate: {date}\r\nMessage-ID: {msg_id}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{text_b64}\r\n--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{html_b64}\r\n--{boundary}--\r\n.\r\n"
+        );
+    }
+
     let mut msg = format!(
         "From: {from_header}\r\nTo: {to_header}\r\n{reply_to_line}Subject: {clean_subj}\r\nDate: {date}\r\nMessage-ID: {msg_id}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
     );
 
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = text_body.replace("\r\n", "\n").replace('\r', "\n");
     for line in normalized.split('\n') {
         if line.starts_with('.') {
             msg.push('.');
@@ -1296,6 +1354,7 @@ async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     recipients: &[String],
     subject: &str,
     body: &str,
+    html_body: Option<&str>,
     reply_to: Option<&str>,
     message_id: Option<&str>,
 ) -> Result<Value> {
@@ -1366,12 +1425,13 @@ async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     write_all_timeout(&mut wr, b"DATA\r\n").await?;
     smtp_expect(&mut reader, 354).await?;
 
-    let payload = build_rfc5322_message_ext(
+    let payload = build_rfc5322_message_with_html(
         display_name,
         from_addr,
         recipients,
         subject,
         body,
+        html_body,
         reply_to,
         message_id,
     );
@@ -1389,7 +1449,7 @@ async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn send_smtp_email_custom(
+pub async fn send_smtp_email_custom_html(
     smtp_host: &str,
     smtp_port: u16,
     smtp_tls: bool,
@@ -1400,6 +1460,7 @@ pub async fn send_smtp_email_custom(
     recipients: &[String],
     subject: &str,
     body: &str,
+    html_body: Option<&str>,
     reply_to: Option<&str>,
     message_id: Option<&str>,
 ) -> Result<Value> {
@@ -1435,6 +1496,7 @@ pub async fn send_smtp_email_custom(
             recipients,
             subject,
             body,
+            html_body,
             reply_to,
             message_id,
         )
@@ -1460,6 +1522,7 @@ pub async fn send_smtp_email_custom(
             recipients,
             subject,
             body,
+            html_body,
             reply_to,
             message_id,
         )
@@ -1476,6 +1539,7 @@ pub async fn send_smtp_email_custom(
             recipients,
             subject,
             body,
+            html_body,
             reply_to,
             message_id,
         )
@@ -1483,11 +1547,12 @@ pub async fn send_smtp_email_custom(
     }
 }
 
-pub async fn send_smtp_email(
+pub async fn send_smtp_email_html(
     cfg: &EmailConfig,
     recipients_override: Option<Vec<String>>,
     subject: &str,
     body: &str,
+    html_body: Option<&str>,
 ) -> Result<Value> {
     if !cfg.enabled {
         return Err(MonarrError::Policy(
@@ -1520,7 +1585,7 @@ pub async fn send_smtp_email(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
 
-    send_smtp_email_custom(
+    send_smtp_email_custom_html(
         smtp_host,
         cfg.smtp_port,
         cfg.smtp_tls,
@@ -1531,6 +1596,7 @@ pub async fn send_smtp_email(
         &recipients,
         subject,
         body,
+        html_body,
         None,
         None,
     )
@@ -2206,150 +2272,10 @@ pub async fn summarize_irc_context_via_assistant(
         .ok_or_else(|| MonarrError::Parse("assistant returned empty IRC summary".into()))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn format_irc_bridge_email(
-    network: &str,
-    channel: &str,
-    sender: &str,
-    is_direct_message: bool,
-    message: &str,
-    context_lines: &[String],
-    ai_summary: Option<&str>,
-    thread_id: &str,
-) -> (String, String) {
-    let loc_label = if is_direct_message {
-        format!("DM:{sender}")
-    } else {
-        channel.to_string()
-    };
-    let subject = format!("[IRC {loc_label} #{thread_id}] Message from {sender} ({network})");
-
-    let mut sections = Vec::new();
-    sections.push(format!(
-        "Location: {} on {network}\nFrom: {sender}\nThread: #{thread_id}",
-        if is_direct_message {
-            "Direct Message"
-        } else {
-            channel
-        }
-    ));
-    sections.push(format!("Triggering message:\n<{sender}> {message}"));
-    if let Some(summary) = ai_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        sections.push(format!("AGY 50-Line Context Summary:\n{summary}"));
-    } else {
-        sections.push(
-            "AGY 50-Line Context Summary: (AGY unavailable or not yet signed in; showing raw transcript below)"
-                .to_string(),
-        );
-    }
-    if context_lines.is_empty() {
-        sections
-            .push("Recent channel history (last 50 lines): (no prior lines captured)".to_string());
-    } else {
-        sections.push(format!(
-            "Recent channel history (last {} lines):\n{}",
-            context_lines.len(),
-            context_lines.join("\n")
-        ));
-    }
-    sections.push(format!(
-        "Reply directly to this email to post back into {} as your IRC nick. (Up to 3 lines; Monarr strips quoted history automatically.)",
-        if is_direct_message { sender } else { channel }
-    ));
-
-    (subject, sections.join("\n\n---\n\n"))
-}
-
+#[cfg(test)]
 pub fn format_event_notification(ev: &MonarrEvent) -> Option<(String, String)> {
-    match ev {
-        MonarrEvent::FileImported {
-            catalog_item_id,
-            kind,
-            dest_path,
-            hardlinked,
-            at,
-            ..
-        } => {
-            let file_name = dest_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("media file");
-            Some((
-                format!("[Monarr] Imported {kind:?}: {file_name}"),
-                format!(
-                    "Monarr imported a {kind:?} file.\n\nCatalog item: {catalog_item_id}\nDestination: {}\nHardlinked: {hardlinked}\nTimestamp: {}",
-                    dest_path.display(),
-                    at.to_rfc3339()
-                ),
-            ))
-        }
-        MonarrEvent::IndexerHealthChanged {
-            indexer_id,
-            healthy: false,
-            reason,
-            at,
-        } => Some((
-            format!("[Monarr] Indexer degraded: {indexer_id}"),
-            format!(
-                "Indexer '{indexer_id}' became unhealthy.\nReason: {}\nTimestamp: {}",
-                reason.as_deref().unwrap_or("unspecified"),
-                at.to_rfc3339()
-            ),
-        )),
-        MonarrEvent::ReleaseBlocklisted {
-            release_title,
-            reason,
-            at,
-            ..
-        } => Some((
-            format!("[Monarr] Release blocklisted: {release_title}"),
-            format!(
-                "Monarr blocklisted release '{release_title}'.\nReason: {reason}\nTimestamp: {}",
-                at.to_rfc3339()
-            ),
-        )),
-        MonarrEvent::GuardianAction {
-            info_hash,
-            action,
-            dry_run: false,
-            reason,
-            at,
-        } => Some((
-            format!("[Monarr] Guardian action '{action}'"),
-            format!(
-                "Guardian executed '{action}' on transfer {info_hash}.\nReason: {reason}\nTimestamp: {}",
-                at.to_rfc3339()
-            ),
-        )),
-        MonarrEvent::IrcMentioned {
-            network,
-            channel,
-            sender,
-            is_direct_message,
-            message,
-            at,
-            ..
-        } => {
-            if *is_direct_message {
-                Some((
-                    format!("[Monarr] IRC DM from {sender} on {network}"),
-                    format!(
-                        "Direct message received on IRC network '{network}'.\n\nSender: {sender}\nMessage: {message}\nTimestamp: {}\n\n(Monarr is running in listen-only mode and did not reply.)",
-                        at.to_rfc3339()
-                    ),
-                ))
-            } else {
-                Some((
-                    format!("[Monarr] IRC mention by {sender} in {channel} ({network})"),
-                    format!(
-                        "Your nick was mentioned on IRC network '{network}'.\n\nChannel: {channel}\nSender: {sender}\nMessage: {message}\nTimestamp: {}\n\n(Monarr is running in listen-only mode and did not reply.)",
-                        at.to_rfc3339()
-                    ),
-                ))
-            }
-        }
-        _ => None,
-    }
+    let rendered = crate::email_template::render_event_notification(ev, None)?;
+    Some((rendered.subject, rendered.text))
 }
 
 #[cfg(test)]
@@ -2622,5 +2548,68 @@ mod tests {
         let wrapped_utf8 = extract_clean_email_reply(&utf8_huge, 3);
         assert!(!wrapped_utf8.is_empty() && wrapped_utf8.len() <= 3);
         assert!(wrapped_utf8.iter().all(|l| l.chars().count() <= 380));
+    }
+
+    #[test]
+    fn rfc5322_multipart_html_and_rfc2047_subject() {
+        let subj = "[Monarr] Abbott Elementary · S06E07 — One Hundred";
+        let text = "Line 1\nLine 2 with café — UTF-8";
+        let html = "<!doctype html><html><body><h1>Abbott Elementary</h1><p>One Hundred</p></body></html>".repeat(3);
+
+        let raw = build_rfc5322_message_with_html(
+            Some("Monarr"),
+            "monarr@getmonarr.com",
+            &["user@example.com".into()],
+            subj,
+            text,
+            Some(&html),
+            None,
+            Some("<test-123@getmonarr.com>"),
+        );
+
+        assert!(raw.contains("Content-Type: multipart/alternative; boundary=\"monarr-alt-"));
+        assert!(raw.contains("Subject: =?UTF-8?B?"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64"));
+        assert!(raw.contains("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64"));
+        assert!(raw.ends_with("--\r\n.\r\n"));
+
+        // Extract boundary and decode both MIME parts back to exact strings.
+        let bnd_line = raw
+            .lines()
+            .find(|l| l.contains("boundary=\""))
+            .unwrap();
+        let bnd = bnd_line.split("boundary=\"").nth(1).unwrap().trim_end_matches('"');
+        let delim = format!("--{bnd}\r\n");
+        let parts: Vec<&str> = raw.split(&delim).collect();
+        assert_eq!(parts.len(), 3);
+
+        let decode_part_b64 = |part: &str| -> String {
+            let body = part.split_once("\r\n\r\n").unwrap().1;
+            let end_marker = format!("\r\n--{bnd}");
+            let b64_block = body.split(&end_marker).next().unwrap().trim();
+            for line in b64_block.lines() {
+                assert!(line.len() <= 76, "base64 line exceeded 76 chars: {}", line.len());
+            }
+            let joined: String = b64_block.lines().collect();
+            let decoded = B64.decode(joined.as_bytes()).unwrap();
+            String::from_utf8(decoded).unwrap()
+        };
+
+        let decoded_text = decode_part_b64(parts[1]);
+        assert_eq!(decoded_text, "Line 1\r\nLine 2 with café — UTF-8");
+        let decoded_html = decode_part_b64(parts[2]);
+        assert_eq!(decoded_html, html);
+
+        // Verify RFC 2047 chunks decode back to exact subject.
+        let subj_hdr = raw.split_once("Subject: ").unwrap().1.split_once("\r\nDate:").unwrap().0;
+        let mut decoded_subj_bytes = Vec::new();
+        for chunk in subj_hdr.split("\r\n ") {
+            let inner = chunk.strip_prefix("=?UTF-8?B?").unwrap().strip_suffix("?=").unwrap();
+            decoded_subj_bytes.extend_from_slice(&B64.decode(inner.as_bytes()).unwrap());
+        }
+        assert_eq!(String::from_utf8(decoded_subj_bytes).unwrap(), subj);
+
+        // ASCII subject stays unencoded.
+        assert_eq!(encode_rfc2047_header_if_needed("Plain ASCII\r\nSubject"), "Plain ASCII  Subject");
     }
 }

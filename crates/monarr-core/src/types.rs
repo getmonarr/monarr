@@ -559,6 +559,12 @@ pub struct TransferPeerInfo {
     pub flags: String,
     pub connection: String,
     pub country: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub is_inbound: Option<bool>,
+    #[serde(default)]
+    pub have_rx_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,4 +726,196 @@ pub struct TransferMigrationReport {
     pub failed: usize,
     pub flipped_routes: Vec<(String, TransferBackendKind)>,
     pub items: Vec<TransferMigrationItem>,
+}
+
+// ---- Swarm Globe DTOs (Zero-IP Privacy) ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentPeerBatch {
+    pub info_hash: String,
+    pub name: String,
+    pub backend: TransferBackendKind,
+    pub state: TransferState,
+    pub candidate_peers: usize,
+    pub peers: Vec<TransferPeerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeHomeAnchor {
+    pub lat: f64,
+    pub lon: f64,
+    pub label: String,
+    pub configured: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobePeerState {
+    FeedingUs,
+    WeFeed,
+    Bidirectional,
+    Choked,
+    Snubbed,
+}
+
+/// Privacy-safe peer view for the Swarm Globe.
+/// INVARIANT: Must NEVER contain raw IP addresses or ports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GlobePeerView {
+    pub peer_token: String,
+    pub torrent_hash: String,
+    pub torrent_name: String,
+    pub backend: TransferBackendKind,
+    pub area_label: String,
+    pub country_code: Option<String>,
+    pub geo_key: String,
+    pub lat: f32,
+    pub lon: f32,
+    pub precision: crate::geoip::GeoPrecision,
+    pub network_label: Option<String>,
+    pub client: String,
+    pub progress: f64,
+    pub dl_bps: u64,
+    pub ul_bps: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub flags: String,
+    pub rtt_ms: Option<u32>,
+    pub is_inbound: Option<bool>,
+    pub have_rx_count: u64,
+    pub state: GlobePeerState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobePulseKind {
+    Have,
+    Banned,
+    Connected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobePulse {
+    pub kind: GlobePulseKind,
+    pub peer_token: String,
+    pub torrent_hash: String,
+    pub lat: f32,
+    pub lon: f32,
+    pub area_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobeStats {
+    pub total_peers: usize,
+    pub mapped_peers: usize,
+    pub private_peers: usize,
+    pub unmapped_peers: usize,
+    pub candidate_peers: usize,
+    pub feeding_us_peers: usize,
+    pub we_feed_peers: usize,
+    pub bidirectional_peers: usize,
+    pub total_dl_bps: u64,
+    pub total_ul_bps: u64,
+    pub active_torrents: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeTorrentSummary {
+    pub info_hash: String,
+    pub name: String,
+    pub backend: TransferBackendKind,
+    pub peer_count: usize,
+    pub dl_bps: u64,
+    pub ul_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeAtlasStatus {
+    pub city_loaded: bool,
+    pub city_path: Option<String>,
+    pub city_db_type: Option<String>,
+    pub city_build_epoch: Option<u64>,
+    pub asn_loaded: bool,
+    pub asn_path: Option<String>,
+    pub attribution: String,
+    pub fallback_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeSnapshot {
+    pub captured_at: DateTime<Utc>,
+    pub home: GlobeHomeAnchor,
+    pub atlas: GlobeAtlasStatus,
+    pub stats: GlobeStats,
+    pub torrents: Vec<GlobeTorrentSummary>,
+    pub peers: Vec<GlobePeerView>,
+    pub pulses: Vec<GlobePulse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeDelta {
+    pub captured_at: DateTime<Utc>,
+    pub home: GlobeHomeAnchor,
+    pub stats: GlobeStats,
+    pub torrents: Vec<GlobeTorrentSummary>,
+    pub upsert: Vec<GlobePeerView>,
+    pub remove: Vec<String>,
+    pub pulses: Vec<GlobePulse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeHistoryFlow {
+    pub geo_key: String,
+    pub area_label: String,
+    pub country_code: Option<String>,
+    pub lat: f32,
+    pub lon: f32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub peak_dl_bps: u64,
+    pub peak_ul_bps: u64,
+    pub have_pulses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeHistoryBucket {
+    pub bucket_ts: String,
+    pub total_in: u64,
+    pub total_out: u64,
+    pub flows: Vec<GlobeHistoryFlow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeTimelapseResponse {
+    pub range: String,
+    pub granularity: String,
+    pub info_hash: Option<String>,
+    pub home: GlobeHomeAnchor,
+    pub buckets: Vec<GlobeHistoryBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeCityRank {
+    pub geo_key: String,
+    pub area_label: String,
+    pub country_code: Option<String>,
+    pub lat: f32,
+    pub lon: f32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub peak_dl_bps: u64,
+    pub peak_ul_bps: u64,
+    pub have_pulses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobeCumulativeResponse {
+    pub range: String,
+    pub info_hash: Option<String>,
+    pub home: GlobeHomeAnchor,
+    pub total_bytes_in: u64,
+    pub total_bytes_out: u64,
+    pub flows: Vec<GlobeCityRank>,
+    pub top_sources: Vec<GlobeCityRank>,
+    pub top_destinations: Vec<GlobeCityRank>,
 }

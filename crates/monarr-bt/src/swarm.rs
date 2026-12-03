@@ -29,8 +29,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-const MIN_PIPELINE_DEPTH: usize = 32;
-const DEFAULT_PEER_REQQ: u32 = 200;
+const MIN_PIPELINE_DEPTH: usize = 48;
+const DEFAULT_PEER_REQQ: u32 = 250;
 const MAX_PIPELINE_DEPTH: usize = 500;
 const MAX_PENDING_UPLOADS_PER_PEER: usize = 64;
 const MAX_UNCHOKED_PEERS: usize = 5;
@@ -214,6 +214,9 @@ pub(crate) struct PeerHandle {
     pub peer_ut_pex_id: Arc<AtomicU8>,
     pub last_block_rx_ms: Arc<AtomicU64>,
     pub connected_at_ms: u64,
+    pub is_inbound: bool,
+    pub connect_rtt_ms: Option<u32>,
+    pub have_rx_count: Arc<AtomicU64>,
     pub pending_uploads: Arc<Mutex<HashMap<(u32, u32), CancellationToken>>>,
     pub tx: mpsc::Sender<OutboundWireItem>,
     pub cancel: CancellationToken,
@@ -376,9 +379,16 @@ impl TorrentRuntimeEntry {
                     flags,
                     connection: "BT".to_string(),
                     country: None,
+                    rtt_ms: p.connect_rtt_ms,
+                    is_inbound: Some(p.is_inbound),
+                    have_rx_count: p.have_rx_count.load(Ordering::Relaxed),
                 }
             })
             .collect()
+    }
+
+    pub fn candidate_peers_count(&self) -> usize {
+        self.known_peers.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn merge_peer_candidates(&self, addrs: &[SocketAddr], self_port: u16) -> usize {
@@ -693,7 +703,7 @@ impl SwarmCoordinator {
             .inbound_connections_accepted
             .fetch_add(1, Ordering::Relaxed);
 
-        self.run_peer_session(entry, stream, addr, remote_hs, swarm_cancel)
+        self.run_peer_session(entry, stream, addr, remote_hs, swarm_cancel, true, None)
             .await;
     }
 
@@ -761,7 +771,11 @@ impl SwarmCoordinator {
                 downloaded: prepared.downloaded,
                 left: prepared.left,
                 event: prepared.event,
-                numwant: prepared.numwant,
+                numwant: if prepared.numwant > 0 && !entry.policy.is_private {
+                    200
+                } else {
+                    prepared.numwant
+                },
                 key: Some(prepared.key.clone()),
             };
             match announce(&self.http, &params, timeout).await {
@@ -849,13 +863,18 @@ impl SwarmCoordinator {
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<()>();
         let coord = self.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = token.cancelled() => return,
-                _ = coord.announce_event(&entry, AnnounceEvent::Started, true) => {}
-            }
-            let _ = init_tx.send(());
+            let ann_coord = coord.clone();
+            let ann_entry = Arc::clone(&entry);
+            let ann_tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = ann_tok.cancelled() => return,
+                    _ = ann_coord.announce_event(&ann_entry, AnnounceEvent::Started, true) => {}
+                }
+                let _ = init_tx.send(());
+            });
 
-            let mut dial_ticker = tokio::time::interval(Duration::from_millis(250));
+            let mut dial_ticker = tokio::time::interval(Duration::from_millis(200));
             dial_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut choke_ticker = tokio::time::interval(Duration::from_secs(10));
             choke_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -962,8 +981,17 @@ impl SwarmCoordinator {
         let verified = entry.downloaded_bytes.load(Ordering::Relaxed);
         let total = entry.metainfo.total_size;
         let allow_hillclimb = total == 0 || verified.saturating_mul(100) / total.max(1) < 96;
+        let disk_backpressured = self
+            .telemetry
+            .write_queue_pending_bytes
+            .load(Ordering::Relaxed)
+            >= (48 * 1024 * 1024);
 
-        if waiting_cands > 0 && allow_hillclimb && connected_count >= max_peers.saturating_sub(2) {
+        if waiting_cands > 0
+            && allow_hillclimb
+            && !disk_backpressured
+            && connected_count >= max_peers.saturating_sub(2)
+        {
             let now_ms = entry.epoch.elapsed().as_millis() as u64;
             let total_rate = entry.dl_meter.rate_bps();
             let hillclimb_due = entry
@@ -999,9 +1027,11 @@ impl SwarmCoordinator {
                             && idle_ms > 10_000
                         {
                             dead.push((2, idle_ms, p.cancel.clone()));
-                        } else if age_ms > 15_000 {
+                        } else if age_ms > 15_000 && idle_ms > 3_000 {
                             let r = p.dl_meter.rate_bps();
-                            if r < floor_bps {
+                            let lifetime_bps =
+                                p.downloaded_from_peer.saturating_mul(1000) / age_ms.max(1);
+                            if r < floor_bps && lifetime_bps < floor_bps {
                                 slow.push((r, p.cancel.clone()));
                             }
                         }
@@ -1126,6 +1156,7 @@ impl SwarmCoordinator {
             }
         };
 
+        let dial_started = Instant::now();
         let mut stream =
             match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => s,
@@ -1149,6 +1180,7 @@ impl SwarmCoordinator {
                     return;
                 }
             };
+        let connect_rtt_ms = Some(dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32);
 
         let allow_ext =
             entry.policy.bep10_enabled && !self.strict_private_mode.load(Ordering::Relaxed);
@@ -1191,8 +1223,16 @@ impl SwarmCoordinator {
             .outbound_dials_succeeded
             .fetch_add(1, Ordering::Relaxed);
 
-        self.run_peer_session(entry, stream, addr, remote_hs, swarm_cancel)
-            .await;
+        self.run_peer_session(
+            entry,
+            stream,
+            addr,
+            remote_hs,
+            swarm_cancel,
+            false,
+            connect_rtt_ms,
+        )
+        .await;
     }
 
     fn run_choker(&self, entry: &Arc<TorrentRuntimeEntry>, opt_tick: usize) {
@@ -1252,6 +1292,7 @@ impl SwarmCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_peer_session(
         &self,
         entry: Arc<TorrentRuntimeEntry>,
@@ -1259,8 +1300,11 @@ impl SwarmCoordinator {
         addr: SocketAddr,
         remote_hs: Handshake,
         swarm_cancel: CancellationToken,
+        is_inbound: bool,
+        connect_rtt_ms: Option<u32>,
     ) {
         let _ = stream.set_nodelay(true);
+        let peer_supports_fast = remote_hs.supports_fast();
         let peer_key = entry.next_peer_key.fetch_add(1, Ordering::Relaxed);
         let peer_cancel = swarm_cancel.child_token();
         let (tx, mut rx) = mpsc::channel::<OutboundWireItem>(1024);
@@ -1305,6 +1349,9 @@ impl SwarmCoordinator {
             peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
             last_block_rx_ms: Arc::new(AtomicU64::new(now_ms)),
             connected_at_ms: now_ms,
+            is_inbound,
+            connect_rtt_ms,
+            have_rx_count: Arc::new(AtomicU64::new(0)),
             pending_uploads: Arc::new(Mutex::new(HashMap::new())),
             tx: tx.clone(),
             cancel: peer_cancel.clone(),
@@ -1410,7 +1457,7 @@ impl SwarmCoordinator {
         let mut have_rx = entry.have_tx.subscribe();
         let mut keepalive_tick = tokio::time::interval(Duration::from_secs(90));
         keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pump_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut pump_tick = tokio::time::interval(Duration::from_millis(500));
         pump_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pex_tick = tokio::time::interval(Duration::from_secs(60));
         pex_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1429,8 +1476,11 @@ impl SwarmCoordinator {
                 }
                 _ = pump_tick.tick() => {
                     let now = Instant::now();
-                    in_flight_map.retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(15));
-                    self.pump_requests(&entry, peer_key, &local_peer_bf, &tx, &mut in_flight_map, true);
+                    let before_len = in_flight_map.len();
+                    in_flight_map.retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(30));
+                    if in_flight_map.len() < 16 || in_flight_map.len() < before_len {
+                        self.pump_requests(&entry, peer_key, &local_peer_bf, &tx, &mut in_flight_map, true);
+                    }
                 }
                 _ = pex_tick.tick() => {
                     if entry.policy.bep10_enabled
@@ -1491,6 +1541,7 @@ impl SwarmCoordinator {
                             msg,
                             &tx,
                             &peer_cancel,
+                            peer_supports_fast,
                             &mut local_peer_bf,
                             &mut in_flight_map,
                             &mut last_pex_rx,
@@ -1529,6 +1580,7 @@ impl SwarmCoordinator {
         msg: PeerMessage,
         tx: &mpsc::Sender<OutboundWireItem>,
         peer_cancel: &CancellationToken,
+        peer_supports_fast: bool,
         local_peer_bf: &mut Bitfield,
         in_flight_map: &mut HashMap<(u32, u32), Instant>,
         last_pex_rx: &mut Option<Instant>,
@@ -1622,6 +1674,7 @@ impl SwarmCoordinator {
                     let Some(p) = peers.get_mut(&peer_key) else {
                         return false;
                     };
+                    p.have_rx_count.fetch_add(1, Ordering::Relaxed);
                     if !p.peer_bf.has(idx) {
                         p.peer_bf.set(idx);
                         if let Ok(mut picker) = entry.picker.lock() {
@@ -1651,10 +1704,14 @@ impl SwarmCoordinator {
                         p.peer_choking = true;
                     }
                 }
-                if let Ok(mut pk) = entry.picker.lock() {
-                    pk.on_peer_choked(peer_key);
+                // Under BEP-6 Fast Extension, Choke does NOT cancel pending requests; peers
+                // still serve them as Piece frames or reject them explicitly via RejectRequest.
+                if !peer_supports_fast {
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        pk.on_peer_choked(peer_key);
+                    }
+                    in_flight_map.clear();
                 }
-                in_flight_map.clear();
             }
             PeerMessage::Unchoke => {
                 if let Ok(mut peers) = entry.peers.lock() {
@@ -1933,7 +1990,7 @@ impl SwarmCoordinator {
                         .lock()
                         .map(|g| {
                             g.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= Duration::from_secs(10)
+                                now.saturating_duration_since(t) >= Duration::from_secs(30)
                             })
                         })
                         .unwrap_or(false);
@@ -1941,7 +1998,11 @@ impl SwarmCoordinator {
                         if let Ok(mut g) = entry.last_state_save.lock() {
                             *g = Some(now);
                         }
-                        let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+                        let resume_dir = self.cfg.resume_dir.clone();
+                        let snapshot = entry.to_compact_state();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = save_compact_state(&resume_dir, &snapshot);
+                        });
                     }
                 }
             }
@@ -2124,7 +2185,10 @@ impl SwarmCoordinator {
         let _ = self
             .announce_event(entry, AnnounceEvent::Completed, true)
             .await;
-        let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+        let resume_dir = self.cfg.resume_dir.clone();
+        let snapshot = entry.to_compact_state();
+        let _ =
+            tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot)).await;
         info!(
             info_hash = %entry.metainfo.info_hash_v1_hex,
             name = %entry.metainfo.name,
