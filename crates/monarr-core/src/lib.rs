@@ -10,7 +10,9 @@ pub mod types;
 pub mod vault;
 
 pub use arr::*;
-pub use config::{GlobeConfig, MonarrConfig, PlexConfig, PlexPathMapping};
+pub use config::{
+    DomainAutomationConfig, GlobeConfig, MonarrConfig, MutationPolicy, PlexConfig, PlexPathMapping,
+};
 pub use error::{MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{
@@ -23,7 +25,7 @@ pub use passkey::{
     extract_passkeys_from_torrent_base64, ExtractedPasskey, PasskeyLocation,
     MAX_TORRENT_EXTRACT_BYTES,
 };
-pub use secret::{redact_url_secrets, SecretString};
+pub use secret::{redact_embedded_urls, redact_url_secrets, SecretString};
 pub use traits::{
     ArrCatalogDomain, IndexerClient, LifecycleCoordinator, Module, PolicySyncProvider,
     PostImportProcessor, TransferBackend,

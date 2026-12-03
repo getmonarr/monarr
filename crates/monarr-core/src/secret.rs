@@ -162,6 +162,32 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     parsed.to_string()
 }
 
+/// Redact only `http://` / `https://` URL spans embedded inside prose error messages or logs,
+/// keeping HTTP status codes, hostnames, and diagnostic error text intact.
+pub fn redact_embedded_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        let (http_pos, https_pos) = (rest.find("http://"), rest.find("https://"));
+        let start = match (http_pos, https_pos) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => pos,
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ','))
+            .unwrap_or(after.len());
+        let url_span = &after[..end];
+        out.push_str(&redact_url_secrets(url_span));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Recursively redact secret fields (`passkey`, `authkey`, `torrent_pass`, `api_key`, `irc_key`,
 /// `password`, `token`, `secret`), credentialed URLs, and email addresses inside arbitrary JSON payloads.
 pub fn redact_json_secrets(val: &mut serde_json::Value) {

@@ -1,5 +1,7 @@
+pub mod arr_compat;
 pub mod globe;
 pub mod qbit_compat;
+pub mod radarr_compat;
 pub mod sonarr_compat;
 
 use async_trait::async_trait;
@@ -1796,7 +1798,15 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
         MonarrError::Policy(_) => StatusCode::FORBIDDEN,
         MonarrError::NotFound(_) => StatusCode::NOT_FOUND,
         MonarrError::ModuleUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::BAD_REQUEST,
+        MonarrError::Network(_) | MonarrError::Indexer { .. } | MonarrError::Transfer { .. } => {
+            StatusCode::BAD_GATEWAY
+        }
+        MonarrError::Database(_)
+        | MonarrError::Storage(_)
+        | MonarrError::Internal(_)
+        | MonarrError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        MonarrError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        MonarrError::Parse(_) | MonarrError::Config(_) => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -1924,11 +1934,32 @@ fn build_router_with_telemetry(
             "/api/v1/library/{id}/nodes/{node_id}",
             patch(api_library_node_monitor),
         )
+        .route("/api/v1/movies/rss-sync", post(api_movies_rss_sync))
+        .route(
+            "/api/v1/movies/refresh-metadata",
+            post(api_movies_refresh_metadata),
+        )
         .route("/api/v1/movies/collections", get(api_movies_collections))
+        .route(
+            "/api/v1/movies/collections/{id}",
+            patch(api_movies_collection_update).delete(api_movies_collection_delete),
+        )
+        .route(
+            "/api/v1/movies/exclusions",
+            get(api_movies_exclusions_list).post(api_movies_exclusion_add),
+        )
+        .route(
+            "/api/v1/movies/exclusions/{id}",
+            delete(api_movies_exclusion_delete),
+        )
         .route("/api/v1/movies/{id}", get(api_movie_detail))
         .route(
             "/api/v1/library/{id}/interactive-search",
             post(api_library_interactive_search),
+        )
+        .route(
+            "/api/v1/manual-import",
+            get(api_manual_import_preview).post(api_manual_import_execute),
         )
         .route("/api/v1/wanted/missing", get(api_wanted_missing))
         .route("/api/v1/wanted/unreleased", get(api_wanted_unreleased))
@@ -1951,6 +1982,11 @@ fn build_router_with_telemetry(
         .route(
             "/api/v1/profiles/quality",
             get(api_profiles_quality_list).post(api_profiles_quality_upsert),
+        )
+        .route(
+            "/api/v1/profiles/quality-definitions",
+            get(api_profiles_quality_definitions_list)
+                .put(api_profiles_quality_definitions_upsert),
         )
         .route(
             "/api/v1/profiles/custom-formats",
@@ -2186,7 +2222,10 @@ fn build_router_with_telemetry(
         app = app.nest("/qbit", qbit_compat::router().with_state(state.clone()));
     }
     if state.cfg.enable_sonarr_compat {
-        app = app.nest("/sonarr", sonarr_compat::router().with_state(state));
+        app = app.nest("/sonarr", sonarr_compat::router().with_state(state.clone()));
+    }
+    if state.cfg.enable_radarr_compat {
+        app = app.nest("/radarr", radarr_compat::router().with_state(state));
     }
 
     if let Some(media_router) = extra_media_router {
@@ -2869,112 +2908,13 @@ fn parse_optional_json_body(body: &axum::body::Bytes) -> std::result::Result<Val
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
 }
 
-fn parse_meta_date(v: Option<&Value>) -> Option<chrono::DateTime<chrono::Utc>> {
-    let s = v?.as_str()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&chrono::Utc))
-        .ok()
-        .or_else(|| {
-            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .ok()
-                .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-                .map(|ndt| ndt.and_utc())
-        })
-}
-
 /// Canonical 6-state availability classification for UI badges & filtering,
-/// matching Radarr's `IsAvailable(delay=0)` semantics for movies.
+/// delegated to `monarr_core::classify_movie_availability_state`.
 fn classify_movie_availability(
     item: &CatalogItem,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (&'static str, Option<String>) {
-    if item.status == "available" {
-        return ("on_disk", None);
-    }
-    if !item.monitored {
-        return ("unmonitored", None);
-    }
-    if item.kind != MediaKind::Movie {
-        return ("missing_released", None);
-    }
-    if item.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem") {
-        return ("unmonitored", None);
-    }
-
-    let meta = &item.metadata_json;
-    let in_cinemas = parse_meta_date(meta.get("in_cinemas"));
-    let digital_release = parse_meta_date(meta.get("digital_release"));
-    let physical_release = parse_meta_date(meta.get("physical_release"));
-    let min_avail = meta
-        .get("minimum_availability")
-        .and_then(Value::as_str)
-        .unwrap_or("released")
-        .to_ascii_lowercase();
-    let meta_status = meta
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("announced")
-        .to_ascii_lowercase();
-
-    let effective_release = match min_avail.as_str() {
-        "tba" | "announced" => [in_cinemas, digital_release, physical_release]
-            .into_iter()
-            .flatten()
-            .min(),
-        "incinemas" | "in_cinemas" if in_cinemas.is_some() => in_cinemas,
-        _ => match (digital_release, physical_release) {
-            (Some(d), Some(p)) => Some(d.min(p)),
-            (Some(d), None) => Some(d),
-            (None, Some(p)) => Some(p),
-            (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
-        },
-    };
-
-    let is_avail = match min_avail.as_str() {
-        "tba" | "announced" => true,
-        "incinemas" | "in_cinemas" => {
-            let min_date = in_cinemas.or_else(|| match (physical_release, digital_release) {
-                (Some(p), Some(d)) => Some(p.min(d)),
-                (Some(p), None) => Some(p),
-                (None, Some(d)) => Some(d),
-                (None, None) => None,
-            });
-            min_date.is_some_and(|d| now >= d)
-        }
-        _ => {
-            let min_date = match (physical_release, digital_release) {
-                (Some(p), Some(d)) => Some(p.min(d)),
-                (Some(p), None) => Some(p),
-                (None, Some(d)) => Some(d),
-                (None, None) => in_cinemas.map(|ic| ic + chrono::Duration::days(90)),
-            };
-            min_date.is_some_and(|d| now >= d)
-        }
-    };
-
-    if is_avail {
-        return (
-            "missing_released",
-            effective_release.map(|d| d.to_rfc3339()),
-        );
-    }
-
-    let eff_or_cin = effective_release.or(in_cinemas).map(|d| d.to_rfc3339());
-    if meta_status == "incinemas" || in_cinemas.is_some_and(|ic| ic <= now) {
-        let dig_or_phys_or_cin = digital_release
-            .or(physical_release)
-            .or(effective_release)
-            .or(in_cinemas)
-            .map(|d| d.to_rfc3339());
-        ("in_cinemas", dig_or_phys_or_cin)
-    } else if eff_or_cin.is_some() {
-        ("upcoming", eff_or_cin)
-    } else {
-        ("tba", None)
-    }
+    monarr_core::classify_movie_availability_state(item, now)
 }
 
 async fn api_library_list(
@@ -3289,6 +3229,116 @@ async fn api_movies_collections(State(st): State<WebAppState>, headers: HeaderMa
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.movie_collections_list().await)
+}
+
+async fn api_movies_rss_sync(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRssSyncQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_rss_sync(q.dry_run).await)
+}
+
+async fn api_movies_refresh_metadata(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRefreshQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_refresh_metadata(q.item_id.as_deref()).await)
+}
+
+async fn api_movies_collection_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let monitored = body
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    json_control_result(st.control.movie_collection_update(&id, monitored).await)
+}
+
+async fn api_movies_collection_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_collection_delete(&id).await)
+}
+
+async fn api_movies_exclusions_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusions_list().await)
+}
+
+async fn api_movies_exclusion_add(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusion_add(body).await)
+}
+
+async fn api_movies_exclusion_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.movie_exclusion_delete(&id).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeManualImportQuery {
+    folder: String,
+    kind: Option<String>,
+}
+
+async fn api_manual_import_preview(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<NativeManualImportQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.manual_import_preview(&q.folder, kind).await)
+}
+
+async fn api_manual_import_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.manual_import_execute(body).await)
 }
 
 async fn api_library_interactive_search(
@@ -3610,6 +3660,32 @@ async fn api_profiles_quality_upsert(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.quality_profile_upsert(body).await)
+}
+
+async fn api_profiles_quality_definitions_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<KindQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind = match parse_optional_media_kind(q.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.quality_definitions_list(kind).await)
+}
+
+async fn api_profiles_quality_definitions_upsert(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.quality_definition_upsert(body).await)
 }
 
 async fn api_profiles_cf_list(
@@ -5858,6 +5934,8 @@ mod tests {
         transfers: RwLock<Vec<TransferInfo>>,
         library: RwLock<Vec<monarr_core::CatalogItem>>,
         vault_hints: RwLock<HashMap<String, String>>,
+        arr_commands: RwLock<Vec<Value>>,
+        arr_cmd_seq: AtomicU64,
     }
 
     impl TestControl {
@@ -5867,6 +5945,8 @@ mod tests {
                 transfers: RwLock::new(Vec::new()),
                 library: RwLock::new(Vec::new()),
                 vault_hints: RwLock::new(HashMap::new()),
+                arr_commands: RwLock::new(Vec::new()),
+                arr_cmd_seq: AtomicU64::new(1),
             }
         }
     }
@@ -6210,6 +6290,178 @@ mod tests {
         }
         async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
             Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn movie_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+            Ok(json!({ "dry_run": dry_run.unwrap_or(true), "grabbed": [] }))
+        }
+        async fn movie_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+            Ok(json!({ "refreshed": 1, "item_id": item_id }))
+        }
+        async fn movie_collection_update(&self, id: &str, monitored: bool) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": monitored, "updated": true }))
+        }
+        async fn movie_collection_delete(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "id": id, "deleted": true }))
+        }
+        async fn movie_exclusions_list(&self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn movie_exclusion_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({
+                "id": "monarr:ex:movie:329865",
+                "external_id": body["tmdb_id"].as_u64().or_else(|| body["tmdbId"].as_u64()).unwrap_or(329865).to_string(),
+                "title": body["title"],
+            }))
+        }
+        async fn movie_exclusion_delete(&self, _id: &str) -> Result<Value> {
+            Ok(json!({ "deleted": 1 }))
+        }
+        async fn quality_definitions_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{ "id": 3, "title": "WEBDL-1080p", "minSize": 0.0, "maxSize": 100.0 }]))
+        }
+        async fn quality_definition_upsert(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "updated": true, "title": body["title"] }))
+        }
+        async fn manual_import_preview(
+            &self,
+            folder: &str,
+            _kind: Option<MediaKind>,
+        ) -> Result<Value> {
+            Ok(json!([{ "id": 1, "path": format!("{folder}/Arrival.2016.mkv"), "rejections": [] }]))
+        }
+        async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
+            Ok(json!({ "imported": [{ "catalog_item_id": "radarr:329865" }], "failed": [] }))
+        }
+        async fn arr_compat_commands_list(&self, domain: &str) -> Result<Value> {
+            let guard = self.arr_commands.read().await;
+            let list: Vec<Value> = guard
+                .iter()
+                .rev()
+                .filter(|c| c.get("domain").and_then(Value::as_str) == Some(domain))
+                .cloned()
+                .collect();
+            Ok(Value::Array(list))
+        }
+        async fn arr_compat_command_get(&self, domain: &str, id: u64) -> Result<Value> {
+            let guard = self.arr_commands.read().await;
+            guard
+                .iter()
+                .find(|c| {
+                    c.get("domain").and_then(Value::as_str) == Some(domain)
+                        && c.get("id").and_then(Value::as_u64) == Some(id)
+                })
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("command {id} not found")))
+        }
+        async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
+            let id = self.arr_cmd_seq.fetch_add(1, Ordering::SeqCst);
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let now = chrono::Utc::now().to_rfc3339();
+            let entry = json!({
+                "id": id,
+                "domain": domain,
+                "name": name,
+                "commandName": name,
+                "message": "Completed",
+                "body": body,
+                "priority": "normal",
+                "status": "completed",
+                "result": "successful",
+                "queued": now,
+                "started": now,
+                "ended": now,
+                "trigger": "manual",
+            });
+            self.arr_commands.write().await.push(entry.clone());
+            Ok(entry)
+        }
+        async fn arr_compat_quality_definitions(&self, _kind: MediaKind) -> Result<Value> {
+            Ok(json!([{ "id": 3, "title": "WEBDL-1080p", "minSize": 0.0, "maxSize": 100.0 }]))
+        }
+        async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
+            Ok(json!([{ "id": 1, "name": "x265", "specifications": [] }]))
+        }
+        async fn radarr_compat_lookup(
+            &self,
+            term: &str,
+            tmdb_id: Option<u64>,
+            _imdb_id: Option<&str>,
+        ) -> Result<Value> {
+            Ok(json!([{ "title": term, "tmdbId": tmdb_id.unwrap_or(329865) }]))
+        }
+        async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
+            Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]))
+        }
+        async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
+            Ok(json!({ "id": id, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }))
+        }
+        async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "id": 329866, "title": body["title"], "tmdbId": body["tmdbId"] }))
+        }
+        async fn radarr_compat_movie_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn radarr_compat_movie_delete(
+            &self,
+            id: u64,
+            _delete_files: bool,
+            _add_import_exclusion: bool,
+        ) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": id }))
+        }
+        async fn radarr_compat_movie_files(
+            &self,
+            movie_id: Option<u64>,
+            _file_ids: Option<Vec<u64>>,
+        ) -> Result<Value> {
+            Ok(json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]))
+        }
+        async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": file_id }))
+        }
+        async fn radarr_compat_collections(&self) -> Result<Value> {
+            Ok(json!([{ "id": 10, "tmdbId": 10, "title": "Collection", "monitored": true }]))
+        }
+        async fn radarr_compat_collection_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+            Ok(json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]))
+        }
+        async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }))
+        }
+        async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
+            Ok(json!({ "deleted": true, "id": id }))
+        }
+        async fn radarr_compat_root_folders(&self) -> Result<Value> {
+            Ok(json!([{ "id": 1, "path": "/data/Library/movies", "accessible": true }]))
+        }
+        async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+            Ok(json!([{ "id": 6, "name": "UHD-Remux" }]))
+        }
+        async fn radarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+            Ok(json!([{ "approved": true, "rejections": [] }]))
+        }
+        async fn radarr_compat_queue(&self) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn radarr_compat_calendar(
+            &self,
+            _start: Option<String>,
+            _end: Option<String>,
+        ) -> Result<Value> {
+            Ok(json!([]))
         }
         async fn youtube_status(&self) -> Result<Value> {
             Ok(json!({
@@ -8662,6 +8914,206 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rss_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn radarr_compat_disabled_by_default_and_serves_v3_routes_with_apikey_when_enabled() {
+        let disabled_app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r404 = disabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("main-token")),
+                    enable_radarr_compat: true,
+                    radarr_compat_api_key: Some(SecretString::new("radarr-shim-key")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (uri, header_key) in [
+            ("/radarr/api", true),
+            ("/radarr/api/v3/system/status", true),
+            ("/radarr/api/v3/rootfolder", true),
+            ("/radarr/api/v3/qualityprofile", true),
+            ("/radarr/api/v3/qualitydefinition", true),
+            ("/radarr/api/v3/customformat", true),
+            ("/radarr/api/v3/tag", true),
+            ("/radarr/api/v3/movie", true),
+            ("/radarr/api/v3/movie/329865", true),
+            ("/radarr/api/v3/movie/lookup?term=Arrival", true),
+            ("/radarr/api/v3/moviefile?movieId=329865", true),
+            ("/radarr/api/v3/collection", true),
+            ("/radarr/api/v3/exclusions", true),
+            ("/radarr/api/v3/queue?apikey=radarr-shim-key", false),
+            ("/radarr/api/v3/queue/status", true),
+            ("/radarr/api/v3/history", true),
+            ("/radarr/api/v3/wanted/missing?apikey=radarr-shim-key", false),
+            ("/radarr/api/v3/wanted/cutoff", true),
+            ("/radarr/api/v3/calendar", true),
+            ("/radarr/api/v3/manualimport?folder=/Inbox", true),
+            ("/radarr/api/v3/health", true),
+        ] {
+            let mut rb = Request::builder().uri(uri);
+            if header_key {
+                rb = rb.header("X-Api-Key", "radarr-shim-key");
+            }
+            let resp = app
+                .clone()
+                .oneshot(rb.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed GET {uri}");
+        }
+
+        let post_movie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/movie")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Dune", "tmdbId": 438631 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_movie.status(), StatusCode::CREATED);
+
+        let put_movie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/radarr/api/v3/movie")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "id": 329865, "monitored": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_movie.status(), StatusCode::OK);
+
+        let cmd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/command")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "name": "RssSync" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::CREATED);
+        let cmd_bytes = axum::body::to_bytes(cmd_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let cmd_json: Value = serde_json::from_slice(&cmd_bytes).unwrap();
+        let cmd_id = cmd_json["id"].as_u64().unwrap();
+        assert_eq!(cmd_json["status"], "completed");
+
+        let cmd_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/radarr/api/v3/command/{cmd_id}"))
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_get.status(), StatusCode::OK);
+
+        let push_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/release/push")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Arrival.2016.1080p.WEB-DL", "downloadUrl": "magnet:?xt=urn:btih:1234" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+
+        // Native Monarr endpoints for Movie RSS Sync, Exclusions, Quality Definitions & Manual Import
+        for (method, uri, body_opt) in [
+            ("POST", "/api/v1/movies/rss-sync?dry_run=true", None),
+            ("GET", "/api/v1/movies/exclusions", None),
+            ("GET", "/api/v1/profiles/quality-definitions?kind=movie", None),
+            ("GET", "/api/v1/manual-import?folder=/Inbox&kind=movie", None),
+            (
+                "POST",
+                "/api/v1/manual-import",
+                Some(json!({ "items": [] }).to_string()),
+            ),
+        ] {
+            let mut rb = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer main-token");
+            let req_body = if let Some(b) = body_opt {
+                rb = rb.header("content-type", "application/json");
+                Body::from(b)
+            } else {
+                Body::empty()
+            };
+            let resp = app
+                .clone()
+                .oneshot(rb.body(req_body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed {method} {uri}");
+        }
     }
 
     #[tokio::test]

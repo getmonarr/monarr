@@ -7,11 +7,11 @@ use monarr_core::{
 };
 use monarr_db::{MediaFileEntry, SceneMappingRow};
 use monarr_scoring::{
-    build_sonarr_episode_path, compare_decisions_descending, evaluate_download_decision,
-    evaluate_release, normalize_search_title, parse_episode_title, ArrQualityProfile,
-    ComparableDecision, CustomFormat, DecisionEvaluationInput, DelayProfile, DomainDecisionContext,
-    DownloadDecision, ExistingMediaSnapshot, IndexerFlags, ProperDownloadTypes, QualityProfile,
-    ReleaseProfile, SonarrNamingConfig, SonarrRenameContext,
+    build_sonarr_episode_path, canonical_title_matches, compare_decisions_descending,
+    evaluate_download_decision, evaluate_release, normalize_search_title, parse_episode_title,
+    ArrQualityProfile, ComparableDecision, CustomFormat, DecisionEvaluationInput, DelayProfile,
+    DomainDecisionContext, DownloadDecision, ExistingMediaSnapshot, IndexerFlags,
+    ProperDownloadTypes, QualityProfile, ReleaseProfile, SonarrNamingConfig, SonarrRenameContext,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -324,6 +324,7 @@ impl SonarrDomain {
         let last_season = nodes
             .iter()
             .filter_map(|n| n.index_number)
+            .filter(|&s| s > 0)
             .max()
             .unwrap_or(1);
         let first_ep_in_first = nodes
@@ -348,7 +349,13 @@ impl SonarrDomain {
             let new_monitored = match monitor {
                 MonitorType::All => true,
                 MonitorType::None => false,
-                MonitorType::Future => aired.is_none_or(|dt| dt > now),
+                MonitorType::Future => {
+                    if s == 0 {
+                        aired.is_some_and(|dt| dt > now)
+                    } else {
+                        aired.is_none_or(|dt| dt > now)
+                    }
+                }
                 MonitorType::Missing => !has_file,
                 MonitorType::Existing => has_file,
                 MonitorType::FirstSeason => s == first_season,
@@ -604,10 +611,21 @@ impl SonarrDomain {
                     return matched;
                 }
             } else if parsed.full_season {
+                let target_seasons: Vec<i32> = parsed
+                    .season_numbers
+                    .iter()
+                    .map(|&s| {
+                        scene_mappings
+                            .iter()
+                            .find(|sm| sm.scene_season_number == Some(s))
+                            .and_then(|sm| sm.season_number)
+                            .unwrap_or(s)
+                    })
+                    .collect();
                 for n in &ep_nodes {
-                    if n.index_number
-                        .is_some_and(|s| parsed.season_numbers.contains(&s) || s == mapped_season)
-                    {
+                    if n.index_number.is_some_and(|s| {
+                        parsed.season_numbers.contains(&s) || target_seasons.contains(&s)
+                    }) {
                         matched.push(n.id.clone());
                     }
                 }
@@ -661,14 +679,13 @@ impl SonarrDomain {
     ) -> Vec<SonarrCandidateDecision> {
         let meta = SonarrSeriesMeta::from_catalog_item(item);
         let is_anime = meta.series_type == SeriesType::Anime;
-        let expected_clean = normalize_search_title(&item.title);
-        let alt_cleans: Vec<String> = meta
+        let alt_titles: Vec<String> = meta
             .tvdb_id
             .map(|tid| {
                 scene_mappings
                     .iter()
                     .filter(|sm| sm.tvdb_id == tid)
-                    .map(|sm| normalize_search_title(&sm.parse_term))
+                    .map(|sm| sm.parse_term.clone())
                     .collect()
             })
             .unwrap_or_default();
@@ -677,13 +694,8 @@ impl SonarrDomain {
             .iter()
             .map(|cand| {
                 let parsed = parse_episode_title(&cand.title);
-                let title_matched = cand.tvdb_id.is_some() && cand.tvdb_id == meta.tvdb_id
-                    || (!expected_clean.is_empty()
-                        && (parsed.clean_series_title.contains(&expected_clean)
-                            || expected_clean.contains(&parsed.clean_series_title)
-                            || alt_cleans
-                                .iter()
-                                .any(|a| !a.is_empty() && parsed.clean_series_title.contains(a))));
+                let title_matched = (cand.tvdb_id.is_some() && cand.tvdb_id == meta.tvdb_id)
+                    || canonical_title_matches(&parsed.clean_series_title, &item.title, &alt_titles);
 
                 let resolved_ids = Self::resolve_file_to_episodes(
                     &parsed,
@@ -769,6 +781,7 @@ impl SonarrDomain {
                         allow_multi_season: true,
                         allow_split_episode: false,
                         season_pack_only: false,
+                        original_language: None,
                     },
                 });
                 if !title_matched {
@@ -925,6 +938,7 @@ impl SonarrDomain {
                 air_date,
                 is_daily: meta.series_type == SeriesType::Daily,
                 is_anime: meta.series_type == SeriesType::Anime,
+                flatten_season_folder: !meta.season_folder,
                 quality: parsed.quality,
                 release_group: parsed.release_group,
                 custom_formats: custom_formats.to_vec(),
@@ -1147,5 +1161,38 @@ mod tests {
         let multi = parse_episode_title("Severance.S01E01-E02.1080p.WEB-DL-NTb");
         let ids = SonarrDomain::resolve_file_to_episodes(&multi, &nodes, &[], false);
         assert_eq!(ids, vec!["sev:s01e01", "sev:s01e02"]);
+
+        let mut all_nodes = SonarrDomain::build_season_nodes(
+            "sev",
+            0,
+            &[(1, "Unaired Special".into(), None)],
+            true,
+        );
+        all_nodes.extend(SonarrDomain::build_season_nodes(
+            "sev",
+            1,
+            &[(1, "Ep1".into(), Some(now + Duration::days(3)))],
+            true,
+        ));
+        SonarrDomain::apply_monitor_type(
+            &mut all_nodes,
+            MonitorType::Future,
+            SeriesStatus::Continuing,
+            now,
+        );
+        assert!(
+            !all_nodes
+                .iter()
+                .find(|n| n.id == "sev:s00e01")
+                .unwrap()
+                .monitored
+        );
+        assert!(
+            all_nodes
+                .iter()
+                .find(|n| n.id == "sev:s01e01")
+                .unwrap()
+                .monitored
+        );
     }
 }

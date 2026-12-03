@@ -2529,11 +2529,21 @@ impl SwarmCoordinator {
             name = %entry.metainfo.name,
             "native_bt transfer completed and verified"
         );
+        let completed_save_path = if entry.metainfo.is_single_file {
+            entry
+                .metainfo
+                .files
+                .first()
+                .map(|f| entry.save_path.join(&f.relative_path))
+                .unwrap_or_else(|| entry.save_path.join(&entry.metainfo.name))
+        } else {
+            entry.save_path.join(&entry.metainfo.name)
+        };
         self.events.publish(MonarrEvent::TransferCompleted {
             info_hash: entry.metainfo.info_hash_v1_hex.clone(),
             name: entry.metainfo.name.clone(),
             backend: TransferBackendKind::NativeBt,
-            save_path: entry.save_path.clone(),
+            save_path: completed_save_path,
             at: Utc::now(),
         });
     }

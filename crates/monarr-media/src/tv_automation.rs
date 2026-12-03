@@ -10,8 +10,8 @@ use monarr_core::{
 };
 use monarr_db::{MediaFileDetailsRow, MediaFileEntry};
 use monarr_scoring::{
-    normalize_search_title, parse_episode_title, CustomFormat, DelayProfile, QualityModel,
-    ReleaseProfile,
+    canonical_title_matches, normalize_search_title, parse_episode_title, CustomFormat,
+    DelayProfile, QualityModel, ReleaseProfile,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,7 @@ pub fn sonarr_compat_quality_profile_id(row_id: &str, fallback_idx: usize) -> u6
     100 + fallback_idx as u64
 }
 
-fn title_slug(title: &str) -> String {
+pub(crate) fn title_slug(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     let mut prev_dash = false;
     for ch in title.chars() {
@@ -119,16 +119,7 @@ pub(crate) fn tv_series_matches_title(
     item: &CatalogItem,
     alt_cleans: &[String],
 ) -> bool {
-    let expected = normalize_search_title(&item.title);
-    if expected.is_empty() || cand_clean.is_empty() {
-        return false;
-    }
-    cand_clean == expected
-        || cand_clean.contains(&expected)
-        || expected.contains(cand_clean)
-        || alt_cleans
-            .iter()
-            .any(|a| !a.is_empty() && (cand_clean == a || cand_clean.contains(a)))
+    canonical_title_matches(cand_clean, &item.title, alt_cleans)
 }
 
 #[cfg(feature = "tv")]
@@ -347,38 +338,22 @@ fn clean_url_for_log(url: &str) -> String {
 }
 
 impl MediaManager {
-    /// Notify Plex Media Server (best-effort) to refresh TV library section(s) after a TV import.
-    pub async fn notify_plex_tv_refresh(&self, dest_path: Option<&Path>) {
-        let Some(ref raw_url) = self.cfg.plex_refresh_url else {
+    /// Notify Plex Media Server (best-effort) to refresh TV or Movie library section(s) after import.
+    pub async fn notify_plex_refresh(&self, kind: MediaKind, _dest_path: Option<&Path>) {
+        let cfg = self.media_cfg();
+        let Some(ref raw_url) = cfg.plex_refresh_url else {
             return;
         };
-        let Some(ref token) = self.cfg.plex_token else {
+        let Some(ref token) = cfg.plex_token else {
             return;
         };
-        let section_ids = self.cfg.resolved_plex_tv_section_ids();
+        let section_ids = cfg.resolved_plex_section_ids(kind);
         if section_ids.is_empty() || token.is_empty() {
             return;
         }
 
-        let target_ids: Vec<u32> = if section_ids.len() > 1 {
-            if let Some(p) = dest_path {
-                let p_lower = p.to_string_lossy().to_ascii_lowercase();
-                if p_lower.contains("/kids/") && section_ids.contains(&6) {
-                    vec![6]
-                } else if !p_lower.contains("/kids/") && section_ids.contains(&2) {
-                    vec![2]
-                } else {
-                    section_ids
-                }
-            } else {
-                section_ids
-            }
-        } else {
-            section_ids
-        };
-
         let base = raw_url.trim_end_matches('/');
-        for sid in target_ids {
+        for sid in section_ids {
             let endpoint = format!("{base}/library/sections/{sid}/refresh");
             let safe_url = clean_url_for_log(&endpoint);
             match self
@@ -390,16 +365,21 @@ impl MediaManager {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    info!(section_id = sid, url = %safe_url, "triggered Plex TV library refresh");
+                    info!(kind = ?kind, section_id = sid, url = %safe_url, "triggered Plex library refresh");
                 }
                 Ok(resp) => {
-                    warn!(section_id = sid, status = %resp.status(), url = %safe_url, "Plex TV library refresh returned non-success");
+                    warn!(kind = ?kind, section_id = sid, status = %resp.status(), url = %safe_url, "Plex library refresh returned non-success");
                 }
                 Err(err) => {
-                    warn!(section_id = sid, url = %safe_url, error = %err, "Plex TV library refresh request failed (isolated)");
+                    warn!(kind = ?kind, section_id = sid, url = %safe_url, error = %err, "Plex library refresh request failed (isolated)");
                 }
             }
         }
+    }
+
+    /// Notify Plex Media Server (best-effort) to refresh TV library section(s) after a TV import.
+    pub async fn notify_plex_tv_refresh(&self, dest_path: Option<&Path>) {
+        self.notify_plex_refresh(MediaKind::Tv, dest_path).await;
     }
 
     /// Fallback matching when a torrent completes in qBittorrent under `tv_download_category`
@@ -409,16 +389,21 @@ impl MediaManager {
         &self,
         info_hash: &str,
     ) -> Result<Option<TransferBinding>> {
+        let cfg = self.media_cfg();
+        if cfg.tv_download_category.trim().is_empty() {
+            return Ok(None);
+        }
         let Some(transfer) = self.transfers.get_transfer(info_hash).await? else {
             return Ok(None);
         };
         let cat_matches = transfer
             .category
             .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case(&self.cfg.tv_download_category));
+            .is_some_and(|c| c.eq_ignore_ascii_case(&cfg.tv_download_category));
         if !cat_matches {
             return Ok(None);
         }
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "try_bind_unbound_tv_completion")?;
 
         let parsed = parse_episode_title(&transfer.name);
         if parsed.clean_series_title.is_empty() {
@@ -426,14 +411,14 @@ impl MediaManager {
         }
 
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let canary_active = !self.cfg.tv_canary_item_ids.is_empty();
+        let canary_active = !cfg.tv_canary_item_ids.is_empty();
         let all_scene_mappings = self.db.list_scene_mappings(None).await.unwrap_or_default();
 
         let matched_item = items.into_iter().find(|item| {
             if !item.monitored {
                 return false;
             }
-            if canary_active && !self.cfg.tv_canary_item_ids.contains(&item.id) {
+            if canary_active && !cfg.tv_canary_item_ids.contains(&item.id) {
                 return false;
             }
             let meta = SonarrSeriesMeta::from_catalog_item(item);
@@ -481,7 +466,11 @@ impl MediaManager {
             indexer_id: transfer.tracker_domain.clone(),
             release_title: transfer.name.clone(),
             grab_score: None,
-            grab_explanation: json!({ "source": "external_category_match", "category": self.cfg.tv_download_category }),
+            grab_cf_score: 0,
+            grab_explanation: json!({
+                "source": "external_category_match",
+                "category": cfg.tv_download_category,
+            }),
             state: TransferBindingState::Snatched,
             hnr_protected: transfer.is_private,
             blocklisted: false,
@@ -493,7 +482,7 @@ impl MediaManager {
         info!(
             info_hash = %binding.info_hash,
             series = %item.title,
-            category = %self.cfg.tv_download_category,
+            category = %cfg.tv_download_category,
             "bound unbound completed TV transfer for auto-import"
         );
         Ok(Some(binding))
@@ -515,15 +504,17 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<TvRssSyncReport> {
         let started = Instant::now();
-        let dry_run = dry_run_override.unwrap_or(self.cfg.tv_automation_dry_run);
-        let canary_only = !self.cfg.tv_canary_item_ids.is_empty();
+        let cfg = self.media_cfg();
+        let dry_run = dry_run_override.unwrap_or(cfg.tv_automation_dry_run);
+        if !dry_run {
+            self.ensure_domain_mutation_allowed(MediaKind::Tv, "run_tv_rss_sync_cycle")?;
+        }
+        let canary_only = !cfg.tv_canary_item_ids.is_empty();
 
         let all_tv = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let monitored_items: Vec<CatalogItem> = all_tv
             .into_iter()
-            .filter(|i| {
-                i.monitored && (!canary_only || self.cfg.tv_canary_item_ids.contains(&i.id))
-            })
+            .filter(|i| i.monitored && (!canary_only || cfg.tv_canary_item_ids.contains(&i.id)))
             .collect();
 
         let rss_report = self
@@ -795,7 +786,7 @@ impl MediaManager {
                     "custom_format_score": dec.decision.custom_format_score,
                     "total_score": eval.total_score + dec.decision.custom_format_score,
                     "target_node_ids": dec.target_node_ids,
-                    "category": self.cfg.tv_download_category,
+                    "category": cfg.tv_download_category,
                 });
 
                 if dry_run {
@@ -810,7 +801,7 @@ impl MediaManager {
                             dec.target_node_ids.clone(),
                             &dec.candidate,
                             &eval,
-                            Some(self.cfg.tv_download_category.clone()),
+                            Some(cfg.tv_download_category.clone()),
                         )
                         .await
                     {
@@ -859,9 +850,10 @@ impl MediaManager {
         &self,
         dry_run_override: Option<bool>,
     ) -> Result<TvRssSyncReport> {
+        let cfg = self.media_cfg();
         Ok(TvRssSyncReport {
-            dry_run: dry_run_override.unwrap_or(self.cfg.tv_automation_dry_run),
-            canary_only: !self.cfg.tv_canary_item_ids.is_empty(),
+            dry_run: dry_run_override.unwrap_or(cfg.tv_automation_dry_run),
+            canary_only: !cfg.tv_canary_item_ids.is_empty(),
             rss_candidates: 0,
             searched_canary_items: 0,
             monitored_series: 0,
@@ -1102,7 +1094,8 @@ impl MediaManager {
             }
             return Ok(None);
         }
-        if !self.cfg.tv_automation_enabled || self.cfg.tv_automation_dry_run {
+        let cfg = self.media_cfg();
+        if !cfg.tv_automation_enabled || cfg.tv_automation_dry_run {
             debug!(
                 series = %item.title,
                 release = %title,
@@ -1110,8 +1103,8 @@ impl MediaManager {
             );
             return Ok(None);
         }
-        if !self.cfg.tv_canary_item_ids.is_empty() && !self.cfg.tv_canary_item_ids.contains(&item.id)
-        {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "handle_irc_announce_tv")?;
+        if !cfg.tv_canary_item_ids.is_empty() && !cfg.tv_canary_item_ids.contains(&item.id) {
             return Ok(None);
         }
 
@@ -1369,7 +1362,7 @@ impl MediaManager {
                 dec.target_node_ids.clone(),
                 &dec.candidate,
                 &eval,
-                Some(self.cfg.tv_download_category.clone()),
+                Some(cfg.tv_download_category),
             )
             .await?;
 
@@ -1939,7 +1932,7 @@ impl MediaManager {
                     .as_ref()
                     .map(|(i, n, f)| (*i, n.clone(), f.clone())),
                 default_qp_id,
-                &self.cfg.tv_root,
+                &self.media_cfg().tv_root,
             ));
         }
 
@@ -2041,7 +2034,7 @@ impl MediaManager {
                 item.root_path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| self.cfg.tv_root.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.media_cfg().tv_root.to_string_lossy().to_string())
             });
 
         let seasons: Vec<Value> = if stats.seasons.is_empty() {
@@ -2170,6 +2163,37 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
+    async fn sonarr_series_id_for(&self, item: &CatalogItem) -> u64 {
+        let pref = sonarr_compat_series_id(item);
+        self.db
+            .get_or_assign_compat_id("sonarr", "item", &item.id, Some(pref))
+            .await
+            .unwrap_or(pref)
+    }
+
+    #[cfg(feature = "tv")]
+    async fn resolve_sonarr_series_item(&self, sid: u64) -> Result<CatalogItem> {
+        if let Some(iid) = self.db.resolve_compat_id("sonarr", "item", sid).await? {
+            if let Some(item) = self.db.get_catalog_item(&iid).await? {
+                return Ok(item);
+            }
+        }
+        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        for it in items {
+            if sonarr_compat_series_id(&it) == sid {
+                let _ = self
+                    .db
+                    .get_or_assign_compat_id("sonarr", "item", &it.id, Some(sid))
+                    .await;
+                return Ok(it);
+            }
+        }
+        Err(MonarrError::NotFound(format!(
+            "sonarr compat series {sid} not found"
+        )))
+    }
+
+    #[cfg(feature = "tv")]
     pub async fn sonarr_compat_series_list(&self, tvdb_id: Option<u64>) -> Result<Value> {
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
@@ -2217,22 +2241,23 @@ impl MediaManager {
             } else {
                 self.db.list_item_tags(&it.id).await.unwrap_or_default()
             };
-            out.push(self.catalog_item_to_sonarr_json_with_data(
+            let mut dto = self.catalog_item_to_sonarr_json_with_data(
                 it, &profiles, item_nodes, item_files, &tags_rows, &item_tags,
-            ));
+            );
+            let cid = self.sonarr_series_id_for(it).await;
+            dto["id"] = json!(cid);
+            out.push(dto);
         }
         Ok(Value::Array(out))
     }
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_series_get(&self, id: u64) -> Result<Value> {
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let item = items
-            .into_iter()
-            .find(|i| sonarr_compat_series_id(i) == id)
-            .ok_or_else(|| MonarrError::NotFound(format!("sonarr compat series {id} not found")))?;
+        let item = self.resolve_sonarr_series_item(id).await?;
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
-        Ok(self.catalog_item_to_sonarr_json(&item, &profiles).await)
+        let mut dto = self.catalog_item_to_sonarr_json(&item, &profiles).await;
+        dto["id"] = json!(self.sonarr_series_id_for(&item).await);
+        Ok(dto)
     }
 
     #[cfg(feature = "tv")]
@@ -2283,7 +2308,7 @@ impl MediaManager {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.cfg.tv_root.clone());
+            .unwrap_or_else(|| self.media_cfg().tv_root);
         let year = body
             .get("year")
             .and_then(Value::as_u64)
@@ -2413,7 +2438,7 @@ impl MediaManager {
             .pointer("/addOptions/searchForMissingEpisodes")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            && !self.cfg.tv_automation_dry_run
+            && !self.media_cfg().tv_automation_dry_run
         {
             let mgr = self.clone();
             let id_clone = item.id.clone();
@@ -2422,16 +2447,14 @@ impl MediaManager {
             });
         }
 
-        Ok(self.catalog_item_to_sonarr_json(&item, &profiles).await)
+        let mut dto = self.catalog_item_to_sonarr_json(&item, &profiles).await;
+        dto["id"] = json!(self.sonarr_series_id_for(&item).await);
+        Ok(dto)
     }
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let mut item = items
-            .into_iter()
-            .find(|i| sonarr_compat_series_id(i) == id)
-            .ok_or_else(|| MonarrError::NotFound(format!("sonarr compat series {id} not found")))?;
+        let mut item = self.resolve_sonarr_series_item(id).await?;
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
 
         if let Some(mon) = body.get("monitored").and_then(Value::as_bool) {
@@ -2494,14 +2517,10 @@ impl MediaManager {
         episode_file_id: Option<u64>,
         include_episode_file: bool,
     ) -> Result<Vec<Value>> {
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let target_items: Vec<CatalogItem> = if let Some(sid) = series_id {
-            items
-                .into_iter()
-                .filter(|i| sonarr_compat_series_id(i) == sid)
-                .collect()
+            vec![self.resolve_sonarr_series_item(sid).await?]
         } else {
-            items
+            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
         };
 
         let all_files = self.db.list_media_files(None).await.unwrap_or_default();
@@ -2510,7 +2529,7 @@ impl MediaManager {
 
         let mut out = Vec::new();
         for it in target_items {
-            let sid = sonarr_compat_series_id(&it);
+            let sid = self.sonarr_series_id_for(&it).await;
             let nodes = self.db.list_catalog_nodes(&it.id).await.unwrap_or_default();
             let details = self
                 .db
@@ -2623,19 +2642,15 @@ impl MediaManager {
         series_id: Option<u64>,
         file_ids: Option<Vec<u64>>,
     ) -> Result<Vec<Value>> {
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let target_items: Vec<CatalogItem> = if let Some(sid) = series_id {
-            items
-                .into_iter()
-                .filter(|i| sonarr_compat_series_id(i) == sid)
-                .collect()
+            vec![self.resolve_sonarr_series_item(sid).await?]
         } else {
-            items
+            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
         };
 
         let mut out = Vec::new();
         for it in target_items {
-            let sid = sonarr_compat_series_id(&it);
+            let sid = self.sonarr_series_id_for(&it).await;
             let files = self
                 .db
                 .list_media_files(Some(it.id.clone()))
@@ -2680,93 +2695,12 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_root_folders(&self) -> Result<Value> {
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let mut roots: BTreeMap<String, usize> = BTreeMap::new();
-        roots
-            .entry(self.cfg.tv_root.to_string_lossy().to_string())
-            .or_insert(0);
-        for it in items {
-            let r = it
-                .metadata_json
-                .get("root_folder_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    it.root_path
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                });
-            if let Some(root_s) = r {
-                *roots.entry(root_s).or_insert(0) += 1;
-            }
-        }
-        let arr: Vec<Value> = roots
-            .into_keys()
-            .enumerate()
-            .map(|(idx, p)| {
-                let accessible = Path::new(&p).exists();
-                json!({
-                    "id": idx + 1,
-                    "path": p,
-                    "accessible": accessible,
-                    "freeSpace": 1_000_000_000_000_u64,
-                    "unmappedFolders": [],
-                })
-            })
-            .collect();
-        Ok(Value::Array(arr))
+        self.arr_compat_root_folders(MediaKind::Tv).await
     }
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
-        let rows = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
-        let mut out = Vec::new();
-        for (idx, row) in rows.iter().enumerate() {
-            let pid = sonarr_compat_quality_profile_id(&row.id, idx);
-            let qp: monarr_scoring::ArrQualityProfile =
-                serde_json::from_value(row.profile_json.clone()).unwrap_or_else(|_| {
-                    monarr_scoring::ArrQualityProfile::preset(&row.name, MediaKind::Tv)
-                });
-            let items: Vec<Value> = qp
-                .items
-                .iter()
-                .map(|it| {
-                    if let Some(ref name) = it.name {
-                        let sub: Vec<Value> = it
-                            .items
-                            .iter()
-                            .map(|q| json!({ "quality": { "id": q.sonarr_id(), "name": q.title() }, "items": [], "allowed": it.allowed }))
-                            .collect();
-                        json!({
-                            "id": it.id,
-                            "name": name,
-                            "items": sub,
-                            "allowed": it.allowed,
-                        })
-                    } else {
-                        let q = it.quality.unwrap_or(monarr_scoring::ArrQuality::Unknown);
-                        json!({
-                            "quality": { "id": q.sonarr_id(), "name": q.title() },
-                            "items": [],
-                            "allowed": it.allowed,
-                        })
-                    }
-                })
-                .collect();
-            out.push(json!({
-                "id": pid,
-                "name": row.name,
-                "upgradeAllowed": qp.upgrade_allowed,
-                "cutoff": qp.cutoff_id,
-                "items": items,
-                "minFormatScore": qp.min_format_score,
-                "cutoffFormatScore": qp.cutoff_format_score,
-                "minUpgradeFormatScore": qp.min_upgrade_format_score,
-                "formatItems": [],
-            }));
-        }
-        Ok(Value::Array(out))
+        self.arr_compat_quality_profiles(MediaKind::Tv).await
     }
 
     #[cfg(feature = "tv")]
@@ -2842,7 +2776,7 @@ impl MediaManager {
                     best.target_node_ids,
                     &best.candidate,
                     &eval,
-                    Some(self.cfg.tv_download_category.clone()),
+                    Some(self.media_cfg().tv_download_category),
                 )
                 .await?;
             return Ok(json!({
@@ -2860,7 +2794,6 @@ impl MediaManager {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?;
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
 
         match name {
             "RssSync" => {
@@ -2869,7 +2802,7 @@ impl MediaManager {
             }
             "RefreshSeries" | "RescanSeries" => {
                 if let Some(sid) = body.get("seriesId").and_then(Value::as_u64) {
-                    if let Some(it) = items.iter().find(|i| sonarr_compat_series_id(i) == sid) {
+                    if let Ok(it) = self.resolve_sonarr_series_item(sid).await {
                         return self.refresh_tv_series_metadata(Some(&it.id)).await;
                     }
                 }
@@ -2880,10 +2813,7 @@ impl MediaManager {
                     .get("seriesId")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| MonarrError::Parse("SeriesSearch missing seriesId".into()))?;
-                let it = items
-                    .into_iter()
-                    .find(|i| sonarr_compat_series_id(i) == sid)
-                    .ok_or_else(|| MonarrError::NotFound(format!("series {sid} not found")))?;
+                let it = self.resolve_sonarr_series_item(sid).await?;
                 self.sonarr_compat_search_item(&it.id, None).await
             }
             "SeasonSearch" => {
@@ -2897,10 +2827,7 @@ impl MediaManager {
                     .ok_or_else(|| {
                         MonarrError::Parse("SeasonSearch missing seasonNumber".into())
                     })?;
-                let it = items
-                    .into_iter()
-                    .find(|i| sonarr_compat_series_id(i) == sid)
-                    .ok_or_else(|| MonarrError::NotFound(format!("series {sid} not found")))?;
+                let it = self.resolve_sonarr_series_item(sid).await?;
                 let nodes = self.db.list_catalog_nodes(&it.id).await?;
                 let s_node_id = nodes
                     .iter()
@@ -2914,6 +2841,7 @@ impl MediaManager {
                 self.sonarr_compat_search_item(&it.id, s_node_id).await
             }
             "EpisodeSearch" => {
+                let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
                 let ep_ids: Vec<u64> = body
                     .get("episodeIds")
                     .and_then(Value::as_array)
@@ -2952,9 +2880,10 @@ impl MediaManager {
         let parsed = parse_episode_title(&title);
         let all_scene = self.db.list_scene_mappings(None).await.unwrap_or_default();
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let canary_only = !self.cfg.tv_canary_item_ids.is_empty();
+        let canary_ids = self.media_cfg().tv_canary_item_ids;
+        let canary_only = !canary_ids.is_empty();
         let matched = items.into_iter().find(|it| {
-            if !it.monitored || (canary_only && !self.cfg.tv_canary_item_ids.contains(&it.id)) {
+            if !it.monitored || (canary_only && !canary_ids.contains(&it.id)) {
                 return false;
             }
             let meta = SonarrSeriesMeta::from_catalog_item(it);
@@ -3071,7 +3000,7 @@ impl MediaManager {
                 dec.target_node_ids,
                 &cand,
                 &eval,
-                Some(self.cfg.tv_download_category.clone()),
+                Some(self.media_cfg().tv_download_category),
             )
             .await?;
         Ok(json!([{
@@ -3093,12 +3022,13 @@ impl MediaManager {
         let item_map: HashMap<String, CatalogItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
 
+        let tv_cat = self.media_cfg().tv_download_category;
         let mut records = Vec::new();
         for t in transfers {
             let is_tv_cat = t
                 .category
                 .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&self.cfg.tv_download_category));
+                .is_some_and(|c| c.eq_ignore_ascii_case(&tv_cat));
             let binding = bindings
                 .iter()
                 .find(|b| b.info_hash.eq_ignore_ascii_case(&t.info_hash));
@@ -3146,38 +3076,7 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_history(&self, page_size: usize) -> Result<Value> {
-        let rows = self
-            .db
-            .list_recent_grab_history(None, page_size.max(1))
-            .await?;
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let item_map: HashMap<String, CatalogItem> =
-            items.into_iter().map(|i| (i.id.clone(), i)).collect();
-        let records: Vec<Value> = rows
-            .into_iter()
-            .filter_map(|r| {
-                let it = item_map.get(&r.catalog_item_id)?;
-                Some(json!({
-                    "id": deterministic_compat_id(&r.id, 1),
-                    "seriesId": sonarr_compat_series_id(it),
-                    "episodeId": r.node_id.as_ref().map(|n| deterministic_compat_id(n, 100_000_000)).unwrap_or(0),
-                    "sourceTitle": r.release_title,
-                    "quality": { "quality": { "id": 0, "name": "Unknown" }, "revision": { "version": 1, "real": 0, "isRepack": false } },
-                    "date": r.created_at.to_rfc3339(),
-                    "eventType": if r.outcome == "imported" { "downloadFolderImported" } else { "grabbed" },
-                    "downloadId": r.info_hash.unwrap_or_default().to_ascii_uppercase(),
-                }))
-            })
-            .collect();
-        let total = records.len();
-        Ok(json!({
-            "page": 1,
-            "pageSize": page_size.max(20),
-            "sortKey": "date",
-            "sortDirection": "descending",
-            "totalRecords": total,
-            "records": records,
-        }))
+        self.arr_compat_history(MediaKind::Tv, page_size).await
     }
 
     #[cfg(feature = "tv")]
@@ -3681,9 +3580,11 @@ mod tests {
         mgr.notify_plex_tv_refresh(Some(&imported[0].dest_path))
             .await;
         let hits = refreshed.lock().unwrap().clone();
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, "2");
         assert_eq!(hits[0].1.as_deref(), Some("plex-secret-tok"));
+        assert_eq!(hits[1].0, "6");
+        assert_eq!(hits[1].1.as_deref(), Some("plex-secret-tok"));
     }
 
     #[tokio::test]

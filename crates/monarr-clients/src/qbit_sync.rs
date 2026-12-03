@@ -167,6 +167,8 @@ impl QbittorrentBackend {
                     message: e.to_string(),
                 })?;
             if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+                self.authenticated
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.login().await?;
                 continue;
             }
@@ -230,12 +232,16 @@ impl QbittorrentBackend {
                     PathBuf::from(&entry.save_path)
                 };
 
+                let state_ready = !matches!(
+                    entry.state.as_str(),
+                    "checkingDL" | "checkingUP" | "checkingResumeData" | "moving" | "allocating"
+                );
                 if !st.initialized {
-                    if new_progress >= 1.0 {
+                    if new_progress >= 1.0 && state_ready {
                         st.completed_emitted.insert(hash);
                     }
                 } else if new_progress >= 1.0
-                    && prev_progress < 1.0
+                    && state_ready
                     && !st.completed_emitted.contains(&hash)
                 {
                     st.completed_emitted.insert(hash.clone());
@@ -246,6 +252,7 @@ impl QbittorrentBackend {
                         save_path,
                     });
                 }
+                let _ = prev_progress;
             }
 
             for removed in parsed.torrents_removed {

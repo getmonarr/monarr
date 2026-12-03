@@ -1,63 +1,23 @@
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use monarr_core::{
     ArrCatalogDomain, ArrModuleMeta, CatalogItem, CatalogNode, DomainScoreResult, ExternalIdRef,
     ExternalIdScheme, MediaKind, ModuleId, ReleaseCandidate, ReleaseGateStatus, SearchQuery,
 };
 use monarr_scoring::{
-    build_radarr_movie_path, compare_decisions_descending, evaluate_download_decision,
-    evaluate_release, normalize_search_title, parse_movie_title, parse_release, ArrQualityProfile,
-    ComparableDecision, CustomFormat, DecisionEvaluationInput, DelayProfile, DomainDecisionContext,
-    DownloadDecision, ExistingMediaSnapshot, IndexerFlags, Language, ParsedMovieInfo,
-    ProperDownloadTypes, QualityProfile, RadarrNamingConfig, RadarrRenameContext, ReleaseProfile,
+    build_radarr_movie_path, canonical_title_matches, compare_decisions_descending,
+    evaluate_download_decision, evaluate_release, normalize_search_title, parse_movie_title,
+    parse_release, ArrQualityProfile, ComparableDecision, CustomFormat, DecisionEvaluationInput,
+    DelayProfile, DomainDecisionContext, DownloadDecision, ExistingMediaSnapshot, IndexerFlags,
+    Language, ParsedMovieInfo, ProperDownloadTypes, QualityProfile, RadarrNamingConfig,
+    RadarrRenameContext, ReleaseProfile,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Upstream Radarr `MovieStatusType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MovieStatusType {
-    #[serde(alias = "Deleted")]
-    Deleted,
-    #[serde(alias = "TBA", alias = "Tba")]
-    Tba,
-    #[serde(alias = "Announced")]
-    Announced,
-    #[serde(alias = "inCinemas", alias = "in-cinemas", alias = "InCinemas")]
-    InCinemas,
-    #[default]
-    #[serde(alias = "Released")]
-    Released,
-}
-
-impl MovieStatusType {
-    pub fn parse(s: &str) -> Self {
-        match s
-            .trim()
-            .to_ascii_lowercase()
-            .replace(['-', '_'], "")
-            .as_str()
-        {
-            "deleted" => Self::Deleted,
-            "tba" => Self::Tba,
-            "announced" => Self::Announced,
-            "incinemas" => Self::InCinemas,
-            _ => Self::Released,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Deleted => "deleted",
-            Self::Tba => "tba",
-            Self::Announced => "announced",
-            Self::InCinemas => "in_cinemas",
-            Self::Released => "released",
-        }
-    }
-}
+/// Canonical Radarr `MovieStatusType` re-exported from `monarr_core`.
+pub type MovieStatusType = monarr_core::MovieAvailabilityStatus;
 
 /// Typed Radarr movie metadata persisted in `CatalogItem.metadata_json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,61 +102,26 @@ fn parse_date_opt(v: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
 pub struct RadarrDomain;
 
 impl RadarrDomain {
-    /// Verbatim translation of `Radarr/Movies/Movie.cs::IsAvailable(int delay = 0)`:
-    /// - `TBA`/`Announced` -> always available
-    /// - `InCinemas` -> `in_cinemas + delay` (or falls back like Released if unknown)
-    /// - `Released` -> `min(digital_release, physical_release)` else `in_cinemas + 90 days`, plus `delay`.
+    /// Verbatim translation of `Radarr/Movies/Movie.cs::IsAvailable(int delay = 0)`,
+    /// delegated to the shared `monarr_core::is_movie_available_dates` helper.
     pub fn is_movie_available(meta: &RadarrMovieMeta, delay_days: i64, now: DateTime<Utc>) -> bool {
-        if matches!(
+        monarr_core::is_movie_available_dates(
             meta.minimum_availability,
-            MovieStatusType::Tba | MovieStatusType::Announced
-        ) {
-            return true;
-        }
-        let min_date = if meta.minimum_availability == MovieStatusType::InCinemas {
-            if let Some(ic) = meta.in_cinemas {
-                ic
-            } else {
-                match (meta.physical_release, meta.digital_release) {
-                    (Some(p), Some(d)) => p.min(d),
-                    (Some(p), None) => p,
-                    (None, Some(d)) => d,
-                    (None, None) => return false,
-                }
-            }
-        } else {
-            match (meta.physical_release, meta.digital_release) {
-                (Some(p), Some(d)) => p.min(d),
-                (Some(p), None) => p,
-                (None, Some(d)) => d,
-                (None, None) => match meta.in_cinemas {
-                    Some(ic) => ic + Duration::days(90),
-                    None => return false,
-                },
-            }
-        };
-        now >= min_date + Duration::days(delay_days)
+            meta.in_cinemas,
+            meta.digital_release,
+            meta.physical_release,
+            delay_days,
+            now,
+        )
     }
 
     pub fn effective_release_date(meta: &RadarrMovieMeta) -> Option<DateTime<Utc>> {
-        if matches!(
+        monarr_core::effective_movie_release_date(
             meta.minimum_availability,
-            MovieStatusType::Tba | MovieStatusType::Announced
-        ) {
-            return [meta.in_cinemas, meta.digital_release, meta.physical_release]
-                .into_iter()
-                .flatten()
-                .min();
-        }
-        if meta.minimum_availability == MovieStatusType::InCinemas && meta.in_cinemas.is_some() {
-            return meta.in_cinemas;
-        }
-        match (meta.digital_release, meta.physical_release) {
-            (Some(d), Some(p)) => Some(d.min(p)),
-            (Some(d), None) => Some(d),
-            (None, Some(p)) => Some(p),
-            (None, None) => meta.in_cinemas.map(|ic| ic + Duration::days(90)),
-        }
+            meta.in_cinemas,
+            meta.digital_release,
+            meta.physical_release,
+        )
     }
 
     /// Mirrors Radarr `ReleaseSearchService` / `MovieSpecification`: match by IMDb ID,
@@ -228,26 +153,16 @@ impl RadarrDomain {
         if !year_ok {
             return false;
         }
-        let mut expected_titles = vec![normalize_search_title(&item.title)];
+        let mut alt_titles = Vec::new();
         if let Some(ref orig) = meta.original_title {
-            expected_titles.push(normalize_search_title(orig));
+            alt_titles.push(orig.clone());
         }
-        for alt in &meta.alternative_titles {
-            expected_titles.push(normalize_search_title(alt));
-        }
-        expected_titles.retain(|t| !t.is_empty());
+        alt_titles.extend(meta.alternative_titles.iter().cloned());
 
-        let parsed_titles: Vec<String> = parsed
+        parsed
             .movie_titles
             .iter()
-            .map(|t| normalize_search_title(t))
-            .filter(|t| !t.is_empty())
-            .collect();
-        parsed_titles.iter().any(|pt| {
-            expected_titles
-                .iter()
-                .any(|et| pt == et || pt.contains(et) || et.contains(pt))
-        })
+            .any(|pt| canonical_title_matches(pt, &item.title, &alt_titles))
     }
 
     pub fn build_radarr_search_queries(
@@ -275,14 +190,25 @@ impl RadarrDomain {
             Some(y) => format!("{} {y}", item.title),
             None => item.title.clone(),
         };
-        vec![SearchQuery {
+        let cats = vec![2000, 2030, 2040, 2045, 2050, 2060];
+        let mut queries = Vec::new();
+        if imdb_id.is_some() || tmdb_id.is_some() {
+            queries.push(SearchQuery {
+                text: None,
+                kind: Some(MediaKind::Movie),
+                imdb_id,
+                tmdb_id,
+                categories: cats.clone(),
+                ..Default::default()
+            });
+        }
+        queries.push(SearchQuery {
             text: Some(text),
             kind: Some(MediaKind::Movie),
-            imdb_id,
-            tmdb_id,
-            categories: vec![2000, 2030, 2040, 2045, 2050, 2060],
+            categories: cats,
             ..Default::default()
-        }]
+        });
+        queries
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -586,6 +512,7 @@ impl ArrCatalogDomain for RadarrDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     #[test]
     fn radarr_minimum_availability_follows_exact_upstream_rules() {
@@ -625,5 +552,35 @@ mod tests {
             ..Default::default()
         };
         assert!(RadarrDomain::is_movie_available(&meta_released_old, 0, now));
+
+        let item = CatalogItem {
+            id: "radarr:1".into(),
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: Some("tt1160419".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/movies/Dune (2021)"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let queries = RadarrDomain::build_radarr_search_queries(
+            &item,
+            &[],
+            &RadarrMovieMeta {
+                imdb_id: Some("tt1160419".into()),
+                tmdb_id: Some(438631),
+                ..Default::default()
+            },
+        );
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].text.is_none());
+        assert_eq!(queries[0].imdb_id.as_deref(), Some("tt1160419"));
+        assert_eq!(queries[0].tmdb_id, Some(438631));
+        assert_eq!(queries[1].text.as_deref(), Some("Dune 2021"));
+        assert!(queries[1].imdb_id.is_none());
     }
 }

@@ -32,6 +32,7 @@ const MIGRATION_0009: &str = include_str!("../migrations/0009_globe_history.sql"
 const MIGRATION_0010: &str = include_str!("../migrations/0010_globe_backend.sql");
 const MIGRATION_0011: &str = include_str!("../migrations/0011_plex_integration.sql");
 const MIGRATION_0012: &str = include_str!("../migrations/0012_native_metadata_artwork.sql");
+const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -130,6 +131,40 @@ pub struct WantedCutoffTvNodeRow {
     pub air_or_release_at: Option<DateTime<Utc>>,
     pub current_quality: Option<String>,
     pub current_score: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityDefinitionRow {
+    pub kind: MediaKind,
+    pub quality_id: u32,
+    pub title: String,
+    pub min_size: f64,
+    pub max_size: f64,
+    pub preferred_size: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrCommandRow {
+    pub id: u64,
+    pub domain: String,
+    pub name: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub message: Option<String>,
+    pub body_json: serde_json::Value,
+    pub result_json: Option<serde_json::Value>,
+    pub queued_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WantedCutoffMovieRow {
+    pub item: CatalogItem,
+    pub media_file: MediaFileEntry,
+    pub details: Option<MediaFileDetailsRow>,
+    pub profile_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,6 +620,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
+        let applied_v13: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 13",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v13.is_none() {
+            conn.execute_batch(MIGRATION_0013)
+                .map_err(|e| MonarrError::Database(format!("migration 0013 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -724,41 +778,61 @@ impl Database {
 
     pub async fn upsert_catalog_item(&self, item: &CatalogItem) -> Result<()> {
         let item = item.clone();
+        self.with_conn(move |conn| Self::exec_upsert_catalog_item(conn, &item))
+            .await
+    }
+
+    pub async fn upsert_catalog_items_batch(&self, items: &[CatalogItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let batch = items.to_vec();
         self.with_conn(move |conn| {
-            let meta_str = serde_json::to_string(&item.metadata_json)
+            let tx = conn
+                .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET
-                   title = excluded.title,
-                   year = excluded.year,
-                   external_id = excluded.external_id,
-                   monitored = excluded.monitored,
-                   quality_profile = excluded.quality_profile,
-                   root_path = excluded.root_path,
-                   status = excluded.status,
-                   metadata_json = excluded.metadata_json,
-                   updated_at = excluded.updated_at",
-                params![
-                    item.id,
-                    item.kind.as_str(),
-                    item.title,
-                    item.year.map(i64::from),
-                    item.external_id,
-                    i64::from(item.monitored),
-                    item.quality_profile,
-                    item.root_path.to_string_lossy().as_ref(),
-                    item.status,
-                    meta_str,
-                    item.created_at.to_rfc3339(),
-                    item.updated_at.to_rfc3339(),
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
+            for item in &batch {
+                Self::exec_upsert_catalog_item(&tx, item)?;
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
+    }
+
+    fn exec_upsert_catalog_item(conn: &Connection, item: &CatalogItem) -> Result<()> {
+        let meta_str = serde_json::to_string(&item.metadata_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               year = excluded.year,
+               external_id = excluded.external_id,
+               monitored = excluded.monitored,
+               quality_profile = excluded.quality_profile,
+               root_path = excluded.root_path,
+               status = excluded.status,
+               metadata_json = excluded.metadata_json,
+               updated_at = excluded.updated_at",
+            params![
+                item.id,
+                item.kind.as_str(),
+                item.title,
+                item.year.map(i64::from),
+                item.external_id,
+                i64::from(item.monitored),
+                item.quality_profile,
+                item.root_path.to_string_lossy().as_ref(),
+                item.status,
+                meta_str,
+                item.created_at.to_rfc3339(),
+                item.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
     }
 
     pub async fn list_catalog_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
@@ -859,6 +933,27 @@ impl Database {
         .await
     }
 
+    pub async fn delete_catalog_item(&self, item_id: &str) -> Result<usize> {
+        let id = item_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let deleted = tx
+                .execute("DELETE FROM catalog_items WHERE id = ?1", params![id])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM compat_id_map WHERE entity_kind = 'item' AND internal_id = ?1",
+                params![id],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     // ---- Media Files ----
 
     pub async fn update_media_file_path(&self, id: &str, new_path: &Path) -> Result<usize> {
@@ -874,12 +969,13 @@ impl Database {
         .await
     }
 
-    pub async fn insert_media_file(&self, file: &MediaFileEntry) -> Result<()> {
+    pub async fn insert_media_file(&self, file: &MediaFileEntry) -> Result<String> {
         let file = file.clone();
         self.with_conn(move |conn| {
+            let path_s = file.path.to_string_lossy().to_string();
             conn.execute(
-                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
                  ON CONFLICT(path) DO UPDATE SET
                    catalog_item_id = excluded.catalog_item_id,
                    size_bytes = excluded.size_bytes,
@@ -888,11 +984,12 @@ impl Database {
                    quality_label = excluded.quality_label,
                    score = excluded.score,
                    source_info_hash = excluded.source_info_hash,
-                   imported_at = excluded.imported_at",
+                   imported_at = excluded.imported_at,
+                   superseded = 0",
                 params![
                     file.id,
                     file.catalog_item_id,
-                    file.path.to_string_lossy().as_ref(),
+                    path_s,
                     file.size_bytes as i64,
                     file.dev as i64,
                     file.ino as i64,
@@ -903,7 +1000,26 @@ impl Database {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
+            let persisted_id: String = conn
+                .query_row(
+                    "SELECT id FROM media_files WHERE path = ?1",
+                    params![path_s],
+                    |row| row.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(persisted_id)
+        })
+        .await
+    }
+
+    pub async fn mark_media_file_superseded(&self, id: &str) -> Result<usize> {
+        let id_s = id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE media_files SET superseded = 1 WHERE id = ?1",
+                params![id_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -912,16 +1028,53 @@ impl Database {
         &self,
         catalog_item_id: Option<String>,
     ) -> Result<Vec<MediaFileEntry>> {
+        self.list_media_files_filtered(catalog_item_id, false).await
+    }
+
+    pub async fn list_media_files_including_superseded(
+        &self,
+        catalog_item_id: Option<String>,
+    ) -> Result<Vec<MediaFileEntry>> {
+        self.list_media_files_filtered(catalog_item_id, true).await
+    }
+
+    async fn list_media_files_filtered(
+        &self,
+        catalog_item_id: Option<String>,
+        include_superseded: bool,
+    ) -> Result<Vec<MediaFileEntry>> {
         self.with_conn(move |conn| {
-            let sql = if catalog_item_id.is_some() {
-                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                 FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
+            let sup_clause = if include_superseded {
+                ""
             } else {
-                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                 FROM media_files ORDER BY imported_at DESC"
+                "superseded = 0"
+            };
+            let sql = match (catalog_item_id.is_some(), include_superseded) {
+                (true, true) => {
+                    "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                     FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
+                        .to_string()
+                }
+                (true, false) => {
+                    format!(
+                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                         FROM media_files WHERE catalog_item_id = ?1 AND {sup_clause} ORDER BY path ASC"
+                    )
+                }
+                (false, true) => {
+                    "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                     FROM media_files ORDER BY imported_at DESC"
+                        .to_string()
+                }
+                (false, false) => {
+                    format!(
+                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                         FROM media_files WHERE {sup_clause} ORDER BY imported_at DESC"
+                    )
+                }
             };
             let mut stmt = conn
-                .prepare(sql)
+                .prepare(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MediaFileEntry> {
                 let imported: String = row.get(9)?;
@@ -1716,22 +1869,42 @@ impl Database {
 
     pub async fn upsert_external_id(&self, ext: &ExternalIdRef) -> Result<()> {
         let e = ext.clone();
+        self.with_conn(move |conn| Self::exec_upsert_external_id(conn, &e))
+            .await
+    }
+
+    pub async fn upsert_external_ids_batch(&self, refs: &[ExternalIdRef]) -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let batch = refs.to_vec();
         self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO external_ids (id, catalog_item_id, scheme, value)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(catalog_item_id, scheme, value) DO NOTHING",
-                params![
-                    Uuid::new_v4().to_string(),
-                    e.catalog_item_id,
-                    e.scheme.as_str(),
-                    e.value,
-                ],
-            )
-            .map_err(|err| MonarrError::Database(err.to_string()))?;
-            Ok(())
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            for r in &batch {
+                Self::exec_upsert_external_id(&tx, r)?;
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
+    }
+
+    fn exec_upsert_external_id(conn: &Connection, e: &ExternalIdRef) -> Result<()> {
+        conn.execute(
+            "INSERT INTO external_ids (id, catalog_item_id, scheme, value)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(catalog_item_id, scheme, value) DO NOTHING",
+            params![
+                Uuid::new_v4().to_string(),
+                e.catalog_item_id,
+                e.scheme.as_str(),
+                e.value,
+            ],
+        )
+        .map_err(|err| MonarrError::Database(err.to_string()))?;
+        Ok(())
     }
 
     pub async fn list_external_ids(&self, catalog_item_id: &str) -> Result<Vec<ExternalIdRef>> {
@@ -1990,6 +2163,121 @@ impl Database {
         .await
     }
 
+    pub async fn list_wanted_cutoff_movies(&self) -> Result<Vec<WantedCutoffMovieRow>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
+                            c.quality_profile, c.root_path, c.status, c.metadata_json,
+                            c.created_at, c.updated_at,
+                            mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
+                            mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
+                            mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
+                            mfd.release_group, mfd.scene_name, mfd.edition,
+                            mfd.languages_json, mfd.original_file_path, mfd.updated_at,
+                            qp.profile_json
+                     FROM catalog_items c
+                     INNER JOIN media_files mf
+                       ON mf.catalog_item_id = c.id
+                      AND mf.superseded = 0
+                      AND mf.id = (
+                          SELECT mf2.id FROM media_files mf2
+                          WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
+                          ORDER BY mf2.path ASC
+                          LIMIT 1
+                      )
+                     LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                     LEFT JOIN quality_profiles qp
+                       ON qp.kind = 'movie'
+                      AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
+                     WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
+                     ORDER BY c.title ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let kind_s: String = row.get(1)?;
+                    let year: Option<i64> = row.get(3)?;
+                    let meta_s: String = row.get(9)?;
+                    let created_s: String = row.get(10)?;
+                    let updated_s: String = row.get(11)?;
+                    let item = CatalogItem {
+                        id: row.get(0)?,
+                        kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
+                        title: row.get(2)?,
+                        year: year.and_then(|y| u16::try_from(y).ok()),
+                        external_id: row.get(4)?,
+                        monitored: row.get::<_, i64>(5)? != 0,
+                        quality_profile: row.get(6)?,
+                        root_path: PathBuf::from(row.get::<_, String>(7)?),
+                        status: row.get(8)?,
+                        metadata_json: serde_json::from_str(&meta_s)
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        created_at: DateTime::parse_from_rfc3339(&created_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        updated_at: DateTime::parse_from_rfc3339(&updated_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    };
+
+                    let mf_id: String = row.get(12)?;
+                    let mf_imp: String = row.get(20)?;
+                    let media_file = MediaFileEntry {
+                        id: mf_id.clone(),
+                        catalog_item_id: item.id.clone(),
+                        path: PathBuf::from(row.get::<_, String>(13)?),
+                        size_bytes: row.get::<_, i64>(14)?.max(0) as u64,
+                        dev: row.get::<_, i64>(15)?.max(0) as u64,
+                        ino: row.get::<_, i64>(16)?.max(0) as u64,
+                        quality_label: row.get(17)?,
+                        score: row.get(18)?,
+                        source_info_hash: row.get(19)?,
+                        imported_at: DateTime::parse_from_rfc3339(&mf_imp)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    };
+
+                    let details = row.get::<_, Option<String>>(21)?.map(|nj| {
+                        let qj: String = row.get(22).unwrap_or_else(|_| "{}".into());
+                        let cfj: String = row.get(23).unwrap_or_else(|_| "[]".into());
+                        let lj: String = row.get(27).unwrap_or_else(|_| "[]".into());
+                        let up_s: String = row.get(29).unwrap_or_default();
+                        MediaFileDetailsRow {
+                            media_file_id: mf_id,
+                            node_ids: serde_json::from_str(&nj).unwrap_or_default(),
+                            quality_json: serde_json::from_str(&qj).unwrap_or_default(),
+                            custom_formats_json: serde_json::from_str(&cfj).unwrap_or_default(),
+                            release_group: row.get(24).unwrap_or(None),
+                            scene_name: row.get(25).unwrap_or(None),
+                            edition: row.get(26).unwrap_or(None),
+                            languages_json: serde_json::from_str(&lj).unwrap_or_default(),
+                            original_file_path: row.get(28).unwrap_or(None),
+                            updated_at: DateTime::parse_from_rfc3339(&up_s)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now()),
+                        }
+                    });
+                    let profile_json = row
+                        .get::<_, Option<String>>(30)?
+                        .and_then(|s| serde_json::from_str(&s).ok());
+                    Ok(WantedCutoffMovieRow {
+                        item,
+                        media_file,
+                        details,
+                        profile_json,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn list_catalog_nodes_in_date_range(
         &self,
         start: DateTime<Utc>,
@@ -2032,14 +2320,15 @@ impl Database {
             conn.execute(
                 "INSERT INTO transfer_bindings (
                     id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                    release_title, grab_score, grab_explanation_json, state,
+                    release_title, grab_score, grab_cf_score, grab_explanation_json, state,
                     hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(info_hash, catalog_item_id) DO UPDATE SET
                     node_ids_json = excluded.node_ids_json,
                     indexer_id = excluded.indexer_id,
                     release_title = excluded.release_title,
                     grab_score = excluded.grab_score,
+                    grab_cf_score = excluded.grab_cf_score,
                     grab_explanation_json = excluded.grab_explanation_json,
                     state = excluded.state,
                     hnr_protected = excluded.hnr_protected,
@@ -2054,6 +2343,7 @@ impl Database {
                     b.indexer_id,
                     b.release_title,
                     b.grab_score,
+                    b.grab_cf_score,
                     grab_exp_json,
                     b.state.as_str(),
                     i64::from(b.hnr_protected),
@@ -2079,7 +2369,8 @@ impl Database {
                 .prepare(
                     "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
                             release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
+                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                            grab_cf_score
                      FROM transfer_bindings WHERE catalog_item_id = ?1 ORDER BY updated_at DESC",
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2105,7 +2396,8 @@ impl Database {
                 .prepare(
                     "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
                             release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
+                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                            grab_cf_score
                      FROM transfer_bindings WHERE info_hash = ?1 ORDER BY updated_at DESC",
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2127,7 +2419,8 @@ impl Database {
                 .prepare(
                     "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
                             release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
+                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                            grab_cf_score
                      FROM transfer_bindings ORDER BY updated_at DESC",
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2251,6 +2544,55 @@ impl Database {
                 for r in rows {
                     out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
                 }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn list_grab_history_for_kind(
+        &self,
+        kind: MediaKind,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<GrabHistoryRecord>> {
+        let kind_s = kind.as_str().to_string();
+        let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(50);
+        let off = i64::try_from(offset).unwrap_or(0);
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT g.id, g.indexer_id, g.catalog_item_id, g.node_id, g.info_hash,
+                            g.release_title, g.score, g.outcome, g.reason, g.created_at
+                     FROM grab_history g
+                     INNER JOIN catalog_items c ON c.id = g.catalog_item_id
+                     WHERE c.kind = ?1
+                     ORDER BY g.created_at DESC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![kind_s, lim, off], |row| {
+                    let created_s: String = row.get(9)?;
+                    Ok(GrabHistoryRecord {
+                        id: row.get(0)?,
+                        indexer_id: row.get(1)?,
+                        catalog_item_id: row.get(2)?,
+                        node_id: row.get(3)?,
+                        info_hash: row.get(4)?,
+                        release_title: row.get(5)?,
+                        score: row.get(6)?,
+                        outcome: row.get(7)?,
+                        reason: row.get(8)?,
+                        created_at: DateTime::parse_from_rfc3339(&created_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
             }
             Ok(out)
         })
@@ -2857,6 +3199,72 @@ impl Database {
         .await
     }
 
+    pub async fn upsert_quality_definition(&self, row: &QualityDefinitionRow) -> Result<()> {
+        let r = row.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO quality_definitions (kind, quality_id, title, min_size, max_size, preferred_size, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(kind, quality_id) DO UPDATE SET
+                   title = excluded.title,
+                   min_size = excluded.min_size,
+                   max_size = excluded.max_size,
+                   preferred_size = excluded.preferred_size,
+                   updated_at = excluded.updated_at",
+                params![
+                    r.kind.as_str(),
+                    i64::from(r.quality_id),
+                    r.title,
+                    r.min_size,
+                    r.max_size,
+                    r.preferred_size,
+                    r.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_quality_definitions(
+        &self,
+        kind: MediaKind,
+    ) -> Result<Vec<QualityDefinitionRow>> {
+        let kind_s = kind.as_str().to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, quality_id, title, min_size, max_size, preferred_size, updated_at
+                     FROM quality_definitions WHERE kind = ?1 ORDER BY quality_id ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![kind_s], |row| {
+                    let ks: String = row.get(0)?;
+                    let up: String = row.get(6)?;
+                    Ok(QualityDefinitionRow {
+                        kind: MediaKind::parse(&ks).unwrap_or(MediaKind::Movie),
+                        quality_id: row.get::<_, i64>(1)?.max(0) as u32,
+                        title: row.get(2)?,
+                        min_size: row.get(3)?,
+                        max_size: row.get(4)?,
+                        preferred_size: row.get(5)?,
+                        updated_at: DateTime::parse_from_rfc3339(&up)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn get_quality_profile_by_name(
         &self,
         kind: MediaKind,
@@ -3384,6 +3792,27 @@ impl Database {
         .await
     }
 
+    pub async fn set_movie_collection_monitored(&self, id: &str, monitored: bool) -> Result<usize> {
+        let id_s = id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE movie_collections SET monitored = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id_s, i64::from(monitored), Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn delete_movie_collection(&self, id: &str) -> Result<usize> {
+        let id_s = id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM movie_collections WHERE id = ?1", params![id_s])
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     pub async fn upsert_import_exclusion(&self, row: &ImportExclusionRow) -> Result<()> {
         let r = row.clone();
         self.with_conn(move |conn| {
@@ -3476,6 +3905,15 @@ impl Database {
         .await
     }
 
+    pub async fn delete_import_exclusion(&self, id: &str) -> Result<usize> {
+        let id_s = id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM import_exclusions WHERE id = ?1", params![id_s])
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     pub async fn insert_blocklist_entry(&self, row: &BlocklistEntryRow) -> Result<()> {
         let r = row.clone();
         let nj =
@@ -3515,19 +3953,40 @@ impl Database {
         &self,
         item_id: Option<&str>,
     ) -> Result<Vec<BlocklistEntryRow>> {
+        self.list_blocklist_entries_inner(item_id, Some(200)).await
+    }
+
+    pub async fn list_all_blocklist_entries(&self) -> Result<Vec<BlocklistEntryRow>> {
+        self.list_blocklist_entries_inner(None, None).await
+    }
+
+    async fn list_blocklist_entries_inner(
+        &self,
+        item_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BlocklistEntryRow>> {
         let filter = item_id.map(ToOwned::to_owned);
         self.with_conn(move |conn| {
             let sql = if filter.is_some() {
                 "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
                         protocol, indexer, quality_json, languages_json, message, created_at
                  FROM blocklist_entries WHERE catalog_item_id = ?1 ORDER BY created_at DESC"
+                    .to_string()
+            } else if let Some(lim) = limit {
+                format!(
+                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
+                            protocol, indexer, quality_json, languages_json, message, created_at
+                     FROM blocklist_entries ORDER BY created_at DESC LIMIT {}",
+                    lim.max(1)
+                )
             } else {
                 "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
                         protocol, indexer, quality_json, languages_json, message, created_at
-                 FROM blocklist_entries ORDER BY created_at DESC LIMIT 200"
+                 FROM blocklist_entries ORDER BY created_at DESC"
+                    .to_string()
             };
             let mut stmt = conn
-                .prepare(sql)
+                .prepare(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<BlocklistEntryRow> {
                 let nj: String = row.get(2)?;
@@ -3583,13 +4042,67 @@ impl Database {
     pub async fn upsert_tag(&self, id: &str, label: &str) -> Result<()> {
         let tid = id.to_string();
         let lbl = label.trim().to_string();
+        if lbl.is_empty() {
+            return Ok(());
+        }
         self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO tags (id, label) VALUES (?1, ?2)
-                 ON CONFLICT(label) DO UPDATE SET label = excluded.label",
-                params![tid, lbl],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let existing_by_id: Option<String> = tx
+                .query_row("SELECT label FROM tags WHERE id = ?1", params![tid], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let existing_by_label: Option<String> = tx
+                .query_row("SELECT id FROM tags WHERE label = ?1", params![lbl], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            match (existing_by_id, existing_by_label) {
+                (Some(cur_lbl), Some(other_id)) if other_id != tid => {
+                    // Merge catalog_tags from conflicting label row into `tid`, then rename `tid`.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO catalog_tags (catalog_item_id, tag_id)
+                         SELECT catalog_item_id, ?1 FROM catalog_tags WHERE tag_id = ?2",
+                        params![tid, other_id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    tx.execute("DELETE FROM tags WHERE id = ?1", params![other_id])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if cur_lbl != lbl {
+                        tx.execute(
+                            "UPDATE tags SET label = ?2 WHERE id = ?1",
+                            params![tid, lbl],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+                (Some(cur_lbl), _) => {
+                    if cur_lbl != lbl {
+                        tx.execute(
+                            "UPDATE tags SET label = ?2 WHERE id = ?1",
+                            params![tid, lbl],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+                (None, Some(_)) => {
+                    // Label already exists under another id; keep existing row cleanly.
+                }
+                (None, None) => {
+                    tx.execute(
+                        "INSERT INTO tags (id, label) VALUES (?1, ?2)",
+                        params![tid, lbl],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
         })
         .await
@@ -4071,6 +4584,272 @@ impl Database {
         })
         .await
     }
+
+    // ---- Compat ID Map & Persistent *arr Command Log ----
+
+    pub async fn get_or_assign_compat_id(
+        &self,
+        domain: &str,
+        entity_kind: &str,
+        internal_id: &str,
+        preferred_id: Option<u64>,
+    ) -> Result<u64> {
+        let dom = domain.to_string();
+        let ek = entity_kind.to_string();
+        let iid = internal_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT compat_id FROM compat_id_map
+                     WHERE domain = ?1 AND entity_kind = ?2 AND internal_id = ?3",
+                    params![dom, ek, iid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let Some(id) = existing {
+                return Ok(id.max(0) as u64);
+            }
+
+            let chosen: i64 = if let Some(pref) = preferred_id.filter(|&p| p > 0) {
+                let p_i64 = i64::try_from(pref).unwrap_or(i64::MAX);
+                let taken: Option<String> = tx
+                    .query_row(
+                        "SELECT internal_id FROM compat_id_map
+                         WHERE domain = ?1 AND entity_kind = ?2 AND compat_id = ?3",
+                        params![dom, ek, p_i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if taken.is_none() {
+                    p_i64
+                } else {
+                    tx.query_row(
+                        "SELECT COALESCE(MAX(compat_id), 0) + 1 FROM compat_id_map
+                         WHERE domain = ?1 AND entity_kind = ?2",
+                        params![dom, ek],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                }
+            } else {
+                tx.query_row(
+                    "SELECT COALESCE(MAX(compat_id), 0) + 1 FROM compat_id_map
+                     WHERE domain = ?1 AND entity_kind = ?2",
+                    params![dom, ek],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+            };
+
+            tx.execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![chosen, dom, ek, iid],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(chosen.max(0) as u64)
+        })
+        .await
+    }
+
+    pub async fn resolve_compat_id(
+        &self,
+        domain: &str,
+        entity_kind: &str,
+        compat_id: u64,
+    ) -> Result<Option<String>> {
+        let dom = domain.to_string();
+        let ek = entity_kind.to_string();
+        let cid = i64::try_from(compat_id).unwrap_or(i64::MAX);
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT internal_id FROM compat_id_map
+                 WHERE domain = ?1 AND entity_kind = ?2 AND compat_id = ?3",
+                params![dom, ek, cid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn delete_compat_id_for_internal(
+        &self,
+        domain: &str,
+        entity_kind: &str,
+        internal_id: &str,
+    ) -> Result<usize> {
+        let dom = domain.to_string();
+        let ek = entity_kind.to_string();
+        let iid = internal_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM compat_id_map
+                 WHERE domain = ?1 AND entity_kind = ?2 AND internal_id = ?3",
+                params![dom, ek, iid],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn insert_arr_command(
+        &self,
+        domain: &str,
+        name: &str,
+        body_json: &serde_json::Value,
+    ) -> Result<ArrCommandRow> {
+        let dom = domain.to_string();
+        let nm = name.to_string();
+        let body_str =
+            serde_json::to_string(body_json).map_err(|e| MonarrError::Database(e.to_string()))?;
+        let body_val = body_json.clone();
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO arr_commands (domain, name, status, result, message, body_json, result_json, queued_at, started_at, ended_at)
+                 VALUES (?1, ?2, 'started', NULL, NULL, ?3, NULL, ?4, ?4, NULL)",
+                params![dom, nm, body_str, now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "DELETE FROM arr_commands
+                 WHERE domain = ?1 AND id NOT IN (
+                     SELECT id FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT 200
+                 )",
+                params![dom],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(ArrCommandRow {
+                id: id.max(0) as u64,
+                domain: dom,
+                name: nm,
+                status: "started".to_string(),
+                result: None,
+                message: None,
+                body_json: body_val,
+                result_json: None,
+                queued_at: now,
+                started_at: Some(now),
+                ended_at: None,
+            })
+        })
+        .await
+    }
+
+    pub async fn finish_arr_command(
+        &self,
+        id: u64,
+        status: &str,
+        result: &str,
+        message: Option<&str>,
+        result_json: &serde_json::Value,
+    ) -> Result<Option<ArrCommandRow>> {
+        let cid = i64::try_from(id).unwrap_or(i64::MAX);
+        let st = status.to_string();
+        let res = result.to_string();
+        let msg = message.map(ToOwned::to_owned);
+        let res_str = serde_json::to_string(result_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let ended_s = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE arr_commands
+                 SET status = ?2, result = ?3, message = ?4, result_json = ?5, ended_at = ?6
+                 WHERE id = ?1",
+                params![cid, st, res, msg, res_str, ended_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.query_row(
+                "SELECT id, domain, name, status, result, message, body_json, result_json, queued_at, started_at, ended_at
+                 FROM arr_commands WHERE id = ?1",
+                params![cid],
+                map_arr_command_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn get_arr_command(&self, domain: &str, id: u64) -> Result<Option<ArrCommandRow>> {
+        let dom = domain.to_string();
+        let cid = i64::try_from(id).unwrap_or(i64::MAX);
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, domain, name, status, result, message, body_json, result_json, queued_at, started_at, ended_at
+                 FROM arr_commands WHERE domain = ?1 AND id = ?2",
+                params![dom, cid],
+                map_arr_command_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn list_arr_commands(&self, domain: &str, limit: usize) -> Result<Vec<ArrCommandRow>> {
+        let dom = domain.to_string();
+        let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, domain, name, status, result, message, body_json, result_json, queued_at, started_at, ended_at
+                     FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT ?2",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![dom, lim], map_arr_command_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+fn map_arr_command_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArrCommandRow> {
+    let body_s: String = row.get(6)?;
+    let res_s: Option<String> = row.get(7)?;
+    let q_s: String = row.get(8)?;
+    let st_s: Option<String> = row.get(9)?;
+    let en_s: Option<String> = row.get(10)?;
+    let parse_dt = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    };
+    Ok(ArrCommandRow {
+        id: row.get::<_, i64>(0)?.max(0) as u64,
+        domain: row.get(1)?,
+        name: row.get(2)?,
+        status: row.get(3)?,
+        result: row.get(4)?,
+        message: row.get(5)?,
+        body_json: serde_json::from_str(&body_s).unwrap_or(serde_json::Value::Null),
+        result_json: res_s.and_then(|s| serde_json::from_str(&s).ok()),
+        queued_at: parse_dt(&q_s).unwrap_or_else(Utc::now),
+        started_at: st_s.as_deref().and_then(parse_dt),
+        ended_at: en_s.as_deref().and_then(parse_dt),
+    })
 }
 
 fn map_catalog_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
@@ -4116,6 +4895,7 @@ fn map_transfer_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transfe
     let state_s: String = row.get(8)?;
     let cr_s: String = row.get(12)?;
     let up_s: String = row.get(13)?;
+    let grab_cf_score: i32 = row.get(14).unwrap_or(0);
     Ok(TransferBinding {
         id: row.get(0)?,
         info_hash: row.get(1)?,
@@ -4124,6 +4904,7 @@ fn map_transfer_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Transfe
         indexer_id: row.get(4)?,
         release_title: row.get(5)?,
         grab_score: row.get(6)?,
+        grab_cf_score,
         grab_explanation: serde_json::from_str(&exp_s).unwrap_or_default(),
         state: TransferBindingState::parse(&state_s),
         hnr_protected: row.get::<_, i64>(9)? != 0,
@@ -4911,5 +5692,279 @@ mod tests {
             restored.integrity_check().await.unwrap(),
             vec!["ok".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn media_file_path_conflict_preserves_fk_and_superseded_filtering() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let path = PathBuf::from("/media/tv/Severance/Season 01/S01E01.mkv");
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-1".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/media/tv/Severance"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let id1 = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-orig".into(),
+                catalog_item_id: "tv-1".into(),
+                path: path.clone(),
+                size_bytes: 1000,
+                dev: 1,
+                ino: 10,
+                quality_label: "WEBDL-720p".into(),
+                score: 10,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(id1, "mf-orig");
+
+        // Re-insert same path with a new UUID: must return canonical persisted id and not break FK!
+        let id2 = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-new-uuid".into(),
+                catalog_item_id: "tv-1".into(),
+                path: path.clone(),
+                size_bytes: 2000,
+                dev: 1,
+                ino: 11,
+                quality_label: "WEBDL-1080p".into(),
+                score: 50,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(id2, "mf-orig");
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: id2.clone(),
+            node_ids: vec!["tv-1:s01e01".into()],
+            quality_json: serde_json::json!({ "quality": "webdl_1080p" }),
+            custom_formats_json: serde_json::json!([]),
+            release_group: Some("NTb".into()),
+            scene_name: None,
+            edition: None,
+            languages_json: serde_json::json!([]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.mark_media_file_superseded(&id2).await.unwrap();
+        assert!(db
+            .list_media_files(Some("tv-1".into()))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_media_files_including_superseded(Some("tv-1".into()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_tag_handles_renames_and_label_conflicts() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_tag("sonarr:1", "4k-hdr").await.unwrap();
+        // Rename existing upstream tag id -> new label must succeed without UNIQUE failure.
+        db.upsert_tag("sonarr:1", "uhd-dv").await.unwrap();
+        let tags = db.list_tags().await.unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].id, "sonarr:1");
+        assert_eq!(tags[0].label, "uhd-dv");
+    }
+
+    #[tokio::test]
+    async fn wanted_cutoff_movies_and_grab_history_kind_isolation_work() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        for (id, kind, title, status) in [
+            ("mv-1", MediaKind::Movie, "Arrival", "available"),
+            ("tv-1", MediaKind::Tv, "Severance", "available"),
+        ] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind,
+                title: title.into(),
+                year: Some(2016),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD".into(),
+                root_path: PathBuf::from(format!("/media/{id}")),
+                status: status.into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let mf_id = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-mv-1".into(),
+                catalog_item_id: "mv-1".into(),
+                path: PathBuf::from("/media/mv-1/Arrival.mkv"),
+                size_bytes: 5_000_000,
+                dev: 1,
+                ino: 2,
+                quality_label: "WEBDL-720p".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: mf_id,
+            node_ids: Vec::new(),
+            quality_json: serde_json::json!({ "quality": "webdl_720p" }),
+            custom_formats_json: serde_json::json!([]),
+            release_group: None,
+            scene_name: None,
+            edition: None,
+            languages_json: serde_json::json!([]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let cutoff_movies = db.list_wanted_cutoff_movies().await.unwrap();
+        assert_eq!(cutoff_movies.len(), 1);
+        assert_eq!(cutoff_movies[0].item.id, "mv-1");
+
+        db.insert_grab_history(&GrabHistoryRecord {
+            id: "gh-tv".into(),
+            indexer_id: "btn".into(),
+            catalog_item_id: "tv-1".into(),
+            node_id: None,
+            info_hash: None,
+            release_title: "Severance.S01E01".into(),
+            score: 100,
+            outcome: "snatched".into(),
+            reason: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_grab_history(&GrabHistoryRecord {
+            id: "gh-mv".into(),
+            indexer_id: "ptp".into(),
+            catalog_item_id: "mv-1".into(),
+            node_id: None,
+            info_hash: None,
+            release_title: "Arrival.2016".into(),
+            score: 200,
+            outcome: "snatched".into(),
+            reason: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+        let tv_hist = db
+            .list_grab_history_for_kind(MediaKind::Tv, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(tv_hist.len(), 1);
+        assert_eq!(tv_hist[0].catalog_item_id, "tv-1");
+
+        let mv_hist = db
+            .list_grab_history_for_kind(MediaKind::Movie, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(mv_hist.len(), 1);
+        assert_eq!(mv_hist[0].catalog_item_id, "mv-1");
+    }
+
+    #[tokio::test]
+    async fn compat_id_map_and_arr_commands_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Preferred ID honored on first assign and idempotent on repeat
+        let c1 = db
+            .get_or_assign_compat_id("radarr", "item", "radarr:329865", Some(329865))
+            .await
+            .unwrap();
+        assert_eq!(c1, 329865);
+        let c1_again = db
+            .get_or_assign_compat_id("radarr", "item", "radarr:329865", Some(999))
+            .await
+            .unwrap();
+        assert_eq!(c1_again, 329865);
+
+        // Collision on preferred ID falls back to MAX + 1 instead of failing
+        let c2 = db
+            .get_or_assign_compat_id("radarr", "item", "fs:movie:abc", Some(329865))
+            .await
+            .unwrap();
+        assert_eq!(c2, 329866);
+        assert_eq!(
+            db.resolve_compat_id("radarr", "item", 329865)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("radarr:329865")
+        );
+        assert_eq!(
+            db.delete_compat_id_for_internal("radarr", "item", "radarr:329865")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .resolve_compat_id("radarr", "item", 329865)
+            .await
+            .unwrap()
+            .is_none());
+
+        // arr_commands lifecycle and 200-row retention
+        let cmd1 = db
+            .insert_arr_command("radarr", "MoviesSearch", &serde_json::json!({"movieIds": [1]}))
+            .await
+            .unwrap();
+        assert_eq!(cmd1.status, "started");
+        let finished = db
+            .finish_arr_command(
+                cmd1.id,
+                "completed",
+                "successful",
+                Some("Completed"),
+                &serde_json::json!({"searched": 1}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "completed");
+        assert_eq!(finished.result.as_deref(), Some("successful"));
+
+        for i in 0..210u32 {
+            db.insert_arr_command("radarr", "RssSync", &serde_json::json!({"seq": i}))
+                .await
+                .unwrap();
+        }
+        let listed = db.list_arr_commands("radarr", 500).await.unwrap();
+        assert_eq!(listed.len(), 200);
+        assert!(listed[0].id > listed[1].id);
+        // cmd1 was evicted by 200-row cap
+        assert!(db.get_arr_command("radarr", cmd1.id).await.unwrap().is_none());
     }
 }

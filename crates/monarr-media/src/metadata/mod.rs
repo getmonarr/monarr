@@ -152,18 +152,19 @@ impl MediaManager {
     }
 
     pub fn tmdb_client(&self) -> Option<TmdbClient> {
+        let cfg = self.media_cfg();
         let key = self
             .tmdb_api_key
             .read()
             .expect("tmdb_api_key read")
             .clone()
-            .or_else(|| self.cfg.tmdb_api_key.clone())?;
+            .or_else(|| cfg.tmdb_api_key.clone())?;
         if key.expose_secret().trim().is_empty() {
             return None;
         }
         Some(TmdbClient::new(
             self.http.clone(),
-            self.cfg.tmdb_base_url.as_deref(),
+            cfg.tmdb_base_url.as_deref(),
             key,
             Arc::clone(&self.tmdb_limiter),
         ))
@@ -195,7 +196,7 @@ impl MediaManager {
         let dir = std::env::temp_dir().join("monarr-artwork-cache");
         let fallback = Arc::new(ArtworkStore::new(
             dir,
-            self.cfg.artwork_cache_max_mb,
+            self.media_cfg().artwork_cache_max_mb,
             b"monarr-fallback-artwork-key",
         )?);
         let mut g = self.artwork_store.write().expect("artwork_store write");
@@ -219,17 +220,18 @@ impl MediaManager {
     }
 
     pub async fn metadata_status(&self) -> Result<Value> {
+        let cfg = self.media_cfg();
         let coverage = self.db.metadata_coverage_stats().await?;
         let states = self.db.list_metadata_sync_states().await.unwrap_or_default();
         let failed_count = states.iter().filter(|s| s.failure_count > 0).count();
         Ok(json!({
             "tmdb_configured": self.has_tmdb_api_key(),
             "tvmaze_enabled": true,
-            "sidecar_read": self.cfg.artwork_sidecar_read,
-            "sidecar_write": self.cfg.artwork_sidecar_write,
-            "artwork_cache_max_mb": self.cfg.artwork_cache_max_mb,
-            "backfill_enabled": self.cfg.metadata_backfill_enabled,
-            "refresh_interval_secs": self.cfg.metadata_refresh_interval_secs,
+            "sidecar_read": cfg.artwork_sidecar_read,
+            "sidecar_write": cfg.artwork_sidecar_write,
+            "artwork_cache_max_mb": cfg.artwork_cache_max_mb,
+            "backfill_enabled": cfg.metadata_backfill_enabled,
+            "refresh_interval_secs": cfg.metadata_refresh_interval_secs,
             "stream_deferred": self.is_stream_deferred(),
             "coverage": coverage,
             "sync_state_count": states.len(),
@@ -709,7 +711,7 @@ impl MediaManager {
         }
 
         // Fallback: sidecar files on disk (if readable), then Plex artwork if linked.
-        if self.cfg.artwork_sidecar_read {
+        if self.media_cfg().artwork_sidecar_read {
             let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 for kind in ["poster", "fanart"] {
@@ -826,7 +828,9 @@ impl MediaManager {
                 last_attempted_at: Some(now),
                 last_succeeded_at: Some(now),
                 next_retry_at: Some(
-                    now + ChronoDuration::seconds(self.cfg.metadata_refresh_interval_secs.max(3600) as i64),
+                    now + ChronoDuration::seconds(
+                        self.media_cfg().metadata_refresh_interval_secs.max(3600) as i64,
+                    ),
                 ),
                 failure_count: 0,
                 last_error: None,
@@ -1336,7 +1340,7 @@ impl MediaManager {
         }
 
         // Local sidecar candidate
-        if self.cfg.artwork_sidecar_read {
+        if self.media_cfg().artwork_sidecar_read {
             let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
@@ -1493,10 +1497,11 @@ impl MediaManager {
                 let _ = validate_allowed_upstream_artwork_url(sref, None)?;
             }
             "sidecar" => {
+                let cfg = self.media_cfg();
                 let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
                 let mut roots = item_media_dirs(&item, &files);
-                roots.push(self.cfg.tv_root.clone());
-                roots.push(self.cfg.movie_root.clone());
+                roots.push(cfg.tv_root);
+                roots.push(cfg.movie_root);
                 validate_path_within_roots(Path::new(sref), &roots)?;
             }
             "plex" => {}
@@ -1585,7 +1590,7 @@ impl MediaManager {
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
 
         if src_ov.as_deref() == Some("sidecar") {
-            if !self.cfg.artwork_sidecar_read {
+            if !self.media_cfg().artwork_sidecar_read {
                 return Err(MonarrError::Policy("local sidecar artwork reading is disabled".into()));
             }
             let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
@@ -1650,7 +1655,7 @@ impl MediaManager {
             }
         }
 
-        if season_eff < 0 && self.cfg.artwork_sidecar_read {
+        if season_eff < 0 && self.media_cfg().artwork_sidecar_read {
             let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
@@ -1687,15 +1692,16 @@ impl MediaManager {
         match source {
             "plex" => plex_fetcher().await,
             "sidecar" => {
-                if !self.cfg.artwork_sidecar_read {
+                let cfg = self.media_cfg();
+                if !cfg.artwork_sidecar_read {
                     return Err(MonarrError::Policy(
                         "local sidecar artwork reading is disabled".into(),
                     ));
                 }
                 let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
                 let mut roots = item_media_dirs(item, &files);
-                roots.push(self.cfg.tv_root.clone());
-                roots.push(self.cfg.movie_root.clone());
+                roots.push(cfg.tv_root);
+                roots.push(cfg.movie_root);
                 let p = Path::new(source_ref);
                 validate_path_within_roots(p, &roots)?;
                 read_sidecar_bytes(p)
@@ -1708,7 +1714,7 @@ impl MediaManager {
                     .fetch_remote_artwork_cached(store, &ckey, source_ref)
                     .await;
                 if let Ok((ref bytes, ref ct)) = res {
-                    if self.cfg.artwork_sidecar_write {
+                    if self.media_cfg().artwork_sidecar_write {
                         let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
                         if let Some(dir) = item_media_dirs(item, &files).into_iter().next() {
                             let _ = monarr_storage::artwork::write_sidecar_atomic(

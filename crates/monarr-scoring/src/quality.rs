@@ -411,8 +411,9 @@ impl ArrQuality {
             | Self::Bluray720p
             | Self::Bluray1080p
             | Self::Bluray2160p
+            | Self::Remux1080p
+            | Self::Remux2160p
             | Self::BrDisk => QualitySource::Bluray,
-            Self::Remux1080p | Self::Remux2160p => QualitySource::BlurayRaw,
         }
     }
 
@@ -717,6 +718,22 @@ impl QualityDefinition {
             Self::new(RawHd, 26, Some(0.0), None, Some(95.0), None),
         ]
     }
+
+    pub fn merge_overrides(mut defaults: Vec<Self>, overrides: &[Self]) -> Vec<Self> {
+        for ov in overrides {
+            if let Some(existing) = defaults.iter_mut().find(|d| d.quality == ov.quality) {
+                existing.min_size = ov.min_size.or(existing.min_size);
+                existing.max_size = ov.max_size;
+                existing.preferred_size = ov.preferred_size.or(existing.preferred_size);
+                if !ov.title.is_empty() {
+                    existing.title = ov.title.clone();
+                }
+            } else {
+                defaults.push(ov.clone());
+            }
+        }
+        defaults
+    }
 }
 
 /// Language identifiers matching `NzbDrone.Core.Languages.Language`.
@@ -991,6 +1008,71 @@ impl IndexerFlags {
     pub fn with_flag(mut self, flag: u32) -> Self {
         self.0 |= flag;
         self
+    }
+
+    /// Normalize Sonarr v4 or Radarr v5 `IndexerFlag` bitmask/IDs into canonical `IndexerFlags` bits.
+    pub fn from_arr_flag_id(flag: u32, is_movie: bool) -> u32 {
+        if is_movie {
+            let mut out = 0u32;
+            if flag & 1 != 0 {
+                out |= Self::G_FREELEECH;
+            }
+            if flag & 2 != 0 {
+                out |= Self::G_HALFLEECH;
+            }
+            if flag & 4 != 0 {
+                out |= Self::G_DOUBLE_UPLOAD;
+            }
+            if flag & 8 != 0 {
+                out |= Self::PTP_GOLDEN;
+            }
+            if flag & 16 != 0 {
+                out |= Self::PTP_APPROVED;
+            }
+            if flag & 32 != 0 {
+                out |= Self::G_INTERNAL;
+            }
+            if flag & 64 != 0 {
+                out |= Self::G_SCENE;
+            }
+            if flag & 128 != 0 {
+                out |= Self::G_FREELEECH_75;
+            }
+            if flag & 256 != 0 {
+                out |= Self::G_FREELEECH_25;
+            }
+            if (flag & 512 != 0) || (flag & 2048 != 0) {
+                out |= Self::NUKED;
+            }
+            out
+        } else {
+            let mut out = 0u32;
+            if flag & 1 != 0 {
+                out |= Self::G_FREELEECH;
+            }
+            if flag & 2 != 0 {
+                out |= Self::G_HALFLEECH;
+            }
+            if flag & 4 != 0 {
+                out |= Self::G_DOUBLE_UPLOAD;
+            }
+            if flag & 8 != 0 {
+                out |= Self::G_INTERNAL;
+            }
+            if flag & 16 != 0 {
+                out |= Self::G_SCENE;
+            }
+            if flag & 32 != 0 {
+                out |= Self::G_FREELEECH_75;
+            }
+            if flag & 64 != 0 {
+                out |= Self::G_FREELEECH_25;
+            }
+            if (flag & 128 != 0) || (flag & 2048 != 0) {
+                out |= Self::NUKED;
+            }
+            out
+        }
     }
 
     pub fn from_torznab_factors(

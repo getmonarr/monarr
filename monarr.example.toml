@@ -8,6 +8,8 @@ log_json = false
 shutdown_timeout_secs = 15
 # Refuse runtime module toggles, config patches, and transfer/library mutations via REST & MCP.
 lock_runtime_mutations = false
+allow_tv_mutations_in_shadow = false
+allow_movie_mutations_in_shadow = false
 
 # Runtime feature toggles — turn any compiled module on or off cleanly.
 [modules]
@@ -52,6 +54,9 @@ enable_ui = true
 enable_mcp_http = true
 # Opt-in qBittorrent WebUI API v2 compatibility shim at /qbit/api/v2/...
 enable_qbit_compat = false
+# Opt-in Sonarr v3 & Radarr v3 compatibility REST shims:
+enable_sonarr_compat = false
+enable_radarr_compat = false
 # Disable auth_token prompt for direct RFC1918/loopback LAN clients (Sonarr/Radarr style):
 auth_bypass_local_lan = false
 # auth_token = "set-a-long-random-token-if-binding-lan"
@@ -152,6 +157,16 @@ book_root = "./monarr-data/media/books"
 subtitle_languages = ["en"]
 rss_sync_interval_secs = 900
 auto_import_on_complete = true
+# Standardized per-domain automation & download categories:
+tv_automation_enabled = false
+tv_automation_dry_run = true
+tv_download_category = "tv"
+movie_automation_enabled = false
+movie_automation_dry_run = true
+movie_download_category = "movies"
+# Optional Plex section IDs for targeted refresh on TV/Movie import:
+# plex_tv_section_ids = [2, 6]
+# plex_movie_section_ids = [1]
 # Native metadata & unified same-origin artwork cache (recommended: set TMDB key via Web UI Vault `media.tmdb_api_key`):
 artwork_cache_max_mb = 64
 artwork_sidecar_read = true

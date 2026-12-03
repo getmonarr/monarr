@@ -1,3 +1,4 @@
+pub mod domain_automation;
 pub mod import_arr;
 pub mod metadata;
 #[cfg(feature = "tv")]
@@ -5,17 +6,18 @@ pub mod release_metrics;
 pub mod sonarr_radarr;
 pub mod tv_automation;
 
+pub use domain_automation::{ManualImportExecuteItem, MovieRssSyncReport};
 pub use metadata::{AddItemMetadataHints, MetadataBatchReport, MetadataRefreshItemReport};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
-use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig};
+use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig, MutationPolicy};
 use monarr_core::{
-    AddTransferRequest, CatalogItem, CatalogNode, EventBus, ExternalIdRef, GrabHistoryRecord,
-    ImportMode, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, NodeStatus,
-    ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate, Result,
-    SafetyVerdict, SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
+    redact_embedded_urls, AddTransferRequest, CatalogItem, CatalogNode, EventBus, ExternalIdRef,
+    GrabHistoryRecord, ImportMode, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
+    NodeStatus, ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate,
+    Result, SafetyVerdict, SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
     TransferInfo, TransferSource,
 };
 use monarr_db::{Database, MediaFileEntry};
@@ -109,12 +111,14 @@ pub struct DiscoverLibraryReport {
 /// over one shared DB, release scorer, indexer hub, transfer router, and atomic hardlink importer.
 #[derive(Clone)]
 pub struct MediaManager {
-    cfg: MediaConfig,
+    cfg: Arc<std::sync::RwLock<MediaConfig>>,
+    mutation_policy: Arc<std::sync::RwLock<MutationPolicy>>,
     import_mode: ImportMode,
     discovery_roots: Vec<PathBuf>,
     arr_sources: Vec<ArrSourceConfig>,
     boot_discovered: Arc<AtomicBool>,
     event_loop_started: Arc<AtomicBool>,
+    metadata_backfill_started: Arc<AtomicBool>,
     plex_handled_externally: Arc<AtomicBool>,
     pub(crate) tmdb_api_key: Arc<std::sync::RwLock<Option<monarr_core::SecretString>>>,
     pub(crate) tmdb_limiter: Arc<metadata::rate_limit::ProviderRateLimiter>,
@@ -180,12 +184,14 @@ impl MediaManager {
             });
         let tmdb_init = cfg.tmdb_api_key.clone();
         Self {
-            cfg,
+            cfg: Arc::new(std::sync::RwLock::new(cfg)),
+            mutation_policy: Arc::new(std::sync::RwLock::new(MutationPolicy::default())),
             import_mode,
             discovery_roots,
             arr_sources,
             boot_discovered: Arc::new(AtomicBool::new(false)),
             event_loop_started: Arc::new(AtomicBool::new(false)),
+            metadata_backfill_started: Arc::new(AtomicBool::new(false)),
             plex_handled_externally: Arc::new(AtomicBool::new(false)),
             tmdb_api_key: Arc::new(std::sync::RwLock::new(tmdb_init)),
             tmdb_limiter: Arc::new(metadata::rate_limit::ProviderRateLimiter::new(
@@ -209,17 +215,43 @@ impl MediaManager {
         }
     }
 
+    pub fn media_cfg(&self) -> MediaConfig {
+        self.cfg.read().expect("media_cfg read").clone()
+    }
+
+    pub fn update_media_config(&self, next: MediaConfig) {
+        let next_tmdb = next.tmdb_api_key.clone();
+        *self.cfg.write().expect("media_cfg write") = next;
+        *self.tmdb_api_key.write().expect("tmdb_api_key write") = next_tmdb;
+    }
+
+    pub fn mutation_policy(&self) -> MutationPolicy {
+        self.mutation_policy
+            .read()
+            .expect("mutation_policy read")
+            .clone()
+    }
+
+    pub fn set_mutation_policy(&self, policy: MutationPolicy) {
+        *self.mutation_policy.write().expect("mutation_policy write") = policy;
+    }
+
+    pub fn ensure_domain_mutation_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
+        self.mutation_policy().ensure_allowed(kind, action)
+    }
+
     pub fn default_root_for(&self, kind: MediaKind) -> PathBuf {
+        let cfg = self.media_cfg();
         match kind {
-            MediaKind::Tv => self.cfg.tv_root.clone(),
-            MediaKind::Movie => self.cfg.movie_root.clone(),
-            MediaKind::Music => self.cfg.music_root.clone(),
-            MediaKind::Book | MediaKind::Audiobook => self.cfg.book_root.clone(),
-            MediaKind::Subtitle | MediaKind::LiveChannel => self.cfg.tv_root.clone(),
-            MediaKind::Comic => self.cfg.book_root.join("comics"),
-            MediaKind::Manga => self.cfg.book_root.join("manga"),
-            MediaKind::Adult => self.cfg.movie_root.join("adult"),
-            MediaKind::ChannelFeed => self.cfg.tv_root.join("feeds"),
+            MediaKind::Tv => cfg.tv_root,
+            MediaKind::Movie => cfg.movie_root,
+            MediaKind::Music => cfg.music_root,
+            MediaKind::Book | MediaKind::Audiobook => cfg.book_root,
+            MediaKind::Subtitle | MediaKind::LiveChannel => cfg.tv_root,
+            MediaKind::Comic => cfg.book_root.join("comics"),
+            MediaKind::Manga => cfg.book_root.join("manga"),
+            MediaKind::Adult => cfg.movie_root.join("adult"),
+            MediaKind::ChannelFeed => cfg.tv_root.join("feeds"),
         }
     }
 
@@ -399,7 +431,7 @@ impl MediaManager {
                 .map_err(|e| {
                     MonarrError::Network(format!(
                         "download failed ({safe_url}): {}",
-                        monarr_core::redact_url_secrets(&e.to_string())
+                        redact_embedded_urls(&e.to_string())
                     ))
                 })?;
             let status = resp.status();
@@ -409,7 +441,7 @@ impl MediaManager {
                 .map_err(|e| {
                     MonarrError::Network(format!(
                         "download body failed ({safe_url}): {}",
-                        monarr_core::redact_url_secrets(&e.to_string())
+                        redact_embedded_urls(&e.to_string())
                     ))
                 })?
                 .to_vec();
@@ -480,10 +512,10 @@ impl MediaManager {
         release_title: &str,
         source_info_hash: Option<String>,
     ) -> Result<MediaImportResult> {
-        let items = self.db.list_catalog_items(None).await?;
-        let mut item = items
-            .into_iter()
-            .find(|i| i.id == item_id)
+        let mut item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
 
         let profile = self.resolve_profile(&item.quality_profile).await;
@@ -593,10 +625,10 @@ impl MediaManager {
             )
             .await?;
 
-        let mf_id = Uuid::new_v4().to_string();
-        self.db
+        let mf_id = self
+            .db
             .insert_media_file(&MediaFileEntry {
-                id: mf_id.clone(),
+                id: Uuid::new_v4().to_string(),
                 catalog_item_id: item.id.clone(),
                 path: dest_path.clone(),
                 size_bytes: outcome.identity.size_bytes,
@@ -649,8 +681,7 @@ impl MediaManager {
         eval: &ScoreExplanation,
         category: Option<String>,
     ) -> Result<TransferBinding> {
-        let items = self.db.list_catalog_items(None).await?;
-        if !items.iter().any(|i| i.id == item_id) {
+        if self.db.get_catalog_item(item_id).await?.is_none() {
             return Err(MonarrError::NotFound(format!(
                 "catalog item '{item_id}' not found"
             )));
@@ -677,6 +708,7 @@ impl MediaManager {
             indexer_id: Some(candidate.indexer_id.clone()),
             release_title: candidate.title.clone(),
             grab_score: Some(eval.total_score),
+            grab_cf_score: eval.custom_format_score,
             grab_explanation: serde_json::to_value(eval).unwrap_or_default(),
             state: TransferBindingState::Snatched,
             hnr_protected: transfer.is_private,
@@ -759,10 +791,10 @@ impl MediaManager {
 
     /// Unified Catalog <-> Indexer <-> Transfer <-> Guardian provenance inspector for a library item.
     pub async fn provenance_for_item(&self, item_id: &str) -> Result<ProvenanceView> {
-        let items = self.db.list_catalog_items(None).await?;
-        let item = items
-            .into_iter()
-            .find(|i| i.id == item_id)
+        let item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
 
         let external_ids = self.db.list_external_ids(item_id).await?;
@@ -861,7 +893,7 @@ impl MediaManager {
     ) -> Result<Vec<MediaImportResult>> {
         let mut bindings = self.db.find_transfer_bindings_by_hash(info_hash).await?;
         if bindings.is_empty() {
-            if let Some(bound) = self.try_bind_unbound_tv_completion(info_hash).await? {
+            if let Some(bound) = self.try_bind_unbound_completion(info_hash).await? {
                 bindings.push(bound);
             }
         }
@@ -878,6 +910,9 @@ impl MediaManager {
         for mut binding in bindings {
             if binding.blocklisted {
                 continue;
+            }
+            if let Some(item) = self.db.get_catalog_item(&binding.catalog_item_id).await? {
+                self.ensure_domain_mutation_allowed(item.kind, "process_completed_transfer")?;
             }
             if binding.state == TransferBindingState::Seeding {
                 let existing = self
@@ -956,21 +991,21 @@ impl MediaManager {
                 recv = rx.recv() => {
                     match recv {
                         Ok(MonarrEvent::TransferCompleted { info_hash, save_path, .. }) => {
-                            if self.cfg.auto_import_on_complete {
+                            if self.media_cfg().auto_import_on_complete {
                                 if let Err(e) = self.process_completed_transfer(&info_hash, &save_path).await {
                                     warn!(info_hash = %info_hash, error = %e, "auto-import on completion failed");
                                 }
                             }
                         }
                         Ok(MonarrEvent::FileImported {
-                            kind: MediaKind::Tv,
+                            kind,
                             dest_path,
                             ..
-                        }) => {
+                        }) if matches!(kind, MediaKind::Tv | MediaKind::Movie) => {
                             if !self.plex_handled_externally.load(Ordering::SeqCst) {
                                 let mgr = self.clone();
                                 tokio::spawn(async move {
-                                    mgr.notify_plex_tv_refresh(Some(&dest_path)).await;
+                                    mgr.notify_plex_refresh(kind, Some(&dest_path)).await;
                                 });
                             }
                         }
@@ -1073,6 +1108,9 @@ impl MediaManager {
         let quality_profiles = self
             .arr_get_optional_array(&format!("{base}/api/v3/qualityprofile"), api_key)
             .await;
+        let quality_definitions = self
+            .arr_get_optional_array(&format!("{base}/api/v3/qualitydefinition"), api_key)
+            .await;
         let custom_formats = self
             .arr_get_optional_array(&format!("{base}/api/v3/customformat"), api_key)
             .await;
@@ -1165,6 +1203,7 @@ impl MediaManager {
                 media_kind,
                 &tag_map,
                 &quality_profiles,
+                &quality_definitions,
                 &custom_formats,
                 &delay_profiles,
                 &release_profiles,
@@ -1351,7 +1390,8 @@ impl MediaManager {
         }
 
         // Step B — Filesystem Library Auto-Discovery via spawn_blocking.
-        let search_roots = resolve_search_roots(req.roots, &self.discovery_roots, &self.cfg);
+        let cfg_snap = self.media_cfg();
+        let search_roots = resolve_search_roots(req.roots, &self.discovery_roots, &cfg_snap);
         let fs_scan = tokio::task::spawn_blocking(move || scan_filesystem_libraries(search_roots))
             .await
             .map_err(|e| MonarrError::Storage(format!("filesystem discovery task failed: {e}")))?;
@@ -2206,7 +2246,8 @@ macro_rules! define_media_module {
                         }
                     });
                 }
-                if $kind == MediaKind::Tv && self.manager.cfg.tv_automation_enabled {
+                let media_cfg_snap = self.manager.media_cfg();
+                if $kind == MediaKind::Tv && media_cfg_snap.tv_automation_enabled {
                     #[cfg(feature = "tv")]
                     {
                         let mgr_irc = Arc::clone(&self.manager);
@@ -2269,7 +2310,7 @@ macro_rules! define_media_module {
                     let mgr_rss = Arc::clone(&self.manager);
                     let cancel_rss = cancel.clone();
                     tokio::spawn(async move {
-                        let initial_secs = mgr_rss.cfg.rss_sync_interval_secs.max(60);
+                        let initial_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
                         tokio::select! {
                             _ = cancel_rss.cancelled() => return,
                             _ = tokio::time::sleep(Duration::from_secs(initial_secs)) => {}
@@ -2292,6 +2333,7 @@ macro_rules! define_media_module {
                                     warn!(error = %err, "periodic TV RSS sync failed");
                                 }
                             }
+                            let rss_cfg_snap = mgr_rss.media_cfg();
                             #[cfg(feature = "tv")]
                             let (sleep_dur, in_hot, active_shows) = {
                                 let tv_items = mgr_rss
@@ -2302,14 +2344,14 @@ macro_rules! define_media_module {
                                 crate::release_metrics::next_adaptive_rss_delay(
                                     &mgr_rss.db,
                                     &tv_items,
-                                    &mgr_rss.cfg,
+                                    &rss_cfg_snap,
                                     Utc::now(),
                                 )
                                 .await
                             };
                             #[cfg(not(feature = "tv"))]
                             let (sleep_dur, in_hot, active_shows) = (
-                                Duration::from_secs(mgr_rss.cfg.rss_sync_interval_secs.max(60)),
+                                Duration::from_secs(rss_cfg_snap.rss_sync_interval_secs.max(60)),
                                 false,
                                 Vec::<String>::new(),
                             );
@@ -2328,7 +2370,7 @@ macro_rules! define_media_module {
 
                     let mgr_meta = Arc::clone(&self.manager);
                     let cancel_meta = cancel.clone();
-                    let meta_secs = mgr_meta.cfg.tv_metadata_refresh_interval_secs.max(3600);
+                    let meta_secs = mgr_meta.media_cfg().tv_metadata_refresh_interval_secs.max(3600);
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_secs(meta_secs));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2345,10 +2387,134 @@ macro_rules! define_media_module {
                         }
                     });
                 }
-                if self.manager.cfg.metadata_backfill_enabled {
+                if $kind == MediaKind::Movie && media_cfg_snap.movie_automation_enabled {
+                    #[cfg(feature = "movies")]
+                    {
+                        let mgr_irc = Arc::clone(&self.manager);
+                        let cancel_irc = cancel.clone();
+                        tokio::spawn(async move {
+                            let mut rx = mgr_irc.events.subscribe();
+                            loop {
+                                tokio::select! {
+                                    _ = cancel_irc.cancelled() => break,
+                                    recv = rx.recv() => {
+                                        let Ok(ev) = recv else {
+                                            if matches!(recv, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                                                break;
+                                            }
+                                            continue;
+                                        };
+                                        let MonarrEvent::ReleaseAnnounced {
+                                            source,
+                                            tracker,
+                                            title,
+                                            download_url,
+                                            size_bytes,
+                                            is_freeleech,
+                                            at,
+                                        } = ev
+                                        else {
+                                            continue;
+                                        };
+                                        if !source.starts_with("racer:") {
+                                            continue;
+                                        }
+                                        let mgr = Arc::clone(&mgr_irc);
+                                        tokio::spawn(async move {
+                                            if let Err(err) = mgr
+                                                .handle_irc_announce_movie(
+                                                    &source,
+                                                    &tracker,
+                                                    &title,
+                                                    &download_url,
+                                                    size_bytes,
+                                                    is_freeleech,
+                                                    at,
+                                                )
+                                                .await
+                                            {
+                                                warn!(
+                                                    tracker = %tracker,
+                                                    release = %title,
+                                                    error = %err,
+                                                    "IRC announce Movie handler failed (isolated)"
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    let mgr_rss = Arc::clone(&self.manager);
+                    let cancel_rss = cancel.clone();
+                    tokio::spawn(async move {
+                        let initial_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
+                        tokio::select! {
+                            _ = cancel_rss.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(initial_secs)) => {}
+                        }
+                        loop {
+                            if cancel_rss.is_cancelled() {
+                                break;
+                            }
+                            match mgr_rss.run_movie_rss_sync_cycle(None).await {
+                                Ok(rep) => {
+                                    info!(
+                                        dry_run = rep.dry_run,
+                                        rss_candidates = rep.rss_candidates,
+                                        would_grab = rep.would_grab.len(),
+                                        grabbed = rep.grabbed.len(),
+                                        "periodic Movie RSS sync completed"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "periodic Movie RSS sync failed");
+                                }
+                            }
+                            let next_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
+                            tokio::select! {
+                                _ = cancel_rss.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(next_secs)) => {}
+                            }
+                        }
+                    });
+
+                    let mgr_meta = Arc::clone(&self.manager);
+                    let cancel_meta = cancel.clone();
+                    let meta_secs = mgr_meta
+                        .media_cfg()
+                        .movie_metadata_refresh_interval_secs
+                        .max(3600);
+                    tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(meta_secs));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = cancel_meta.cancelled() => break,
+                                _ = ticker.tick() => {
+                                    if let Err(err) = mgr_meta.refresh_movie_metadata(None).await {
+                                        warn!(error = %err, "periodic Movie metadata refresh failed");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                if media_cfg_snap.metadata_backfill_enabled
+                    && !self
+                        .manager
+                        .metadata_backfill_started
+                        .swap(true, Ordering::SeqCst)
+                {
                     let mgr_bf = Arc::clone(&self.manager);
                     let cancel_bf = cancel.clone();
-                    let bf_secs = mgr_bf.cfg.metadata_refresh_interval_secs.clamp(900, 86_400);
+                    let bf_secs = mgr_bf
+                        .media_cfg()
+                        .metadata_refresh_interval_secs
+                        .clamp(900, 86_400);
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = cancel_bf.cancelled() => return,
@@ -3062,5 +3228,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("blocklisted"));
+    }
+
+    #[tokio::test]
+    async fn media_manager_hot_reload_and_mutation_policy_fail_closed() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db,
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        assert_eq!(mgr.media_cfg().tv_download_category, "tv");
+        assert_eq!(mgr.media_cfg().movie_download_category, "movies");
+
+        mgr.update_media_config(MediaConfig {
+            tv_download_category: "tv-sonarr".into(),
+            movie_download_category: "radarr".into(),
+            ..Default::default()
+        });
+        assert_eq!(mgr.media_cfg().tv_download_category, "tv-sonarr");
+        assert_eq!(mgr.media_cfg().movie_download_category, "radarr");
+
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: false,
+        });
+        assert!(mgr
+            .ensure_domain_mutation_allowed(MediaKind::Tv, "test_tv")
+            .is_ok());
+        let err = mgr
+            .ensure_domain_mutation_allowed(MediaKind::Movie, "test_movie")
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+
+        let dir_path = dir.path().join("nope");
+        let rss_err = mgr.run_tv_rss_sync_cycle(Some(false)).await;
+        assert!(rss_err.is_ok());
+        let _ = dir_path;
     }
 }

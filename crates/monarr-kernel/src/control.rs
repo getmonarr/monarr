@@ -450,6 +450,139 @@ pub trait ControlPlane: Send + Sync {
     }
 
     // -------------------------------------------------------------------------
+    // Native Movie Automation, Shared *arr Endpoints & Radarr v3 Compat
+    // -------------------------------------------------------------------------
+
+    async fn movie_rss_sync(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_refresh_metadata(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_collection_update(&self, _id: &str, _monitored: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_collection_delete(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusions_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusion_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_exclusion_delete(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn quality_definitions_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn quality_definition_upsert(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn manual_import_preview(&self, _folder: &str, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+
+    async fn arr_compat_commands_list(&self, _domain: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_command_get(&self, _domain: &str, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_command_execute(&self, _domain: &str, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_quality_definitions(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+
+    async fn radarr_compat_lookup(
+        &self,
+        _term: &str,
+        _tmdb_id: Option<u64>,
+        _imdb_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_get(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_delete(
+        &self,
+        _id: u64,
+        _delete_files: bool,
+        _add_import_exclusion: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_files(
+        &self,
+        _movie_id: Option<u64>,
+        _file_ids: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_movie_file_delete(&self, _file_id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_collections(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_collection_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusion_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_exclusion_delete(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_root_folders(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_queue(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn radarr_compat_calendar(
+        &self,
+        _start: Option<String>,
+        _end: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+
+    // -------------------------------------------------------------------------
     // Native Email (MuddleMail Self-Provisioning + IMAP/POP3/SMTP Notifications)
     // -------------------------------------------------------------------------
 

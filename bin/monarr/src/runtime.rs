@@ -486,6 +486,7 @@ impl MonarrRuntime {
                 events.clone(),
             ));
             m.set_artwork_store(Arc::clone(&artwork_store));
+            m.set_mutation_policy(cfg.general.mutation_policy());
             m
         };
 
@@ -1523,14 +1524,23 @@ impl MonarrRuntime {
         Ok(())
     }
 
+    async fn ensure_mutations_allowed_for_kind(&self, kind: MediaKind, action: &str) -> Result<()> {
+        self.config
+            .read()
+            .await
+            .general
+            .mutation_policy()
+            .ensure_allowed(kind, action)
+    }
+
     async fn ensure_tv_mutations_allowed(&self, action: &str) -> Result<()> {
-        let g = &self.config.read().await.general;
-        if g.lock_runtime_mutations && !g.allow_tv_mutations_in_shadow {
-            return Err(MonarrError::Policy(format!(
-                "runtime mutations are locked in config; '{action}' refused"
-            )));
-        }
-        Ok(())
+        self.ensure_mutations_allowed_for_kind(MediaKind::Tv, action)
+            .await
+    }
+
+    async fn ensure_movie_mutations_allowed(&self, action: &str) -> Result<()> {
+        self.ensure_mutations_allowed_for_kind(MediaKind::Movie, action)
+            .await
     }
 
     #[cfg(any(
@@ -1541,15 +1551,15 @@ impl MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn ensure_item_mutations_allowed(&self, item_id: &str, action: &str) -> Result<()> {
-        let is_tv = self
+        let kind_opt = self
             .db
             .get_catalog_item(item_id)
             .await
             .ok()
             .flatten()
-            .is_some_and(|i| i.kind == MediaKind::Tv);
-        if is_tv {
-            self.ensure_tv_mutations_allowed(action).await
+            .map(|i| i.kind);
+        if let Some(kind) = kind_opt {
+            self.ensure_mutations_allowed_for_kind(kind, action).await
         } else {
             self.ensure_mutations_allowed(action).await
         }
@@ -1871,7 +1881,17 @@ impl ControlPlane for MonarrRuntime {
                 feature = "media-subtitles"
             ))]
             if patch.get("media").is_some() {
-                self.media.set_tmdb_api_key(cfg.media.tmdb_api_key.clone());
+                self.media.update_media_config(cfg.media.clone());
+            }
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            if patch.get("general").is_some() {
+                self.media.set_mutation_policy(cfg.general.mutation_policy());
             }
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
@@ -2986,7 +3006,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn add_library_node(&self, item_id: &str, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("add_library_node").await?;
+        self.ensure_item_mutations_allowed(item_id, "add_library_node")
+            .await?;
         let now = chrono::Utc::now();
         let kind_s = req
             .get("node_kind")
@@ -3053,7 +3074,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn add_external_id(&self, item_id: &str, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("add_external_id").await?;
+        self.ensure_item_mutations_allowed(item_id, "add_external_id")
+            .await?;
         let scheme = req
             .get("scheme")
             .and_then(|v| v.as_str())
@@ -3079,7 +3101,19 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn blocklist_transfer(&self, info_hash: &str, reason: &str) -> Result<Value> {
-        self.ensure_mutations_allowed("blocklist_transfer").await?;
+        let bindings = self
+            .db
+            .find_transfer_bindings_by_hash(info_hash)
+            .await
+            .unwrap_or_default();
+        if bindings.is_empty() {
+            self.ensure_mutations_allowed("blocklist_transfer").await?;
+        } else {
+            for b in &bindings {
+                self.ensure_item_mutations_allowed(&b.catalog_item_id, "blocklist_transfer")
+                    .await?;
+            }
+        }
         let updated = self.media.blocklist_transfer(info_hash, reason).await?;
         Ok(
             json!({ "ok": true, "info_hash": info_hash, "updated_bindings": updated, "reason": reason }),
@@ -3584,7 +3618,19 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn blocklist_remove(&self, id: &str) -> Result<Value> {
-        self.ensure_mutations_allowed("blocklist_remove").await?;
+        let entry = self
+            .db
+            .list_all_blocklist_entries()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|e| e.id == id);
+        if let Some(item_id) = entry.and_then(|e| e.catalog_item_id) {
+            self.ensure_item_mutations_allowed(&item_id, "blocklist_remove")
+                .await?;
+        } else {
+            self.ensure_mutations_allowed("blocklist_remove").await?;
+        }
         let deleted = self.db.delete_blocklist_entry(id).await?;
         Ok(serde_json::json!({ "deleted": deleted, "id": id }))
     }
@@ -3816,7 +3862,10 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("quality_profile_upsert")
+        let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
+        let kind = monarr_core::MediaKind::parse(kind_str)
+            .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
+        self.ensure_mutations_allowed_for_kind(kind, "quality_profile_upsert")
             .await?;
         let name = req
             .get("name")
@@ -3825,9 +3874,6 @@ impl ControlPlane for MonarrRuntime {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("missing quality profile name".into()))?
             .to_string();
-        let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
-        let kind = monarr_core::MediaKind::parse(kind_str)
-            .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
         let id = req
             .get("id")
             .and_then(Value::as_str)
@@ -3858,7 +3904,10 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn custom_format_upsert(&self, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("custom_format_upsert")
+        let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
+        let kind = monarr_core::MediaKind::parse(kind_str)
+            .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
+        self.ensure_mutations_allowed_for_kind(kind, "custom_format_upsert")
             .await?;
         let name = req
             .get("name")
@@ -3867,9 +3916,6 @@ impl ControlPlane for MonarrRuntime {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("missing custom format name".into()))?
             .to_string();
-        let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
-        let kind = monarr_core::MediaKind::parse(kind_str)
-            .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
         let id = req
             .get("id")
             .and_then(Value::as_str)
@@ -3940,7 +3986,8 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn naming_config_set(&self, kind: monarr_core::MediaKind, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("naming_config_set").await?;
+        self.ensure_mutations_allowed_for_kind(kind, "naming_config_set")
+            .await?;
         self.db.upsert_naming_config(kind, &req).await?;
         Ok(req)
     }
@@ -4354,6 +4401,329 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
         self.media.sonarr_compat_wanted(cutoff, page_size).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+        let effective_dry = match dry_run {
+            Some(v) => v,
+            None => self.config.read().await.media.movie_automation_dry_run,
+        };
+        if !effective_dry {
+            self.ensure_movie_mutations_allowed("movie_rss_sync").await?;
+        }
+        let rep = self.media.run_movie_rss_sync_cycle(dry_run).await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("movie_refresh_metadata")
+            .await?;
+        self.media.refresh_movie_metadata(item_id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_collection_update(&self, id: &str, monitored: bool) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("movie_collection_update")
+            .await?;
+        self.media.update_movie_collection(id, monitored).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_collection_delete(&self, id: &str) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("movie_collection_delete")
+            .await?;
+        self.media.delete_movie_collection(id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_exclusions_list(&self) -> Result<Value> {
+        let rows = self.media.list_movie_exclusions().await?;
+        serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_exclusion_add(&self, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("movie_exclusion_add")
+            .await?;
+        let tmdb_id = body
+            .get("tmdb_id")
+            .or_else(|| body.get("tmdbId"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| MonarrError::Parse("missing 'tmdb_id'".into()))?;
+        let title = body
+            .get("title")
+            .or_else(|| body.get("movieTitle"))
+            .and_then(Value::as_str)
+            .unwrap_or("Excluded Movie")
+            .to_string();
+        let year = body
+            .get("year")
+            .or_else(|| body.get("movieYear"))
+            .and_then(Value::as_u64)
+            .and_then(|y| u16::try_from(y).ok());
+        let row = self.media.add_movie_exclusion(tmdb_id, title, year).await?;
+        serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn movie_exclusion_delete(&self, id: &str) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("movie_exclusion_delete")
+            .await?;
+        let deleted = self.media.delete_movie_exclusion(id).await?;
+        Ok(json!({ "deleted": deleted }))
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn quality_definitions_list(&self, kind: Option<MediaKind>) -> Result<Value> {
+        let target_kind = kind.unwrap_or(MediaKind::Movie);
+        self.media.arr_compat_quality_definitions(target_kind).await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn quality_definition_upsert(&self, body: Value) -> Result<Value> {
+        let kind = body
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(MediaKind::parse)
+            .unwrap_or(MediaKind::Movie);
+        self.ensure_mutations_allowed_for_kind(kind, "quality_definition_upsert")
+            .await?;
+        let row = self
+            .media
+            .arr_compat_quality_definition_upsert(kind, body)
+            .await?;
+        serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn manual_import_preview(
+        &self,
+        folder: &str,
+        kind: Option<MediaKind>,
+    ) -> Result<Value> {
+        self.media
+            .manual_import_preview(std::path::Path::new(folder), kind)
+            .await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn manual_import_execute(&self, body: Value) -> Result<Value> {
+        let items_val = if body.is_array() {
+            body
+        } else {
+            body.get("items")
+                .or_else(|| body.get("files"))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
+        };
+        let items: Vec<monarr_media::ManualImportExecuteItem> = serde_json::from_value(items_val)
+            .map_err(|e| MonarrError::Parse(format!("invalid manual import payload: {e}")))?;
+        self.media.manual_import_execute(items).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_commands_list(&self, domain: &str) -> Result<Value> {
+        self.media.arr_compat_commands_list(domain).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_command_get(&self, domain: &str, id: u64) -> Result<Value> {
+        self.media.arr_compat_command_get(domain, id).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
+        let kind = if domain == "radarr" {
+            MediaKind::Movie
+        } else {
+            MediaKind::Tv
+        };
+        self.ensure_mutations_allowed_for_kind(kind, "arr_compat_command_execute")
+            .await?;
+        self.media.arr_compat_command_execute(domain, body).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_quality_definitions(&self, kind: MediaKind) -> Result<Value> {
+        self.media.arr_compat_quality_definitions(kind).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_custom_formats(&self, kind: MediaKind) -> Result<Value> {
+        self.media.arr_compat_custom_formats(kind).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_lookup(
+        &self,
+        term: &str,
+        tmdb_id: Option<u64>,
+        imdb_id: Option<&str>,
+    ) -> Result<Value> {
+        self.media.radarr_compat_lookup(term, tmdb_id, imdb_id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
+        self.media.radarr_compat_movie_list(tmdb_id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
+        self.media.radarr_compat_movie_get(id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_movie_add")
+            .await?;
+        self.media.radarr_compat_movie_add(body).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_movie_update")
+            .await?;
+        self.media.radarr_compat_movie_update(id, body).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_delete(
+        &self,
+        id: u64,
+        delete_files: bool,
+        add_import_exclusion: bool,
+    ) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_movie_delete")
+            .await?;
+        self.media
+            .radarr_compat_movie_delete(id, delete_files, add_import_exclusion)
+            .await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_files(
+        &self,
+        movie_id: Option<u64>,
+        file_ids: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        self.media.radarr_compat_movie_files(movie_id, file_ids).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_movie_file_delete")
+            .await?;
+        self.media.radarr_compat_movie_file_delete(file_id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_collections(&self) -> Result<Value> {
+        self.media.radarr_compat_collections().await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_collection_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_collection_update")
+            .await?;
+        self.media.radarr_compat_collection_update(id, body).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+        self.media.radarr_compat_exclusions_list().await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_exclusion_add")
+            .await?;
+        self.media.radarr_compat_exclusion_add(body).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_exclusion_delete")
+            .await?;
+        self.media.radarr_compat_exclusion_delete(id).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_root_folders(&self) -> Result<Value> {
+        self.media.arr_compat_root_folders(MediaKind::Movie).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+        self.media.arr_compat_quality_profiles(MediaKind::Movie).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_release_push(&self, body: Value) -> Result<Value> {
+        self.ensure_movie_mutations_allowed("radarr_compat_release_push")
+            .await?;
+        self.media.radarr_compat_release_push(body).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_queue(&self) -> Result<Value> {
+        self.media.radarr_compat_queue().await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_history(&self, page_size: usize) -> Result<Value> {
+        self.media
+            .arr_compat_history(MediaKind::Movie, page_size)
+            .await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.media.radarr_compat_wanted(cutoff, page_size).await
+    }
+
+    #[cfg(feature = "media-movies")]
+    async fn radarr_compat_calendar(
+        &self,
+        start: Option<String>,
+        end: Option<String>,
+    ) -> Result<Value> {
+        let parse_opt = |s: Option<String>| {
+            s.as_deref().and_then(|raw| {
+                chrono::DateTime::parse_from_rfc3339(raw)
+                    .ok()
+                    .map(|d| d.with_timezone(&chrono::Utc))
+            })
+        };
+        self.media
+            .radarr_compat_calendar(parse_opt(start), parse_opt(end))
+            .await
     }
 
     async fn email_status(&self) -> Result<Value> {

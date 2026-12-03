@@ -352,15 +352,6 @@ pub fn resolve_sections_for_import(
     }
 
     if !configured_sections.is_empty() {
-        let p_lower = dest_path.to_string_lossy().to_ascii_lowercase();
-        if !is_movie && configured_sections.len() > 1 {
-            if p_lower.contains("/kids/") && configured_sections.contains(&6) {
-                return vec![("6".to_string(), Some(mapped_dir))];
-            }
-            if !p_lower.contains("/kids/") && configured_sections.contains(&2) {
-                return vec![("2".to_string(), Some(mapped_dir))];
-            }
-        }
         return configured_sections
             .iter()
             .map(|id| (id.to_string(), Some(mapped_dir.clone())))
