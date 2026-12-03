@@ -5110,30 +5110,41 @@ async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetr
     let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events);
     let mut rx = events.subscribe();
     loop {
-        match rx.recv().await {
-            Ok(ev) => {
-                if let Ok(txt) = serde_json::to_string(&ev) {
-                    if socket.send(Message::Text(txt.into())).await.is_err() {
+        tokio::select! {
+            ev_res = rx.recv() => match ev_res {
+                Ok(ev) => {
+                    if let Ok(txt) = serde_json::to_string(&ev) {
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tel.record_ws_error();
+                    let notice = json!({
+                        "type": "stream_lagged",
+                        "skipped": skipped,
+                        "at": chrono::Utc::now(),
+                    });
+                    if socket
+                        .send(Message::Text(notice.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tel.record_ws_error();
-                let notice = json!({
-                    "type": "stream_lagged",
-                    "skipped": skipped,
-                    "at": chrono::Utc::now(),
-                });
-                if socket
-                    .send(Message::Text(notice.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
                 }
+                Some(Ok(_)) => {}
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -8753,5 +8764,59 @@ mod tests {
             .unwrap();
         assert_eq!(*next, 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ws_events_releases_active_guard_on_client_close_without_events() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws/events HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tcp.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("101 Switching Protocols"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let tel_url = format!("http://{addr}/api/v1/web/telemetry");
+        let client = reqwest::Client::new();
+        let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(before["websocket"]["ws_events_active"], 1);
+
+        let _ = tcp.shutdown().await;
+        drop(tcp);
+
+        let mut released = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let after: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+            if after["websocket"]["ws_events_active"] == 0 {
+                released = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(released, "ws_events_active should return to 0 on client close");
     }
 }
