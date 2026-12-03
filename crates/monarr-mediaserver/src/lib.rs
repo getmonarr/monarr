@@ -294,6 +294,23 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn stream_file_region(file: tokio::fs::File, limit: u64) -> Body {
+    let stream = futures::stream::try_unfold((file, limit), |(mut f, rem)| async move {
+        if rem == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let to_read = (rem as usize).min(64 * 1024);
+        let mut buf = vec![0u8; to_read];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some((bytes::Bytes::from(buf), (f, rem - n as u64))))
+    });
+    Body::from_stream(stream)
+}
+
 async fn serve_range_file(
     path: &Path,
     range_hdr: Option<&axum::http::HeaderValue>,
@@ -316,10 +333,8 @@ async fn serve_range_file(
                 .body(Body::empty())
                 .unwrap());
         };
-        let chunk_len = (end - start + 1) as usize;
+        let chunk_len = end - start + 1;
         f.seek(SeekFrom::Start(start)).await?;
-        let mut buf = vec![0u8; chunk_len];
-        f.read_exact(&mut buf).await?;
 
         return Ok(Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -330,17 +345,16 @@ async fn serve_range_file(
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end}/{total_len}"),
             )
-            .body(Body::from(buf))
+            .body(stream_file_region(f, chunk_len))
             .unwrap());
     }
 
-    let data = tokio::fs::read(path).await?;
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string())
-        .body(Body::from(data))
+        .header(header::CONTENT_LENGTH, total_len.to_string())
+        .body(stream_file_region(f, total_len))
         .unwrap())
 }
 
@@ -460,5 +474,90 @@ mod tests {
         )
         .build_hls_transcode_args(&PathBuf::from("in.mkv"), &PathBuf::from("out.m3u8"));
         assert!(args.contains(&"h264_videotoolbox".to_string()));
+    }
+
+    #[tokio::test]
+    async fn streams_full_and_ranged_large_file_in_bounded_chunks() {
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("chunked.mkv");
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&video, &payload).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "cat_chunk".into(),
+            kind: MediaKind::Movie,
+            title: "Chunked Film".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf_chunk".into(),
+            catalog_item_id: "cat_chunk".into(),
+            path: video,
+            size_bytes: payload.len() as u64,
+            dev: 1,
+            ino: 2,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
+        let app = srv.router();
+
+        // Full-file 200 OK stream without Range header
+        let full_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/stream/mf_chunk")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_res.status(), StatusCode::OK);
+        assert_eq!(
+            full_res.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+        let full_bytes = axum::body::to_bytes(full_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(full_bytes.as_ref(), payload.as_slice());
+
+        // Cross-chunk 206 Range request (> 64 KiB)
+        let range_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_chunk/stream")
+                    .header(header::RANGE, "bytes=10000-150000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_res.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 10000-150000/{}", payload.len())
+        );
+        let range_bytes = axum::body::to_bytes(range_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(range_bytes.as_ref(), &payload[10000..=150000]);
     }
 }

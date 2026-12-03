@@ -330,6 +330,14 @@ impl MonarrRuntime {
                 }
             }
         }
+        if let Ok(Some(val)) = db.get_kv("globe:asn_mmdb_path").await {
+            if let Some(p) = val.as_str() {
+                let pb = std::path::PathBuf::from(p);
+                if pb.is_file() {
+                    cfg.globe.geoip_asn_mmdb = Some(pb);
+                }
+            }
+        }
         match crate::email::load_email_config_from_db(&db).await {
             Ok(Some(saved_email)) => {
                 cfg.email = saved_email;
@@ -410,7 +418,11 @@ impl MonarrRuntime {
             feature = "crossseed",
             feature = "guardian"
         ))]
-        let transfers = TransferRouter::new(cfg.clients.clone());
+        let transfers = {
+            let router = TransferRouter::new(cfg.clients.clone());
+            router.set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
+            router
+        };
 
         #[cfg(feature = "bt-native")]
         let bt_native = {
@@ -2130,6 +2142,17 @@ impl ControlPlane for MonarrRuntime {
             if patch.get("general").is_some() {
                 self.media.set_mutation_policy(cfg.general.mutation_policy());
             }
+            #[cfg(any(
+                feature = "bt-native",
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
+            if patch.get("bt_native").is_some() {
+                self.transfers
+                    .set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
+            }
             #[cfg(feature = "plex")]
             self.plex.update_config(&cfg);
             #[cfg(feature = "requests")]
@@ -2947,11 +2970,8 @@ impl ControlPlane for MonarrRuntime {
         let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
         let hints: AddItemMetadataHints = serde_json::from_value(req).unwrap_or_default();
-        if parsed.kind == MediaKind::Tv {
-            self.ensure_tv_mutations_allowed("add_library_item").await?;
-        } else {
-            self.ensure_mutations_allowed("add_library_item").await?;
-        }
+        self.ensure_mutations_allowed_for_kind(parsed.kind, "add_library_item")
+            .await?;
         self.media.add_item_with_hints(parsed, hints).await
     }
 
@@ -3388,6 +3408,9 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_scan(&self, torrent_bytes: Vec<u8>, dry_run: bool) -> Result<Value> {
+        if !dry_run {
+            self.ensure_mutations_allowed("crossseed_scan").await?;
+        }
         let rep = self
             .crossseed
             .try_match_and_inject(&torrent_bytes, dry_run)
@@ -3446,6 +3469,11 @@ impl ControlPlane for MonarrRuntime {
         dry_run: Option<bool>,
         policy: Option<DeletePolicy>,
     ) -> Result<Value> {
+        let cfg_dry_run = self.config.read().await.guardian.dry_run;
+        let effective_dry_run = dry_run.unwrap_or(cfg_dry_run);
+        if !effective_dry_run {
+            self.ensure_mutations_allowed("guardian_prune").await?;
+        }
         let rep = self.guardian.prune(dry_run, policy).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -3843,12 +3871,18 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn scan_subtitles(&self, dry_run: bool) -> Result<Value> {
+        if !dry_run {
+            self.ensure_mutations_allowed("scan_subtitles").await?;
+        }
         let rep = self.bazarr.scan_library(dry_run).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "transcode")]
     async fn plan_transcode(&self, dry_run: Option<bool>) -> Result<Value> {
+        if dry_run == Some(false) {
+            self.ensure_mutations_allowed("plan_transcode").await?;
+        }
         #[cfg(feature = "plex")]
         if dry_run == Some(false) {
             if let Some(reason) = self.plex.should_defer_maintenance() {
@@ -3983,6 +4017,9 @@ impl ControlPlane for MonarrRuntime {
         min_unwatched_days: Option<u32>,
         dry_run: Option<bool>,
     ) -> Result<Value> {
+        if dry_run == Some(false) {
+            self.ensure_mutations_allowed("evaluate_retention").await?;
+        }
         let rep = self
             .maintainerr
             .evaluate_retention(min_unwatched_days, dry_run)
@@ -4123,6 +4160,11 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "notifications")]
     async fn send_test_notification(&self, req: Value) -> Result<Value> {
+        let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
+        if dry_run == Some(false) {
+            self.ensure_mutations_allowed("send_test_notification")
+                .await?;
+        }
         let channel = req
             .get("channel")
             .and_then(|v| v.as_str())
@@ -4135,7 +4177,6 @@ impl ControlPlane for MonarrRuntime {
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("Test event from Monarr Notifiarr module");
-        let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
         let res = self
             .notifiarr
             .dispatch(channel, "manual_test", title, message, dry_run)
@@ -5306,6 +5347,19 @@ impl ControlPlane for MonarrRuntime {
         };
         let items: Vec<monarr_media::ManualImportExecuteItem> = serde_json::from_value(items_val)
             .map_err(|e| MonarrError::Parse(format!("invalid manual import payload: {e}")))?;
+        let mut checked_items = std::collections::HashSet::new();
+        for item in &items {
+            if !checked_items.insert(item.catalog_item_id.clone()) {
+                continue;
+            }
+            if let Ok(Some(cat)) = self.db.get_catalog_item(&item.catalog_item_id).await {
+                self.ensure_mutations_allowed_for_kind(cat.kind, "manual_import_execute")
+                    .await?;
+            } else {
+                self.ensure_mutations_allowed("manual_import_execute")
+                    .await?;
+            }
+        }
         self.media.manual_import_execute(items).await
     }
 
@@ -5494,6 +5548,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn email_configure(&self, body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("email_configure").await?;
         let next = {
             let guard = self.config.read().await;
             crate::email::merge_email_config(&guard.email, &body)?
@@ -5505,6 +5560,8 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn email_provision_muddlemail(&self, body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("email_provision_muddlemail")
+            .await?;
         let prev = self.config.read().await.email.clone();
         let report = crate::email::provision_with_muddlemail(&prev, &body).await?;
         crate::email::save_email_config_to_db(&self.db, &report.config).await?;
@@ -5518,6 +5575,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn email_send(&self, body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("email_send").await?;
         let email_cfg = self.config.read().await.email.clone();
         let recipients = body
             .get("to")
@@ -6014,6 +6072,8 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn onboarding_configure_irc_bridge(&self, body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("onboarding_configure_irc_bridge")
+            .await?;
         let next = {
             let guard = self.config.read().await;
             crate::email::merge_irc_bridge_config(&guard.racer.irc_bridge, &body)?
@@ -6033,6 +6093,8 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn onboarding_provision_irc_bridge(&self, mut body: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("onboarding_provision_irc_bridge")
+            .await?;
         let snapshot = self.config.read().await.clone();
         let mut seed_cfg = snapshot.email.clone();
         seed_cfg.address = None;
@@ -6962,11 +7024,161 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn globe_download_atlas(&self) -> Result<Value> {
+        self.globe_download_atlas_kind("city").await
+    }
+
+    async fn globe_download_atlas_kind(&self, kind: &str) -> Result<Value> {
         let status = self
             .globe
-            .download_free_city_atlas(&self.config, &self.db)
+            .download_free_atlas(kind, &self.config, &self.db)
             .await?;
         serde_json::to_value(status).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn cutover_readiness(&self) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        let policy = cfg.general.mutation_policy();
+        let mode = if !policy.lock_runtime_mutations {
+            "live"
+        } else if policy.allow_tv_in_shadow || policy.allow_movies_in_shadow {
+            "canary_shadow"
+        } else {
+            "shadow_locked"
+        };
+
+        let qbit_cfg = cfg.clients.qbittorrent.as_ref();
+        let qbit_configured = qbit_cfg.is_some();
+        let qbit_read_only = qbit_cfg.map(|q| q.read_only).unwrap_or(true);
+        let qbit_cats = qbit_cfg
+            .map(|q| q.allowed_write_categories.clone())
+            .unwrap_or_default();
+
+        let plex_enabled = cfg.modules.is_enabled(ModuleId::Plex);
+        let plex_configured = cfg
+            .plex
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && cfg
+                .plex
+                .token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let plex_mappings_count = cfg.plex.path_mappings.len();
+        let plex_mappings_valid = cfg.plex.path_mappings.iter().all(|m| {
+            !m.monarr_prefix.trim().is_empty()
+                && std::path::Path::new(m.monarr_prefix.trim()).exists()
+        });
+
+        let tv_canary_count = cfg.media.tv_canary_item_ids.len();
+        let movie_canary_count = cfg.media.movie_canary_item_ids.len();
+        let guardian_locked = cfg.guardian.dry_run || cfg.guardian.lock_dry_run;
+        let bt_strict_mode = format!("{:?}", cfg.bt_native.private_tracker_mode).to_ascii_lowercase();
+        let rss_mib = read_linux_rss_mib();
+
+        let mut checks = Vec::new();
+        checks.push(json!({
+            "id": "shadow_lock",
+            "label": "Mutation Policy",
+            "status": if mode == "shadow_locked" { "warn" } else { "ok" },
+            "detail": match mode {
+                "live" => "Global runtime mutations unlocked".to_string(),
+                "canary_shadow" => format!(
+                    "Shadow Read-Only with scoped unlock (tv={}, movies={})",
+                    policy.allow_tv_in_shadow, policy.allow_movies_in_shadow
+                ),
+                _ => "Shadow Read-Only locked (no live grabs/imports allowed)".to_string(),
+            }
+        }));
+        checks.push(json!({
+            "id": "qbittorrent",
+            "label": "qBittorrent Write Scope",
+            "status": if !qbit_configured { "block" } else if qbit_read_only && qbit_cats.is_empty() { "warn" } else { "ok" },
+            "detail": if !qbit_configured {
+                "qBittorrent not configured".to_string()
+            } else if qbit_read_only {
+                format!("read_only=true, allowed_write_categories={qbit_cats:?}")
+            } else {
+                "read_only=false (full write access)".to_string()
+            }
+        }));
+        checks.push(json!({
+            "id": "plex_paths",
+            "label": "Plex Integration & Path Mappings",
+            "status": if !plex_enabled || !plex_configured { "warn" } else if plex_mappings_count == 0 || !plex_mappings_valid { "warn" } else { "ok" },
+            "detail": format!(
+                "enabled={plex_enabled}, configured={plex_configured}, path_mappings={plex_mappings_count}, roots_exist={plex_mappings_valid}"
+            )
+        }));
+        checks.push(json!({
+            "id": "guardian",
+            "label": "HnR Guardian Dry-Run Guard",
+            "status": if guardian_locked { "ok" } else { "warn" },
+            "detail": format!("dry_run={}, lock_dry_run={}", cfg.guardian.dry_run, cfg.guardian.lock_dry_run)
+        }));
+        checks.push(json!({
+            "id": "bt_whitelist",
+            "label": "Native BT Whitelist Interlock",
+            "status": "ok",
+            "detail": if cfg.bt_native.approved_private_trackers.is_empty() {
+                "BTN/PTP hard-blocked on native_bt (empty approved_private_trackers)".to_string()
+            } else {
+                format!("approved_private_trackers={:?}", cfg.bt_native.approved_private_trackers)
+            }
+        }));
+        checks.push(json!({
+            "id": "memory_headroom",
+            "label": "Container RSS Headroom",
+            "status": match rss_mib {
+                Some(v) if v >= 180.0 => "block",
+                Some(v) if v >= 140.0 => "warn",
+                _ => "ok",
+            },
+            "detail": match rss_mib {
+                Some(v) => format!("{v:.1} MiB RSS (target <= 180 MiB inside 256 MiB limit)"),
+                None => "RSS metric sampled via /proc/self/statm on Linux container".to_string(),
+            }
+        }));
+
+        Ok(json!({
+            "mode": mode,
+            "lock_runtime_mutations": cfg.general.lock_runtime_mutations,
+            "allow_tv_mutations_in_shadow": cfg.general.allow_tv_mutations_in_shadow,
+            "allow_movie_mutations_in_shadow": cfg.general.allow_movie_mutations_in_shadow,
+            "tv_automation": {
+                "enabled": cfg.media.tv_automation_enabled,
+                "dry_run": cfg.media.tv_automation_dry_run,
+                "canary_count": tv_canary_count,
+            },
+            "movie_automation": {
+                "enabled": cfg.media.movie_automation_enabled,
+                "dry_run": cfg.media.movie_automation_dry_run,
+                "canary_count": movie_canary_count,
+            },
+            "qbittorrent": {
+                "configured": qbit_configured,
+                "read_only": qbit_read_only,
+                "allowed_write_categories": qbit_cats,
+            },
+            "guardian": {
+                "dry_run": cfg.guardian.dry_run,
+                "lock_dry_run": cfg.guardian.lock_dry_run,
+            },
+            "racer": {
+                "listen_only": cfg.racer.listen_only,
+            },
+            "plex": {
+                "enabled": plex_enabled,
+                "configured": plex_configured,
+                "path_mappings_count": plex_mappings_count,
+            },
+            "bt_native": {
+                "approved_private_trackers": cfg.bt_native.approved_private_trackers,
+                "strict_mode": bt_strict_mode,
+            },
+            "rss_mib": rss_mib,
+            "checks": checks,
+        }))
     }
 
     async fn globe_geocode(&self, query: &str) -> Result<Value> {
@@ -7816,6 +8028,13 @@ async fn resolve_opt_secret_placeholder(
     if let Some(ref mut s) = field {
         resolve_secret_string_placeholder(db, vault, s).await;
     }
+}
+
+fn read_linux_rss_mib() -> Option<f64> {
+    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
+    let bytes = pages.saturating_mul(4096);
+    Some((bytes as f64) / (1024.0 * 1024.0))
 }
 
 async fn resolve_config_vault_placeholders(

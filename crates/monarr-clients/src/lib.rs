@@ -36,10 +36,26 @@ pub const STRICT_WHITELIST_TRACKERS: &[&str] =
     &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
 
 pub fn is_strict_whitelist_tracker_domain(domain: &str) -> bool {
-    let d = domain.trim().to_ascii_lowercase();
+    let d = domain.trim().to_ascii_lowercase().trim_end_matches('.').to_string();
     STRICT_WHITELIST_TRACKERS
         .iter()
         .any(|r| d == *r || d.ends_with(&format!(".{r}")))
+}
+
+pub fn domain_matches_allowlist(domain: &str, allowlist: &[String]) -> bool {
+    let norm = domain
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_string();
+    if norm.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|entry| {
+        let lowered = entry.trim().to_ascii_lowercase();
+        let pat = lowered.trim_start_matches('.').trim_end_matches('.');
+        !pat.is_empty() && (norm == pat || norm.ends_with(&format!(".{pat}")))
+    })
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -1409,6 +1425,7 @@ impl TransmissionBackend {
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
+    approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
 }
 
 impl TransferRouter {
@@ -1416,7 +1433,31 @@ impl TransferRouter {
         Self {
             cfg: Arc::new(StdRwLock::new(cfg)),
             backends: Arc::new(RwLock::new(Vec::new())),
+            approved_native_trackers: Arc::new(StdRwLock::new(Vec::new())),
         }
+    }
+
+    pub fn set_approved_native_trackers(&self, domains: Vec<String>) {
+        let mut guard = self
+            .approved_native_trackers
+            .write()
+            .expect("transfer router approved trackers lock poisoned");
+        *guard = domains;
+    }
+
+    pub fn approved_native_trackers(&self) -> Vec<String> {
+        self.approved_native_trackers
+            .read()
+            .expect("transfer router approved trackers lock poisoned")
+            .clone()
+    }
+
+    pub fn is_native_bt_tracker_approved(&self, domain: &str) -> bool {
+        let guard = self
+            .approved_native_trackers
+            .read()
+            .expect("transfer router approved trackers lock poisoned");
+        domain_matches_allowlist(domain, &guard)
     }
 
     pub fn cfg_snapshot(&self) -> ExternalClientsConfig {
@@ -1448,9 +1489,12 @@ impl TransferRouter {
         let matches_strict = STRICT_WHITELIST_TRACKERS.iter().any(|strict| {
             key == *strict || key.ends_with(&format!(".{strict}")) || key.contains(strict)
         });
-        if matches_strict && kind == TransferBackendKind::NativeBt {
+        if matches_strict
+            && kind == TransferBackendKind::NativeBt
+            && !self.is_native_bt_tracker_approved(&key)
+        {
             return Err(MonarrError::Policy(format!(
-                "tracker '{key}' requires a staff-whitelisted external BT client; routing to native_bt is prohibited"
+                "tracker '{key}' requires a staff-whitelisted external BT client; routing to native_bt is prohibited until approved in bt_native.approved_private_trackers"
             )));
         }
         let mut cfg = self
@@ -1721,14 +1765,16 @@ impl TransferBackend for TransferRouter {
             }
         }
 
-        // Strict-whitelist interlock: BTN/PTP must never land on native_bt unless an external
-        // whitelisted client is explicitly avoided — fail closed on explicit NativeBt routes,
-        // otherwise reroute to the first registered external BT client.
+        // Strict-whitelist interlock: BTN/PTP must never land on native_bt unless explicitly
+        // authorized in `bt_native.approved_private_trackers` — fail closed on explicit NativeBt
+        // routes, otherwise reroute to the first registered external BT client.
         if let Some(domain) = strict_domain {
-            if target_kind == TransferBackendKind::NativeBt {
+            if target_kind == TransferBackendKind::NativeBt
+                && !self.is_native_bt_tracker_approved(&domain)
+            {
                 if explicit_route {
                     return Err(MonarrError::Policy(format!(
-                        "strict-whitelist tracker '{domain}' refuses native_bt backend; route to a whitelisted external client (qBittorrent/Transmission)"
+                        "strict-whitelist tracker '{domain}' refuses native_bt backend; route to a whitelisted external client (qBittorrent/Transmission) or authorize in bt_native.approved_private_trackers"
                     )));
                 }
                 if let Some(ext) = guard.iter().find(|b| {
@@ -3945,5 +3991,36 @@ mod tests {
         let d2 = qb.sync_maindata().await.unwrap();
         assert_eq!(d2.len(), 1);
         assert_eq!(d2[0].info_hash, "deadbeef01");
+    }
+
+    #[test]
+    fn approved_native_trackers_unlock_only_exact_or_subdomain_matches() {
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        // Default fail-closed for BTN (landof.tv) & PTP (passthepopcorn.me)
+        assert!(router
+            .try_set_tracker_route("landof.tv".into(), TransferBackendKind::NativeBt)
+            .is_err());
+        assert!(router
+            .try_set_tracker_route("passthepopcorn.me".into(), TransferBackendKind::NativeBt)
+            .is_err());
+
+        // Approving broadcasthe.net must NOT implicitly approve landof.tv announce host
+        router.set_approved_native_trackers(vec!["broadcasthe.net".into()]);
+        assert!(router
+            .try_set_tracker_route("landof.tv".into(), TransferBackendKind::NativeBt)
+            .is_err());
+
+        // Approving landof.tv allows exact + subdomain routing while PTP stays blocked
+        router.set_approved_native_trackers(vec!["landof.tv".into()]);
+        assert!(router
+            .try_set_tracker_route("landof.tv".into(), TransferBackendKind::NativeBt)
+            .is_ok());
+        assert!(router
+            .try_set_tracker_route("tracker.landof.tv".into(), TransferBackendKind::NativeBt)
+            .is_ok());
+        assert!(router
+            .try_set_tracker_route("passthepopcorn.me".into(), TransferBackendKind::NativeBt)
+            .is_err());
     }
 }

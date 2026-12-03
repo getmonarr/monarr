@@ -23,6 +23,8 @@ use tracing::{info, warn};
 const MAX_TOKEN_CACHE: usize = 8192;
 const MAX_ATLAS_GZ_BYTES: usize = 160 * 1024 * 1024;
 const MAX_ATLAS_RAW_BYTES: usize = 320 * 1024 * 1024;
+const MAX_ASN_GZ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ASN_RAW_BYTES: usize = 128 * 1024 * 1024;
 const DBIP_ATTRIBUTION: &str = "IP Geolocation by DB-IP (https://db-ip.com, CC BY 4.0)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,10 +137,24 @@ impl GlobeService {
             }
         }
 
-        if let Some(ref asn_path) = cfg.globe.geoip_asn_mmdb {
+        let asn_candidates: Vec<PathBuf> = [
+            cfg.globe.geoip_asn_mmdb.clone(),
+            Some(cfg.general.data_dir.join("geoip").join("dbip-asn-lite.mmdb")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for asn_path in asn_candidates {
             if asn_path.is_file() {
-                if let Err(e) = resolver.reload_asn_from_path(asn_path) {
-                    warn!(path = %asn_path.display(), error = %e, "failed loading GeoIP ASN database");
+                match resolver.reload_asn_from_path(&asn_path) {
+                    Ok(()) => {
+                        info!(path = %asn_path.display(), "loaded offline GeoIP ASN database");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(path = %asn_path.display(), error = %e, "failed loading GeoIP ASN database");
+                    }
                 }
             }
         }
@@ -295,7 +311,7 @@ impl GlobeService {
             city_build_epoch: info.city_build_epoch,
             asn_loaded: info.asn_loaded,
             asn_path: info.asn_path,
-            attribution: if info.city_loaded {
+            attribution: if info.city_loaded || info.asn_loaded {
                 DBIP_ATTRIBUTION.to_string()
             } else {
                 "Built-in ISO-2 Country Centroid Fallback (no City MMDB loaded)".to_string()
@@ -504,9 +520,14 @@ impl GlobeService {
                     },
                 );
 
-                let network_label = loc.asn_org.clone().or_else(|| {
-                    loc.asn.map(|n| format!("AS{n}"))
-                });
+                let network_label = match (&loc.asn, &loc.asn_org) {
+                    (Some(n), Some(org)) if !org.trim().is_empty() => {
+                        Some(format!("AS{n} · {}", org.trim()))
+                    }
+                    (_, Some(org)) if !org.trim().is_empty() => Some(org.trim().to_string()),
+                    (Some(n), None) => Some(format!("AS{n}")),
+                    _ => None,
+                };
 
                 peers_out.push(GlobePeerView {
                     peer_token,
@@ -668,21 +689,101 @@ impl GlobeService {
         Ok(count)
     }
 
-    pub async fn download_free_city_atlas(
+    pub async fn download_free_atlas(
         &self,
+        kind: &str,
         cfg_lock: &Arc<RwLock<MonarrConfig>>,
         db: &Database,
     ) -> Result<GlobeAtlasStatus> {
+        let norm = kind.trim().to_ascii_lowercase();
+        let (want_city, want_asn) = match norm.as_str() {
+            "" | "city" => (true, false),
+            "asn" => (false, true),
+            "both" | "all" => (true, true),
+            other => {
+                return Err(MonarrError::Parse(format!(
+                    "unsupported atlas kind '{other}' (expected 'city', 'asn', or 'both')"
+                )));
+            }
+        };
+
         let _dl_guard = self.atlas_download_lock.try_lock().map_err(|_| {
-            MonarrError::Network("city atlas download already in progress; please wait".into())
+            MonarrError::Network("atlas download already in progress; please wait".into())
         })?;
 
         let data_dir = cfg_lock.read().await.general.data_dir.clone();
         let geoip_dir = data_dir.join("geoip");
         std::fs::create_dir_all(&geoip_dir)?;
 
+        if want_city {
+            let (target_path, reader) = Self::download_single_dbip_mmdb(
+                "dbip-city-lite",
+                "dbip-city-lite.mmdb",
+                MAX_ATLAS_GZ_BYTES,
+                MAX_ATLAS_RAW_BYTES,
+                &geoip_dir,
+            )
+            .await?;
+
+            self.resolver
+                .reload_city_from_reader(reader, Some(target_path.display().to_string()));
+
+            let path_str = target_path.display().to_string();
+            db.set_kv(
+                "globe:city_mmdb_path",
+                &serde_json::Value::String(path_str.clone()),
+            )
+            .await?;
+            let is_auto_home = {
+                let mut cfg = cfg_lock.write().await;
+                cfg.globe.geoip_city_mmdb = Some(target_path);
+                cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()
+            };
+            if is_auto_home {
+                let _ = self.detect_wan_home(true).await;
+            }
+            info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
+        }
+
+        if want_asn {
+            let (target_path, reader) = Self::download_single_dbip_mmdb(
+                "dbip-asn-lite",
+                "dbip-asn-lite.mmdb",
+                MAX_ASN_GZ_BYTES,
+                MAX_ASN_RAW_BYTES,
+                &geoip_dir,
+            )
+            .await?;
+
+            self.resolver
+                .reload_asn_from_reader(reader, Some(target_path.display().to_string()));
+
+            let path_str = target_path.display().to_string();
+            db.set_kv(
+                "globe:asn_mmdb_path",
+                &serde_json::Value::String(path_str.clone()),
+            )
+            .await?;
+            {
+                let mut cfg = cfg_lock.write().await;
+                cfg.globe.geoip_asn_mmdb = Some(target_path);
+            }
+            info!(path = %path_str, "installed and activated DB-IP Lite ASN MMDB atlas");
+        }
+
+        Ok(self.atlas_status())
+    }
+
+    async fn download_single_dbip_mmdb(
+        prefix: &str,
+        filename: &str,
+        max_gz_bytes: usize,
+        max_raw_bytes: usize,
+        geoip_dir: &Path,
+    ) -> Result<(PathBuf, MmdbReader)> {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(300))
             .user_agent("Monarr/0.1.0")
             .build()
             .map_err(|e| MonarrError::Network(e.to_string()))?;
@@ -691,20 +792,22 @@ impl GlobeService {
         let prev_month = now - ChronoDuration::days(now.day() as i64 + 1);
         let candidates = [
             format!(
-                "https://download.db-ip.com/free/dbip-city-lite-{:04}-{:02}.mmdb.gz",
+                "https://download.db-ip.com/free/{prefix}-{:04}-{:02}.mmdb.gz",
                 now.year(),
                 now.month()
             ),
             format!(
-                "https://download.db-ip.com/free/dbip-city-lite-{:04}-{:02}.mmdb.gz",
+                "https://download.db-ip.com/free/{prefix}-{:04}-{:02}.mmdb.gz",
                 prev_month.year(),
                 prev_month.month()
             ),
         ];
 
-        let gz_tmp_path = geoip_dir.join("dbip-city-lite.mmdb.gz.part");
-        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
-        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
+        let gz_tmp_path = geoip_dir.join(format!("{filename}.gz.part"));
+        let tmp_path = geoip_dir.join(format!("{filename}.tmp"));
+        let target_path = geoip_dir.join(filename);
+        let _ = std::fs::remove_file(&gz_tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
 
         let mut downloaded_gz = false;
         let mut last_err = String::new();
@@ -712,10 +815,10 @@ impl GlobeService {
             match http.get(url).send().await {
                 Ok(mut resp) if resp.status().is_success() => {
                     if let Some(len) = resp.content_length() {
-                        if len as usize > MAX_ATLAS_GZ_BYTES {
+                        if len as usize > max_gz_bytes {
                             return Err(MonarrError::Network(format!(
-                                "atlas download exceeds {} MB safety limit",
-                                MAX_ATLAS_GZ_BYTES / (1024 * 1024)
+                                "{prefix} download exceeds {} MB safety limit",
+                                max_gz_bytes / (1024 * 1024)
                             )));
                         }
                     }
@@ -729,7 +832,7 @@ impl GlobeService {
                         MonarrError::Network(format!("atlas download failed: {e}"))
                     })? {
                         total_written = total_written.saturating_add(chunk.len());
-                        if total_written > MAX_ATLAS_GZ_BYTES {
+                        if total_written > max_gz_bytes {
                             drop(writer);
                             let _ = std::fs::remove_file(&gz_tmp_path);
                             return Err(MonarrError::Network(
@@ -754,9 +857,11 @@ impl GlobeService {
                     break;
                 }
                 Ok(resp) => {
+                    let _ = std::fs::remove_file(&gz_tmp_path);
                     last_err = format!("{url} -> HTTP {}", resp.status());
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_file(&gz_tmp_path);
                     last_err = format!("{url} -> {e}");
                 }
             }
@@ -765,14 +870,14 @@ impl GlobeService {
         if !downloaded_gz {
             let _ = std::fs::remove_file(&gz_tmp_path);
             return Err(MonarrError::Network(format!(
-                "failed downloading DB-IP Lite City atlas: {last_err}"
+                "failed downloading DB-IP Lite {prefix}: {last_err}"
             )));
         }
 
         let gz_src = gz_tmp_path.clone();
         let raw_dst = tmp_path.clone();
         tokio::task::spawn_blocking(move || {
-            decompress_gz_file_bounded(&gz_src, &raw_dst, MAX_ATLAS_RAW_BYTES)
+            decompress_gz_file_bounded(&gz_src, &raw_dst, max_raw_bytes)
         })
         .await
         .map_err(|e| {
@@ -793,26 +898,7 @@ impl GlobeService {
         }
 
         let reader = MmdbReader::from_file(&target_path)?;
-        self.resolver
-            .reload_city_from_reader(reader, Some(target_path.display().to_string()));
-
-        let path_str = target_path.display().to_string();
-        db.set_kv(
-            "globe:city_mmdb_path",
-            &serde_json::Value::String(path_str.clone()),
-        )
-        .await?;
-        let is_auto_home = {
-            let mut cfg = cfg_lock.write().await;
-            cfg.globe.geoip_city_mmdb = Some(target_path);
-            cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()
-        };
-        if is_auto_home {
-            let _ = self.detect_wan_home(true).await;
-        }
-
-        info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
-        Ok(self.atlas_status())
+        Ok((target_path, reader))
     }
 
     pub async fn geocode_location(&self, query: &str) -> Result<Vec<serde_json::Value>> {

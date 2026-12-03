@@ -788,8 +788,18 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_download_atlas(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+    async fn globe_download_atlas_kind(&self, kind: &str) -> Result<Value> {
+        if kind.trim().eq_ignore_ascii_case("city") {
+            self.globe_download_atlas().await
+        } else {
+            Err(MonarrError::ModuleUnavailable("globe".into()))
+        }
+    }
     async fn globe_geocode(&self, _query: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn cutover_readiness(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("system".into()))
     }
 
     // -------------------------------------------------------------------------

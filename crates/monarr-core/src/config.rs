@@ -1620,11 +1620,20 @@ impl Default for IntegrityModuleConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CollectionsModuleConfig {
     pub apply_overlays: bool,
     pub dry_run: bool,
+}
+
+impl Default for CollectionsModuleConfig {
+    fn default() -> Self {
+        Self {
+            apply_overlays: false,
+            dry_run: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2202,5 +2211,14 @@ mod tests {
         assert!(parsed.modules.horizon);
         assert_eq!(parsed.horizon.lookahead_days, 14);
         assert!(!parsed.horizon.curator.enabled);
+    }
+
+    #[test]
+    fn collections_module_defaults_dry_run_true() {
+        let def = CollectionsModuleConfig::default();
+        assert!(def.dry_run);
+        assert!(!def.apply_overlays);
+        let from_empty_toml: CollectionsModuleConfig = toml::from_str("").unwrap();
+        assert!(from_empty_toml.dry_run);
     }
 }

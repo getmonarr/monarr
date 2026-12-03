@@ -1839,6 +1839,7 @@ fn build_router_with_telemetry(
         .route("/healthz", get(healthz))
         .route("/", get(index_html))
         .route("/api/v1/status", get(api_status))
+        .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
         .route("/api/v1/modules", get(api_modules_list))
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
@@ -2415,6 +2416,16 @@ async fn api_status(State(st): State<WebAppState>, headers: HeaderMap) -> Respon
     match st.control.status_json().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_cutover_readiness(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.cutover_readiness().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
