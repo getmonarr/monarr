@@ -218,6 +218,7 @@
    status: null,
    drift: null,
    driftBucket: 'missing_in_plex',
+   oauthPhase: 'idle',
    pinPollTimer: null,
    pinId: null,
    servers: [],
@@ -634,6 +635,7 @@
   document.getElementById('status-pill').textContent = `${s.running_modules}/${s.compiled_modules} modules`;
   document.getElementById('shadow-pill').classList.toggle('hidden', !state.mutationsLocked);
   renderTopbarBadges(state.lastClients);
+  if (state.activeTab === 'plex') updatePlexOAuthUi();
  }
  function renderTopbarBadges(clients) {
   const cb = document.getElementById('client-badges');
@@ -8928,6 +8930,7 @@
     hp.className = 'pill info'; hp.textContent = 'Configured';
    }
   }
+  updatePlexOAuthUi();
   const sessMeta = document.getElementById('plex-sessions-meta');
   const sessList = document.getElementById('plex-sessions-list');
   const sessions = st.active_sessions || [];
@@ -8995,12 +8998,129 @@
   if (box) box.appendChild(makePlexMappingRow('', ''));
  };
 
+ function updatePlexOAuthUi() {
+  const btn = document.getElementById('plex-oauth-btn');
+  const statusPill = document.getElementById('plex-oauth-status-pill');
+  const st = state.plex.status;
+  const phase = state.plex.oauthPhase || 'idle';
+  const locked = Boolean(state.mutationsLocked);
+
+  if (phase === 'starting') {
+   if (statusPill) {
+    statusPill.className = 'pill info';
+    statusPill.textContent = 'Starting PIN...';
+   }
+   if (btn) {
+    btn.className = 'btn sm';
+    btn.textContent = 'Sign in with Plex';
+    btn.disabled = true;
+    btn.title = 'Requesting Plex PIN...';
+   }
+   return;
+  }
+
+  if (phase === 'polling') {
+   if (statusPill) {
+    statusPill.className = 'pill info';
+    statusPill.textContent = 'Waiting for Plex...';
+   }
+   if (btn) btn.classList.add('hidden');
+   return;
+  }
+
+  if (phase === 'authenticated') {
+   if (statusPill) {
+    statusPill.className = 'pill ok';
+    statusPill.textContent = 'Plex Authorized';
+   }
+   if (btn) btn.classList.add('hidden');
+   return;
+  }
+
+  if (phase === 'connecting') {
+   if (statusPill) {
+    statusPill.className = 'pill info';
+    statusPill.textContent = 'Connecting...';
+   }
+   if (btn) btn.classList.add('hidden');
+   return;
+  }
+
+  if (btn) btn.classList.remove('hidden');
+  if (st?.configured && st.health?.state === 'connected') {
+   if (statusPill) {
+    statusPill.className = 'pill ok';
+    statusPill.textContent = 'Signed In';
+   }
+   if (btn) {
+    btn.className = 'btn sm' + (locked ? ' btn-locked' : '');
+    btn.textContent = 'Reconnect Plex';
+    btn.disabled = locked;
+    btn.title = locked ? 'Disabled in Shadow Read-Only mode' : 'Re-authenticate with Plex.tv to refresh token or switch servers';
+   }
+  } else if (st?.configured && st.health?.state === 'auth_failed') {
+   if (statusPill) {
+    statusPill.className = 'pill bad';
+    statusPill.textContent = 'Auth Failed';
+   }
+   if (btn) {
+    btn.className = 'btn sm primary' + (locked ? ' btn-locked' : '');
+    btn.textContent = 'Re-sign in with Plex';
+    btn.disabled = locked;
+    btn.title = locked ? 'Disabled in Shadow Read-Only mode' : 'Stored Plex token was rejected — sign in with Plex.tv again';
+   }
+  } else if (st?.configured) {
+   if (statusPill) {
+    statusPill.className = st.health?.state === 'degraded' ? 'pill warn' : 'pill info';
+    statusPill.textContent = 'Token Stored';
+   }
+   if (btn) {
+    btn.className = 'btn sm' + (locked ? ' btn-locked' : '');
+    btn.textContent = 'Reconnect Plex';
+    btn.disabled = locked;
+    btn.title = locked ? 'Disabled in Shadow Read-Only mode' : 'Re-authenticate with Plex.tv to refresh token or switch servers';
+   }
+  } else {
+   if (statusPill) {
+    statusPill.className = 'pill hidden';
+    statusPill.textContent = '';
+   }
+   if (btn) {
+    btn.className = 'btn sm primary' + (locked ? ' btn-locked' : '');
+    btn.textContent = 'Sign in with Plex';
+    btn.disabled = locked;
+    btn.title = locked ? 'Disabled in Shadow Read-Only mode' : 'Sign in with Plex.tv using PIN OAuth';
+   }
+  }
+ }
+
+ function cancelPlexPinOAuth() {
+  if (state.plex.pinPollTimer) { clearInterval(state.plex.pinPollTimer); state.plex.pinPollTimer = null; }
+  state.plex.pinId = null;
+  state.plex.servers = [];
+  state.plex.oauthPhase = 'idle';
+  const box = document.getElementById('plex-oauth-box');
+  if (box) {
+   box.classList.add('hidden');
+   box.replaceChildren();
+  }
+  updatePlexOAuthUi();
+ }
+
  window.startPlexPinOAuth = async () => {
+  if (state.mutationsLocked) {
+   toast('Disabled in Shadow Read-Only mode', 'warn');
+   return;
+  }
   const box = document.getElementById('plex-oauth-box');
   if (state.plex.pinPollTimer) { clearInterval(state.plex.pinPollTimer); state.plex.pinPollTimer = null; }
+  state.plex.oauthPhase = 'starting';
+  updatePlexOAuthUi();
   try {
    const pin = await apiJson('/api/v1/plex/auth/pin', { method: 'POST' });
    state.plex.pinId = pin.id;
+   state.plex.oauthPhase = 'polling';
+   updatePlexOAuthUi();
    const safeAuth = safeHttpsUrl(pin.auth_url);
    if (box) {
     box.classList.remove('hidden');
@@ -9009,7 +9129,10 @@
       el('strong', { text: `PIN Code: ${pin.code}` }),
       pill('Waiting for Plex.tv sign-in...', 'info')
      ),
-     safeAuth ? el('a', { class: 'btn sm primary', href: safeAuth, target: '_blank', rel: 'noopener noreferrer', text: 'Open Plex Sign-In Page' }) : null
+     el('div', { class: 'flex', style: 'gap:6px;' },
+      safeAuth ? el('a', { class: 'btn sm primary', href: safeAuth, target: '_blank', rel: 'noopener noreferrer', text: 'Open Plex Sign-In Page' }) : null,
+      el('button', { class: 'btn sm', type: 'button', onclick: () => cancelPlexPinOAuth(), text: 'Cancel' })
+     )
     );
    }
    if (safeAuth) window.open(safeAuth, '_blank', 'noopener,noreferrer');
@@ -9020,38 +9143,100 @@
       clearInterval(state.plex.pinPollTimer);
       state.plex.pinPollTimer = null;
       state.plex.servers = res.servers || [];
+      state.plex.oauthPhase = 'authenticated';
+      updatePlexOAuthUi();
       if (box) {
-       const sel = el('select', { id: 'plex-oauth-server-sel', style: 'flex:1;' },
-        ...state.plex.servers.map(srv => el('option', {
-         value: srv.recommended_url || '',
-         text: `${srv.name} (${srv.recommended_url || 'no URL'})`,
-        }))
-       );
+       const sel = state.plex.servers.length > 0
+        ? el('select', { id: 'plex-oauth-server-sel', style: 'flex:1;' },
+         ...state.plex.servers.map(srv => el('option', {
+          value: srv.recommended_url || '',
+          text: `${srv.name} (${srv.recommended_url || 'no URL'})`,
+         }))
+        )
+        : null;
+       const statusText = state.plex.servers.length > 0
+        ? `Authenticated! Select your Plex server (${state.plex.servers.length} found):`
+        : 'Authenticated! No Plex servers listed — click Connect Server to seal token for your configured Server URL:';
        box.replaceChildren(
-        el('div', { class: 'small ok', style: 'margin-bottom:6px;', text: `Authenticated! Select your Plex server (${state.plex.servers.length} found):` }),
+        el('div', { class: 'small ok', style: 'margin-bottom:6px;', text: statusText }),
         el('div', { class: 'flex', style: 'gap:6px;' },
          sel,
-         el('button', { class: 'btn sm primary', type: 'button', onclick: () => connectPlexServer(pin.id, sel.value), text: 'Connect Server' })
-        )
+         el('button', {
+          id: 'plex-oauth-connect-btn',
+          class: 'btn sm primary',
+          type: 'button',
+          onclick: () => connectPlexServer(pin.id, sel ? sel.value : ''),
+          text: 'Connect Server',
+         }),
+         el('button', { class: 'btn sm', type: 'button', onclick: () => cancelPlexPinOAuth(), text: 'Cancel' })
+        ),
+        el('div', { id: 'plex-oauth-err', class: 'small bad hidden', style: 'margin-top:6px;' })
        );
       }
      }
     } catch (_) {}
    }, 2500);
-  } catch (_) {}
+  } catch (_) {
+   state.plex.oauthPhase = 'idle';
+   updatePlexOAuthUi();
+  }
  };
 
  async function connectPlexServer(pinId, serverUrl) {
+  const connectBtn = document.getElementById('plex-oauth-connect-btn');
+  const errEl = document.getElementById('plex-oauth-err');
+  state.plex.oauthPhase = 'connecting';
+  updatePlexOAuthUi();
+  if (connectBtn) {
+   connectBtn.disabled = true;
+   connectBtn.textContent = 'Connecting...';
+  }
+  if (errEl) {
+   errEl.classList.add('hidden');
+   errEl.textContent = '';
+  }
   try {
    const q = new URLSearchParams({ apply: 'true', server_url: serverUrl || '' });
    const res = await apiJson(`/api/v1/plex/auth/pin/${encodeURIComponent(pinId)}?${q.toString()}`);
-   if (res.applied) {
+   if (res && res.applied) {
     toast('Plex server connected & token sealed in vault', 'ok');
-    document.getElementById('plex-cfg-url').value = res.applied_url || serverUrl || '';
+    const urlInp = document.getElementById('plex-cfg-url');
+    if (urlInp) urlInp.value = res.applied_url || serverUrl || '';
+    state.plex.pinId = null;
+    state.plex.servers = [];
+    state.plex.oauthPhase = 'idle';
+    const box = document.getElementById('plex-oauth-box');
+    if (box) {
+     box.classList.add('hidden');
+     box.replaceChildren();
+    }
+    updatePlexOAuthUi();
     await loadPlexTab();
     await syncPlexIndexNow();
+   } else {
+    state.plex.oauthPhase = 'authenticated';
+    updatePlexOAuthUi();
+    if (connectBtn) {
+     connectBtn.disabled = false;
+     connectBtn.textContent = 'Connect Server';
+    }
+    if (errEl) {
+     errEl.textContent = 'Plex credentials were not applied. Try again or save manually.';
+     errEl.classList.remove('hidden');
+    }
    }
-  } catch (_) {}
+  } catch (e) {
+   state.plex.oauthPhase = 'authenticated';
+   updatePlexOAuthUi();
+   if (connectBtn) {
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Connect Server';
+   }
+   if (errEl) {
+    errEl.textContent = (e && e.message) || 'Failed to connect Plex server';
+    errEl.classList.remove('hidden');
+   }
+  }
  }
 
  window.testPlexConnection = async () => {
