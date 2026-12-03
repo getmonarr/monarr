@@ -11,9 +11,9 @@ use monarr_core::DeletePolicy;
 #[cfg(feature = "indexers")]
 use monarr_core::SearchQuery;
 use monarr_core::{
-    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, ModuleDescriptor,
-    ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry, SecretString,
-    SecretVault, KNOWN_SECRETS,
+    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, MediaKind,
+    ModuleDescriptor, ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry,
+    SecretString, SecretVault, KNOWN_SECRETS,
 };
 #[cfg(any(
     feature = "bt-native",
@@ -33,7 +33,7 @@ use monarr_core::{
     feature = "media-books",
     feature = "media-subtitles"
 ))]
-use monarr_core::{CatalogItem, MediaKind};
+use monarr_core::CatalogItem;
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, ModuleRegistry};
 use monarr_storage::StorageEngine;
@@ -1733,13 +1733,6 @@ impl MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
     async fn ensure_item_mutations_allowed(&self, item_id: &str, action: &str) -> Result<()> {
         let kind_opt = self
             .db
