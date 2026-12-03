@@ -6849,6 +6849,9 @@ mod tests {
         async fn sonarr_compat_tag_create(&self, label: &str) -> Result<Value> {
             Ok(json!({ "id": 11, "label": label }))
         }
+        async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+            Ok(json!({ "id": if domain == "radarr" { 22 } else { 11 }, "label": label, "domain": domain }))
+        }
         async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
             Ok(json!({ "ok": true, "command": body["name"] }))
         }
@@ -9659,6 +9662,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(post_movie.status(), StatusCode::CREATED);
+
+        let post_tag = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/radarr/api/v3/tag")
+                    .header("X-Api-Key", "radarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "label": "4k-hdr" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_tag.status(), StatusCode::CREATED);
+        let tag_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(post_tag.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tag_json["domain"], "radarr");
 
         let put_movie = app
             .clone()

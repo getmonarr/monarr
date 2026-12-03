@@ -336,6 +336,9 @@ pub struct TorrentRuntimeEntry {
     pub last_dead_sweep_at: Mutex<Option<Instant>>,
     pub dial_notify: Arc<Notify>,
     pub piece_buf_pool: Arc<PieceBufferPool>,
+    pub lifecycle_epoch: AtomicU64,
+    pub announce_lock: Arc<tokio::sync::Mutex<()>>,
+    pub pending_stop_cancel: Mutex<Option<CancellationToken>>,
     pub epoch: Instant,
     next_peer_key: AtomicU64,
 }
@@ -393,8 +396,23 @@ impl TorrentRuntimeEntry {
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
             piece_buf_pool: Arc::new(PieceBufferPool::new(96)),
+            lifecycle_epoch: AtomicU64::new(0),
+            announce_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_stop_cancel: Mutex::new(None),
             epoch: Instant::now(),
             next_peer_key: AtomicU64::new(1),
+        }
+    }
+
+    pub fn advance_lifecycle_epoch(&self) -> u64 {
+        self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn cancel_pending_stop(&self) {
+        if let Ok(mut g) = self.pending_stop_cancel.lock() {
+            if let Some(tok) = g.take() {
+                tok.cancel();
+            }
         }
     }
 
@@ -681,6 +699,20 @@ pub struct SwarmCoordinator {
     dial_limiter: Option<Arc<DialRateLimiter>>,
     half_open_sem: Option<Arc<tokio::sync::Semaphore>>,
     ipv6_disabled_until: Arc<Mutex<Option<Instant>>>,
+    detached_stop_inflight: Arc<AtomicUsize>,
+    detached_stop_notify: Arc<Notify>,
+}
+
+struct DetachedStopGuard {
+    inflight: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for DetachedStopGuard {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
 }
 
 impl SwarmCoordinator {
@@ -729,6 +761,24 @@ impl SwarmCoordinator {
             dial_limiter,
             half_open_sem,
             ipv6_disabled_until: Arc::new(Mutex::new(None)),
+            detached_stop_inflight: Arc::new(AtomicUsize::new(0)),
+            detached_stop_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn detached_stop_inflight_count(&self) -> usize {
+        self.detached_stop_inflight.load(Ordering::Acquire)
+    }
+
+    pub async fn drain_detached_stops(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while self.detached_stop_inflight.load(Ordering::Acquire) > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            let _ = tokio::time::timeout(remaining, self.detached_stop_notify.notified()).await;
         }
     }
 
@@ -1080,6 +1130,49 @@ impl SwarmCoordinator {
         event: AnnounceEvent,
         force_ignore_min_interval: bool,
     ) -> Option<String> {
+        self.announce_event_with_guard(entry, event, force_ignore_min_interval, None, None)
+            .await
+    }
+
+    async fn announce_event_with_guard(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        event: AnnounceEvent,
+        force_ignore_min_interval: bool,
+        expected_epoch: Option<u64>,
+        cancel_tok: Option<&CancellationToken>,
+    ) -> Option<String> {
+        if let Some(tok) = cancel_tok {
+            if tok.is_cancelled() {
+                return None;
+            }
+        }
+        if let Some(exp) = expected_epoch {
+            if entry.lifecycle_epoch.load(Ordering::Acquire) != exp {
+                return None;
+            }
+        }
+
+        let _ann_guard = if let Some(tok) = cancel_tok {
+            tokio::select! {
+                _ = tok.cancelled() => return None,
+                g = entry.announce_lock.lock() => g,
+            }
+        } else {
+            entry.announce_lock.lock().await
+        };
+
+        if let Some(tok) = cancel_tok {
+            if tok.is_cancelled() {
+                return None;
+            }
+        }
+        if let Some(exp) = expected_epoch {
+            if entry.lifecycle_epoch.load(Ordering::Acquire) != exp {
+                return None;
+            }
+        }
+
         let urls = entry.metainfo.all_announce_urls();
         if urls.is_empty() {
             return None;
@@ -1123,6 +1216,16 @@ impl SwarmCoordinator {
         let mut last_url = urls[0].clone();
         let t_start = Instant::now();
         for offset in 0..urls.len() {
+            if let Some(tok) = cancel_tok {
+                if tok.is_cancelled() {
+                    return None;
+                }
+            }
+            if let Some(exp) = expected_epoch {
+                if entry.lifecycle_epoch.load(Ordering::Acquire) != exp {
+                    return None;
+                }
+            }
             let idx = (start_tier + offset) % urls.len();
             let url = urls[idx].clone();
             last_url = url.clone();
@@ -1145,15 +1248,25 @@ impl SwarmCoordinator {
                 },
                 key: Some(prepared.key.clone()),
             };
-            match announce(&self.http, &params, timeout).await {
+            let ann_res = if let Some(tok) = cancel_tok {
+                tokio::select! {
+                    _ = tok.cancelled() => return None,
+                    r = announce(&self.http, &params, timeout) => r,
+                }
+            } else {
+                announce(&self.http, &params, timeout).await
+            };
+            match ann_res {
                 Ok(resp) => {
                     let latency_ms = t_start.elapsed().as_millis() as u64;
                     let stale_stopped = prepared.event == AnnounceEvent::Stopped
-                        && entry
+                        && (expected_epoch.is_some_and(|exp| {
+                            entry.lifecycle_epoch.load(Ordering::Acquire) != exp
+                        }) || entry
                             .swarm_cancel
                             .lock()
                             .map(|g| g.is_some())
-                            .unwrap_or(false);
+                            .unwrap_or(false));
                     if !stale_stopped {
                         entry.merge_peer_candidates_with_priority(&resp.peers, port, true);
                         if let Ok(mut tr) = entry.tracker.lock() {
@@ -1212,11 +1325,13 @@ impl SwarmCoordinator {
         let err_str = last_err.unwrap_or_else(|| "unknown".into());
         let latency_ms = t_start.elapsed().as_millis() as u64;
         let stale_stopped = prepared.event == AnnounceEvent::Stopped
-            && entry
+            && (expected_epoch.is_some_and(|exp| {
+                entry.lifecycle_epoch.load(Ordering::Acquire) != exp
+            }) || entry
                 .swarm_cancel
                 .lock()
                 .map(|g| g.is_some())
-                .unwrap_or(false);
+                .unwrap_or(false));
         if !stale_stopped {
             if let Ok(mut tr) = entry.tracker.lock() {
                 tr.commit_announce_failure(
@@ -1249,6 +1364,7 @@ impl SwarmCoordinator {
         entry: Arc<TorrentRuntimeEntry>,
         initial_announce_delay: Duration,
     ) {
+        entry.cancel_pending_stop();
         if let Ok(mut pk) = entry.picker.lock() {
             pk.set_runtime_hooks(
                 Arc::clone(&self.dials),
@@ -1401,11 +1517,23 @@ impl SwarmCoordinator {
         if let Some(tok) = prev {
             tok.cancel();
         }
-        if let Ok(mut peers) = entry.peers.lock() {
-            for p in peers.values() {
-                p.cancel.cancel();
+        let drained: Vec<(u64, Bitfield)> = if let Ok(mut peers) = entry.peers.lock() {
+            peers
+                .drain()
+                .map(|(k, p)| {
+                    p.cancel.cancel();
+                    (k, p.peer_bf)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !drained.is_empty() {
+            if let Ok(mut picker) = entry.picker.lock() {
+                for (peer_key, bf) in drained {
+                    picker.on_peer_disconnected(peer_key, &bf);
+                }
             }
-            peers.clear();
         }
         entry.piece_buf_pool.clear();
     }
@@ -1413,31 +1541,45 @@ impl SwarmCoordinator {
     pub async fn stop_swarm(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         Self::cancel_swarm_and_peers(entry);
         if flush_stopped {
+            let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let _ = self
-                .announce_event(entry, AnnounceEvent::Stopped, true)
+                .announce_event_with_guard(entry, AnnounceEvent::Stopped, true, Some(stop_epoch), None)
                 .await;
         }
     }
 
     /// Stop the swarm and disconnect peers immediately, dispatching any `event=stopped`
-    /// tracker announce in a background task so interactive control requests do not block
-    /// on slow or unresponsive trackers.
+    /// tracker announce in a tracked background task guarded by `lifecycle_epoch` + `announce_lock`.
     pub fn stop_swarm_detached(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         Self::cancel_swarm_and_peers(entry);
         if flush_stopped {
+            let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+            let stop_tok = CancellationToken::new();
+            if let Ok(mut g) = entry.pending_stop_cancel.lock() {
+                if let Some(old) = g.replace(stop_tok.clone()) {
+                    old.cancel();
+                }
+            }
+            self.detached_stop_inflight.fetch_add(1, Ordering::AcqRel);
+            let guard = DetachedStopGuard {
+                inflight: Arc::clone(&self.detached_stop_inflight),
+                notify: Arc::clone(&self.detached_stop_notify),
+            };
             let coord = self.clone();
             let entry = Arc::clone(entry);
             tokio::spawn(async move {
-                if entry
-                    .swarm_cancel
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false)
-                {
+                let _guard = guard;
+                if stop_tok.is_cancelled() || entry.lifecycle_epoch.load(Ordering::Acquire) != stop_epoch {
                     return;
                 }
                 let _ = coord
-                    .announce_event(&entry, AnnounceEvent::Stopped, true)
+                    .announce_event_with_guard(
+                        &entry,
+                        AnnounceEvent::Stopped,
+                        true,
+                        Some(stop_epoch),
+                        Some(&stop_tok),
+                    )
                     .await;
             });
         }
@@ -2113,7 +2255,11 @@ impl SwarmCoordinator {
                         return;
                     }
                 }
-                if writer.flush().await.is_err() {
+                let flush_res = tokio::select! {
+                    _ = writer_cancel.cancelled() => break,
+                    r = tokio::time::timeout(Duration::from_millis(500), writer.flush()) => r,
+                };
+                if !matches!(flush_res, Ok(Ok(()))) {
                     break;
                 }
                 if batch_upload_bytes > 0 {
@@ -2739,6 +2885,7 @@ impl SwarmCoordinator {
                                     .fetch_add(piece_bytes, Ordering::Relaxed);
                                 let coord = self.clone();
                                 let ent = Arc::clone(entry);
+                                let write_epoch = ent.lifecycle_epoch.load(Ordering::Acquire);
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     let res = coord
@@ -2762,6 +2909,7 @@ impl SwarmCoordinator {
                                             p_idx,
                                             piece_bytes,
                                             contributors,
+                                            write_epoch,
                                             res,
                                         )
                                         .await;
@@ -2810,10 +2958,22 @@ impl SwarmCoordinator {
         p_idx: u32,
         piece_bytes: u64,
         contributors: Vec<u64>,
+        write_epoch: u64,
         res: Result<()>,
     ) {
         match res {
             Ok(()) => {
+                if entry.lifecycle_epoch.load(Ordering::Acquire) != write_epoch
+                    || matches!(
+                        entry.current_state(),
+                        TransferState::Paused | TransferState::Checking | TransferState::Error
+                    )
+                {
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        pk.fail_piece(p_idx);
+                    }
+                    return;
+                }
                 let (verified_bytes, now_complete) = {
                     let Ok(mut pk) = entry.picker.lock() else {
                         return;
@@ -2836,7 +2996,7 @@ impl SwarmCoordinator {
                 let _ = entry.have_tx.send(p_idx);
 
                 if now_complete {
-                    self.on_download_completed(entry).await;
+                    self.on_download_completed(entry, write_epoch).await;
                 } else {
                     let now = Instant::now();
                     let should_save = entry
@@ -3056,12 +3216,20 @@ impl SwarmCoordinator {
             .store(in_flight_map.len() as u32, Ordering::Relaxed);
     }
 
-    async fn on_download_completed(&self, entry: &Arc<TorrentRuntimeEntry>) {
+    async fn on_download_completed(&self, entry: &Arc<TorrentRuntimeEntry>, expected_epoch: u64) {
         let transitioned = {
             let Ok(mut st) = entry.state.lock() else {
                 return;
             };
-            if *st == TransferState::Seeding {
+            if entry.lifecycle_epoch.load(Ordering::Acquire) != expected_epoch
+                || matches!(
+                    *st,
+                    TransferState::Seeding
+                        | TransferState::Paused
+                        | TransferState::Checking
+                        | TransferState::Error
+                )
+            {
                 false
             } else {
                 *st = TransferState::Seeding;
@@ -3350,5 +3518,98 @@ mod tests {
             "dropping guards must remove zeroed IP entries without leaking map memory"
         );
         assert!(coord.try_acquire_inbound_ip_slot(ip).is_some());
+    }
+
+    #[tokio::test]
+    async fn stop_swarm_drains_picker_availability_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let piece_count = entry.metainfo.pieces_v1.len();
+        let peer_bf = Bitfield::full(piece_count);
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            pk.on_peer_bitfield(&peer_bf);
+            assert!(pk.piece_availability().iter().all(|&a| a == 1));
+        }
+        let (tx, _rx) = mpsc::channel(4);
+        entry.peers.lock().unwrap().insert(
+            1,
+            PeerHandle {
+                key: 1,
+                addr: "127.0.0.1:6881".parse().unwrap(),
+                client: "Test".into(),
+                peer_bf,
+                am_choking: true,
+                am_interested: false,
+                peer_choking: true,
+                peer_interested: false,
+                downloaded_from_peer: Arc::new(AtomicU64::new(0)),
+                uploaded_to_peer: 0,
+                dl_meter: Arc::new(RateMeter::new()),
+                ul_meter: Arc::new(RateMeter::new()),
+                peer_reqq: Arc::new(AtomicU32::new(16)),
+                peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+                last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+                connected_at_ms: 0,
+                is_inbound: false,
+                connect_rtt_ms: None,
+                have_rx_count: Arc::new(AtomicU64::new(0)),
+                pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+                tx,
+                cancel: CancellationToken::new(),
+            },
+        );
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig::default(),
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        coord.stop_swarm(&entry, false).await;
+        assert!(entry.peers.lock().unwrap().is_empty());
+        let pk = entry.picker.lock().unwrap();
+        assert!(
+            pk.piece_availability().iter().all(|&a| a == 0),
+            "stop_swarm must decrement picker availability cleanly: {:?}",
+            pk.piece_availability()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_verified_piece_write_cannot_resurrect_paused_torrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let stale_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        *entry.state.lock().unwrap() = TransferState::Paused;
+        entry.advance_lifecycle_epoch();
+
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig::default(),
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![1], stale_epoch, Ok(()))
+            .await;
+
+        assert_eq!(entry.current_state(), TransferState::Paused);
+        assert_eq!(entry.downloaded_bytes.load(Ordering::Relaxed), 0);
+        assert!(!entry.picker.lock().unwrap().have().has(0));
     }
 }

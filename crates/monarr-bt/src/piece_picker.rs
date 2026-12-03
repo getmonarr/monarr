@@ -243,6 +243,10 @@ impl PiecePicker {
         &self.have
     }
 
+    pub fn piece_availability(&self) -> &[u32] {
+        &self.availability
+    }
+
     pub fn is_complete(&self) -> bool {
         self.have.is_complete()
     }

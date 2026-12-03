@@ -475,6 +475,10 @@ pub trait ControlPlane: Send + Sync {
     async fn sonarr_compat_tag_create(&self, _label: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }
+    async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+        let _ = domain;
+        self.sonarr_compat_tag_create(label).await
+    }
     async fn sonarr_compat_command(&self, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }

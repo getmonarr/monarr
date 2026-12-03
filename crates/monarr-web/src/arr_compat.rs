@@ -137,7 +137,7 @@ pub async fn tags_create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    match st.control.sonarr_compat_tag_create(&label).await {
+    match st.control.arr_compat_tag_create(domain.as_str(), &label).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -158,7 +158,7 @@ pub async fn tags_update(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    match st.control.sonarr_compat_tag_create(&label).await {
+    match st.control.arr_compat_tag_create(domain.as_str(), &label).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

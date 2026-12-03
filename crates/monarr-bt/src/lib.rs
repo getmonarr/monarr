@@ -653,10 +653,18 @@ impl NativeBtEngine {
                 status = ?status,
                 "flushed shutdown stopped announce"
             );
-            if let Err(e) = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state()) {
+            let resume_dir = self.cfg.resume_dir.clone();
+            let snapshot = entry.to_compact_state();
+            if let Err(e) = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                .await
+                .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
+            {
                 warn!(error = %e, "failed to save compact bt resume state on shutdown");
             }
         }
+        self.coordinator
+            .drain_detached_stops(Duration::from_secs(5))
+            .await;
     }
 
     async fn add_transfer_inner(
@@ -1124,11 +1132,16 @@ impl TransferBackend for NativeBtEngine {
                         MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
                     })?
                 };
+                entry.advance_lifecycle_epoch();
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Paused;
                 }
                 self.coordinator.stop_swarm_detached(&entry, true);
-                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+                let resume_dir = self.cfg.resume_dir.clone();
+                let snapshot = entry.to_compact_state();
+                let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                    .await
+                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
                 let _ = self
                     .db
                     .upsert_transfer(&Self::to_transfer_info(&entry))
@@ -1141,6 +1154,8 @@ impl TransferBackend for NativeBtEngine {
                         MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
                     })?
                 };
+                entry.advance_lifecycle_epoch();
+                entry.cancel_pending_stop();
                 let is_complete = entry
                     .picker
                     .lock()
@@ -1157,7 +1172,11 @@ impl TransferBackend for NativeBtEngine {
                     };
                 }
                 self.coordinator.start_swarm(Arc::clone(&entry)).await;
-                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+                let resume_dir = self.cfg.resume_dir.clone();
+                let snapshot = entry.to_compact_state();
+                let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                    .await
+                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
             }
             TransferAction::Recheck => {
                 let entry = {
@@ -1166,55 +1185,69 @@ impl TransferBackend for NativeBtEngine {
                         MonarrError::NotFound(format!("torrent '{info_hash}' not found"))
                     })?
                 };
+                let recheck_epoch = entry.advance_lifecycle_epoch();
                 let was_active = matches!(
                     entry.current_state(),
                     TransferState::Downloading | TransferState::Seeding | TransferState::Queued
                 );
-                if was_active {
-                    self.coordinator.stop_swarm(&entry, false).await;
-                }
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Checking;
                 }
-                let bf = self
-                    .disk
-                    .verify_bitfield(Arc::clone(&entry.piece_map))
-                    .await?;
-                let verified_bytes = entry.piece_map.verified_bytes(&bf);
-                let complete = entry.metainfo.total_size > 0 && bf.is_complete();
-                if let Ok(mut pk) = entry.picker.lock() {
-                    *pk = piece_picker::PiecePicker::new(bf, &entry.piece_map);
-                }
-                entry
-                    .downloaded_bytes
-                    .store(verified_bytes, Ordering::Relaxed);
-                if complete {
-                    if let Ok(mut c) = entry.completed_at.lock() {
-                        if c.is_none() {
-                            *c = Some(Utc::now());
-                        }
-                    }
-                    if let Ok(mut tr) = entry.tracker.lock() {
-                        tr.completed_sent = true;
-                    }
-                }
-                if let Ok(mut st) = entry.state.lock() {
-                    *st = if !was_active {
-                        TransferState::Paused
-                    } else if complete {
-                        TransferState::Seeding
-                    } else {
-                        TransferState::Downloading
-                    };
-                }
                 if was_active {
-                    self.coordinator.start_swarm(Arc::clone(&entry)).await;
+                    self.coordinator.stop_swarm_detached(&entry, false);
                 }
-                save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
                 let _ = self
                     .db
                     .upsert_transfer(&Self::to_transfer_info(&entry))
                     .await;
+                let disk = self.disk.clone();
+                let coordinator = self.coordinator.clone();
+                let db = self.db.clone();
+                let resume_dir = self.cfg.resume_dir.clone();
+                tokio::spawn(async move {
+                    let Ok(bf) = disk.verify_bitfield(Arc::clone(&entry.piece_map)).await else {
+                        return;
+                    };
+                    if entry.lifecycle_epoch.load(Ordering::Acquire) != recheck_epoch {
+                        return;
+                    }
+                    let verified_bytes = entry.piece_map.verified_bytes(&bf);
+                    let complete = entry.metainfo.total_size > 0 && bf.is_complete();
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        *pk = piece_picker::PiecePicker::new(bf, &entry.piece_map);
+                    }
+                    entry
+                        .downloaded_bytes
+                        .store(verified_bytes, Ordering::Relaxed);
+                    if complete {
+                        if let Ok(mut c) = entry.completed_at.lock() {
+                            if c.is_none() {
+                                *c = Some(Utc::now());
+                            }
+                        }
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.completed_sent = true;
+                        }
+                    }
+                    if entry.lifecycle_epoch.load(Ordering::Acquire) != recheck_epoch {
+                        return;
+                    }
+                    if let Ok(mut st) = entry.state.lock() {
+                        *st = if !was_active {
+                            TransferState::Paused
+                        } else if complete {
+                            TransferState::Seeding
+                        } else {
+                            TransferState::Downloading
+                        };
+                    }
+                    if was_active {
+                        coordinator.start_swarm(Arc::clone(&entry)).await;
+                    }
+                    let snapshot = entry.to_compact_state();
+                    let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot)).await;
+                    let _ = db.upsert_transfer(&Self::to_transfer_info(&entry)).await;
+                });
             }
             TransferAction::Remove => {
                 let removed = {
@@ -1223,6 +1256,7 @@ impl TransferBackend for NativeBtEngine {
                 }
                 .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?;
 
+                removed.advance_lifecycle_epoch();
                 self.coordinator.stop_swarm_detached(&removed, true);
 
                 let resolved_paths: Vec<std::path::PathBuf> = removed
@@ -1234,24 +1268,28 @@ impl TransferBackend for NativeBtEngine {
                 self.disk
                     .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
 
-                if delete_policy != DeletePolicy::TorrentOnly {
-                    for path in &resolved_paths {
-                        let _ = self
-                            .storage
-                            .delete_with_policy(path, delete_policy, false)
+                let disk = self.disk.clone();
+                let storage = self.storage.clone();
+                let resume_dir = self.cfg.resume_dir.clone();
+                tokio::spawn(async move {
+                    if delete_policy != DeletePolicy::TorrentOnly {
+                        for path in &resolved_paths {
+                            let _ = storage
+                                .delete_with_policy(path, delete_policy, false)
+                                .await;
+                        }
+                        if removed.metainfo.files.len() > 1 {
+                            let root_dir = removed.save_path.join(&removed.metainfo.name);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_empty_torrent_dirs(&root_dir);
+                            })
                             .await;
+                        }
+                        disk.invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
                     }
-                    if removed.metainfo.files.len() > 1 {
-                        let root_dir = removed.save_path.join(&removed.metainfo.name);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cleanup_empty_torrent_dirs(&root_dir);
-                        })
+                    let _ = tokio::task::spawn_blocking(move || delete_compact_state(&resume_dir, &key))
                         .await;
-                    }
-                }
-                self.disk
-                    .invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
-                delete_compact_state(&self.cfg.resume_dir, &key);
+                });
             }
         }
         Ok(())
@@ -1620,5 +1658,114 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fetched, payload);
+    }
+
+    #[tokio::test]
+    async fn pause_and_recheck_control_return_under_latency_budget_and_cancel_stale_stopped() {
+        let seen_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_events);
+
+        let app = axum::Router::new().route(
+            "/announce",
+            axum::routing::get(
+                move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                    let seen_srv = Arc::clone(&seen_srv);
+                    async move {
+                        let ev = q
+                            .get("event")
+                            .cloned()
+                            .unwrap_or_else(|| "periodic".into());
+                        if ev == "stopped" {
+                            // Simulate a sluggish 2.5s tracker response on stopped announce
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                        }
+                        seen_srv.lock().unwrap().push(ev);
+                        b"d8:completei1e10:incompletei0e8:intervali1800e5:peers0:e".to_vec()
+                    }
+                },
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let payload = b"monarr bt fast pause and resume test payload";
+        std::fs::write(dl_dir.join("fast.mkv"), payload).unwrap();
+        let torrent_bytes = build_test_torrent(
+            &format!("http://{addr}/announce"),
+            "fast.mkv",
+            payload,
+            true,
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            download_dir: dl_dir.clone(),
+            resume_dir: dir.path().join("resume"),
+            shutdown_announce_timeout_secs: 4,
+            ..Default::default()
+        };
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(torrent_bytes),
+                save_path: Some(dl_dir),
+                category: Some("tv".into()),
+                tags: vec![],
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        // Pause must return well under 250ms despite slow 2.5s tracker
+        let t_pause = Instant::now();
+        engine
+            .control_transfer(&added.info_hash, TransferAction::Pause, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        assert!(
+            t_pause.elapsed() < Duration::from_millis(250),
+            "Pause blocked too long: {:?}",
+            t_pause.elapsed()
+        );
+
+        // Immediately Resume -> cancels pending stale `stopped` before it completes
+        engine
+            .control_transfer(&added.info_hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+
+        // Recheck must also return fast without blocking caller
+        let t_recheck = Instant::now();
+        engine
+            .control_transfer(&added.info_hash, TransferAction::Recheck, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        assert!(
+            t_recheck.elapsed() < Duration::from_millis(250),
+            "Recheck blocked too long: {:?}",
+            t_recheck.elapsed()
+        );
+
+        // Wait until recheck completes back to Seeding
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Now shut down cleanly; flush_stopped_announces must drain detached stop tasks
+        engine.flush_stopped_announces().await;
+        let events = seen_events.lock().unwrap().clone();
+        assert!(events.contains(&"started".to_string()));
+        assert!(events.contains(&"stopped".to_string()));
+        // Only the final shutdown `stopped` (not the cancelled rapid Pause->Resume stopped) should commit
+        let stopped_count = events.iter().filter(|e| e.as_str() == "stopped").count();
+        assert_eq!(stopped_count, 1, "expected exactly 1 stopped announce, got {events:?}");
     }
 }

@@ -2949,11 +2949,8 @@ impl ControlPlane for MonarrRuntime {
         let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
         let hints: AddItemMetadataHints = serde_json::from_value(req).unwrap_or_default();
-        if parsed.kind == MediaKind::Tv {
-            self.ensure_tv_mutations_allowed("add_library_item").await?;
-        } else {
-            self.ensure_mutations_allowed("add_library_item").await?;
-        }
+        self.ensure_mutations_allowed_for_kind(parsed.kind, "add_library_item")
+            .await?;
         self.media.add_item_with_hints(parsed, hints).await
     }
 
@@ -5136,6 +5133,18 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_tv_mutations_allowed("sonarr_compat_tag_create")
             .await?;
         self.media.sonarr_compat_tag_create(label).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+        let kind = if domain == "radarr" {
+            MediaKind::Movie
+        } else {
+            MediaKind::Tv
+        };
+        self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_create")
+            .await?;
+        self.media.arr_compat_tag_create(domain, label).await
     }
 
     #[cfg(feature = "media-tv")]
@@ -8917,5 +8926,68 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("Save both `ptp.api_user` and `ptp.api_key` to verify live."));
+    }
+
+    #[tokio::test]
+    async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
+        let tmp = TempDirGuard::new("monarr-shadow-radarr-tags");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = true;
+        cfg.general.allow_tv_mutations_in_shadow = false;
+        cfg.general.allow_movie_mutations_in_shadow = false;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        // When movie shadow mutations are disabled, both radarr and sonarr tag creation fail closed.
+        let err_radarr = rt
+            .arr_compat_tag_create("radarr", "hdr")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_radarr, MonarrError::Policy(_)), "got {err_radarr:?}");
+
+        // Enable movie shadow mutations while keeping TV locked.
+        {
+            let mut w = rt.config.write().await;
+            w.general.allow_movie_mutations_in_shadow = true;
+        }
+        let radarr_tag = rt
+            .arr_compat_tag_create("radarr", "hdr")
+            .await
+            .expect("radarr tag create must succeed when movie shadow mutations are allowed");
+        assert_eq!(radarr_tag["label"], "hdr");
+
+        let err_sonarr = rt
+            .arr_compat_tag_create("sonarr", "anime")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_sonarr, MonarrError::Policy(_)),
+            "sonarr tag create must stay locked while tv shadow mutations are disabled: {err_sonarr:?}"
+        );
+
+        let movie_item = rt
+            .add_library_item(json!({
+                "kind": "movie",
+                "title": "Shadow Canary Movie",
+                "year": 2025,
+                "monitored": true,
+                "root_path": "/tmp/movies"
+            }))
+            .await
+            .expect("adding movie must respect allow_movie_mutations_in_shadow");
+        assert_eq!(movie_item.kind, MediaKind::Movie);
+
+        let err_tv = rt
+            .add_library_item(json!({
+                "kind": "tv",
+                "title": "Locked Series",
+                "monitored": true,
+                "root_path": "/tmp/tv"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_tv, MonarrError::Policy(_)), "got {err_tv:?}");
     }
 }
