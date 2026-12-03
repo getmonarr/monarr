@@ -135,16 +135,11 @@ pub async fn load_email_config_from_db(db: &Database) -> Result<Option<EmailConf
     Ok(Some(stored.into_config()))
 }
 
-pub fn save_email_config_to_db<'a>(
-    db: &'a Database,
-    cfg: &'a EmailConfig,
-) -> impl std::future::Future<Output = Result<()>> + 'a {
-    async move {
-        let stored = StoredEmailConfig::from_config(cfg);
-        let val = serde_json::to_value(stored)
-            .map_err(|e| MonarrError::Parse(format!("failed to serialize email_config: {e}")))?;
-        db.set_kv(EMAIL_KV_KEY, &val).await
-    }
+pub async fn save_email_config_to_db(db: &Database, cfg: &EmailConfig) -> Result<()> {
+    let stored = StoredEmailConfig::from_config(cfg);
+    let val = serde_json::to_value(stored)
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize email_config: {e}")))?;
+    db.set_kv(EMAIL_KV_KEY, &val).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,7 +552,7 @@ pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
             .lines()
             .filter_map(|line| line.strip_prefix("data:").map(str::trim))
             .filter(|data| !data.is_empty() && data.starts_with('{'))
-            .last()
+            .next_back()
             .ok_or_else(|| MonarrError::Parse("unexpected MuddleMail MCP response format".into()))?
             .to_string()
     };
@@ -1217,6 +1212,7 @@ pub fn encode_auth_plain(username: &str, password: &str) -> String {
     B64.encode(raw)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_rfc5322_message(
     display_name: Option<&str>,
     from_addr: &str,
@@ -1288,6 +1284,7 @@ pub fn build_rfc5322_message_ext(
     msg
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     skip_greeting: bool,

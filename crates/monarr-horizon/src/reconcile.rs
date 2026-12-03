@@ -15,16 +15,9 @@ use std::sync::OnceLock;
 pub fn merge_heat_signals(existing: &Value, sighting: &RawSighting) -> Value {
     let mut obj = existing.as_object().cloned().unwrap_or_default();
 
-    if sighting.source == "pogdesign" && sighting.popularity_users > 0 {
-        let prev = obj
-            .get("pogdesign_users")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        obj.insert(
-            "pogdesign_users".into(),
-            json!(prev.max(u64::from(sighting.popularity_users))),
-        );
-    } else if sighting.popularity_users > 0 && sighting.tvmaze_weight.is_none() {
+    if sighting.popularity_users > 0
+        && (sighting.source == "pogdesign" || sighting.tvmaze_weight.is_none())
+    {
         let prev = obj
             .get("pogdesign_users")
             .and_then(Value::as_u64)

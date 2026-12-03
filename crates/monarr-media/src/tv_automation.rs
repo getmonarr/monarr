@@ -2150,7 +2150,7 @@ impl MediaManager {
             .and_then(Value::as_u64)
             .and_then(|y| u16::try_from(y).ok());
         let folder_name = match year {
-            Some(y) if y > 0 => format!("{} ({y})", title),
+            Some(y) if y > 0 => format!("{title} ({y})"),
             _ => title.clone(),
         };
         let series_path = body
@@ -3058,7 +3058,7 @@ impl MediaManager {
                 if n.status == NodeStatus::Available {
                     continue;
                 }
-                if !n.air_or_release_at.is_some_and(|dt| dt <= now) {
+                if n.air_or_release_at.is_none_or(|dt| dt > now) {
                     continue;
                 }
             }
@@ -3402,14 +3402,15 @@ mod tests {
         let dl_file = dl_dir.join("Severance.S02E02.720p.WEB-DL-GRP.mkv");
         std::fs::write(&dl_file, b"tv-episode-payload").unwrap();
 
-        let refreshed = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        type RefreshHits = Arc<Mutex<Vec<(String, Option<String>)>>>;
+        let refreshed: RefreshHits = Arc::new(Mutex::new(Vec::new()));
         let refreshed_srv = Arc::clone(&refreshed);
         let plex_app = Router::new().route(
             "/library/sections/{id}/refresh",
             get(
                 |axum::extract::Path(id): axum::extract::Path<String>,
                  headers: HeaderMap,
-                 State(hits): State<Arc<Mutex<Vec<(String, Option<String>)>>>>| async move {
+                 State(hits): State<RefreshHits>| async move {
                     let tok = headers
                         .get("X-Plex-Token")
                         .and_then(|v| v.to_str().ok())
