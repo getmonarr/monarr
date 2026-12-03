@@ -133,6 +133,9 @@ pub trait ControlPlane: Send + Sync {
     async fn plan_transcode(&self, _dry_run: Option<bool>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("transcode".into()))
     }
+    async fn execute_transcode_job(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transcode".into()))
+    }
     async fn run_integrity_check(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("integrity".into()))
     }
@@ -143,7 +146,20 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         self.run_integrity_check().await
     }
+    async fn run_integrity_check_detailed(
+        &self,
+        limit: Option<usize>,
+        time_budget_ms: Option<u64>,
+        _use_ffprobe: bool,
+        _include_sha256: bool,
+    ) -> Result<Value> {
+        self.run_integrity_check_with_options(limit, time_budget_ms)
+            .await
+    }
     async fn evaluate_collections(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn sync_collections_to_plex(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("collections".into()))
     }
     async fn list_policy_bundles(&self) -> Result<Value> {
@@ -210,10 +226,21 @@ pub trait ControlPlane: Send + Sync {
     async fn redeem_invite(&self, _code: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("invites".into()))
     }
+    async fn redeem_invite_with_user(
+        &self,
+        code: &str,
+        _username: Option<&str>,
+        _email: Option<&str>,
+    ) -> Result<Value> {
+        self.redeem_invite(code).await
+    }
     async fn list_live_channels(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("live-tv".into()))
     }
     async fn upsert_live_channel(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_import_m3u(&self, _m3u: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("live-tv".into()))
     }
     async fn livetv_m3u(&self) -> Result<String> {
@@ -798,8 +825,18 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_download_atlas(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+    async fn globe_download_atlas_kind(&self, kind: &str) -> Result<Value> {
+        if kind.trim().eq_ignore_ascii_case("city") {
+            self.globe_download_atlas().await
+        } else {
+            Err(MonarrError::ModuleUnavailable("globe".into()))
+        }
+    }
     async fn globe_geocode(&self, _query: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
+    async fn cutover_readiness(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("system".into()))
     }
 
     // -------------------------------------------------------------------------

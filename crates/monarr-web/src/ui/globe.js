@@ -1493,7 +1493,8 @@
               case 'toggleTable': this.toggleTable(); break;
               case 'toggleSettings': this.toggleSettings(); break;
               case 'clearSelection': this.selectItem(null); break;
-              case 'downloadAtlas': this.downloadFreeAtlas(); break;
+              case 'downloadAtlas': this.downloadFreeAtlas('city'); break;
+              case 'downloadAsnAtlas': this.downloadFreeAtlas('asn'); break;
               case 'dismissAtlasBanner':
                 this.atlasBannerDismissed = true;
                 this._syncControls();
@@ -1985,17 +1986,37 @@
       }
     }
 
-    async downloadFreeAtlas() {
+    async downloadFreeAtlas(kind = 'city') {
+      const k = kind === 'asn' ? 'asn' : 'city';
       const btn = document.getElementById('globe-atlas-dl-btn');
+      const asnBtn = document.getElementById('globe-asn-dl-btn');
       const bannerBtn = document.getElementById('globe-atlas-banner-btn');
       const st = document.getElementById('globe-atlas-status');
-      if (btn) { btn.disabled = true; btn.textContent = 'Downloading & verifying MMDB...'; }
-      if (bannerBtn) { bannerBtn.disabled = true; bannerBtn.textContent = 'Installing...'; }
+      const asnSt = document.getElementById('globe-asn-status');
+      if (k === 'asn') {
+        if (asnBtn) { asnBtn.disabled = true; asnBtn.textContent = 'Downloading & verifying ASN MMDB...'; }
+      } else {
+        if (btn) { btn.disabled = true; btn.textContent = 'Downloading & verifying MMDB...'; }
+        if (bannerBtn) { bannerBtn.disabled = true; bannerBtn.textContent = 'Installing...'; }
+      }
       try {
-        const res = await this._apiJson('/api/v1/globe/atlas/download', { method: 'POST' });
+        const res = await this._apiJson('/api/v1/globe/atlas/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: k }),
+        });
         this.atlas = res;
-        this._toast('DB-IP Lite City Atlas installed & activated!', 'ok');
-        if (st) st.textContent = `City MMDB Active · ${res.attribution}`;
+        this._toast(
+          k === 'asn'
+            ? 'DB-IP Lite ASN/ISP Atlas installed & activated!'
+            : 'DB-IP Lite City Atlas installed & activated!',
+          'ok'
+        );
+        if (k === 'asn') {
+          if (asnSt) asnSt.textContent = 'ASN/ISP Active · DB-IP Lite ASN';
+        } else if (st) {
+          st.textContent = `City MMDB Active · ${res.attribution}`;
+        }
         if (this.mode === 'live' && this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(JSON.stringify({
             hash: this.hashFilter || null,
@@ -2006,6 +2027,7 @@
         this._toast('Atlas download failed: ' + e.message, 'bad');
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Download Free City Atlas (DB-IP Lite)'; }
+        if (asnBtn) { asnBtn.disabled = false; asnBtn.textContent = 'Download Free ASN/ISP Atlas (DB-IP Lite)'; }
         if (bannerBtn) { bannerBtn.disabled = false; bannerBtn.textContent = 'Install City Atlas'; }
         this._syncControls();
       }
@@ -2917,7 +2939,8 @@
           btn.type = 'button';
           btn.className = 'btn sm';
           btn.style.justifyContent = 'space-between';
-          btn.textContent = `${p.client || backendNiceName(p.backend)} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
+          const net = p.network_label ? ` · ${p.network_label}` : '';
+          btn.textContent = `${p.client || backendNiceName(p.backend)}${net} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
           btn.onclick = () => {
             this.flyToLatLon(it.lat, it.lon, 1.85);
             this.selectItem(`${p.torrent_hash}:${p.peer_token}`);
@@ -3319,8 +3342,17 @@
       const atlasSt = document.getElementById('globe-atlas-status');
       if (atlasSt && this.atlas) {
         atlasSt.textContent = atlasLoaded
-          ? `Active · ${this.atlas.attribution}`
+          ? `City Active · ${this.atlas.attribution}`
           : 'Country centroid fallback — install free offline atlas for city precision.';
+      }
+      const asnLoaded = Boolean(this.atlas && this.atlas.asn_loaded);
+      const asnWrap = document.getElementById('globe-asn-install-wrap');
+      if (asnWrap) asnWrap.classList.toggle('hidden', asnLoaded);
+      const asnSt = document.getElementById('globe-asn-status');
+      if (asnSt && this.atlas) {
+        asnSt.textContent = asnLoaded
+          ? 'ASN/ISP Active · DB-IP Lite ASN'
+          : 'ASN/ISP labels optional — install offline DB-IP ASN Lite (~4 MB).';
       }
       const totalMapped = this.backends.length
         ? this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0)

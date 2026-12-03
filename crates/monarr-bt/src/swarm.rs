@@ -1,8 +1,13 @@
+use crate::bencode::decode_with_raw_info;
 use crate::dials::BtTuningDials;
 use crate::metainfo::TorrentMetainfo;
+use crate::metadata_exchange::{
+    build_ut_metadata_response, encode_ut_metadata, parse_ut_metadata, UtMetadataMessage,
+    MAX_METADATA_SIZE, OUR_UT_METADATA_ID,
+};
 use crate::pex::{
-    encode_ext_handshake, encode_ut_pex, parse_ext_handshake, parse_ut_pex, MAX_PEX_PEERS_PER_MSG,
-    OUR_UT_PEX_ID,
+    encode_ext_handshake_with_caps, encode_ut_pex, parse_ext_handshake, parse_ut_pex,
+    MAX_PEX_PEERS_PER_MSG, OUR_UT_PEX_ID,
 };
 use crate::piece_picker::{BlockOutcome, PiecePicker};
 use crate::policy::SwarmPolicy;
@@ -296,6 +301,7 @@ pub(crate) struct PeerHandle {
     pub ul_meter: Arc<RateMeter>,
     pub peer_reqq: Arc<AtomicU32>,
     pub peer_ut_pex_id: Arc<AtomicU8>,
+    pub peer_ut_metadata_id: Arc<AtomicU8>,
     pub last_block_rx_ms: Arc<AtomicU64>,
     pub connected_at_ms: u64,
     pub is_inbound: bool,
@@ -309,6 +315,7 @@ pub(crate) struct PeerHandle {
 pub struct TorrentRuntimeEntry {
     pub metainfo: TorrentMetainfo,
     pub policy: SwarmPolicy,
+    pub raw_info_bytes: Mutex<Option<Vec<u8>>>,
     pub piece_map: Arc<PieceMap>,
     pub save_path: PathBuf,
     pub category: Mutex<Option<String>>,
@@ -369,6 +376,7 @@ impl TorrentRuntimeEntry {
         Self {
             metainfo,
             policy,
+            raw_info_bytes: Mutex::new(None),
             piece_map,
             save_path,
             category: Mutex::new(category),
@@ -421,6 +429,16 @@ impl TorrentRuntimeEntry {
             .lock()
             .map(|g| *g)
             .unwrap_or(TransferState::Error)
+    }
+
+    pub fn set_raw_info_from_torrent_bytes(&self, raw_torrent: &[u8]) {
+        if let Ok((_, Some(raw_info))) = decode_with_raw_info(raw_torrent) {
+            if !raw_info.is_empty() && raw_info.len() <= MAX_METADATA_SIZE {
+                if let Ok(mut guard) = self.raw_info_bytes.lock() {
+                    *guard = Some(raw_info.to_vec());
+                }
+            }
+        }
     }
 
     pub fn to_compact_state(&self) -> CompactTorrentState {
@@ -695,6 +713,7 @@ pub struct SwarmCoordinator {
     pub strict_private_mode: Arc<AtomicBool>,
     pub dht_socket_running: Arc<AtomicBool>,
     dht_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    lsd_cancel: Arc<Mutex<Option<CancellationToken>>>,
     dht_notify: Arc<Notify>,
     dial_limiter: Option<Arc<DialRateLimiter>>,
     half_open_sem: Option<Arc<tokio::sync::Semaphore>>,
@@ -757,6 +776,7 @@ impl SwarmCoordinator {
             strict_private_mode: Arc::new(AtomicBool::new(initial_strict)),
             dht_socket_running: Arc::new(AtomicBool::new(false)),
             dht_cancel: Arc::new(Mutex::new(None)),
+            lsd_cancel: Arc::new(Mutex::new(None)),
             dht_notify: Arc::new(Notify::new()),
             dial_limiter,
             half_open_sem,
@@ -843,7 +863,56 @@ impl SwarmCoordinator {
                 tok.cancel();
             }
         }
+        if let Ok(mut guard) = self.lsd_cancel.lock() {
+            if let Some(tok) = guard.take() {
+                tok.cancel();
+            }
+        }
         self.dht_socket_running.store(false, Ordering::SeqCst);
+    }
+
+    pub fn start_lsd(&self) -> bool {
+        if self.strict_private_mode.load(Ordering::SeqCst)
+            || self.cfg.private_tracker_mode == PrivateTrackerMode::AlwaysStrict
+        {
+            if let Ok(mut guard) = self.lsd_cancel.lock() {
+                if let Some(tok) = guard.take() {
+                    tok.cancel();
+                }
+            }
+            return false;
+        }
+        #[cfg(feature = "bt-public-discovery")]
+        {
+            let Ok(mut guard) = self.lsd_cancel.lock() else {
+                return false;
+            };
+            if let Some(ref existing) = *guard {
+                if !existing.is_cancelled() {
+                    return true;
+                }
+            }
+            let tok = CancellationToken::new();
+            match crate::lsd::spawn_lsd_loop(
+                tok.clone(),
+                Arc::clone(&self.strict_private_mode),
+                Arc::clone(&self.entries),
+                self.effective_listen_port(),
+            ) {
+                Ok(()) => {
+                    *guard = Some(tok);
+                    true
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to start public LSD discovery");
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "bt-public-discovery"))]
+        {
+            false
+        }
     }
 
     pub fn start_dht(&self) -> bool {
@@ -853,6 +922,7 @@ impl SwarmCoordinator {
             self.stop_dht();
             return false;
         }
+        let _ = self.start_lsd();
         #[cfg(feature = "bt-public-discovery")]
         {
             let Ok(mut guard) = self.dht_cancel.lock() else {
@@ -2199,6 +2269,7 @@ impl SwarmCoordinator {
             ul_meter: Arc::new(RateMeter::new()),
             peer_reqq,
             peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+            peer_ut_metadata_id: Arc::new(AtomicU8::new(0)),
             last_block_rx_ms: peer_last_block_rx_ms,
             connected_at_ms: now_ms,
             is_inbound,
@@ -2216,6 +2287,16 @@ impl SwarmCoordinator {
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
         if remote_hs.supports_extensions() && entry.policy.bep10_enabled && !strict_now {
             let allow_pex = entry.policy.pex_enabled && !strict_now;
+            let raw_info_size = if !entry.policy.is_private {
+                entry
+                    .raw_info_bytes
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|v| v.len() as u64))
+            } else {
+                None
+            };
+            let allow_metadata = raw_info_size.is_some();
             let max_depth = self
                 .dials
                 .max_pipeline_depth
@@ -2223,7 +2304,12 @@ impl SwarmCoordinator {
                 .clamp(MIN_PIPELINE_DEPTH as u64, 1536) as u32;
             let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Extended {
                 ext_id: 0,
-                payload: encode_ext_handshake(allow_pex, max_depth),
+                payload: encode_ext_handshake_with_caps(
+                    allow_pex,
+                    allow_metadata,
+                    raw_info_size,
+                    max_depth,
+                ),
             }));
         }
 
@@ -2575,6 +2661,11 @@ impl SwarmCoordinator {
                                         p.peer_ut_pex_id.store(pex_id, Ordering::Relaxed);
                                     }
                                 }
+                                if !entry.policy.is_private {
+                                    if let Some(meta_id) = hs.ut_metadata_id {
+                                        p.peer_ut_metadata_id.store(meta_id, Ordering::Relaxed);
+                                    }
+                                }
                             }
                         }
                         if got_reqq {
@@ -2587,6 +2678,39 @@ impl SwarmCoordinator {
                                 in_flight_map,
                                 true,
                             );
+                        }
+                    }
+                } else if ext_id == OUR_UT_METADATA_ID
+                    && !entry.policy.is_private
+                    && !self.strict_private_mode.load(Ordering::Relaxed)
+                {
+                    if let Ok(UtMetadataMessage::Request { piece }) = parse_ut_metadata(&payload) {
+                        let remote_meta_id = entry
+                            .peers
+                            .lock()
+                            .ok()
+                            .and_then(|peers| {
+                                peers
+                                    .get(&peer_key)
+                                    .map(|p| p.peer_ut_metadata_id.load(Ordering::Relaxed))
+                            })
+                            .unwrap_or(0);
+                        if remote_meta_id > 0 {
+                            let resp_msg = match entry.raw_info_bytes.lock().ok() {
+                                Some(guard) => match guard.as_deref() {
+                                    Some(raw_info) => build_ut_metadata_response(raw_info, piece),
+                                    None => UtMetadataMessage::Reject { piece },
+                                },
+                                None => UtMetadataMessage::Reject { piece },
+                            };
+                            if let Ok(resp_payload) = encode_ut_metadata(&resp_msg) {
+                                let _ = tx.try_send(OutboundWireItem::control(
+                                    PeerMessage::Extended {
+                                        ext_id: remote_meta_id,
+                                        payload: resp_payload,
+                                    },
+                                ));
+                            }
                         }
                     }
                 } else if ext_id == OUR_UT_PEX_ID && entry.policy.pex_enabled {

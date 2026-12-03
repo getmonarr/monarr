@@ -1,19 +1,34 @@
+pub mod nntp;
+pub mod yenc;
+
 use async_trait::async_trait;
 use chrono::Utc;
-use monarr_core::config::UsenetConfig;
+use monarr_core::config::{NntpServerConfig, UsenetConfig};
 use monarr_core::{
     AddTransferRequest, DeletePolicy, Module, ModuleId, MonarrError, Result, TransferAction,
-    TransferBackend, TransferBackendKind, TransferInfo, TransferSource, TransferState,
+    TransferBackend, TransferBackendKind, TransferFile, TransferInfo, TransferSource,
+    TransferState,
 };
+use nntp::{NntpClient, NntpError};
 use quick_xml::events::Event as XmlEvent;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::Instant;
+use tokio::fs::OpenOptions;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
+pub use yenc::decode_yenc;
+use yenc::{decode_yenc_segment, YencSegment};
+
+const MAX_IN_FLIGHT_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NzbSegment {
@@ -44,6 +59,7 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
     let mut cur_file: Option<NzbFile> = None;
     let mut cur_seg: Option<NzbSegment> = None;
     let mut cur_tag = String::new();
+    let mut group_buf = String::new();
     let mut buf = Vec::new();
 
     loop {
@@ -56,7 +72,12 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                     let mut poster = String::new();
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                        let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                        let v = attr
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .map(|s| s.into_owned())
+                            .unwrap_or_else(|_| {
+                                String::from_utf8_lossy(attr.value.as_ref()).to_string()
+                            });
                         if k == "subject" {
                             subject = v;
                         } else if k == "poster" {
@@ -69,12 +90,14 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                         groups: Vec::new(),
                         segments: Vec::new(),
                     });
+                } else if tag == "group" {
+                    group_buf.clear();
                 } else if tag == "segment" {
                     let mut number = 0u32;
                     let mut bytes = 0u64;
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                        let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                        let v = String::from_utf8_lossy(attr.value.as_ref());
                         if k == "number" {
                             number = v.parse().unwrap_or(0);
                         } else if k == "bytes" {
@@ -90,27 +113,52 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
             }
             Ok(XmlEvent::Text(ref e)) => {
                 let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                if text.is_empty() {
-                    continue;
-                }
-                if cur_tag == "group" {
-                    if let Some(ref mut f) = cur_file {
-                        f.groups.push(text);
+                if !text.is_empty() {
+                    if cur_tag == "group" {
+                        group_buf.push_str(&text);
+                    } else if cur_tag == "segment" {
+                        if let Some(ref mut s) = cur_seg {
+                            s.message_id.push_str(&text);
+                        }
                     }
-                } else if cur_tag == "segment" {
-                    if let Some(ref mut s) = cur_seg {
-                        s.message_id.push_str(&text);
+                }
+            }
+            Ok(XmlEvent::GeneralRef(ref e)) => {
+                let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    ch.to_string()
+                } else {
+                    let raw = e.decode().unwrap_or_default();
+                    quick_xml::escape::resolve_xml_entity(&raw)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                if !resolved.is_empty() {
+                    if cur_tag == "group" {
+                        group_buf.push_str(&resolved);
+                    } else if cur_tag == "segment" {
+                        if let Some(ref mut s) = cur_seg {
+                            s.message_id.push_str(&resolved);
+                        }
                     }
                 }
             }
             Ok(XmlEvent::End(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "segment" {
+                if tag == "group" {
+                    if let Some(ref mut f) = cur_file {
+                        let g = group_buf.trim().to_string();
+                        if !g.is_empty() {
+                            f.groups.push(g);
+                        }
+                    }
+                    group_buf.clear();
+                } else if tag == "segment" {
                     if let (Some(ref mut f), Some(seg)) = (&mut cur_file, cur_seg.take()) {
                         f.segments.push(seg);
                     }
                 } else if tag == "file" {
-                    if let Some(f) = cur_file.take() {
+                    if let Some(mut f) = cur_file.take() {
+                        f.segments.sort_by_key(|s| s.number);
                         files.push(f);
                     }
                 }
@@ -131,52 +179,191 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
     Ok(NzbDocument { files, total_bytes })
 }
 
-/// Pure-Rust yEnc payload decoder (`=ybegin` .. `=yend`).
-pub fn decode_yenc(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut in_body = false;
-    let mut escape = false;
+struct ServerPool {
+    cfg: NntpServerConfig,
+    semaphore: Arc<Semaphore>,
+    idle: Mutex<Vec<NntpClient>>,
+}
 
-    for line in input.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"=ybegin ") {
-            in_body = true;
-            continue;
-        }
-        if line.starts_with(b"=ypart ") {
-            continue;
-        }
-        if line.starts_with(b"=yend ") {
-            break;
-        }
-        if !in_body {
-            continue;
-        }
-        for &b in line {
-            if escape {
-                out.push(b.wrapping_sub(64).wrapping_sub(42));
-                escape = false;
-            } else if b == b'=' {
-                escape = true;
-            } else {
-                out.push(b.wrapping_sub(42));
-            }
+impl ServerPool {
+    fn new(cfg: NntpServerConfig) -> Self {
+        let permits = cfg.connections.max(1);
+        Self {
+            cfg,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            idle: Mutex::new(Vec::new()),
         }
     }
-    Ok(out)
+
+    async fn fetch_body_with_cancel(
+        &self,
+        message_id: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<u8>>, NntpError> {
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            res = self.semaphore.acquire() => {
+                res.map_err(|_| NntpError::Protocol("server semaphore closed".into()))?
+            }
+        };
+
+        let mut client = {
+            let mut guard = self.idle.lock().await;
+            guard.pop()
+        };
+        let used_pooled = client.is_some();
+
+        let mut conn = match client.take() {
+            Some(c) => c,
+            None => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(None),
+                    res = NntpClient::connect(&self.cfg) => res?,
+                }
+            }
+        };
+
+        let res = tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            r = conn.fetch_body(message_id) => r,
+        };
+
+        match res {
+            Ok(body) => {
+                self.return_idle(conn).await;
+                Ok(Some(body))
+            }
+            Err(NntpError::ArticleNotFound(id)) => {
+                self.return_idle(conn).await;
+                Err(NntpError::ArticleNotFound(id))
+            }
+            Err(NntpError::Io(_)) if used_pooled => {
+                // Reconnect once if a previously idle connection went stale.
+                let mut fresh = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(None),
+                    res = NntpClient::connect(&self.cfg) => res?,
+                };
+                let retry_res = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(None),
+                    r = fresh.fetch_body(message_id) => r,
+                };
+                match retry_res {
+                    Ok(body) => {
+                        self.return_idle(fresh).await;
+                        Ok(Some(body))
+                    }
+                    Err(NntpError::ArticleNotFound(id)) => {
+                        self.return_idle(fresh).await;
+                        Err(NntpError::ArticleNotFound(id))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn return_idle(&self, client: NntpClient) {
+        let max_idle = self.cfg.connections.max(1);
+        let mut guard = self.idle.lock().await;
+        if guard.len() < max_idle {
+            guard.push(client);
+        } else {
+            drop(guard);
+            client.quit().await;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileState {
+    sanitized_name: Option<String>,
+    expected_size: u64,
+    downloaded_bytes: u64,
+    total_segments: usize,
+    completed_segments: usize,
+    part_truncated: bool,
+    finalized: bool,
+}
+
+struct JobRecord {
+    info: TransferInfo,
+    doc: NzbDocument,
+    completed_segments: BTreeSet<(usize, usize)>,
+    file_states: Vec<FileState>,
+    job_cancel: CancellationToken,
+    done_notify: Arc<Notify>,
+    active: bool,
+}
+
+impl JobRecord {
+    fn total_segment_count(&self) -> usize {
+        self.file_states.iter().map(|f| f.total_segments).sum()
+    }
+
+    fn rebuild_transfer_files(&mut self) {
+        let save_path = &self.info.save_path;
+        let mut files = Vec::new();
+        for fs in &self.file_states {
+            if let Some(ref name) = fs.sanitized_name {
+                let progress = if fs.finalized || fs.total_segments == 0 {
+                    1.0
+                } else {
+                    (fs.completed_segments as f64 / fs.total_segments as f64).min(1.0)
+                };
+                files.push(TransferFile {
+                    path: save_path.join(name),
+                    size_bytes: fs.expected_size,
+                    progress,
+                });
+            }
+        }
+        self.info.files = files;
+    }
+
+    fn tracked_paths(&self) -> Vec<(PathBuf, PathBuf)> {
+        let save_path = &self.info.save_path;
+        self.file_states
+            .iter()
+            .filter_map(|fs| {
+                fs.sanitized_name.as_ref().map(|name| {
+                    let final_path = save_path.join(name);
+                    let part_path = save_path.join(format!("{name}.part"));
+                    (part_path, final_path)
+                })
+            })
+            .collect()
+    }
+}
+
+struct EngineInner {
+    jobs: RwLock<BTreeMap<String, JobRecord>>,
+    servers: Vec<Arc<ServerPool>>,
+    wake: Notify,
 }
 
 #[derive(Clone)]
 pub struct UsenetEngine {
     cfg: UsenetConfig,
-    jobs: Arc<RwLock<BTreeMap<String, TransferInfo>>>,
+    inner: Arc<EngineInner>,
 }
 
 impl UsenetEngine {
     pub fn new(cfg: UsenetConfig) -> Self {
+        let mut indexed: Vec<(usize, &NntpServerConfig)> =
+            cfg.servers.iter().enumerate().collect();
+        indexed.sort_by_key(|(idx, s)| (s.priority, *idx));
+        let servers = indexed
+            .into_iter()
+            .map(|(_, s)| Arc::new(ServerPool::new(s.clone())))
+            .collect();
         Self {
             cfg,
-            jobs: Arc::new(RwLock::new(BTreeMap::new())),
+            inner: Arc::new(EngineInner {
+                jobs: RwLock::new(BTreeMap::new()),
+                servers,
+                wake: Notify::new(),
+            }),
         }
     }
 }
@@ -192,11 +379,24 @@ impl TransferBackend for UsenetEngine {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        Ok(self.jobs.read().await.values().cloned().collect())
+        Ok(self
+            .inner
+            .jobs
+            .read()
+            .await
+            .values()
+            .map(|j| j.info.clone())
+            .collect())
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
-        Ok(self.jobs.read().await.get(info_hash).cloned())
+        Ok(self
+            .inner
+            .jobs
+            .read()
+            .await
+            .get(info_hash)
+            .map(|j| j.info.clone()))
     }
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
@@ -210,11 +410,33 @@ impl TransferBackend for UsenetEngine {
             .map_err(|_| MonarrError::Parse("NZB payload is not valid UTF-8".into()))?;
         let doc = parse_nzb(xml)?;
         let id = hex::encode(&Sha256::digest(&raw)[..20]);
+
+        {
+            let jobs = self.inner.jobs.read().await;
+            if let Some(existing) = jobs.get(&id) {
+                return Ok(existing.info.clone());
+            }
+        }
+
         let name = doc
             .files
             .first()
             .map(|f| f.subject.clone())
             .unwrap_or_else(|| id.clone());
+        let file_states = doc
+            .files
+            .iter()
+            .map(|f| FileState {
+                sanitized_name: None,
+                expected_size: f.segments.iter().map(|s| s.bytes).sum(),
+                downloaded_bytes: 0,
+                total_segments: f.segments.len(),
+                completed_segments: 0,
+                part_truncated: false,
+                finalized: f.segments.is_empty(),
+            })
+            .collect();
+
         let info = TransferInfo {
             id: id.clone(),
             info_hash: id.clone(),
@@ -230,7 +452,7 @@ impl TransferBackend for UsenetEngine {
             tracker_status: Some(format!(
                 "{} files, {} servers configured",
                 doc.files.len(),
-                self.cfg.servers.len()
+                self.inner.servers.len()
             )),
             category: req.category,
             tags: req.tags,
@@ -249,7 +471,21 @@ impl TransferBackend for UsenetEngine {
             completed_at: None,
             files: Vec::new(),
         };
-        self.jobs.write().await.insert(id, info.clone());
+
+        let record = JobRecord {
+            info: info.clone(),
+            doc,
+            completed_segments: BTreeSet::new(),
+            file_states,
+            job_cancel: CancellationToken::new(),
+            done_notify: Arc::new(Notify::new()),
+            active: false,
+        };
+
+        self.inner.jobs.write().await.insert(id, record);
+        if !req.paused {
+            self.inner.wake.notify_one();
+        }
         Ok(info)
     }
 
@@ -257,23 +493,56 @@ impl TransferBackend for UsenetEngine {
         &self,
         info_hash: &str,
         action: TransferAction,
-        _delete_policy: DeletePolicy,
+        delete_policy: DeletePolicy,
     ) -> Result<()> {
-        let mut guard = self.jobs.write().await;
         match action {
             TransferAction::Pause => {
+                let mut guard = self.inner.jobs.write().await;
                 if let Some(j) = guard.get_mut(info_hash) {
-                    j.state = TransferState::Paused;
+                    j.job_cancel.cancel();
+                    if !matches!(
+                        j.info.state,
+                        TransferState::Completed | TransferState::Error
+                    ) {
+                        j.info.state = TransferState::Paused;
+                        j.info.download_rate_bps = 0;
+                    }
                 }
             }
             TransferAction::Resume => {
+                let mut guard = self.inner.jobs.write().await;
                 if let Some(j) = guard.get_mut(info_hash) {
-                    j.state = TransferState::Queued;
+                    if matches!(
+                        j.info.state,
+                        TransferState::Paused | TransferState::Error
+                    ) {
+                        j.job_cancel = CancellationToken::new();
+                        j.info.state = TransferState::Queued;
+                        j.info.tracker_status = Some("queued".into());
+                        self.inner.wake.notify_one();
+                    }
                 }
             }
             TransferAction::Recheck => {}
             TransferAction::Remove => {
-                guard.remove(info_hash);
+                let removed = {
+                    let mut guard = self.inner.jobs.write().await;
+                    let rec = guard.remove(info_hash);
+                    if let Some(ref r) = rec {
+                        r.job_cancel.cancel();
+                    }
+                    rec
+                };
+                if let Some(rec) = removed {
+                    if rec.active {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            rec.done_notify.notified(),
+                        )
+                        .await;
+                    }
+                    cleanup_job_files(&rec.tracked_paths(), delete_policy).await;
+                }
             }
         }
         Ok(())
@@ -299,15 +568,579 @@ impl Module for UsenetEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!(servers = self.cfg.servers.len(), "usenet module active");
-        cancel.cancelled().await;
+        debug!(servers = self.inner.servers.len(), "usenet module active");
+        let mut workers = JoinSet::new();
+
+        loop {
+            while workers.try_join_next().is_some() {}
+
+            self.dispatch_queued_jobs(&cancel, &mut workers).await;
+
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.inner.wake.notified() => {}
+                Some(_) = workers.join_next(), if !workers.is_empty() => {}
+            }
+        }
+
+        while workers.join_next().await.is_some() {}
         Ok(())
     }
+}
+
+impl UsenetEngine {
+    async fn dispatch_queued_jobs(
+        &self,
+        module_cancel: &CancellationToken,
+        workers: &mut JoinSet<()>,
+    ) {
+        let to_spawn: Vec<(String, CancellationToken)> = {
+            let mut guard = self.inner.jobs.write().await;
+            let mut items = Vec::new();
+            for (id, rec) in guard.iter_mut() {
+                if rec.info.state == TransferState::Queued && !rec.active {
+                    rec.active = true;
+                    rec.info.state = TransferState::Downloading;
+                    items.push((id.clone(), rec.job_cancel.clone()));
+                }
+            }
+            items
+        };
+
+        for (job_id, job_cancel) in to_spawn {
+            let inner = Arc::clone(&self.inner);
+            let mod_cancel = module_cancel.clone();
+            workers.spawn(async move {
+                run_download_job(inner, job_id, job_cancel, mod_cancel).await;
+            });
+        }
+    }
+}
+
+async fn run_download_job(
+    inner: Arc<EngineInner>,
+    job_id: String,
+    job_cancel: CancellationToken,
+    module_cancel: CancellationToken,
+) {
+    let combined_cancel = CancellationToken::new();
+    let job_c = job_cancel.clone();
+    let mod_c = module_cancel.clone();
+    let comb_c = combined_cancel.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = job_c.cancelled() => comb_c.cancel(),
+            _ = mod_c.cancelled() => comb_c.cancel(),
+            _ = comb_c.cancelled() => {}
+        }
+    });
+
+    let outcome = execute_download_job(&inner, &job_id, &combined_cancel).await;
+    combined_cancel.cancel();
+    let _ = cancel_bridge.await;
+
+    let mut rewake = false;
+    let mut done_notify: Option<Arc<Notify>> = None;
+    {
+        let mut guard = inner.jobs.write().await;
+        if let Some(rec) = guard.get_mut(&job_id) {
+            rec.active = false;
+            done_notify = Some(Arc::clone(&rec.done_notify));
+            match outcome {
+                Ok(JobOutcome::Completed) => {
+                    rec.info.state = TransferState::Completed;
+                    rec.info.progress = 1.0;
+                    rec.info.download_rate_bps = 0;
+                    rec.info.completed_at = Some(Utc::now());
+                    rec.info.tracker_status = Some("completed".into());
+                    rec.rebuild_transfer_files();
+                }
+                Ok(JobOutcome::Cancelled) => {
+                    rec.info.download_rate_bps = 0;
+                    if rec.info.state == TransferState::Queued {
+                        // Resumed while winding down from a prior Pause.
+                        rewake = true;
+                    } else if rec.info.state == TransferState::Downloading {
+                        rec.info.state = TransferState::Paused;
+                    }
+                }
+                Err(err) => {
+                    warn!(job_id = %job_id, error = %err, "usenet download failed");
+                    rec.info.state = TransferState::Error;
+                    rec.info.download_rate_bps = 0;
+                    rec.info.tracker_status = Some(err.to_string());
+                }
+            }
+        }
+    }
+    if let Some(notify) = done_notify {
+        notify.notify_waiters();
+    }
+    if rewake {
+        inner.wake.notify_one();
+    }
+}
+
+enum JobOutcome {
+    Completed,
+    Cancelled,
+}
+
+struct SegmentTaskResult {
+    file_idx: usize,
+    seg_idx: usize,
+    decoded: YencSegment,
+}
+
+async fn execute_download_job(
+    inner: &Arc<EngineInner>,
+    job_id: &str,
+    cancel: &CancellationToken,
+) -> Result<JobOutcome> {
+    if inner.servers.is_empty() {
+        return Err(MonarrError::Transfer {
+            backend: "usenet".into(),
+            message: "no NNTP servers configured".into(),
+        });
+    }
+
+    let (save_path, pending, file_count, total_segments) = {
+        let guard = inner.jobs.read().await;
+        let Some(rec) = guard.get(job_id) else {
+            return Ok(JobOutcome::Cancelled);
+        };
+        let mut pending = Vec::new();
+        for (file_idx, file) in rec.doc.files.iter().enumerate() {
+            for (seg_idx, seg) in file.segments.iter().enumerate() {
+                if !rec.completed_segments.contains(&(file_idx, seg_idx)) {
+                    pending.push((file_idx, seg_idx, seg.message_id.clone()));
+                }
+            }
+        }
+        (
+            rec.info.save_path.clone(),
+            pending,
+            rec.doc.files.len(),
+            rec.total_segment_count(),
+        )
+    };
+
+    tokio::fs::create_dir_all(&save_path).await?;
+
+    if pending.is_empty() || total_segments == 0 {
+        return Ok(JobOutcome::Completed);
+    }
+
+    let file_locks: Vec<Arc<Mutex<()>>> = (0..file_count)
+        .map(|_| Arc::new(Mutex::new(())))
+        .collect();
+    let total_conns: usize = inner
+        .servers
+        .iter()
+        .map(|s| s.cfg.connections.max(1))
+        .sum();
+    let max_in_flight = total_conns.clamp(1, MAX_IN_FLIGHT_SEGMENTS);
+
+    let servers = inner.servers.clone();
+    let mut join_set: JoinSet<std::result::Result<Option<SegmentTaskResult>, MonarrError>> =
+        JoinSet::new();
+    let mut next_idx = 0usize;
+    let session_start = Instant::now();
+    let mut session_bytes = 0u64;
+
+    loop {
+        while join_set.len() < max_in_flight && next_idx < pending.len() && !cancel.is_cancelled() {
+            let (file_idx, seg_idx, msg_id) = pending[next_idx].clone();
+            next_idx += 1;
+            let servers_cloned = servers.clone();
+            let seg_cancel = cancel.clone();
+            join_set.spawn(async move {
+                download_and_decode_segment(&servers_cloned, file_idx, seg_idx, &msg_id, &seg_cancel)
+                    .await
+            });
+        }
+
+        if join_set.is_empty() {
+            break;
+        }
+
+        let joined = tokio::select! {
+            _ = cancel.cancelled() => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Ok(JobOutcome::Cancelled);
+            }
+            res = join_set.join_next() => res,
+        };
+
+        let Some(join_res) = joined else {
+            break;
+        };
+
+        let task_res = join_res.map_err(|e| {
+            MonarrError::Internal(format!("usenet segment worker panicked or cancelled: {e}"))
+        })?;
+
+        let Some(seg_out) = task_res? else {
+            return Ok(JobOutcome::Cancelled);
+        };
+
+        if cancel.is_cancelled() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return Ok(JobOutcome::Cancelled);
+        }
+
+        let file_idx = seg_out.file_idx;
+        let seg_idx = seg_out.seg_idx;
+        let decoded = seg_out.decoded;
+        let write_len = decoded.data.len() as u64;
+        let offset = decoded.write_offset();
+
+        // Persist decoded bytes directly to disk at =ypart begin - 1 (or 0) under the per-file lock.
+        let file_lock = Arc::clone(&file_locks[file_idx]);
+        let finalized_file = {
+            let _disk_guard = file_lock.lock().await;
+
+            // Check if job was removed or cancelled while waiting for disk lock.
+            let (need_truncate, expected_name) = {
+                let guard = inner.jobs.read().await;
+                let Some(rec) = guard.get(job_id) else {
+                    return Ok(JobOutcome::Cancelled);
+                };
+                let fs = &rec.file_states[file_idx];
+                if let Some(ref existing_name) = fs.sanitized_name {
+                    if existing_name != &decoded.name {
+                        return Err(MonarrError::Parse(format!(
+                            "yEnc filename mismatch across segments: {:?} vs {:?}",
+                            existing_name, decoded.name
+                        )));
+                    }
+                }
+                (
+                    !fs.part_truncated && fs.completed_segments == 0,
+                    decoded.name.clone(),
+                )
+            };
+
+            let part_path = save_path.join(format!("{expected_name}.part"));
+            let final_path = save_path.join(&expected_name);
+
+            write_segment_at_offset(&part_path, offset, &decoded.data, need_truncate).await?;
+
+            session_bytes = session_bytes.saturating_add(write_len);
+            let elapsed_secs = session_start.elapsed().as_secs_f64().max(0.001);
+            let rate_bps = ((session_bytes as f64) / elapsed_secs) as u64;
+
+            let mut guard = inner.jobs.write().await;
+            let Some(rec) = guard.get_mut(job_id) else {
+                // Job was removed concurrently; clean up our partial file.
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Ok(JobOutcome::Cancelled);
+            };
+
+            let should_finalize = {
+                let fs = &mut rec.file_states[file_idx];
+                fs.sanitized_name = Some(expected_name);
+                fs.expected_size = decoded.file_size;
+                fs.part_truncated = true;
+                if rec.completed_segments.insert((file_idx, seg_idx)) {
+                    fs.completed_segments += 1;
+                    fs.downloaded_bytes = fs.downloaded_bytes.saturating_add(write_len);
+                    rec.info.downloaded_bytes =
+                        rec.info.downloaded_bytes.saturating_add(write_len);
+                }
+                !fs.finalized && fs.completed_segments == fs.total_segments
+            };
+
+            rec.info.download_rate_bps = rate_bps;
+            rec.info.progress = (rec.completed_segments.len() as f64 / total_segments as f64).min(1.0);
+            rec.rebuild_transfer_files();
+
+            if should_finalize {
+                Some((part_path, final_path))
+            } else {
+                None
+            }
+        };
+
+        if let Some((part_path, final_path)) = finalized_file {
+            let _disk_guard = file_lock.lock().await;
+            tokio::fs::rename(&part_path, &final_path).await?;
+            let mut guard = inner.jobs.write().await;
+            if let Some(rec) = guard.get_mut(job_id) {
+                rec.file_states[file_idx].finalized = true;
+                rec.rebuild_transfer_files();
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(JobOutcome::Cancelled);
+    }
+
+    Ok(JobOutcome::Completed)
+}
+
+async fn write_segment_at_offset(
+    part_path: &Path,
+    offset: u64,
+    data: &[u8],
+    truncate_first: bool,
+) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate_first {
+        opts.truncate(true);
+    }
+    let mut file = opts.open(part_path).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    file.write_all(data).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+async fn download_and_decode_segment(
+    servers: &[Arc<ServerPool>],
+    file_idx: usize,
+    seg_idx: usize,
+    message_id: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<SegmentTaskResult>> {
+    let mut last_err: Option<NntpError> = None;
+
+    for server in servers {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match server.fetch_body_with_cancel(message_id, cancel).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(raw_body)) => {
+                let decoded = decode_yenc_segment(&raw_body)?;
+                return Ok(Some(SegmentTaskResult {
+                    file_idx,
+                    seg_idx,
+                    decoded,
+                }));
+            }
+            Err(NntpError::ArticleNotFound(id)) => {
+                debug!(
+                    server = %server.cfg.name,
+                    priority = server.cfg.priority,
+                    message_id = %id,
+                    "NNTP 430 article not found; failing over to next server"
+                );
+                last_err = Some(NntpError::ArticleNotFound(id));
+            }
+            Err(e) => {
+                debug!(
+                    server = %server.cfg.name,
+                    priority = server.cfg.priority,
+                    error = %e,
+                    "NNTP fetch error; trying next server if available"
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err
+        .map(MonarrError::from)
+        .unwrap_or_else(|| MonarrError::Transfer {
+            backend: "usenet".into(),
+            message: format!("all NNTP servers failed for <{message_id}>"),
+        }))
+}
+
+async fn cleanup_job_files(paths: &[(PathBuf, PathBuf)], delete_policy: DeletePolicy) {
+    if delete_policy == DeletePolicy::TorrentOnly {
+        return;
+    }
+    for (part_path, final_path) in paths {
+        let _ = tokio::fs::remove_file(part_path).await;
+        match delete_policy {
+            DeletePolicy::ForceDelete => {
+                let _ = tokio::fs::remove_file(final_path).await;
+            }
+            DeletePolicy::SafeHardlink => {
+                if !has_multiple_hardlinks(final_path).await {
+                    let _ = tokio::fs::remove_file(final_path).await;
+                }
+            }
+            DeletePolicy::TorrentOnly => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn has_multiple_hardlinks(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => meta.nlink() > 1,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+async fn has_multiple_hardlinks(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::tempdir;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+    use yenc::{crc32, encode_yenc_bytes};
+
+    type ArticleMap = HashMap<String, Vec<u8>>;
+
+    async fn spawn_mock_nntp_server(
+        articles: ArticleMap,
+        delay_per_body: Option<std::time::Duration>,
+    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, CancellationToken) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_calls = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let stop = CancellationToken::new();
+
+        let articles = Arc::new(articles);
+        let calls_ref = Arc::clone(&body_calls);
+        let conns_ref = Arc::clone(&active_conns);
+        let stop_ref = stop.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop_ref.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((socket, _)) = accepted else { break };
+                let arts = Arc::clone(&articles);
+                let calls = Arc::clone(&calls_ref);
+                let conns = Arc::clone(&conns_ref);
+                let conn_stop = stop_ref.clone();
+                tokio::spawn(async move {
+                    conns.fetch_add(1, Ordering::SeqCst);
+                    let (r, mut w) = socket.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w.write_all(b"200 Mock NNTP ready\r\n").await;
+
+                    loop {
+                        let line = tokio::select! {
+                            _ = conn_stop.cancelled() => break,
+                            res = lines.next_line() => match res {
+                                Ok(Some(l)) => l,
+                                _ => break,
+                            }
+                        };
+                        if let Some(rest) = line.strip_prefix("AUTHINFO USER ") {
+                            let _ = rest;
+                            let _ = w.write_all(b"381 Password required\r\n").await;
+                        } else if line.starts_with("AUTHINFO PASS ") {
+                            let _ = w.write_all(b"281 OK\r\n").await;
+                        } else if let Some(rest) = line.strip_prefix("BODY ") {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            if let Some(d) = delay_per_body {
+                                tokio::time::sleep(d).await;
+                            }
+                            let key = rest.trim().trim_start_matches('<').trim_end_matches('>');
+                            if let Some(payload) = arts.get(key) {
+                                let header = format!("222 0 <{key}> body\r\n");
+                                let _ = w.write_all(header.as_bytes()).await;
+                                let _ = w.write_all(payload).await;
+                                let _ = w.write_all(b".\r\n").await;
+                            } else {
+                                let _ = w.write_all(b"430 No such article\r\n").await;
+                            }
+                        } else if line.eq_ignore_ascii_case("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = w.write_all(b"500 Unknown command\r\n").await;
+                        }
+                    }
+                    conns.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        (port, body_calls, active_conns, stop)
+    }
+
+    fn make_yenc_part(
+        name: &str,
+        total_size: usize,
+        part: u32,
+        total_parts: u32,
+        begin_1based: usize,
+        chunk: &[u8],
+    ) -> Vec<u8> {
+        let end_1based = begin_1based + chunk.len() - 1;
+        let pcrc = crc32(chunk);
+        let mut out = format!(
+            "=ybegin part={part} total={total_parts} line=128 size={total_size} name={name}\r\n=ypart begin={begin_1based} end={end_1based}\r\n"
+        )
+        .into_bytes();
+        // NNTP dot-stuff lines starting with '.'
+        let encoded = encode_yenc_bytes(chunk, 128);
+        for line in encoded.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(b".") {
+                out.push(b'.');
+            }
+            out.extend_from_slice(line);
+        }
+        out.extend_from_slice(
+            format!("=yend size={} part={part} pcrc32={pcrc:08x}\r\n", chunk.len()).as_bytes(),
+        );
+        out
+    }
+
+    fn make_nzb(subject: &str, segments: &[(u32, usize, &str)]) -> Vec<u8> {
+        let mut segs_xml = String::new();
+        for (num, bytes, id) in segments {
+            segs_xml.push_str(&format!(
+                r#"<segment bytes="{bytes}" number="{num}">{id}</segment>"#
+            ));
+        }
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+            <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+              <file poster="poster@example.com" subject="{subject}">
+                <groups><group>alt.binaries.test</group></groups>
+                <segments>{segs_xml}</segments>
+              </file>
+            </nzb>"#
+        )
+        .into_bytes()
+    }
+
+    async fn wait_for_state(
+        engine: &UsenetEngine,
+        id: &str,
+        target: TransferState,
+    ) -> TransferInfo {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let info = engine.get_transfer(id).await.unwrap().unwrap();
+            if info.state == target {
+                return info;
+            }
+            if matches!(info.state, TransferState::Error) && target != TransferState::Error {
+                panic!("transfer entered unexpected Error state: {:?}", info.tracker_status);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for state {target:?}, last={:?}",
+                info.state
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 
     #[test]
     fn parses_nzb_and_decodes_yenc() {
@@ -323,8 +1156,537 @@ mod tests {
         assert_eq!(doc.total_bytes, 12345);
         assert_eq!(doc.files[0].segments[0].message_id, "seg1@example.com");
 
-        // Encode "Hi" -> 'H'(72)+42=114('r'), 'i'(105)+42=147(0x93)
         let encoded = b"=ybegin line=128 size=2 name=test.bin\r\nr\x93\r\n=yend size=2\r\n";
         assert_eq!(decode_yenc(encoded).unwrap(), b"Hi");
+    }
+
+    #[tokio::test]
+    async fn downloads_multipart_yenc_positionally_and_verifies_disk_contents() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..1500u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let p1 = make_yenc_part("sample.bin", data.len(), 1, 3, 1, &data[0..500]);
+        let p2 = make_yenc_part("sample.bin", data.len(), 2, 3, 501, &data[500..1000]);
+        let p3 = make_yenc_part("sample.bin", data.len(), 3, 3, 1001, &data[1000..1500]);
+
+        let mut articles = HashMap::new();
+        articles.insert("p1@test".into(), p1);
+        articles.insert("p2@test".into(), p2);
+        articles.insert("p3@test".into(), p3);
+
+        let (port, _calls, _conns, stop) = spawn_mock_nntp_server(articles, None).await;
+        let cfg = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "primary".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: Some("user".into()),
+                password: Some(monarr_core::SecretString::new("pass")),
+                connections: 2,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        // Deliberately order segments out of order in NZB XML to exercise positional seeks.
+        let nzb = make_nzb(
+            "Sample Release",
+            &[
+                (3, 500, "p3@test"),
+                (1, 500, "p1@test"),
+                (2, 500, "p2@test"),
+            ],
+        );
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: None,
+                category: Some("movies".into()),
+                tags: vec!["usenet".into()],
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let done = wait_for_state(&engine, &added.id, TransferState::Completed).await;
+        assert_eq!(done.progress, 1.0);
+        assert_eq!(done.downloaded_bytes, data.len() as u64);
+        assert!(done.completed_at.is_some());
+        assert_eq!(done.files.len(), 1);
+        assert_eq!(done.files[0].path, dir.path().join("sample.bin"));
+        assert_eq!(done.files[0].size_bytes, data.len() as u64);
+        assert_eq!(done.files[0].progress, 1.0);
+
+        let on_disk = tokio::fs::read(dir.path().join("sample.bin")).await.unwrap();
+        assert_eq!(on_disk, data);
+        assert!(!dir.path().join("sample.bin.part").exists());
+
+        mod_cancel.cancel();
+        stop.cancel();
+        let _ = mod_handle.await;
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_backup_fill_server_on_430() {
+        let dir = tempdir().unwrap();
+        let data = b"PRIMARY_AND_FILL_ASSEMBLED_PAYLOAD";
+        let p1 = make_yenc_part("fill.bin", data.len(), 1, 2, 1, &data[..16]);
+        let p2 = make_yenc_part("fill.bin", data.len(), 2, 2, 17, &data[16..]);
+
+        let mut primary_arts = HashMap::new();
+        primary_arts.insert("s1@test".into(), p1);
+        // s2@test intentionally missing on primary -> 430!
+
+        let mut backup_arts = HashMap::new();
+        backup_arts.insert("s2@test".into(), p2);
+
+        let (p_port, p_calls, _, p_stop) = spawn_mock_nntp_server(primary_arts, None).await;
+        let (b_port, b_calls, _, b_stop) = spawn_mock_nntp_server(backup_arts, None).await;
+
+        let cfg = UsenetConfig {
+            servers: vec![
+                NntpServerConfig {
+                    name: "backup-fill".into(),
+                    host: "127.0.0.1".into(),
+                    port: b_port,
+                    use_tls: false,
+                    username: None,
+                    password: None,
+                    connections: 1,
+                    priority: 10, // lower priority (higher number) listed first to verify sorting
+                },
+                NntpServerConfig {
+                    name: "primary".into(),
+                    host: "127.0.0.1".into(),
+                    port: p_port,
+                    use_tls: false,
+                    username: None,
+                    password: None,
+                    connections: 1,
+                    priority: 1,
+                },
+            ],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        let nzb = make_nzb("Fill Test", &[(1, 16, "s1@test"), (2, 18, "s2@test")]);
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let done = wait_for_state(&engine, &added.id, TransferState::Completed).await;
+        assert_eq!(done.downloaded_bytes, data.len() as u64);
+        assert_eq!(
+            tokio::fs::read(dir.path().join("fill.bin")).await.unwrap(),
+            data
+        );
+        // Primary tried both segments (2 calls); backup only filled the missing 1 segment.
+        assert_eq!(p_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(b_calls.load(Ordering::SeqCst), 1);
+
+        mod_cancel.cancel();
+        p_stop.cancel();
+        b_stop.cancel();
+        let _ = mod_handle.await;
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupt_pcrc32_and_path_traversal() {
+        let dir = tempdir().unwrap();
+
+        // 1. Corrupt pcrc32
+        let bad_crc_body = b"=ybegin part=1 total=1 line=128 size=2 name=corrupt.bin\r\n=ypart begin=1 end=2\r\nr\x93\r\n=yend size=2 part=1 pcrc32=deadbeef\r\n".to_vec();
+        // 2. Path traversal filename
+        let mut traversal_body =
+            b"=ybegin line=128 size=2 name=../../evil.bin\r\nr\x93\r\n".to_vec();
+        let good_crc = crc32(b"Hi");
+        traversal_body.extend_from_slice(format!("=yend size=2 crc32={good_crc:08x}\r\n").as_bytes());
+
+        let mut articles = HashMap::new();
+        articles.insert("badcrc@test".into(), bad_crc_body);
+        articles.insert("trav@test".into(), traversal_body);
+
+        let (port, _, _, stop) = spawn_mock_nntp_server(articles, None).await;
+        let cfg = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "primary".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 1,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        let nzb_crc = make_nzb("Bad CRC", &[(1, 2, "badcrc@test")]);
+        let added_crc = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb_crc),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let err_crc = wait_for_state(&engine, &added_crc.id, TransferState::Error).await;
+        assert!(err_crc
+            .tracker_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("pcrc32 mismatch"));
+
+        let nzb_trav = make_nzb("Traversal", &[(1, 2, "trav@test")]);
+        let added_trav = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb_trav),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let err_trav = wait_for_state(&engine, &added_trav.id, TransferState::Error).await;
+        assert!(err_trav
+            .tracker_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("unsafe or invalid yEnc filename"));
+        assert!(!dir.path().join("evil.bin").exists());
+
+        mod_cancel.cancel();
+        stop.cancel();
+        let _ = mod_handle.await;
+    }
+
+    #[tokio::test]
+    async fn pause_resume_and_remove_lifecycle() {
+        let dir = tempdir().unwrap();
+        let data = b"0123456789ABCDEF";
+        let p1 = make_yenc_part("lifecycle.bin", data.len(), 1, 2, 1, &data[..8]);
+        let p2 = make_yenc_part("lifecycle.bin", data.len(), 2, 2, 9, &data[8..]);
+
+        // Use a custom mock that serves p1 immediately and gates p2 until released,
+        // so Pause happens deterministically mid-download.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let allow_p2 = Arc::new(AtomicBool::new(false));
+        let p1_served = Arc::new(Notify::new());
+        let stop = CancellationToken::new();
+
+        {
+            let allow_p2 = Arc::clone(&allow_p2);
+            let p1_served = Arc::clone(&p1_served);
+            let stop_srv = stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = stop_srv.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((socket, _)) = accepted else { break };
+                    let p1 = p1.clone();
+                    let p2 = p2.clone();
+                    let allow = Arc::clone(&allow_p2);
+                    let served = Arc::clone(&p1_served);
+                    let conn_stop = stop_srv.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        loop {
+                            let line = tokio::select! {
+                                _ = conn_stop.cancelled() => break,
+                                res = lines.next_line() => match res {
+                                    Ok(Some(l)) => l,
+                                    _ => break,
+                                }
+                            };
+                            if let Some(rest) = line.strip_prefix("BODY ") {
+                                let key = rest.trim().trim_start_matches('<').trim_end_matches('>');
+                                if key == "l1@test" {
+                                    let _ = w.write_all(b"222 0 <l1@test>\r\n").await;
+                                    let _ = w.write_all(&p1).await;
+                                    let _ = w.write_all(b".\r\n").await;
+                                    served.notify_waiters();
+                                } else if key == "l2@test" {
+                                    while !allow.load(Ordering::SeqCst) {
+                                        if conn_stop.is_cancelled() {
+                                            return;
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                    }
+                                    let _ = w.write_all(b"222 0 <l2@test>\r\n").await;
+                                    let _ = w.write_all(&p2).await;
+                                    let _ = w.write_all(b".\r\n").await;
+                                } else {
+                                    let _ = w.write_all(b"430 Missing\r\n").await;
+                                }
+                            } else if line.eq_ignore_ascii_case("QUIT") {
+                                let _ = w.write_all(b"205 Bye\r\n").await;
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        let cfg = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "primary".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 2,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        let nzb = make_nzb("Lifecycle", &[(1, 8, "l1@test"), (2, 8, "l2@test")]);
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        // Wait until part 1 is written to disk.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let info = engine.get_transfer(&added.id).await.unwrap().unwrap();
+            if info.downloaded_bytes >= 8 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        engine
+            .control_transfer(&added.id, TransferAction::Pause, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        let paused = engine.get_transfer(&added.id).await.unwrap().unwrap();
+        assert_eq!(paused.state, TransferState::Paused);
+        assert!(dir.path().join("lifecycle.bin.part").exists());
+
+        allow_p2.store(true, Ordering::SeqCst);
+        engine
+            .control_transfer(&added.id, TransferAction::Resume, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+
+        let done = wait_for_state(&engine, &added.id, TransferState::Completed).await;
+        assert_eq!(done.downloaded_bytes, data.len() as u64);
+        assert_eq!(
+            tokio::fs::read(dir.path().join("lifecycle.bin"))
+                .await
+                .unwrap(),
+            data
+        );
+
+        engine
+            .control_transfer(&added.id, TransferAction::Remove, DeletePolicy::ForceDelete)
+            .await
+            .unwrap();
+        assert!(engine.get_transfer(&added.id).await.unwrap().is_none());
+        assert!(!dir.path().join("lifecycle.bin").exists());
+
+        mod_cancel.cancel();
+        stop.cancel();
+        let _ = mod_handle.await;
+    }
+
+    #[tokio::test]
+    async fn respects_per_server_connection_semaphore_limit() {
+        let dir = tempdir().unwrap();
+        let data = b"AAAABBBBCCCCDDDD";
+        let mut articles = HashMap::new();
+        for i in 0..4usize {
+            let start = i * 4;
+            articles.insert(
+                format!("c{i}@test"),
+                make_yenc_part("capped.bin", data.len(), (i + 1) as u32, 4, start + 1, &data[start..start + 4]),
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cur_conns = Arc::new(AtomicUsize::new(0));
+        let max_seen_conns = Arc::new(AtomicUsize::new(0));
+        let stop = CancellationToken::new();
+
+        {
+            let arts = Arc::new(articles);
+            let cur = Arc::clone(&cur_conns);
+            let max_seen = Arc::clone(&max_seen_conns);
+            let stop_srv = stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = stop_srv.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((socket, _)) = accepted else { break };
+                    let arts = Arc::clone(&arts);
+                    let cur = Arc::clone(&cur);
+                    let max_seen = Arc::clone(&max_seen);
+                    let conn_stop = stop_srv.clone();
+                    tokio::spawn(async move {
+                        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_seen.fetch_max(active, Ordering::SeqCst);
+                        let (r, mut w) = socket.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        loop {
+                            let line = tokio::select! {
+                                _ = conn_stop.cancelled() => break,
+                                res = lines.next_line() => match res {
+                                    Ok(Some(l)) => l,
+                                    _ => break,
+                                }
+                            };
+                            if let Some(rest) = line.strip_prefix("BODY ") {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                let key = rest.trim().trim_start_matches('<').trim_end_matches('>');
+                                if let Some(payload) = arts.get(key) {
+                                    let _ = w.write_all(format!("222 0 <{key}>\r\n").as_bytes()).await;
+                                    let _ = w.write_all(payload).await;
+                                    let _ = w.write_all(b".\r\n").await;
+                                } else {
+                                    let _ = w.write_all(b"430 Missing\r\n").await;
+                                }
+                            } else if line.eq_ignore_ascii_case("QUIT") {
+                                break;
+                            }
+                        }
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+        }
+
+        let cfg = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "capped".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 2,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        let nzb = make_nzb(
+            "Capped",
+            &[
+                (1, 4, "c0@test"),
+                (2, 4, "c1@test"),
+                (3, 4, "c2@test"),
+                (4, 4, "c3@test"),
+            ],
+        );
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let done = wait_for_state(&engine, &added.id, TransferState::Completed).await;
+        assert_eq!(done.downloaded_bytes, data.len() as u64);
+        assert!(
+            max_seen_conns.load(Ordering::SeqCst) <= 2,
+            "exceeded configured connections=2: saw {}",
+            max_seen_conns.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            tokio::fs::read(dir.path().join("capped.bin")).await.unwrap(),
+            data
+        );
+
+        mod_cancel.cancel();
+        stop.cancel();
+        let _ = mod_handle.await;
     }
 }

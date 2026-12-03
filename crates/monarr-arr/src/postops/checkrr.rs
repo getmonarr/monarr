@@ -8,12 +8,40 @@ use monarr_core::{
 };
 use monarr_db::{Database, PostprocessJobRow};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+pub const SHA256_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerProbeResult {
+    pub healthy: bool,
+    pub probe_method: String,
+    pub detail: String,
+    pub sha256: Option<String>,
+    pub format_name: Option<String>,
+    pub stream_count: Option<usize>,
+    pub ffprobe_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedIntegrityEntry {
+    pub result: IntegrityCheckResult,
+    pub probe: ContainerProbeResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedIntegrityScanReport {
+    pub report: IntegrityScanReport,
+    pub entries: Vec<DetailedIntegrityEntry>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrityScanReport {
@@ -81,6 +109,48 @@ impl IntegrityEngine {
         } else {
             (false, format!("magic header mismatch for .{ext} container"))
         }
+    }
+
+    /// Verify container magic header AND perform a bounded tail read to ensure
+    /// the file is not truncated mid-stream or unreadable at its EOF boundary.
+    pub fn verify_file_magic_and_tail(path: &Path) -> (bool, String) {
+        let (hdr_ok, hdr_msg) = Self::verify_file_header(path);
+        if !hdr_ok {
+            return (false, hdr_msg);
+        }
+        let Ok(mut f) = File::open(path) else {
+            return (false, "file missing or unreadable for tail probe".to_string());
+        };
+        let Ok(meta) = f.metadata() else {
+            return (false, "metadata unreadable for tail probe".to_string());
+        };
+        let len = meta.len();
+        let tail_len = usize::try_from(len.min(64)).unwrap_or(64);
+        if f.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
+            return (false, "failed seeking to file tail".to_string());
+        }
+        let mut tail = [0u8; 64];
+        if f.read_exact(&mut tail[..tail_len]).is_err() {
+            return (false, "truncated or unreadable file tail".to_string());
+        }
+        (true, format!("{hdr_msg}; tail-read ok ({tail_len}B)"))
+    }
+
+    /// Stream SHA-256 over a file using a bounded 64 KiB stack buffer so multi-GiB
+    /// media files never allocate unbounded RAM.
+    pub fn stream_sha256_file(path: &Path) -> Result<String> {
+        stream_sha256_file(path)
+    }
+
+    /// Probe a container via `ffprobe` when installed, gracefully falling back to
+    /// magic-byte + tail-read validation when `ffprobe` is missing.
+    pub async fn probe_container(
+        &self,
+        path: &Path,
+        ffprobe_bin: Option<&Path>,
+        include_sha256: bool,
+    ) -> Result<ContainerProbeResult> {
+        probe_container_with_fallback(path, ffprobe_bin, include_sha256).await
     }
 
     pub async fn scan_all(&self) -> Result<IntegrityScanReport> {
@@ -198,6 +268,262 @@ impl IntegrityEngine {
             duration_ms,
             results,
         })
+    }
+
+    /// Extended bounded library integrity scan combining `ffprobe` (with graceful
+    /// magic-byte + tail-read fallback) and optional bounded 64 KiB streaming SHA-256.
+    pub async fn scan_detailed(
+        &self,
+        limit: Option<usize>,
+        time_budget_ms: Option<u64>,
+        ffprobe_bin: Option<&Path>,
+        include_sha256: bool,
+    ) -> Result<DetailedIntegrityScanReport> {
+        let started = Instant::now();
+        let files = self.db.list_media_files(None).await?;
+        let total_library_files = files.len();
+        let target_count = match limit {
+            Some(lim) => files.len().min(lim),
+            None => files.len(),
+        };
+        let selected = files.into_iter().take(target_count).collect::<Vec<_>>();
+        let budget = time_budget_ms.map(Duration::from_millis);
+
+        let now = Utc::now();
+        let mut entries = Vec::with_capacity(selected.len());
+        let mut results = Vec::with_capacity(selected.len());
+        let mut db_jobs = Vec::with_capacity(selected.len());
+        let mut healthy_cnt = 0usize;
+        let mut corrupt_cnt = 0usize;
+
+        for (idx, f) in selected.into_iter().enumerate() {
+            if idx > 0 {
+                if let Some(max_dur) = budget {
+                    if started.elapsed() >= max_dur {
+                        break;
+                    }
+                }
+            }
+            let probe =
+                probe_container_with_fallback(&f.path, ffprobe_bin, include_sha256).await?;
+            let healthy = probe.healthy;
+            if healthy {
+                healthy_cnt += 1;
+            } else {
+                corrupt_cnt += 1;
+            }
+
+            db_jobs.push(PostprocessJobRow {
+                id: format!("checkrr:{}", f.id),
+                module_id: ModuleId::Integrity.as_str().to_string(),
+                catalog_item_id: f.catalog_item_id,
+                media_file_id: Some(f.id.clone()),
+                job_kind: "integrity_check".to_string(),
+                status: if healthy { "healthy" } else { "corrupt" }.to_string(),
+                inode_lock_checked: true,
+                dry_run: true,
+                detail_json: serde_json::json!({
+                    "detail": probe.detail,
+                    "probe_method": probe.probe_method,
+                    "sha256": probe.sha256,
+                    "format_name": probe.format_name,
+                    "stream_count": probe.stream_count,
+                    "ffprobe_available": probe.ffprobe_available,
+                }),
+                created_at: now,
+                updated_at: now,
+            });
+
+            let res = IntegrityCheckResult {
+                media_file_id: f.id,
+                path: f.path,
+                healthy,
+                detail: probe.detail.clone(),
+                reacquire_recommended: !healthy,
+            };
+            results.push(res.clone());
+            entries.push(DetailedIntegrityEntry { result: res, probe });
+        }
+
+        let _ = self.db.insert_postprocess_jobs_batch(&db_jobs).await;
+        let scanned = results.len();
+        let truncated = scanned < total_library_files;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        Ok(DetailedIntegrityScanReport {
+            report: IntegrityScanReport {
+                scanned,
+                total_library_files,
+                healthy: healthy_cnt,
+                corrupt: corrupt_cnt,
+                truncated,
+                duration_ms,
+                results,
+            },
+            entries,
+        })
+    }
+}
+
+/// Compute lowercase hex SHA-256 digest of `path` using a bounded 64 KiB read buffer.
+pub fn stream_sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).map_err(|e| {
+        MonarrError::Storage(format!(
+            "failed opening '{}' for sha256: {e}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; SHA256_STREAM_CHUNK_BYTES];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "failed reading '{}' for sha256: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex_out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex_out, "{byte:02x}");
+    }
+    Ok(hex_out)
+}
+
+async fn probe_container_with_fallback(
+    path: &Path,
+    ffprobe_bin: Option<&Path>,
+    include_sha256: bool,
+) -> Result<ContainerProbeResult> {
+    let sha256 = if include_sha256 {
+        let p = path.to_path_buf();
+        tokio::task::spawn_blocking(move || stream_sha256_file(&p))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("sha256 task failed: {e}")))?
+            .ok()
+    } else {
+        None
+    };
+
+    let bin = ffprobe_bin.unwrap_or_else(|| Path::new("ffprobe"));
+    let path_str = path.to_string_lossy().into_owned();
+    let spawn_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(bin)
+            .args([
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                &path_str,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    match spawn_res {
+        Ok(Ok(out)) => {
+            if out.status.success() {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).unwrap_or_default();
+                let format_name = parsed
+                    .pointer("/format/format_name")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let stream_count = parsed
+                    .get("streams")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len());
+                let healthy =
+                    stream_count.unwrap_or(0) > 0 || format_name.as_deref().is_some_and(|s| !s.is_empty());
+                let detail = if healthy {
+                    format!(
+                        "ffprobe ok (format={}, streams={})",
+                        format_name.as_deref().unwrap_or("unknown"),
+                        stream_count.unwrap_or(0)
+                    )
+                } else {
+                    "ffprobe returned no streams or container format".to_string()
+                };
+                Ok(ContainerProbeResult {
+                    healthy,
+                    probe_method: "ffprobe".to_string(),
+                    detail,
+                    sha256,
+                    format_name,
+                    stream_count,
+                    ffprobe_available: true,
+                })
+            } else {
+                let err_snip: String = String::from_utf8_lossy(&out.stderr)
+                    .chars()
+                    .take(512)
+                    .collect();
+                Ok(ContainerProbeResult {
+                    healthy: false,
+                    probe_method: "ffprobe".to_string(),
+                    detail: format!(
+                        "ffprobe failed (exit {:?}): {}",
+                        out.status.code(),
+                        err_snip.trim()
+                    ),
+                    sha256,
+                    format_name: None,
+                    stream_count: None,
+                    ffprobe_available: true,
+                })
+            }
+        }
+        Ok(Err(e)) if e.kind() == ErrorKind::NotFound => {
+            let p = path.to_path_buf();
+            let (healthy, detail) =
+                tokio::task::spawn_blocking(move || IntegrityEngine::verify_file_magic_and_tail(&p))
+                    .await
+                    .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
+            Ok(ContainerProbeResult {
+                healthy,
+                probe_method: "magic_tail_fallback".to_string(),
+                detail,
+                sha256,
+                format_name: None,
+                stream_count: None,
+                ffprobe_available: false,
+            })
+        }
+        Ok(Err(e)) => {
+            let p = path.to_path_buf();
+            let (healthy, detail) =
+                tokio::task::spawn_blocking(move || IntegrityEngine::verify_file_magic_and_tail(&p))
+                    .await
+                    .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
+            Ok(ContainerProbeResult {
+                healthy,
+                probe_method: "magic_tail_fallback".to_string(),
+                detail: format!("{detail} (ffprobe error: {e})"),
+                sha256,
+                format_name: None,
+                stream_count: None,
+                ffprobe_available: false,
+            })
+        }
+        Err(_) => Ok(ContainerProbeResult {
+            healthy: false,
+            probe_method: "ffprobe".to_string(),
+            detail: "ffprobe timed out after 15s".to_string(),
+            sha256,
+            format_name: None,
+            stream_count: None,
+            ffprobe_available: true,
+        }),
     }
 }
 

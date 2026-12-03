@@ -1865,6 +1865,7 @@ fn build_router_with_telemetry(
         .route("/healthz", get(healthz))
         .route("/", get(index_html))
         .route("/api/v1/status", get(api_status))
+        .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
         .route("/api/v1/modules", get(api_modules_list))
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
@@ -1951,8 +1952,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/hygiene/evaluate", post(api_hygiene_evaluate))
         .route("/api/v1/subtitles/scan", post(api_subtitles_scan))
         .route("/api/v1/transcode/plan", post(api_transcode_plan))
+        .route("/api/v1/transcode/execute", post(api_transcode_execute))
         .route("/api/v1/integrity/scan", post(api_integrity_scan))
         .route("/api/v1/collections", get(api_collections))
+        .route("/api/v1/collections/sync-plex", post(api_collections_sync_plex))
         .route("/api/v1/policy/bundles", get(api_policy_bundles))
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
@@ -1980,6 +1983,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/invites/redeem", post(api_invites_redeem))
         .route("/api/v1/livetv/channels", get(api_livetv_channels))
         .route("/api/v1/livetv/channels", post(api_livetv_channel_upsert))
+        .route("/api/v1/livetv/import-m3u", post(api_livetv_import_m3u))
         .route("/api/v1/livetv/playlist.m3u", get(api_livetv_m3u))
         .route("/api/v1/livetv/epg.xml", get(api_livetv_xmltv))
         .route("/api/v1/arr/discover", get(api_arr_discover))
@@ -2459,6 +2463,16 @@ async fn api_status(State(st): State<WebAppState>, headers: HeaderMap) -> Respon
     match st.control.status_json().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_cutover_readiness(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.cutover_readiness().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -4542,6 +4556,20 @@ async fn api_transcode_plan(
     }
 }
 
+async fn api_transcode_execute(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.execute_transcode_job(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_integrity_scan(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -4559,11 +4587,28 @@ async fn api_integrity_scan(
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
     let time_budget_ms = payload.get("time_budget_ms").and_then(|v| v.as_u64());
-    match st
-        .control
-        .run_integrity_check_with_options(limit, time_budget_ms)
-        .await
-    {
+    let detailed = payload
+        .get("detailed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let res = if detailed {
+        let use_ffprobe = payload
+            .get("use_ffprobe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let include_sha256 = payload
+            .get("include_sha256")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        st.control
+            .run_integrity_check_detailed(limit, time_budget_ms, use_ffprobe, include_sha256)
+            .await
+    } else {
+        st.control
+            .run_integrity_check_with_options(limit, time_budget_ms)
+            .await
+    };
+    match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -4574,6 +4619,24 @@ async fn api_collections(State(st): State<WebAppState>, headers: HeaderMap) -> R
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.evaluate_collections().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_collections_sync_plex(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.sync_collections_to_plex(payload).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -4848,7 +4911,30 @@ async fn api_invites_redeem(
     let Some(code) = body.get("code").and_then(|v| v.as_str()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
     };
-    match st.control.redeem_invite(code).await {
+    let username = body.get("username").and_then(|v| v.as_str());
+    let email = body.get("email").and_then(|v| v.as_str());
+    match st
+        .control
+        .redeem_invite_with_user(code, username, email)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_livetv_import_m3u(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(m3u) = body.get("m3u").and_then(|v| v.as_str()) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing 'm3u'");
+    };
+    match st.control.livetv_import_m3u(m3u).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -8214,6 +8300,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postops_and_ops_execution_endpoints_enforce_auth_and_delegate() {
+        struct ExecControl;
+        #[async_trait]
+        impl ControlPlane for ExecControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+            }
+            async fn run_integrity_check_detailed(
+                &self,
+                limit: Option<usize>,
+                _time_budget_ms: Option<u64>,
+                use_ffprobe: bool,
+                include_sha256: bool,
+            ) -> Result<Value> {
+                Ok(json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }))
+            }
+            async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+            }
+            async fn redeem_invite_with_user(
+                &self,
+                code: &str,
+                username: Option<&str>,
+                email: Option<&str>,
+            ) -> Result<Value> {
+                Ok(json!({ "code": code, "username": username, "email": email }))
+            }
+            async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+                Ok(json!({ "imported_count": 1, "bytes": m3u.len() }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(monarr_core::SecretString::new("exec-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ExecControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transcode/execute")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"dry_run":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (uri, payload, expected_key) in [
+            ("/api/v1/transcode/execute", r##"{"dry_run":true}"##, "executed"),
+            ("/api/v1/integrity/scan", r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##, "detailed"),
+            ("/api/v1/collections/sync-plex", r##"{"dry_run":true}"##, "synced"),
+            ("/api/v1/invites/redeem", r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##, "username"),
+            ("/api/v1/livetv/import-m3u", r##"{"m3u":"#EXTM3U\n"}"##, "imported_count"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer exec-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed POST on {uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(v.get(expected_key).is_some(), "missing {expected_key} on {uri}: {v}");
+        }
+    }
+
+    #[tokio::test]
     async fn sonarr_radarr_fidelity_endpoints_and_ui_smoke() {
         struct ArrFidelityControl;
         #[async_trait]
@@ -11347,5 +11545,152 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fan.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cutover_readiness_enforces_auth_and_returns_checks() {
+        struct CutoverMockControl;
+        #[async_trait]
+        impl ControlPlane for CutoverMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "status": "ok" }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("not used".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn cutover_readiness(&self) -> Result<Value> {
+                Ok(json!({
+                    "mode": "canary_shadow",
+                    "lock_runtime_mutations": true,
+                    "allow_tv_mutations_in_shadow": true,
+                    "allow_movie_mutations_in_shadow": false,
+                    "tv_automation": { "enabled": true, "dry_run": false, "canary_count": 2 },
+                    "movie_automation": { "enabled": false, "dry_run": true, "canary_count": 0 },
+                    "qbittorrent": {
+                        "configured": true,
+                        "read_only": true,
+                        "allowed_write_categories": ["tv-canary"]
+                    },
+                    "guardian": { "dry_run": true, "lock_dry_run": true },
+                    "racer": { "listen_only": true },
+                    "plex": {
+                        "enabled": true,
+                        "configured": true,
+                        "media_plex_configured": true,
+                        "path_mappings_count": 0
+                    },
+                    "bt_native": { "approved_private_trackers": [], "strict_mode": "strict" },
+                    "rss_mib": 64.5,
+                    "checks": [
+                        { "id": "shadow_lock", "label": "Mutation Policy", "status": "ok", "detail": "canary_shadow" },
+                        { "id": "qbittorrent", "label": "qBittorrent Write Scope", "status": "ok", "detail": "scoped" },
+                        { "id": "plex_paths", "label": "Plex Integration & Path Mappings", "status": "ok", "detail": "media plex configured" },
+                        { "id": "guardian", "label": "HnR Guardian Dry-Run Guard", "status": "ok", "detail": "dry_run=true" },
+                        { "id": "bt_whitelist", "label": "Native BT Whitelist Interlock", "status": "ok", "detail": "blocked" },
+                        { "id": "memory_headroom", "label": "Container RSS Headroom", "status": "ok", "detail": "64.5 MiB RSS" }
+                    ]
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("cutover-tok")),
+                    ..WebConfig::default()
+                },
+                control: Arc::new(CutoverMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let no_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                no_auth.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "expected 401 or 403 without token, got {}",
+            no_auth.status()
+        );
+
+        let bad_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                bad_auth.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "expected 401 or 403 with invalid token, got {}",
+            bad_auth.status()
+        );
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/cutover-readiness")
+                    .header(header::AUTHORIZATION, "Bearer cutover-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["mode"], "canary_shadow");
+        assert_eq!(body["plex"]["configured"], true);
+        assert_eq!(body["plex"]["media_plex_configured"], true);
+        let checks = body["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 6);
+        let ids: Vec<&str> = checks
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "shadow_lock",
+            "qbittorrent",
+            "plex_paths",
+            "guardian",
+            "bt_whitelist",
+            "memory_headroom",
+        ] {
+            assert!(ids.contains(&expected), "missing check id {expected}");
+        }
     }
 }

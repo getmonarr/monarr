@@ -13,6 +13,7 @@ async-trait.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+futures.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 reqwest.workspace = true

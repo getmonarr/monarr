@@ -226,11 +226,7 @@ impl QbittorrentBackend {
                 } else {
                     entry.name.clone()
                 };
-                let save_path = if !entry.content_path.is_empty() {
-                    PathBuf::from(&entry.content_path)
-                } else {
-                    PathBuf::from(&entry.save_path)
-                };
+                let resolved_save_path = resolve_qbit_completion_path(entry);
 
                 let state_ready = !matches!(
                     entry.state.as_str(),
@@ -244,13 +240,20 @@ impl QbittorrentBackend {
                     && state_ready
                     && !st.completed_emitted.contains(&hash)
                 {
-                    st.completed_emitted.insert(hash.clone());
-                    completions.push(TransferDeltaCompletion {
-                        info_hash: hash,
-                        name,
-                        backend: self.kind(),
-                        save_path,
-                    });
+                    if let Some(save_path) = resolved_save_path {
+                        st.completed_emitted.insert(hash.clone());
+                        completions.push(TransferDeltaCompletion {
+                            info_hash: hash,
+                            name,
+                            backend: self.kind(),
+                            save_path,
+                        });
+                    } else {
+                        tracing::warn!(
+                            hash = %hash,
+                            "skipping qBit completion emit: empty content_path and save_path/name"
+                        );
+                    }
                 }
                 let _ = prev_progress;
             }
@@ -329,6 +332,19 @@ impl QbittorrentBackend {
     }
 }
 
+pub(crate) fn resolve_qbit_completion_path(entry: &QbitTorrentJson) -> Option<PathBuf> {
+    let cp = entry.content_path.trim();
+    if !cp.is_empty() {
+        return Some(PathBuf::from(cp));
+    }
+    let sp = entry.save_path.trim();
+    let name = entry.name.trim();
+    if !sp.is_empty() && !name.is_empty() {
+        return Some(PathBuf::from(sp).join(name));
+    }
+    None
+}
+
 pub(crate) fn map_qbit_tracker_status(status: i64) -> String {
     match status {
         0 => "disabled".to_string(),
@@ -398,5 +414,38 @@ mod tests {
         assert_eq!(t.state, "uploading");
         assert!((t.progress - 1.0).abs() < f64::EPSILON);
         assert_eq!(t.upspeed, 50000);
+    }
+
+    #[test]
+    fn resolve_qbit_completion_path_avoids_bare_parent_directory_fallback() {
+        let with_cp = QbitTorrentJson {
+            name: "Show.S01E01".into(),
+            save_path: "/downloads/tv".into(),
+            content_path: "/downloads/tv/Show.S01E01.mkv".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_qbit_completion_path(&with_cp),
+            Some(PathBuf::from("/downloads/tv/Show.S01E01.mkv"))
+        );
+
+        let missing_cp = QbitTorrentJson {
+            name: "Show.S01E02".into(),
+            save_path: "/downloads/tv".into(),
+            content_path: "".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_qbit_completion_path(&missing_cp),
+            Some(PathBuf::from("/downloads/tv/Show.S01E02"))
+        );
+
+        let ambiguous = QbitTorrentJson {
+            name: "".into(),
+            save_path: "/downloads/tv".into(),
+            content_path: "".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_qbit_completion_path(&ambiguous), None);
     }
 }
