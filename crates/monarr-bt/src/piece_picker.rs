@@ -47,10 +47,16 @@ struct InFlightPiece {
     received_blocks: usize,
     unrequested_blocks: usize,
     owner_peer: Option<u64>,
+    last_block_at: Instant,
 }
 
 impl InFlightPiece {
-    fn new_with_buf(piece_size: usize, owner_peer: Option<u64>, mut data: Vec<u8>) -> Self {
+    fn new_with_buf(
+        piece_size: usize,
+        owner_peer: Option<u64>,
+        mut data: Vec<u8>,
+        now: Instant,
+    ) -> Self {
         let step = BLOCK_SIZE as usize;
         let mut blocks = Vec::with_capacity(piece_size.div_ceil(step));
         let mut offset = 0usize;
@@ -75,6 +81,7 @@ impl InFlightPiece {
             received_blocks: 0,
             unrequested_blocks,
             owner_peer,
+            last_block_at: now,
         }
     }
 
@@ -595,7 +602,7 @@ impl PiecePicker {
                     None
                 };
                 let buf = self.alloc_piece_buf(piece_sz);
-                let mut piece = InFlightPiece::new_with_buf(piece_sz, owner, buf);
+                let mut piece = InFlightPiece::new_with_buf(piece_sz, owner, buf, now);
                 piece.assign_unrequested(next_idx, peer_key, now, max_count, &mut out);
                 if owner == Some(peer_key) {
                     owned_by_peer += 1;
@@ -650,9 +657,21 @@ impl PiecePicker {
                         1
                     });
             let mut candidates: Vec<(Instant, u32, usize)> = Vec::new();
+            let enforce_piece_idle = self.piece_sizes.len() > 2;
             for (&piece_idx, piece) in &self.in_flight {
                 if !peer_bf.has(piece_idx) {
                     continue;
+                }
+                if enforce_piece_idle {
+                    let piece_idle = now.saturating_duration_since(piece.last_block_at);
+                    let required_idle = if self.in_flight.len() <= 4 {
+                        Duration::from_millis(400)
+                    } else {
+                        min_age
+                    };
+                    if piece_idle < required_idle {
+                        continue;
+                    }
                 }
                 for (b_idx, b) in piece.blocks.iter().enumerate() {
                     let oldest_ts = b
@@ -789,6 +808,7 @@ impl PiecePicker {
         slot.received = true;
         slot.received_from = Some(peer_key);
         piece.received_blocks = piece.received_blocks.saturating_add(1);
+        piece.last_block_at = Instant::now();
 
         let cancel_peers: Vec<(u64, u32, u32)> = slot
             .requested_by
@@ -1297,5 +1317,35 @@ mod tests {
             2 * 1024 * 1024,
         );
         assert_eq!(rescue.len(), 1);
+    }
+
+    #[test]
+    fn endgame_wide_skips_actively_streaming_pieces_and_rescues_stalled_ones() {
+        let past = Instant::now() - Duration::from_millis(3200);
+        let now = past + Duration::from_millis(3200);
+        let map = dummy_map(16, 32_768, 16 * 32_768);
+        let mut picker = PiecePicker::new(Bitfield::new(16), &map);
+        let bf = Bitfield::full(16);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+
+        // Peer 1 requests all 32 blocks across 16 pieces at `past` (-3200ms).
+        let initial = picker.next_requests_with_rate(1, &bf, 32, past, 2 * 1024 * 1024);
+        assert_eq!(initial.len(), 32);
+        assert!(picker.is_endgame_tail());
+
+        // Deliver block 0 of piece 0 now -> piece 0 is actively streaming so it must not be duplicated;
+        // also leave pieces 1..15 idle for 3200ms -> rescue must target an idle piece, not piece 0.
+        let blk = vec![7u8; 16_384];
+        match picker.on_block(1, 0, 0, &blk) {
+            BlockOutcome::Pending { .. } => {}
+            other => panic!("expected Pending block outcome, got {other:?}"),
+        }
+        let rescue = picker.next_requests_with_rate(2, &bf, 8, now, 2 * 1024 * 1024);
+        assert_eq!(rescue.len(), 1);
+        assert_ne!(
+            rescue[0].index, 0,
+            "actively streaming piece 0 must not be duplicated in wide endgame"
+        );
     }
 }

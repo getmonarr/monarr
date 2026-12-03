@@ -574,7 +574,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "write_workers_target",
         subsystem: "storage",
         unit: "workers",
-        default: 6,
+        default: 4,
         hard_min: 2,
         hard_max: 12,
         regime: "storage",
@@ -716,7 +716,7 @@ impl BtTuningDials {
             endgame_in_flight_expiry_ms: AtomicU64::new(5000),
             endgame_wide_age_gate_ms: AtomicU64::new(2800),
             write_queue_max_mib: AtomicU64::new(48),
-            write_workers_target: AtomicU64::new(6),
+            write_workers_target: AtomicU64::new(4),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
         };
         dials.clamp_all_to_specs();
@@ -734,6 +734,10 @@ impl BtTuningDials {
             .map_err(|_| MonarrError::Internal("dial leash mutex poisoned".into()))?;
         *g = leash;
         Ok(())
+    }
+
+    pub fn leash_snapshot(&self) -> LeashEnvelope {
+        self.leash.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn slot_by_key(&self, key: &str) -> Option<&AtomicU64> {

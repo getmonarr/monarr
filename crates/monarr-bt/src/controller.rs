@@ -1,0 +1,980 @@
+use crate::dials::{BtTuningDials, DialSpec, LeashEnvelope};
+use crate::telemetry::{BtEngineTelemetry, BtGlobalCountersSnapshot};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use monarr_core::{MonarrError, Result, TransferState};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_WINDOW_SAMPLES: usize = 60;
+const MAX_DECISIONS_HISTORY: usize = 32;
+const DEFAULT_CANARY_TTL_SECS: u64 = 120;
+const MIN_CANARY_TTL_SECS: u64 = 15;
+const MAX_CANARY_TTL_SECS: u64 = 900;
+const CANARY_REGRESSION_THRESHOLD_PCT: f64 = 5.0;
+const CANARY_WARMUP_SECS: u64 = 30;
+const RSS_HARD_CEILING_BYTES: u64 = 320 * 1024 * 1024;
+const CONTROLLER_COOLDOWN_SECS: u64 = 10;
+
+/// Single windowed causal telemetry sample derived from two counter snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryWindowSample {
+    pub ts_utc: DateTime<Utc>,
+    pub window_secs: f64,
+    pub tuning_epoch: u64,
+    pub regime: String,
+    pub goodput_bps: u64,
+    pub wire_rx_bps: u64,
+    pub wire_overhead_pct: f64,
+    pub duplicate_bytes_delta: u64,
+    pub in_flight_cap_hits_delta: u64,
+    pub owner_quota_cap_hits_delta: u64,
+    pub pipeline_empty_stalls_delta: u64,
+    pub pipeline_reqq_clamped_delta: u64,
+    pub half_open_saturated_delta: u64,
+    pub write_budget_wait_us_delta: u64,
+    pub corrupt_pieces_delta: u64,
+    pub protocol_errors_delta: u64,
+    pub rss_bytes: Option<u64>,
+    pub bottleneck_hints: Vec<String>,
+}
+
+/// Recorded dial mutation or canary lifecycle action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerDecision {
+    pub ts_utc: DateTime<Utc>,
+    pub tuning_epoch: u64,
+    pub source: String,
+    pub reason: String,
+    pub patch: BTreeMap<String, u64>,
+}
+
+/// Serializable state of an active or most recent dial canary experiment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanaryState {
+    pub active: bool,
+    pub started_at_utc: DateTime<Utc>,
+    pub expires_at_utc: DateTime<Utc>,
+    pub ttl_secs: u64,
+    pub reason: String,
+    pub rollback_threshold_pct: f64,
+    pub baseline_goodput_bps: u64,
+    pub baseline_wire_overhead_pct: f64,
+    pub baseline_rss_bytes: u64,
+    pub previous_dials: BTreeMap<String, u64>,
+    pub applied_patch: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveCanary {
+    started_at: Instant,
+    expires_at: Instant,
+    state: CanaryState,
+}
+
+#[derive(Debug, Default)]
+struct ControllerState {
+    windows: VecDeque<TelemetryWindowSample>,
+    decisions: VecDeque<ControllerDecision>,
+    prev_counters: Option<(Instant, BtGlobalCountersSnapshot)>,
+    last_auto_tune_at: Option<Instant>,
+    canary: Option<ActiveCanary>,
+}
+
+/// Deterministic inner tuning controller, causal window ring buffer, and 5% canary watchdog.
+#[derive(Debug)]
+pub struct BtTuningController {
+    dials: Arc<BtTuningDials>,
+    auto_tune_enabled: AtomicBool,
+    state: Mutex<ControllerState>,
+}
+
+impl BtTuningController {
+    /// Construct a controller bound to the engine's live atomic dial bank.
+    pub fn new(dials: Arc<BtTuningDials>) -> Self {
+        Self {
+            dials,
+            auto_tune_enabled: AtomicBool::new(true),
+            state: Mutex::new(ControllerState::default()),
+        }
+    }
+
+    pub fn is_auto_tune_enabled(&self) -> bool {
+        self.auto_tune_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_tune_enabled(&self, enabled: bool) -> bool {
+        self.auto_tune_enabled.swap(enabled, Ordering::Relaxed)
+    }
+
+    /// Process a telemetry snapshot, append a causal window, enforce active canary safety,
+    /// and optionally emit one deterministic dial adjustment.
+    pub fn tick(&self, snap: &BtEngineTelemetry, now: Instant) -> Option<ControllerDecision> {
+        let mut g = self.state.lock().ok()?;
+        let (dt, has_prev, sample) = Self::build_window(snap, g.prev_counters.as_ref(), now);
+        g.prev_counters = Some((now, snap.counters.clone()));
+        Self::push_window(&mut g.windows, sample.clone());
+
+        if !has_prev || dt < 1.0 {
+            return None;
+        }
+
+        // Canary watchdog strictly takes precedence over autonomous tuning.
+        if let Some(active) = g.canary.as_ref() {
+            if let Some(reason) = check_canary_regression(active, &sample, now) {
+                let prev_dials = active.state.previous_dials.clone();
+                g.canary = None;
+                let decision = self.apply_rollback_locked(
+                    &mut g.decisions,
+                    &prev_dials,
+                    "canary_rollback",
+                    &reason,
+                );
+                return decision;
+            }
+            return None;
+        }
+
+        if !self.is_auto_tune_enabled() {
+            return None;
+        }
+        if !matches!(sample.regime.as_str(), "steady_state" | "endgame") {
+            return None;
+        }
+        if g.last_auto_tune_at.is_some_and(|prev_t| {
+            now.saturating_duration_since(prev_t) < Duration::from_secs(CONTROLLER_COOLDOWN_SECS)
+        }) {
+            return None;
+        }
+
+        let (patch, reason) = self.propose_deterministic_patch(&sample)?;
+        if let Ok(new_epoch) = self.dials.apply_patch(&patch) {
+            g.last_auto_tune_at = Some(now);
+            let decision = ControllerDecision {
+                ts_utc: Utc::now(),
+                tuning_epoch: new_epoch,
+                source: "deterministic".to_string(),
+                reason,
+                patch,
+            };
+            Self::push_decision(&mut g.decisions, decision.clone());
+            return Some(decision);
+        }
+        None
+    }
+
+    /// Apply a dial patch under a time-bounded canary lease with automatic 5% rollback.
+    pub fn start_canary_patch(
+        &self,
+        patch: BTreeMap<String, u64>,
+        ttl_secs: Option<u64>,
+        reason: Option<String>,
+    ) -> Result<Value> {
+        self.start_canary_patch_at(patch, ttl_secs, reason, Instant::now())
+    }
+
+    pub(crate) fn start_canary_patch_at(
+        &self,
+        patch: BTreeMap<String, u64>,
+        ttl_secs: Option<u64>,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Result<Value> {
+        if patch.is_empty() {
+            return Err(MonarrError::Config(
+                "dial patch must contain at least one dial key/value".into(),
+            ));
+        }
+
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_CANARY_TTL_SECS)
+            .clamp(MIN_CANARY_TTL_SECS, MAX_CANARY_TTL_SECS);
+        let reason_str = reason
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "canary dial experiment".to_string());
+
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| MonarrError::Internal("controller state mutex poisoned".into()))?;
+        if g.canary.is_some() {
+            return Err(MonarrError::Config(
+                "a dial canary is already active; commit or rollback before starting another"
+                    .into(),
+            ));
+        }
+
+        let previous_dials = self.dials.snapshot();
+        let new_epoch = self.dials.apply_patch(&patch)?;
+
+        let latest = g.windows.back();
+        let baseline_goodput_bps = latest.map(|w| w.goodput_bps).unwrap_or(0);
+        let baseline_wire_overhead_pct = latest.map(|w| w.wire_overhead_pct).unwrap_or(0.0);
+        let baseline_rss_bytes = latest.and_then(|w| w.rss_bytes).unwrap_or(0);
+
+        let started_utc = Utc::now();
+        let expires_utc = started_utc + ChronoDuration::seconds(ttl as i64);
+        let canary_state = CanaryState {
+            active: true,
+            started_at_utc: started_utc,
+            expires_at_utc: expires_utc,
+            ttl_secs: ttl,
+            reason: reason_str.clone(),
+            rollback_threshold_pct: CANARY_REGRESSION_THRESHOLD_PCT,
+            baseline_goodput_bps,
+            baseline_wire_overhead_pct,
+            baseline_rss_bytes,
+            previous_dials,
+            applied_patch: patch.clone(),
+        };
+        g.canary = Some(ActiveCanary {
+            started_at: now,
+            expires_at: now + Duration::from_secs(ttl),
+            state: canary_state.clone(),
+        });
+        Self::push_decision(
+            &mut g.decisions,
+            ControllerDecision {
+                ts_utc: started_utc,
+                tuning_epoch: new_epoch,
+                source: "canary_start".to_string(),
+                reason: reason_str,
+                patch,
+            },
+        );
+        drop(g);
+        Ok(self.dials_status_json())
+    }
+
+    /// Promote the currently active canary dials as the new permanent baseline.
+    pub fn commit_canary(&self) -> Result<Value> {
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| MonarrError::Internal("controller state mutex poisoned".into()))?;
+        let Some(active) = g.canary.take() else {
+            return Err(MonarrError::Config(
+                "no active dial canary to commit".into(),
+            ));
+        };
+        let decision = ControllerDecision {
+            ts_utc: Utc::now(),
+            tuning_epoch: self.dials.epoch(),
+            source: "manual_commit".to_string(),
+            reason: format!("committed canary: {}", active.state.reason),
+            patch: active.state.applied_patch,
+        };
+        Self::push_decision(&mut g.decisions, decision);
+        drop(g);
+        Ok(self.dials_status_json())
+    }
+
+    /// Abort the active canary (or revert last rollback target) and restore pre-canary dials.
+    pub fn rollback_canary(&self, reason: &str) -> Result<Value> {
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| MonarrError::Internal("controller state mutex poisoned".into()))?;
+        let Some(active) = g.canary.take() else {
+            return Err(MonarrError::Config(
+                "no active dial canary to roll back".into(),
+            ));
+        };
+        self.apply_rollback_locked(
+            &mut g.decisions,
+            &active.state.previous_dials,
+            "manual_rollback",
+            reason,
+        );
+        drop(g);
+        Ok(self.dials_status_json())
+    }
+
+    /// Return current dial values, specs, active leash envelope, canary state, and recent decisions.
+    pub fn dials_status_json(&self) -> Value {
+        let leash: LeashEnvelope = self.dials.leash_snapshot();
+        let (canary, decisions) = if let Ok(g) = self.state.lock() {
+            (
+                g.canary.as_ref().map(|c| c.state.clone()),
+                g.decisions.iter().cloned().collect::<Vec<_>>(),
+            )
+        } else {
+            (None, Vec::new())
+        };
+        json!({
+            "tuning_epoch": self.dials.epoch(),
+            "auto_tune_enabled": self.is_auto_tune_enabled(),
+            "leash": leash,
+            "dials": self.dials.snapshot(),
+            "specs": BtTuningDials::describe_all(),
+            "canary": canary,
+            "recent_decisions": decisions,
+        })
+    }
+
+    /// Return the windowed causal telemetry ring buffer alongside active canary and decisions.
+    pub fn windows_snapshot(&self) -> Value {
+        let (windows, canary, decisions) = if let Ok(g) = self.state.lock() {
+            (
+                g.windows.iter().cloned().collect::<Vec<_>>(),
+                g.canary.as_ref().map(|c| c.state.clone()),
+                g.decisions.iter().cloned().collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), None, Vec::new())
+        };
+        json!({
+            "tuning_epoch": self.dials.epoch(),
+            "auto_tune_enabled": self.is_auto_tune_enabled(),
+            "window_count": windows.len(),
+            "windows": windows,
+            "canary": canary,
+            "recent_decisions": decisions,
+        })
+    }
+
+    fn apply_rollback_locked(
+        &self,
+        decisions: &mut VecDeque<ControllerDecision>,
+        prev_dials: &BTreeMap<String, u64>,
+        source: &str,
+        reason: &str,
+    ) -> Option<ControllerDecision> {
+        let current = self.dials.snapshot();
+        let restore: BTreeMap<String, u64> = prev_dials
+            .iter()
+            .filter(|(k, v)| current.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let epoch = if restore.is_empty() {
+            self.dials.epoch()
+        } else {
+            self.dials
+                .apply_patch(&restore)
+                .unwrap_or_else(|_| self.dials.epoch())
+        };
+        let decision = ControllerDecision {
+            ts_utc: Utc::now(),
+            tuning_epoch: epoch,
+            source: source.to_string(),
+            reason: reason.to_string(),
+            patch: restore,
+        };
+        Self::push_decision(decisions, decision.clone());
+        Some(decision)
+    }
+
+    fn propose_deterministic_patch(
+        &self,
+        sample: &TelemetryWindowSample,
+    ) -> Option<(BTreeMap<String, u64>, String)> {
+        let current = self.dials.snapshot();
+        let spec_by_key = |k: &str| -> Option<&'static DialSpec> {
+            BtTuningDials::describe_all().iter().find(|s| s.key == k)
+        };
+        let mut patch = BTreeMap::new();
+
+        // Priority 1: Guard duplicate wire waste during endgame/steady-state.
+        if sample.wire_overhead_pct > 0.20 {
+            if let (Some(&wide_cur), Some(wide_spec)) = (
+                current.get("endgame_wide_age_gate_ms"),
+                spec_by_key("endgame_wide_age_gate_ms"),
+            ) {
+                let next = wide_cur.saturating_add(200).min(wide_spec.hard_max);
+                if next != wide_cur {
+                    patch.insert("endgame_wide_age_gate_ms".to_string(), next);
+                }
+            }
+            if let (Some(&age_cur), Some(age_spec)) = (
+                current.get("endgame_age_gate_ms"),
+                spec_by_key("endgame_age_gate_ms"),
+            ) {
+                let next = age_cur.saturating_add(150).min(age_spec.hard_max);
+                if next != age_cur {
+                    patch.insert("endgame_age_gate_ms".to_string(), next);
+                }
+            }
+            if !patch.is_empty() {
+                return Some((
+                    patch,
+                    format!(
+                        "wire_overhead_pct {:.2}% > 0.20%: widening endgame age gates",
+                        sample.wire_overhead_pct
+                    ),
+                ));
+            }
+        }
+
+        // Priority 2: Back off in-flight piece budget if disk writes or RSS show pressure.
+        let rss = sample.rss_bytes.unwrap_or(0);
+        if sample.write_budget_wait_us_delta > 100_000 || rss > 260 * 1024 * 1024 {
+            if let Some(&cap_cur) = current.get("max_in_flight_pieces_cap") {
+                let next = cap_cur.saturating_sub(32).max(128);
+                if next != cap_cur {
+                    patch.insert("max_in_flight_pieces_cap".to_string(), next);
+                    return Some((
+                        patch,
+                        format!(
+                            "backpressure detected (write_wait={}us, rss={} MiB): reducing max_in_flight_pieces_cap",
+                            sample.write_budget_wait_us_delta,
+                            rss / (1024 * 1024)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Priority 3: Open more in-flight pieces if picker hits cap cleanly with spare RAM & I/O.
+        if sample.in_flight_cap_hits_delta > 1000
+            && sample.write_budget_wait_us_delta < 50_000
+            && rss < 240 * 1024 * 1024
+        {
+            if let (Some(&cap_cur), Some(cap_spec)) = (
+                current.get("max_in_flight_pieces_cap"),
+                spec_by_key("max_in_flight_pieces_cap"),
+            ) {
+                let next = cap_cur.saturating_add(32).min(cap_spec.hard_max);
+                if next != cap_cur {
+                    patch.insert("max_in_flight_pieces_cap".to_string(), next);
+                    return Some((
+                        patch,
+                        format!(
+                            "in_flight_cap_hits={} with clean storage & RAM: raising max_in_flight_pieces_cap",
+                            sample.in_flight_cap_hits_delta
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Priority 4: Raise standard refill watermark if peer pipelines drain empty cleanly.
+        if sample.pipeline_empty_stalls_delta > 50 && sample.wire_overhead_pct < 0.15 {
+            if let Some(&wm_cur) = current.get("refill_watermark_std_pct") {
+                let next = wm_cur.saturating_add(2).min(88);
+                if next != wm_cur {
+                    patch.insert("refill_watermark_std_pct".to_string(), next);
+                    return Some((
+                        patch,
+                        format!(
+                            "pipeline_empty_stalls={} with low overhead: raising refill_watermark_std_pct",
+                            sample.pipeline_empty_stalls_delta
+                        ),
+                    ));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn build_window(
+        snap: &BtEngineTelemetry,
+        prev: Option<&(Instant, BtGlobalCountersSnapshot)>,
+        now: Instant,
+    ) -> (f64, bool, TelemetryWindowSample) {
+        let regime = classify_regime(snap);
+        let Some((prev_t, prev_c)) = prev else {
+            let rate_sum: u64 = snap.torrents.iter().map(|t| t.download_rate_bps).sum();
+            let sample = TelemetryWindowSample {
+                ts_utc: Utc::now(),
+                window_secs: 0.0,
+                tuning_epoch: snap.tuning_epoch,
+                regime,
+                goodput_bps: rate_sum,
+                wire_rx_bps: rate_sum,
+                wire_overhead_pct: 0.0,
+                duplicate_bytes_delta: 0,
+                in_flight_cap_hits_delta: 0,
+                owner_quota_cap_hits_delta: 0,
+                pipeline_empty_stalls_delta: 0,
+                pipeline_reqq_clamped_delta: 0,
+                half_open_saturated_delta: 0,
+                write_budget_wait_us_delta: 0,
+                corrupt_pieces_delta: 0,
+                protocol_errors_delta: 0,
+                rss_bytes: snap.process_rss_bytes,
+                bottleneck_hints: Vec::new(),
+            };
+            return (0.0, false, sample);
+        };
+
+        let dt = now.saturating_duration_since(*prev_t).as_secs_f64();
+        let safe_dt = dt.max(0.001);
+        let cur = &snap.counters;
+        let ver_d = cur
+            .total_verified_downloaded_bytes
+            .saturating_sub(prev_c.total_verified_downloaded_bytes);
+        let wire_d = cur
+            .total_wire_rx_bytes
+            .saturating_sub(prev_c.total_wire_rx_bytes);
+        let dup_d = cur
+            .total_duplicate_block_bytes
+            .saturating_sub(prev_c.total_duplicate_block_bytes);
+        let ifc_d = cur
+            .in_flight_cap_hits
+            .saturating_sub(prev_c.in_flight_cap_hits);
+        let oqc_d = cur
+            .owner_quota_cap_hits
+            .saturating_sub(prev_c.owner_quota_cap_hits);
+        let pes_d = cur
+            .pipeline_empty_stalls
+            .saturating_sub(prev_c.pipeline_empty_stalls);
+        let pqc_d = cur
+            .pipeline_reqq_clamped_hits
+            .saturating_sub(prev_c.pipeline_reqq_clamped_hits);
+        let hos_d = cur
+            .half_open_saturated_count
+            .saturating_sub(prev_c.half_open_saturated_count);
+        let wbw_d = cur
+            .write_budget_wait_us_total
+            .saturating_sub(prev_c.write_budget_wait_us_total);
+        let cor_d = cur
+            .total_corrupt_pieces
+            .saturating_sub(prev_c.total_corrupt_pieces);
+        let per_d = cur.protocol_errors.saturating_sub(prev_c.protocol_errors);
+
+        let wire_overhead_pct = if ver_d > 0 && wire_d >= ver_d {
+            ((wire_d - ver_d) as f64 / ver_d as f64) * 100.0
+        } else if wire_d > 0 && dup_d > 0 {
+            (dup_d as f64 / wire_d as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let mut hints = Vec::new();
+        if ifc_d > 1000 {
+            hints.push("in_flight_cap_saturated".to_string());
+        }
+        if oqc_d > 500 {
+            hints.push("owner_quota_saturated".to_string());
+        }
+        if wire_overhead_pct > 0.20 || (wire_d > 0 && (dup_d as f64 / wire_d as f64) > 0.002) {
+            hints.push("endgame_waste_high".to_string());
+        }
+        if pes_d > 50 {
+            hints.push("pipeline_empty_stalls".to_string());
+        }
+        if wbw_d > 50_000 {
+            hints.push("disk_write_backpressure".to_string());
+        }
+        if hos_d > 10 {
+            hints.push("half_open_saturated".to_string());
+        }
+
+        let sample = TelemetryWindowSample {
+            ts_utc: Utc::now(),
+            window_secs: (dt * 100.0).round() / 100.0,
+            tuning_epoch: snap.tuning_epoch,
+            regime,
+            goodput_bps: ((ver_d as f64) / safe_dt).round() as u64,
+            wire_rx_bps: ((wire_d as f64) / safe_dt).round() as u64,
+            wire_overhead_pct: (wire_overhead_pct * 1000.0).round() / 1000.0,
+            duplicate_bytes_delta: dup_d,
+            in_flight_cap_hits_delta: ifc_d,
+            owner_quota_cap_hits_delta: oqc_d,
+            pipeline_empty_stalls_delta: pes_d,
+            pipeline_reqq_clamped_delta: pqc_d,
+            half_open_saturated_delta: hos_d,
+            write_budget_wait_us_delta: wbw_d,
+            corrupt_pieces_delta: cor_d,
+            protocol_errors_delta: per_d,
+            rss_bytes: snap.process_rss_bytes,
+            bottleneck_hints: hints,
+        };
+        (dt, true, sample)
+    }
+
+    fn push_window(windows: &mut VecDeque<TelemetryWindowSample>, w: TelemetryWindowSample) {
+        if windows.len() >= MAX_WINDOW_SAMPLES {
+            windows.pop_front();
+        }
+        windows.push_back(w);
+    }
+
+    fn push_decision(decisions: &mut VecDeque<ControllerDecision>, d: ControllerDecision) {
+        if decisions.len() >= MAX_DECISIONS_HISTORY {
+            decisions.pop_front();
+        }
+        decisions.push_back(d);
+    }
+}
+
+fn classify_regime(snap: &BtEngineTelemetry) -> String {
+    let mut downloading = 0usize;
+    let mut seeding = 0usize;
+    let mut any_endgame = false;
+    let mut any_past_cold = false;
+    for t in &snap.torrents {
+        match t.state {
+            TransferState::Downloading => {
+                downloading += 1;
+                if t.progress >= 0.90 {
+                    any_endgame = true;
+                }
+                if t.progress >= 0.10 {
+                    any_past_cold = true;
+                }
+            }
+            TransferState::Seeding => seeding += 1,
+            _ => {}
+        }
+    }
+    if downloading > 0 {
+        if any_endgame {
+            "endgame".to_string()
+        } else if !any_past_cold {
+            "cold_start".to_string()
+        } else {
+            "steady_state".to_string()
+        }
+    } else if seeding > 0 {
+        "seeding".to_string()
+    } else {
+        "idle".to_string()
+    }
+}
+
+fn check_canary_regression(
+    active: &ActiveCanary,
+    sample: &TelemetryWindowSample,
+    now: Instant,
+) -> Option<String> {
+    if sample.corrupt_pieces_delta > 0 {
+        return Some(format!(
+            "canary tripwire: corrupt_pieces_delta={} > 0",
+            sample.corrupt_pieces_delta
+        ));
+    }
+    if sample.protocol_errors_delta > 0 {
+        return Some(format!(
+            "canary tripwire: protocol_errors_delta={} > 0",
+            sample.protocol_errors_delta
+        ));
+    }
+    if let Some(rss) = sample.rss_bytes {
+        let base_rss = active.state.baseline_rss_bytes;
+        if rss > RSS_HARD_CEILING_BYTES
+            && (base_rss == 0 || (rss as f64) > (base_rss as f64) * 1.15)
+        {
+            return Some(format!(
+                "canary tripwire: rss={} MiB exceeded ceiling/baseline",
+                rss / (1024 * 1024)
+            ));
+        }
+    }
+    if sample.wire_overhead_pct > active.state.baseline_wire_overhead_pct + 0.25 {
+        return Some(format!(
+            "canary tripwire: wire_overhead_pct {:.2}% exceeded baseline {:.2}% + 0.25%",
+            sample.wire_overhead_pct, active.state.baseline_wire_overhead_pct
+        ));
+    }
+    let elapsed = now.saturating_duration_since(active.started_at);
+    let base_goodput = active.state.baseline_goodput_bps;
+    if elapsed >= Duration::from_secs(CANARY_WARMUP_SECS)
+        && base_goodput >= 512 * 1024
+        && (sample.goodput_bps as f64) < (base_goodput as f64) * 0.95
+    {
+        return Some(format!(
+            "canary >5% goodput regression: current={} B/s < 95% of baseline={} B/s",
+            sample.goodput_bps, base_goodput
+        ));
+    }
+    if now >= active.expires_at {
+        return Some(format!(
+            "canary TTL ({}s) expired without explicit commit",
+            active.state.ttl_secs
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage_io::DiskCacheStats;
+    use crate::telemetry::{BtComplianceAuditReport, BtTorrentTelemetry};
+
+    fn dummy_snap(
+        epoch: u64,
+        progress: f64,
+        verified_bytes: u64,
+        wire_rx_bytes: u64,
+        dup_bytes: u64,
+    ) -> BtEngineTelemetry {
+        let mut counters = BtGlobalCountersSnapshot {
+            total_verified_downloaded_bytes: verified_bytes,
+            total_flushed_uploaded_bytes: 0,
+            total_wire_rx_bytes: wire_rx_bytes,
+            total_wire_tx_bytes: 0,
+            total_duplicate_block_bytes: dup_bytes,
+            total_corrupt_pieces: 0,
+            total_corrupt_bytes: 0,
+            total_pieces_verified: 0,
+            total_pieces_served: 0,
+            total_disk_read_errors: 0,
+            total_disk_write_errors: 0,
+            inbound_connections_accepted: 0,
+            inbound_connections_rejected_banned: 0,
+            inbound_connections_rejected_unknown: 0,
+            outbound_dials_attempted: 0,
+            outbound_dials_succeeded: 0,
+            outbound_dials_failed: 0,
+            handshake_failures: 0,
+            protocol_errors: 0,
+            corrupt_auto_bans: 0,
+            announces_total: 0,
+            announces_ok: 0,
+            announces_failed: 0,
+            announces_suppressed_min_interval: 0,
+            announces_retried_backoff: 0,
+            events_started_sent: 0,
+            events_completed_sent: 0,
+            events_stopped_sent: 0,
+            events_periodic_sent: 0,
+            bep27_private_guards_enforced: 0,
+            bep10_private_drops: 0,
+            strict_whitelist_blocks: 0,
+            infohash_collision_blocks: 0,
+            dht_queries_sent: 0,
+            dht_peers_discovered: 0,
+            pex_messages_rx: 0,
+            pex_messages_tx: 0,
+            pex_peers_discovered: 0,
+            write_queue_pending_bytes: 0,
+            file_pool_hits: 0,
+            file_pool_misses: 0,
+            snubbed_peers_evicted: 0,
+            in_flight_cap_hits: 0,
+            owner_quota_cap_hits: 0,
+            picker_scan_iters_total: 0,
+            pipeline_empty_stalls: 0,
+            pipeline_reqq_clamped_hits: 0,
+            tx_channel_full_drops: 0,
+            half_open_saturated_count: 0,
+            dial_connect_timeouts: 0,
+            dial_conn_refused: 0,
+            handshake_timeouts: 0,
+            evictions_uninterested: 0,
+            evictions_choked_idle: 0,
+            evictions_unchoked_snub: 0,
+            evictions_slow_turnover: 0,
+            write_budget_wait_count: 0,
+            write_budget_wait_us_total: 0,
+        };
+        let _ = &mut counters;
+        BtEngineTelemetry {
+            captured_at: Utc::now(),
+            uptime_secs: 10,
+            tuning_epoch: epoch,
+            peer_id_prefix: "-MN0100-".to_string(),
+            user_agent: "Monarr/0.1.0".to_string(),
+            listen_port: 6889,
+            listener_running: true,
+            private_tracker_mode: "auto".to_string(),
+            strict_private_mode_active: false,
+            dht_socket_running: true,
+            active_torrents: 1,
+            connected_peers_total: 10,
+            banned_ips_count: 0,
+            process_rss_bytes: Some(120 * 1024 * 1024),
+            disk_cache: DiskCacheStats {
+                max_bytes: 16 * 1024 * 1024,
+                used_bytes: 0,
+                entry_count: 0,
+                hits: 0,
+                misses: 0,
+            },
+            counters,
+            compliance_audit: BtComplianceAuditReport {
+                honest_immutable_identity: true,
+                strict_whitelist_interlock_active: true,
+                zero_bep27_leaks: true,
+                dht_socket_closed_when_strict: true,
+                zero_pex_or_dht_on_private: true,
+                downloaded_matches_verified_only: true,
+                completed_fired_at_most_once: true,
+                min_interval_respected: true,
+                persistent_session_key_verified: true,
+                file_permissions_0600: true,
+                overall_compliant: true,
+                violations: Vec::new(),
+            },
+            torrents: vec![BtTorrentTelemetry {
+                info_hash: "aa".repeat(20),
+                name: "test".to_string(),
+                state: TransferState::Downloading,
+                is_private: false,
+                dht_enabled: true,
+                pex_enabled: true,
+                lsd_enabled: false,
+                tracker_domain: None,
+                total_bytes: 1_000_000_000,
+                verified_bytes,
+                downloaded_bytes: verified_bytes,
+                uploaded_bytes: 0,
+                session_downloaded: verified_bytes,
+                session_uploaded: 0,
+                download_rate_bps: 10 * 1024 * 1024,
+                upload_rate_bps: 0,
+                progress,
+                seed_time_secs: 0,
+                pieces_verified: 100,
+                total_pieces: 1000,
+                in_flight_pieces: 50,
+                duplicate_blocks: 0,
+                duplicate_block_bytes: dup_bytes,
+                request_timeouts: 0,
+                endgame_cancels: 0,
+                connected_peers: 10,
+                candidate_peers: 50,
+                session_key: "test".to_string(),
+                session_started: true,
+                completed_sent: false,
+                completed_fire_count: 0,
+                interval_secs: 1800,
+                min_interval_secs: 60,
+                consecutive_failures: 0,
+                recent_announces: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn window_deltas_and_bottleneck_hints_are_computed_correctly() {
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        ctrl.set_auto_tune_enabled(false);
+        let t0 = Instant::now();
+        let s0 = dummy_snap(dials.epoch(), 0.20, 100_000_000, 100_000_000, 0);
+        assert!(ctrl.tick(&s0, t0).is_none());
+
+        let mut s1 = dummy_snap(dials.epoch(), 0.40, 200_000_000, 201_000_000, 500_000);
+        s1.counters.in_flight_cap_hits = 2500;
+        s1.counters.owner_quota_cap_hits = 900;
+        s1.counters.pipeline_empty_stalls = 80;
+        assert!(ctrl.tick(&s1, t0 + Duration::from_secs(5)).is_none());
+
+        let win = ctrl.windows_snapshot();
+        let arr = win["windows"].as_array().unwrap();
+        let last = arr.last().unwrap();
+        assert_eq!(last["regime"], "steady_state");
+        assert_eq!(last["goodput_bps"], 20_000_000);
+        assert_eq!(last["wire_overhead_pct"], 1.0);
+        let hints = last["bottleneck_hints"].as_array().unwrap();
+        assert!(hints.iter().any(|h| h == "in_flight_cap_saturated"));
+        assert!(hints.iter().any(|h| h == "owner_quota_saturated"));
+        assert!(hints.iter().any(|h| h == "endgame_waste_high"));
+        assert!(hints.iter().any(|h| h == "pipeline_empty_stalls"));
+    }
+
+    #[test]
+    fn deterministic_controller_widens_endgame_gates_and_backs_off_on_pressure() {
+        let dials = Arc::new(BtTuningDials::default());
+        dials
+            .set_leash(LeashEnvelope {
+                max_connection_speed_per_sec: Some(30),
+                ..LeashEnvelope::default()
+            })
+            .unwrap();
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+
+        let s0 = dummy_snap(dials.epoch(), 0.92, 100_000_000, 100_000_000, 0);
+        ctrl.tick(&s0, t0);
+
+        // High wire overhead -> widen endgame_wide_age_gate_ms and endgame_age_gate_ms.
+        let s1 = dummy_snap(dials.epoch(), 0.96, 150_000_000, 150_500_000, 500_000);
+        let d1 = ctrl
+            .tick(&s1, t0 + Duration::from_secs(5))
+            .expect("should widen gates on 1.0% overhead");
+        assert_eq!(d1.source, "deterministic");
+        assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 3000);
+        assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1650);
+
+        // Cooldown respected, then disk write pressure triggers max_in_flight_pieces_cap backoff.
+        let mut s2 = dummy_snap(dials.epoch(), 0.97, 200_000_000, 200_050_000, 500_000);
+        s2.counters.write_budget_wait_us_total = 250_000;
+        let d2 = ctrl
+            .tick(&s2, t0 + Duration::from_secs(16))
+            .expect("should step down in_flight cap on disk pressure");
+        assert_eq!(d2.patch.get("max_in_flight_pieces_cap"), Some(&448));
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 448);
+    }
+
+    #[test]
+    fn canary_watchdog_reverts_on_5pct_regression_tripwire_and_ttl_and_commits_cleanly() {
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+
+        let s0 = dummy_snap(dials.epoch(), 0.25, 0, 0, 0);
+        ctrl.tick(&s0, t0);
+        let s1 = dummy_snap(dials.epoch(), 0.35, 100_000_000, 100_100_000, 0);
+        ctrl.tick(&s1, t0 + Duration::from_secs(5)); // baseline = 20 MB/s
+
+        // 1. > 5% goodput regression after 30s warmup triggers automatic rollback.
+        let mut patch = BTreeMap::new();
+        patch.insert("max_in_flight_pieces_cap".to_string(), 352);
+        ctrl.start_canary_patch_at(
+            patch.clone(),
+            Some(120),
+            Some("test reg".into()),
+            t0 + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
+
+        let s2 = dummy_snap(dials.epoch(), 0.50, 180_000_000, 180_080_000, 0); // dt=30s -> 2.67 MB/s (< 95% of 20 MB/s)
+        let rb = ctrl
+            .tick(&s2, t0 + Duration::from_secs(35))
+            .expect("5% regression after 30s must auto-rollback");
+        assert_eq!(rb.source, "canary_rollback");
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+
+        // 2. Corrupt piece tripwire triggers immediate rollback even before 30s.
+        ctrl.start_canary_patch_at(
+            patch.clone(),
+            Some(120),
+            Some("test trip".into()),
+            t0 + Duration::from_secs(35),
+        )
+        .unwrap();
+        let mut s3 = dummy_snap(dials.epoch(), 0.55, 280_000_000, 280_080_000, 0);
+        s3.counters.total_corrupt_pieces = 1;
+        let rb2 = ctrl
+            .tick(&s3, t0 + Duration::from_secs(40))
+            .expect("corrupt piece must trigger immediate rollback");
+        assert_eq!(rb2.source, "canary_rollback");
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+
+        // 3. TTL expiry reverts if not explicitly committed.
+        ctrl.start_canary_patch_at(
+            patch.clone(),
+            Some(20),
+            Some("test ttl".into()),
+            t0 + Duration::from_secs(40),
+        )
+        .unwrap();
+        let s4 = dummy_snap(dials.epoch(), 0.70, 680_000_000, 680_080_000, 0); // 20s @ 20 MB/s (no goodput drop)
+        let rb3 = ctrl
+            .tick(&s4, t0 + Duration::from_secs(60))
+            .expect("expired TTL must revert canary");
+        assert_eq!(rb3.source, "canary_rollback");
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 480);
+
+        // 4. Manual commit promotes canary permanently.
+        ctrl.start_canary_patch_at(
+            patch,
+            Some(120),
+            Some("commit test".into()),
+            t0 + Duration::from_secs(60),
+        )
+        .unwrap();
+        let res = ctrl.commit_canary().unwrap();
+        assert!(res["canary"].is_null());
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
+    }
+}

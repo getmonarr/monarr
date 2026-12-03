@@ -1,4 +1,5 @@
 pub mod bencode;
+pub mod controller;
 #[cfg(feature = "bt-public-discovery")]
 pub mod dht;
 pub mod dials;
@@ -31,7 +32,7 @@ use policy::{
 };
 use reqwest::Client;
 use resume::{delete_compact_state, load_all_states, save_compact_state, save_torrent_bytes};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -59,6 +60,7 @@ pub struct NativeBtEngine {
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
     dials: Arc<dials::BtTuningDials>,
+    controller: Arc<controller::BtTuningController>,
     coordinator: SwarmCoordinator,
     global_dl_limit: Arc<BandwidthLimiter>,
     global_ul_limit: Arc<BandwidthLimiter>,
@@ -83,6 +85,7 @@ impl NativeBtEngine {
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = Arc::new(BtTelemetryCounters::default());
         let dials = Arc::new(dials::BtTuningDials::from_config(&cfg));
+        let controller = Arc::new(controller::BtTuningController::new(Arc::clone(&dials)));
         let disk = DiskIoEngine::with_counters(16 * 1024 * 1024, Arc::clone(&telemetry));
         let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
         let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
@@ -112,6 +115,7 @@ impl NativeBtEngine {
             entries,
             telemetry,
             dials,
+            controller,
             coordinator,
             global_dl_limit,
             global_ul_limit,
@@ -127,6 +131,40 @@ impl NativeBtEngine {
 
     pub fn dials(&self) -> &Arc<dials::BtTuningDials> {
         &self.dials
+    }
+
+    pub fn dials_status(&self) -> serde_json::Value {
+        self.controller.dials_status_json()
+    }
+
+    pub fn patch_dials(
+        &self,
+        patch: BTreeMap<String, u64>,
+        canary_ttl_secs: Option<u64>,
+        reason: Option<String>,
+        auto_tune: Option<bool>,
+    ) -> Result<serde_json::Value> {
+        if let Some(enabled) = auto_tune {
+            self.controller.set_auto_tune_enabled(enabled);
+        }
+        if patch.is_empty() {
+            return Ok(self.controller.dials_status_json());
+        }
+        self.controller
+            .start_canary_patch(patch, canary_ttl_secs, reason)
+    }
+
+    pub fn commit_dials_canary(&self) -> Result<serde_json::Value> {
+        self.controller.commit_canary()
+    }
+
+    pub fn rollback_dials_canary(&self) -> Result<serde_json::Value> {
+        self.controller
+            .rollback_canary("manual canary rollback requested")
+    }
+
+    pub fn telemetry_windows(&self) -> serde_json::Value {
+        self.controller.windows_snapshot()
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -523,6 +561,7 @@ impl NativeBtEngine {
         BtEngineTelemetry {
             captured_at: Utc::now(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            tuning_epoch: self.dials.epoch(),
             peer_id_prefix: String::from_utf8_lossy(&self.peer_id[..8]).into_owned(),
             user_agent: self.cfg.user_agent.clone(),
             listen_port: self.listen_port(),
@@ -1226,6 +1265,7 @@ impl Module for NativeBtEngine {
         let mut telemetry_ticker = tokio::time::interval(Duration::from_secs(
             self.cfg.telemetry_interval_secs.max(10),
         ));
+        let mut controller_ticker = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1242,6 +1282,17 @@ impl Module for NativeBtEngine {
                             entry.seed_time_secs.fetch_add(60, Ordering::Relaxed);
                         }
                         let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+                    }
+                }
+                _ = controller_ticker.tick() => {
+                    let snap = self.telemetry_snapshot().await;
+                    if let Some(decision) = self.controller.tick(&snap, Instant::now()) {
+                        info!(
+                            source = %decision.source,
+                            epoch = decision.tuning_epoch,
+                            reason = %decision.reason,
+                            "bt tuning controller updated dials"
+                        );
                     }
                 }
                 _ = telemetry_ticker.tick() => {

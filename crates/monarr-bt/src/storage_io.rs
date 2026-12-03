@@ -16,7 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPEN_FILES: usize = 64;
 const WRITE_QUEUE_MAX_BYTES: usize = 48 * 1024 * 1024;
-const WRITE_WORKERS: usize = 6;
+const WRITE_WORKERS: usize = 4;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,15 +551,12 @@ impl DiskIoEngine {
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let handle = OpenOptions::new()
+                let _handle = OpenOptions::new()
                     .create(true)
                     .read(true)
                     .write(true)
                     .truncate(false)
                     .open(&f.path)?;
-                if handle.metadata()?.len() < f.length {
-                    handle.set_len(f.length)?;
-                }
             }
             Ok(())
         })

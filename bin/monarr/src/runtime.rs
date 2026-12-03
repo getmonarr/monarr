@@ -1909,6 +1909,54 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_get(&self) -> Result<Value> {
+        Ok(self.bt_native.dials_status())
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_patch(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_patch")
+            .await?;
+        let patch: std::collections::BTreeMap<String, u64> = match req.get("patch") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| MonarrError::Config(format!("invalid 'patch' dial map: {e}")))?,
+            None => std::collections::BTreeMap::new(),
+        };
+        let canary_ttl_secs = req.get("canary_ttl_secs").and_then(|v| v.as_u64());
+        let reason = req
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let auto_tune = req.get("auto_tune_enabled").and_then(|v| v.as_bool());
+        if patch.is_empty() && auto_tune.is_none() {
+            return Err(MonarrError::Config(
+                "bt-dials patch requires non-empty 'patch' map or 'auto_tune_enabled'".into(),
+            ));
+        }
+        self.bt_native
+            .patch_dials(patch, canary_ttl_secs, reason, auto_tune)
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_commit(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_commit")
+            .await?;
+        self.bt_native.commit_dials_canary()
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_dials_rollback(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("bt_native_dials_rollback")
+            .await?;
+        self.bt_native.rollback_dials_canary()
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_telemetry_windows(&self) -> Result<Value> {
+        Ok(self.bt_native.telemetry_windows())
+    }
+
     #[cfg(any(
         feature = "bt-native",
         feature = "bt-external",
@@ -4115,7 +4163,14 @@ impl ControlPlane for MonarrRuntime {
         let html_body = html_override.unwrap_or_else(|| {
             crate::email_template::render_generic_email(subject, text_body).html
         });
-        crate::email::send_smtp_email_html(&email_cfg, recipients, subject, text_body, Some(&html_body)).await
+        crate::email::send_smtp_email_html(
+            &email_cfg,
+            recipients,
+            subject,
+            text_body,
+            Some(&html_body),
+        )
+        .await
     }
 
     #[cfg(feature = "racer")]
@@ -4995,10 +5050,9 @@ impl ControlPlane for MonarrRuntime {
     async fn globe_ban_peer(&self, peer_token: &str) -> Result<Value> {
         self.ensure_mutations_allowed("globe_ban_peer").await?;
         let token = peer_token.trim();
-        let endpoint = self
-            .globe
-            .resolve_token_endpoint(token)
-            .ok_or_else(|| MonarrError::NotFound(format!("unknown or expired peer token '{token}'")))?;
+        let endpoint = self.globe.resolve_token_endpoint(token).ok_or_else(|| {
+            MonarrError::NotFound(format!("unknown or expired peer token '{token}'"))
+        })?;
         #[cfg(any(
             feature = "bt-native",
             feature = "bt-external",

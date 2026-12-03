@@ -297,6 +297,8 @@ pub struct BtTorrentTelemetry {
 pub struct BtEngineTelemetry {
     pub captured_at: DateTime<Utc>,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub tuning_epoch: u64,
     pub peer_id_prefix: String,
     pub user_agent: String,
     pub listen_port: u16,

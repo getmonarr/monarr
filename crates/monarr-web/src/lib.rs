@@ -282,7 +282,11 @@ impl WebReadCache {
     ) -> Result<Arc<Value>> {
         if !is_cacheable_unreleased_stage(stage) {
             let _permit = self.acquire_heavy().await?;
-            return st.control.wanted_unreleased(kind, stage).await.map(Arc::new);
+            return st
+                .control
+                .wanted_unreleased(kind, stage)
+                .await
+                .map(Arc::new);
         }
         let key = format!(
             "{}:{}",
@@ -362,9 +366,7 @@ impl WebReadCache {
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned)
                                 .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                                .unwrap_or_else(|| {
-                                    item.updated_at.format("%Y-%m-%d").to_string()
-                                });
+                                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
                             let row = json!({
                                 "id": item.id,
                                 "kind": item.kind,
@@ -468,7 +470,10 @@ impl WebReadCache {
     ) {
         let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
             let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut evicted = Vec::new();
         for (k, slot) in entries {
@@ -532,12 +537,14 @@ fn is_cacheable_calendar_params(
     let valid_date = |opt: Option<&str>| {
         opt.is_none_or(|s| {
             let t = s.trim();
-            t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+            t.len() <= 24
+                && t.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
+                })
         })
     };
-    valid_date(start)
-        && valid_date(end)
-        && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
+    valid_date(start) && valid_date(end) && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
 }
 
 fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
@@ -742,12 +749,12 @@ impl WebTelemetryState {
         let norm_path = normalize_route_path(raw_path);
         let route_key = format!("{} {}", method, norm_path);
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let key = if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES
-        {
-            route_key
-        } else {
-            "other".to_string()
-        };
+        let key =
+            if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES {
+                route_key
+            } else {
+                "other".to_string()
+            };
         let entry = guard.routes.entry(key).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.total_ms = entry.total_ms.saturating_add(duration_ms);
@@ -854,8 +861,13 @@ impl WebTelemetryState {
         });
         routes.truncate(60);
 
-        let recent_http_errors: Vec<HttpErrorRecord> =
-            guard.recent_http_errors.iter().rev().take(100).cloned().collect();
+        let recent_http_errors: Vec<HttpErrorRecord> = guard
+            .recent_http_errors
+            .iter()
+            .rev()
+            .take(100)
+            .cloned()
+            .collect();
         let recent_client_errors: Vec<ClientErrorRecord> = guard
             .recent_client_errors
             .iter()
@@ -1045,7 +1057,10 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
-        let url = format!("{}/v1/auto-remediate", tel.assistant_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/auto-remediate",
+            tel.assistant_url.trim_end_matches('/')
+        );
         let recent_events = tel
             .events
             .as_ref()
@@ -1072,7 +1087,8 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                    {
                         "diagnosed".to_string()
                     } else {
                         "failed".to_string()
@@ -1284,7 +1300,11 @@ async fn web_telemetry_middleware(
             capture_site_error(
                 &tel,
                 sev,
-                if status >= 500 { "http_5xx" } else { "http_slow" },
+                if status >= 500 {
+                    "http_5xx"
+                } else {
+                    "http_slow"
+                },
                 "monarr-web",
                 &format!("{method} {norm_path}"),
                 &msg,
@@ -1762,6 +1782,22 @@ fn build_router_with_telemetry(
         .route("/api/v1/transfers/routing", get(api_transfer_routing_get))
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
         .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
+        .route(
+            "/api/v1/transfers/bt-telemetry/windows",
+            get(api_bt_telemetry_windows),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials",
+            get(api_bt_dials_get).post(api_bt_dials_patch),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/commit",
+            post(api_bt_dials_commit),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/rollback",
+            post(api_bt_dials_rollback),
+        )
         .route(
             "/api/v1/transfers/bt-strict-mode",
             post(api_bt_strict_mode_set),
@@ -2359,12 +2395,11 @@ async fn api_transfers_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let cat_needle = p
         .category
         .as_deref()
@@ -2731,6 +2766,60 @@ async fn api_bt_strict_mode_set(
     }
 }
 
+async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_telemetry_windows().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_get().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_patch(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_patch(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_commit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_commit().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_rollback().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_transfer_routing_set(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2885,12 +2974,11 @@ async fn api_library_list(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind = p.kind.as_deref().and_then(MediaKind::parse);
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let avail_filter = p
         .availability
         .as_deref()
@@ -3286,7 +3374,10 @@ async fn api_wanted_missing(
         Err(resp) => return resp,
     };
     let full_key = format!("missing:{}", media_kind_cache_key(kind));
-    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_missing(&st, kind)).await
+    serve_wanted_cached(&cache, &full_key, &q, || {
+        cache.get_wanted_missing(&st, kind)
+    })
+    .await
 }
 
 async fn api_wanted_unreleased(
@@ -3588,11 +3679,7 @@ async fn api_guardian_prune(
         _ => DeletePolicy::SafeHardlink,
     });
     let dry_run = body.dry_run.unwrap_or(true);
-    match st
-        .control
-        .guardian_prune(Some(dry_run), policy)
-        .await
-    {
+    match st.control.guardian_prune(Some(dry_run), policy).await {
         Ok(v) => {
             if !dry_run {
                 cache.invalidate_guardian_and_transfers().await;
@@ -5471,7 +5558,8 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app = build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
+        let app =
+            build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -9045,7 +9133,14 @@ mod tests {
 
         let tel_url = format!("http://{addr}/api/v1/web/telemetry");
         let client = reqwest::Client::new();
-        let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+        let before: Value = client
+            .get(&tel_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(before["websocket"]["ws_events_active"], 1);
 
         // Send masked RFC 6455 Close(1000) frame and verify clean Close echo (0x88) before TCP shutdown
@@ -9069,14 +9164,24 @@ mod tests {
         let mut released = false;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            let after: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+            let after: Value = client
+                .get(&tel_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
             if after["websocket"]["ws_events_active"] == 0 {
                 released = true;
                 break;
             }
         }
         server.abort();
-        assert!(released, "ws_events_active should return to 0 on client close");
+        assert!(
+            released,
+            "ws_events_active should return to 0 on client close"
+        );
     }
 
     #[tokio::test]
