@@ -291,7 +291,37 @@ prefer_cbz = true
 [arr.feeds]
 root_path = "./monarr-data/media/feeds"
 poll_interval_secs = 3600
+subscription_sync_interval_secs = 21600
 retention_days = 90
+yt_dlp_bin = "yt-dlp"
+ffmpeg_bin = "ffmpeg"
+max_concurrent_downloads = 1
+default_quality = "1080p"
+container_format = "mkv"
+embed_subtitles = true
+subtitle_languages = ["en"]
+embed_thumbnail = true
+embed_chapters = true
+# mark | remove | off
+sponsorblock_mode = "mark"
+sponsorblock_categories = ["sponsor"]
+write_nfo = true
+skip_shorts_default = true
+min_duration_secs_default = 65
+sleep_between_downloads_secs = 5
+# Optional cookies.txt path for age-gated or bot-checked videos:
+# cookies_file = "./monarr-data/youtube-cookies.txt"
+
+[arr.feeds.oauth]
+# Google Cloud OAuth 2.0 credentials (scope: youtube.readonly).
+# Can also be configured via MONARR_YOUTUBE_CLIENT_ID / MONARR_YOUTUBE_CLIENT_SECRET or the Web UI.
+client_id = ""
+client_secret = ""
+# Optional override for Web OAuth callback (otherwise derived from request Host or Device Flow):
+# redirect_uri = "http://localhost:8787/api/v1/youtube/oauth/callback"
+# Keep false so synced YouTube subscriptions are opt-in/selectable per channel:
+default_download_enabled = false
+auto_poll_enabled = true
 
 # ---- Horizon Multi-Source TV & Movie Schedule Radar + Bounded Curator ----
 

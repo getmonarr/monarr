@@ -7,9 +7,139 @@ use monarr_db::horizon::{
 };
 use monarr_db::Database;
 use regex::Regex;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+
+pub fn merge_heat_signals(existing: &Value, sighting: &RawSighting) -> Value {
+    let mut obj = existing.as_object().cloned().unwrap_or_default();
+
+    if sighting.source == "pogdesign" && sighting.popularity_users > 0 {
+        let prev = obj
+            .get("pogdesign_users")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert(
+            "pogdesign_users".into(),
+            json!(prev.max(u64::from(sighting.popularity_users))),
+        );
+    } else if sighting.popularity_users > 0 && sighting.tvmaze_weight.is_none() {
+        let prev = obj
+            .get("pogdesign_users")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert(
+            "pogdesign_users".into(),
+            json!(prev.max(u64::from(sighting.popularity_users))),
+        );
+    }
+
+    if let Some(w) = sighting.tvmaze_weight {
+        if w > 0 {
+            let prev = obj
+                .get("tvmaze_weight")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            obj.insert(
+                "tvmaze_weight".into(),
+                json!(prev.max(u64::from(w.min(100)))),
+            );
+        }
+    }
+
+    if let Some(pop) = sighting.tmdb_popularity {
+        if pop > 0.0 {
+            let prev = obj
+                .get("tmdb_popularity")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            obj.insert("tmdb_popularity".into(), json!(prev.max(pop)));
+        }
+    }
+
+    if let Some(rank) = sighting.tmdb_trending_rank {
+        if rank > 0 {
+            let prev = obj
+                .get("tmdb_trending_rank")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            obj.insert(
+                "tmdb_trending_rank".into(),
+                json!(prev.min(u64::from(rank))),
+            );
+        }
+    }
+
+    Value::Object(obj)
+}
+
+pub fn compute_heat_score(signals: &Value, rating: Option<f64>, source_count: u32) -> u32 {
+    let mut weighted_sum = 0.0_f64;
+    let mut weight_total = 0.0_f64;
+
+    if let Some(w) = signals.get("tvmaze_weight").and_then(Value::as_f64) {
+        if w > 0.0 {
+            let sub = w.clamp(0.0, 100.0);
+            weighted_sum += sub * 0.35;
+            weight_total += 0.35;
+        }
+    }
+
+    if let Some(users) = signals.get("pogdesign_users").and_then(Value::as_f64) {
+        if users > 0.0 {
+            // Log-normalize PogDesign user tracking: ~30k users -> 100
+            let sub = (((users + 1.0).log10() / 4.5) * 100.0).clamp(0.0, 100.0);
+            weighted_sum += sub * 0.30;
+            weight_total += 0.30;
+        }
+    }
+
+    let tmdb_rank_sub = signals
+        .get("tmdb_trending_rank")
+        .and_then(Value::as_f64)
+        .filter(|&r| r > 0.0)
+        .map(|r| (100.0 - (r - 1.0) * 3.0).clamp(25.0, 100.0));
+    let tmdb_pop_sub = signals
+        .get("tmdb_popularity")
+        .and_then(Value::as_f64)
+        .filter(|&p| p > 0.0)
+        .map(|p| (((p + 1.0).log10() / 3.0) * 100.0).clamp(0.0, 100.0));
+    if let Some(sub) = tmdb_rank_sub.or(tmdb_pop_sub) {
+        weighted_sum += sub * 0.25;
+        weight_total += 0.25;
+    }
+
+    if let Some(mentions) = signals.get("reddit_mentions").and_then(Value::as_u64) {
+        if mentions > 0 {
+            let sub = match mentions {
+                1 => 45.0,
+                2 => 68.0,
+                3 => 82.0,
+                4 => 92.0,
+                _ => 100.0,
+            };
+            weighted_sum += sub * 0.25;
+            weight_total += 0.25;
+        }
+    }
+
+    if weight_total <= 0.0 {
+        return 0;
+    }
+
+    let base = weighted_sum / weight_total;
+    let corroboration_bonus = f64::from(source_count.saturating_sub(1).min(3) * 4);
+    let rating_bonus = match rating {
+        Some(r) if r >= 8.0 => 5.0,
+        Some(r) if r >= 7.5 => 2.0,
+        _ => 0.0,
+    };
+
+    (base + corroboration_bonus + rating_bonus)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ReconcileSummary {
@@ -125,6 +255,8 @@ pub async fn reconcile_sightings_batch(
     let mut summary = ReconcileSummary::default();
     let mut touched_titles = HashSet::new();
     let mut touched_events = HashSet::new();
+    let mut title_heat_cache: HashMap<String, (Value, Option<f64>)> = HashMap::new();
+    let mut event_flags_by_id: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut batch_premieres: HashMap<(String, String), String> = HashMap::new();
     let now = Utc::now();
 
@@ -193,6 +325,10 @@ pub async fn reconcile_sightings_batch(
         }
 
         let title_id = if let Some(existing) = matched {
+            let merged_signals = merge_heat_signals(&existing.heat_signals, &s);
+            let merged_rating = existing.rating.or(s.rating);
+            let computed_heat = compute_heat_score(&merged_signals, merged_rating, 1);
+            title_heat_cache.insert(existing.id.clone(), (merged_signals.clone(), merged_rating));
             let updated = HorizonTitleRow {
                 id: existing.id.clone(),
                 kind: existing.kind,
@@ -209,6 +345,13 @@ pub async fn reconcile_sightings_batch(
                 poster_url: existing.poster_url.or_else(|| s.poster_url.clone()),
                 backdrop_url: existing.backdrop_url.or_else(|| s.backdrop_url.clone()),
                 popularity_users: existing.popularity_users.max(s.popularity_users),
+                heat_score: existing.heat_score.max(computed_heat),
+                heat_signals: merged_signals,
+                show_type: existing.show_type.or_else(|| s.show_type.clone()),
+                language: existing.language.or_else(|| s.language.clone()),
+                rating: merged_rating,
+                series_status: existing.series_status.or_else(|| s.series_status.clone()),
+                is_streaming: existing.is_streaming || s.is_streaming,
                 air_schedule: existing.air_schedule.or_else(|| s.air_schedule.clone()),
                 is_new_series: existing.is_new_series || s.is_new_series,
                 first_seen_at: existing.first_seen_at,
@@ -222,6 +365,9 @@ pub async fn reconcile_sightings_batch(
             updated.id
         } else {
             let new_id = canonical_title_id(&s, &norm_title, year);
+            let merged_signals = merge_heat_signals(&json!({}), &s);
+            let computed_heat = compute_heat_score(&merged_signals, s.rating, 1);
+            title_heat_cache.insert(new_id.clone(), (merged_signals.clone(), s.rating));
             let new_row = HorizonTitleRow {
                 id: new_id.clone(),
                 kind: s.kind.clone(),
@@ -238,6 +384,13 @@ pub async fn reconcile_sightings_batch(
                 poster_url: s.poster_url.clone(),
                 backdrop_url: s.backdrop_url.clone(),
                 popularity_users: s.popularity_users,
+                heat_score: computed_heat,
+                heat_signals: merged_signals,
+                show_type: s.show_type.clone(),
+                language: s.language.clone(),
+                rating: s.rating,
+                series_status: s.series_status.clone(),
+                is_streaming: s.is_streaming,
                 air_schedule: s.air_schedule.clone(),
                 is_new_series: s.is_new_series,
                 first_seen_at: now,
@@ -350,6 +503,12 @@ pub async fn reconcile_sightings_batch(
         db.horizon_upsert_observation(&obs_row).await?;
         summary.observations_upserted += 1;
         if let Some(ev_id) = matched_event_id {
+            if !s.episode_flags.is_empty() {
+                event_flags_by_id
+                    .entry(ev_id.clone())
+                    .or_default()
+                    .extend(s.episode_flags.iter().cloned());
+            }
             touched_events.insert((title_id, ev_id));
         }
     }
@@ -421,6 +580,22 @@ pub async fn reconcile_sightings_batch(
             .map(str::to_string)
             .or_else(|| winner.premiere_kind.clone());
 
+        let mut flags_set = event_flags_by_id.remove(&event_id).unwrap_or_default();
+        if let Some(ref ex) = existing_ev {
+            for f in &ex.episode_flags {
+                flags_set.insert(f.clone());
+            }
+        }
+        if season == Some(0) {
+            flags_set.insert("special".to_string());
+        }
+        if let Some(ref et) = ep_title {
+            let l = et.to_ascii_lowercase();
+            if l.contains("season finale") || l.contains("series finale") {
+                flags_set.insert("finale".to_string());
+            }
+        }
+
         let ev_row = HorizonEventRow {
             id: event_id.clone(),
             title_id: title_id.clone(),
@@ -433,6 +608,7 @@ pub async fn reconcile_sightings_batch(
             release_time_utc: winner_time,
             has_exact_time: winner.has_exact_time,
             overview,
+            episode_flags: flags_set.into_iter().collect(),
             primary_source: winner.source.clone(),
             source_count: distinct_sources.len() as u32,
             confidence,
@@ -441,6 +617,17 @@ pub async fn reconcile_sightings_batch(
         };
         db.horizon_upsert_event(&ev_row).await?;
         summary.events_upserted += 1;
+
+        if distinct_sources.len() > 1 {
+            if let Some((signals, rating)) = title_heat_cache.get(&title_id) {
+                let boosted = compute_heat_score(signals, *rating, distinct_sources.len() as u32);
+                if boosted > 0 {
+                    let _ = db
+                        .horizon_update_title_heat(&title_id, boosted, signals)
+                        .await;
+                }
+            }
+        }
 
         if pinned_id.is_none() && !disagreeing.is_empty() {
             let conf_id = format!("conf:date:{event_id}");
@@ -520,4 +707,55 @@ pub async fn record_parser_drift_if_needed(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heat_score_normalizes_sources_and_adds_reddit_and_rating_boost() {
+        assert_eq!(compute_heat_score(&json!({}), None, 1), 0);
+
+        // TVMaze weight 90 alone -> 90
+        assert_eq!(
+            compute_heat_score(&json!({ "tvmaze_weight": 90 }), None, 1),
+            90
+        );
+
+        // PogDesign 10,000 users (~log10(10001)/4.5*100 = 88.9) -> ~89
+        let pog_only = compute_heat_score(&json!({ "pogdesign_users": 10000 }), None, 1);
+        assert!((85..=93).contains(&pog_only), "pog_only={pog_only}");
+
+        // Partial + Reddit + multi-source + 8.4 rating -> high blazing heat
+        let combined = compute_heat_score(
+            &json!({
+                "tvmaze_weight": 85,
+                "pogdesign_users": 4000,
+                "reddit_mentions": 3
+            }),
+            Some(8.4),
+            2,
+        );
+        assert!(combined >= 85, "combined={combined}");
+    }
+
+    #[test]
+    fn merge_heat_signals_keeps_tvmaze_separate_from_pogdesign_users() {
+        let tvm = RawSighting {
+            source: "tvmaze".into(),
+            tvmaze_weight: Some(92),
+            popularity_users: 0,
+            ..Default::default()
+        };
+        let pog = RawSighting {
+            source: "pogdesign".into(),
+            popularity_users: 4200,
+            ..Default::default()
+        };
+        let s1 = merge_heat_signals(&json!({}), &tvm);
+        let s2 = merge_heat_signals(&s1, &pog);
+        assert_eq!(s2["tvmaze_weight"], 92);
+        assert_eq!(s2["pogdesign_users"], 4200);
+    }
 }

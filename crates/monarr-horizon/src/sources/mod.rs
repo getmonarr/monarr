@@ -1,4 +1,5 @@
 pub mod bluray_rss;
+pub mod buzz_reddit;
 pub mod dvdsreleasedates;
 pub mod epguides;
 pub mod pogdesign;
@@ -11,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawSighting {
     pub source: String,
     pub source_key: String,
@@ -34,6 +35,15 @@ pub struct RawSighting {
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub popularity_users: u32,
+    pub tvmaze_weight: Option<u32>,
+    pub tmdb_popularity: Option<f64>,
+    pub tmdb_trending_rank: Option<u32>,
+    pub rating: Option<f64>,
+    pub show_type: Option<String>,
+    pub language: Option<String>,
+    pub series_status: Option<String>,
+    pub is_streaming: bool,
+    pub episode_flags: Vec<String>,
     pub air_schedule: Option<String>,
     pub is_new_series: bool,
     pub source_added_at: Option<DateTime<Utc>>,

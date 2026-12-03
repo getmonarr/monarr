@@ -124,6 +124,7 @@ impl HorizonEngine {
                 kind,
                 milestone,
                 in_library_only,
+                premieres_only: false,
                 from_utc,
                 to_utc,
                 q,
@@ -405,6 +406,45 @@ impl HorizonEngine {
             }
         }
 
+        if wants("reddit_buzz", dcfg.sources.reddit_buzz) {
+            let posts = sources::buzz_reddit::collect_hot_posts(&self.http, &self.db).await;
+            if !posts.is_empty() {
+                if let Ok(active_titles) = self.db.horizon_list_active_title_keys().await {
+                    let lookup: Vec<(String, String, String)> = active_titles
+                        .iter()
+                        .map(|(id, kind, norm, _, _, _)| (id.clone(), kind.clone(), norm.clone()))
+                        .collect();
+                    let mentions = sources::buzz_reddit::match_reddit_mentions(&posts, &lookup);
+                    let matched_count = mentions.len();
+                    for (tid, _kind, _norm, mut signals, rating, src_count) in active_titles {
+                        if let Some(&count) = mentions.get(&tid) {
+                            if let Some(obj) = signals.as_object_mut() {
+                                obj.insert("reddit_mentions".into(), json!(count));
+                            }
+                            let score = reconcile::compute_heat_score(&signals, rating, src_count);
+                            let _ = self
+                                .db
+                                .horizon_update_title_heat(&tid, score, &signals)
+                                .await;
+                        }
+                    }
+                    source_reports.push(SourceSyncReport {
+                        source: "reddit_buzz".to_string(),
+                        status: "ok".to_string(),
+                        items: matched_count,
+                        error: None,
+                    });
+                }
+            } else {
+                source_reports.push(SourceSyncReport {
+                    source: "reddit_buzz".to_string(),
+                    status: "skipped".to_string(),
+                    items: 0,
+                    error: None,
+                });
+            }
+        }
+
         summary.library_linked = self
             .db
             .horizon_link_catalog_items(write_catalog_meta)
@@ -645,18 +685,20 @@ impl HorizonEngine {
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-        include_unmonitored: bool,
+        in_library_only: bool,
+        premieres_only: bool,
     ) -> Result<Vec<Value>> {
         let (items, _) = self
             .db
             .horizon_list_next_events(HorizonNextQuery {
                 kind: None,
                 milestone: None,
-                in_library_only: !include_unmonitored,
+                in_library_only,
+                premieres_only,
                 from_utc: Some(start),
                 to_utc: Some(end),
                 q: None,
-                limit: 250,
+                limit: 500,
                 offset: 0,
             })
             .await?;
@@ -664,24 +706,68 @@ impl HorizonEngine {
         Ok(items
             .into_iter()
             .map(|it| {
+                let mut flags = it.episode_flags.clone();
+                if it.kind == "tv" {
+                    let is_new = it.premiere_kind.as_deref() == Some("new_series")
+                        || (it.season == Some(1) && it.episode == Some(1))
+                        || (it.is_new_series && it.episode == Some(1));
+                    let is_returning = !is_new
+                        && (it.premiere_kind.as_deref() == Some("returning_season")
+                            || (it.season.unwrap_or(0) > 1 && it.episode == Some(1)));
+                    if is_new && !flags.iter().any(|f| f == "new_series") {
+                        flags.push("new_series".to_string());
+                    } else if is_returning && !flags.iter().any(|f| f == "returning_season") {
+                        flags.push("returning_season".to_string());
+                    }
+                    if it
+                        .show_type
+                        .as_deref()
+                        .is_some_and(|st| st.eq_ignore_ascii_case("Mini-Series"))
+                        && !flags.iter().any(|f| f == "limited")
+                    {
+                        flags.push("limited".to_string());
+                    }
+                    if it.is_streaming && !flags.iter().any(|f| f == "streaming") {
+                        flags.push("streaming".to_string());
+                    }
+                }
+
                 json!({
                     "id": it.event_id,
+                    "title_id": it.title_id,
                     "catalog_item_id": it.catalog_item_id,
                     "kind": it.kind,
                     "event_type": it.milestone,
                     "milestone": it.milestone,
+                    "premiere_kind": it.premiere_kind,
+                    "is_new_series": it.is_new_series,
                     "series_title": if it.kind == "tv" { Some(it.title.clone()) } else { None },
                     "title": if it.kind == "tv" {
                         it.episode_title.clone().unwrap_or_else(|| it.title.clone())
                     } else {
                         it.title.clone()
                     },
+                    "year": it.year,
                     "season": it.season,
                     "episode": it.episode,
                     "release_date": it.release_time_utc.format("%Y-%m-%d").to_string(),
                     "release_time_utc": it.release_time_utc,
                     "has_exact_time": it.has_exact_time,
                     "network": it.network,
+                    "genre": it.genre,
+                    "overview": it.overview,
+                    "poster_url": it.poster_url,
+                    "backdrop_url": it.backdrop_url,
+                    "imdb_id": it.imdb_id,
+                    "popularity_users": it.popularity_users,
+                    "heat_score": it.heat_score,
+                    "heat_signals": it.heat_signals,
+                    "show_type": it.show_type,
+                    "language": it.language,
+                    "rating": it.rating,
+                    "series_status": it.series_status,
+                    "is_streaming": it.is_streaming,
+                    "flags": flags,
                     "primary_source": it.primary_source,
                     "source_count": it.source_count,
                     "confidence": it.confidence,
@@ -1049,6 +1135,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://tvmaze.com".into(),
             excerpt: None,
+            ..Default::default()
         };
         let s2 = RawSighting {
             source: "pogdesign".into(),
@@ -1077,6 +1164,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://pogdesign.co.uk".into(),
             excerpt: None,
+            ..Default::default()
         };
 
         // Two sources disagree by > 12h on Shark Tank -> date_discrepancy conflict
@@ -1107,6 +1195,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://tvmaze.com".into(),
             excerpt: None,
+            ..Default::default()
         };
         let st2 = RawSighting {
             source: "pogdesign".into(),
@@ -1135,6 +1224,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://pogdesign.co.uk".into(),
             excerpt: None,
+            ..Default::default()
         };
 
         let rep = reconcile_sightings(&db, vec![s1, s2, st1, st2], &[], 12, false, false)
@@ -1170,6 +1260,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://pogdesign.co.uk".into(),
             excerpt: None,
+            ..Default::default()
         };
         let rep2 = reconcile_sightings(&db, vec![amb], &[], 12, false, false)
             .await
@@ -1277,6 +1368,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://tvmaze.com".into(),
             excerpt: None,
+            ..Default::default()
         };
         let o2 = RawSighting {
             source: "pogdesign".into(),
@@ -1305,6 +1397,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://pogdesign.co.uk".into(),
             excerpt: None,
+            ..Default::default()
         };
         let o2_id = o2.observation_id();
 
@@ -1423,12 +1516,14 @@ mod tests {
             genre: Some("Crime, Comedy".into()),
             poster_url: None,
             backdrop_url: None,
-            popularity_users: 75,
+            popularity_users: 0,
+            tvmaze_weight: Some(75),
             air_schedule: None,
             is_new_series: false,
             source_added_at: None,
             source_url: "https://tvmaze.com".into(),
             excerpt: None,
+            ..Default::default()
         };
         let pog = RawSighting {
             source: "pogdesign".into(),
@@ -1457,6 +1552,7 @@ mod tests {
             source_added_at: None,
             source_url: "https://pogdesign.co.uk".into(),
             excerpt: Some("Andrew Yancy returns.".into()),
+            ..Default::default()
         };
 
         reconcile_sightings(&db, vec![tvm, pog], &[], 12, false, false)

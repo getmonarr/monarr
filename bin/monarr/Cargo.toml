@@ -99,6 +99,7 @@ mcp = ["dep:monarr-mcp"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 clap.workspace = true
 chrono.workspace = true
 monarr-core.workspace = true
@@ -106,12 +107,17 @@ monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-scoring.workspace = true
 monarr-storage.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
 
 # Optional modular capability crates
 monarr-arr = { workspace = true, optional = true, default-features = false }

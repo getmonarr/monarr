@@ -10,6 +10,8 @@ struct TvMazeEntry {
     name: Option<String>,
     season: Option<i64>,
     number: Option<i64>,
+    #[serde(rename = "type")]
+    ep_type: Option<String>,
     airstamp: Option<String>,
     airdate: Option<String>,
     summary: Option<String>,
@@ -25,15 +27,23 @@ struct TvMazeEmbedded {
 }
 
 #[derive(Deserialize)]
+struct TvMazeRating {
+    average: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct TvMazeShow {
     id: Option<u64>,
     name: Option<String>,
     #[serde(rename = "type")]
     show_type: Option<String>,
+    language: Option<String>,
+    status: Option<String>,
     premiered: Option<String>,
     #[serde(default)]
     genres: Vec<String>,
     weight: Option<u64>,
+    rating: Option<TvMazeRating>,
     summary: Option<String>,
     url: Option<String>,
     externals: Option<TvMazeExternals>,
@@ -204,7 +214,27 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
             .and_then(|i| i.original.as_deref())
             .map(str::to_string);
 
-        let popularity_users = show.weight.unwrap_or(0) as u32;
+        let tvmaze_weight = show.weight.map(|w| w.min(100) as u32);
+        let rating = show.rating.and_then(|r| r.average).filter(|&v| v > 0.0);
+        let show_type_opt = show
+            .show_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let language = show
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let series_status = show
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_streaming = show.web_channel.is_some() && show.network.is_none();
 
         let episode_title = item
             .name
@@ -236,6 +266,24 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
 
         let s_num = season.unwrap_or(0);
         let e_num = episode.unwrap_or(0);
+        let mut episode_flags = Vec::new();
+        let ep_type_l = item.ep_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        if s_num == 0 || ep_type_l.contains("special") {
+            episode_flags.push("special".to_string());
+        }
+        let ep_title_l = episode_title.as_deref().unwrap_or("").to_ascii_lowercase();
+        if ep_type_l.contains("finale")
+            || ep_title_l.contains("season finale")
+            || ep_title_l.contains("series finale")
+        {
+            episode_flags.push("finale".to_string());
+        }
+        if show_type_opt
+            .as_deref()
+            .is_some_and(|st| st.eq_ignore_ascii_case("Mini-Series"))
+        {
+            episode_flags.push("limited".to_string());
+        }
         let premiere_kind = if s_num == 1 && e_num == 1 {
             Some("new_series".to_string())
         } else if s_num > 1 && e_num == 1 {
@@ -265,12 +313,20 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
             genre,
             poster_url,
             backdrop_url,
-            popularity_users,
+            popularity_users: 0,
+            tvmaze_weight,
+            rating,
+            show_type: show_type_opt,
+            language,
+            series_status,
+            is_streaming,
+            episode_flags,
             air_schedule: None,
             is_new_series: s_num == 1 && e_num == 1,
             source_added_at: None,
             source_url,
             excerpt,
+            ..Default::default()
         });
     }
 

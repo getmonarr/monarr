@@ -185,6 +185,7 @@ pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSight
                     wiki_page.replace(' ', "_")
                 ),
                 excerpt: None,
+                ..Default::default()
             });
         }
     }

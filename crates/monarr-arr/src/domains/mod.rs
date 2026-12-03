@@ -14,6 +14,8 @@ pub mod radarr;
 pub mod sonarr;
 #[cfg(feature = "whisparr")]
 pub mod whisparr;
+#[cfg(feature = "feeds")]
+pub mod youtube;
 
 use monarr_core::{ArrCatalogDomain, ModuleId};
 

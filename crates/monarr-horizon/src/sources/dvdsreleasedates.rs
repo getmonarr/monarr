@@ -181,6 +181,7 @@ pub fn parse_dvdsreleasedates_page(
             source_added_at: None,
             source_url: format!("https://www.dvdsreleasedates.com{movie_path}"),
             excerpt: mpaa.map(|r| format!("Rated {r} (via {base_url})")),
+            ..Default::default()
         });
     }
 

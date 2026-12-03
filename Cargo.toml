@@ -85,6 +85,7 @@ serde_json = "1"
 toml = "0.8"
 quick-xml = "0.41"
 regex = "1"
+fancy-regex = "0.14"
 
 # Database & storage
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
@@ -100,6 +101,7 @@ base64 = "0.22"
 rand = "0.8"
 uuid = { version = ">=1.16, <1.19", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # Observability, errors & CLI
 tracing = "0.1"

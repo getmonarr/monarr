@@ -69,12 +69,96 @@ pub async fn collect_tmdb(
         }
     }
 
+    // Trending TV shows this week (single lightweight page for Heat Meter & premiere signals)
+    let tv_trend_url =
+        format!("https://api.themoviedb.org/3/trending/tv/week?api_key={api_key}&language=en-US");
+    if let Ok(FetchOutcome::Fetched { body: tv_body, .. }) =
+        http.get_text("tmdb", &tv_trend_url, Some(db), false).await
+    {
+        if let Ok(tv_json) = serde_json::from_str::<Value>(&tv_body) {
+            sightings.extend(parse_tmdb_trending_tv(&tv_json));
+        }
+    }
+
     Ok(SourceBatchResult {
         source: "tmdb".to_string(),
         sightings,
         http_fetched: true,
         ..Default::default()
     })
+}
+
+pub fn parse_tmdb_trending_tv(val: &Value) -> Vec<RawSighting> {
+    let mut out = Vec::new();
+    let Some(results) = val.get("results").and_then(Value::as_array) else {
+        return out;
+    };
+    for (idx, tv) in results.iter().take(20).enumerate() {
+        let Some(tmdb_id) = tv.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(title) = tv
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let year = tv
+            .get("first_air_date")
+            .and_then(Value::as_str)
+            .and_then(|d| d.get(0..4))
+            .and_then(|y| y.parse::<u16>().ok());
+        let poster_url = tv
+            .get("poster_path")
+            .and_then(Value::as_str)
+            .map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
+        let backdrop_url = tv
+            .get("backdrop_path")
+            .and_then(Value::as_str)
+            .map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
+        let tmdb_popularity = tv
+            .get("popularity")
+            .and_then(Value::as_f64)
+            .filter(|&p| p > 0.0);
+        let rating = tv
+            .get("vote_average")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0);
+        let language = tv
+            .get("original_language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let overview = tv
+            .get("overview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(320).collect());
+
+        out.push(RawSighting {
+            source: "tmdb".to_string(),
+            source_key: format!("tmdb:tv:{tmdb_id}"),
+            kind: "tv".to_string(),
+            title: title.to_string(),
+            year,
+            tmdb_id: Some(tmdb_id),
+            milestone: "title_addition".to_string(),
+            poster_url,
+            backdrop_url,
+            tmdb_popularity,
+            tmdb_trending_rank: Some((idx + 1) as u32),
+            rating,
+            language,
+            source_url: format!("https://www.themoviedb.org/tv/{tmdb_id}"),
+            excerpt: overview,
+            ..Default::default()
+        });
+    }
+    out
 }
 
 pub fn parse_tmdb_movie_detail(
@@ -108,6 +192,20 @@ pub fn parse_tmdb_movie_detail(
         .and_then(Value::as_str)
         .and_then(|d| d.get(0..4))
         .and_then(|y| y.parse::<u16>().ok());
+    let tmdb_popularity = det
+        .get("popularity")
+        .and_then(Value::as_f64)
+        .filter(|&p| p > 0.0);
+    let rating = det
+        .get("vote_average")
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0);
+    let language = det
+        .get("original_language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let mut out = Vec::new();
     let Some(countries) = det
@@ -171,11 +269,15 @@ pub fn parse_tmdb_movie_detail(
                 poster_url: poster_url.map(str::to_string),
                 backdrop_url: backdrop_url.clone(),
                 popularity_users: 0,
+                tmdb_popularity,
+                rating,
+                language: language.clone(),
                 air_schedule: None,
                 is_new_series: false,
                 source_added_at: None,
                 source_url: format!("https://www.themoviedb.org/movie/{tmdb_id}"),
                 excerpt: overview.map(|s| s.chars().take(320).collect()),
+                ..Default::default()
             });
         }
     }
@@ -304,6 +406,7 @@ pub async fn collect_tvdb(
                     .get("overview")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                ..Default::default()
             });
         }
     }

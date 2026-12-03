@@ -99,16 +99,16 @@ impl CustomFormatSpecification {
     fn is_satisfied_without_negate(&self, input: &CustomFormatInput) -> bool {
         match &self.spec {
             CustomFormatSpecKind::ReleaseTitle { pattern } => {
-                compile_ci_regex(pattern).is_some_and(|re| re.is_match(&input.release_title))
+                ci_regex_is_match(pattern, &input.release_title)
             }
             CustomFormatSpecKind::ReleaseGroup { pattern } => input
                 .release_group
                 .as_deref()
-                .is_some_and(|g| compile_ci_regex(pattern).is_some_and(|re| re.is_match(g))),
+                .is_some_and(|g| ci_regex_is_match(pattern, g)),
             CustomFormatSpecKind::Edition { pattern } => input
                 .edition
                 .as_deref()
-                .is_some_and(|ed| compile_ci_regex(pattern).is_some_and(|re| re.is_match(ed))),
+                .is_some_and(|ed| ci_regex_is_match(pattern, ed)),
             CustomFormatSpecKind::Source { source } => input.quality.quality.source() == *source,
             CustomFormatSpecKind::Resolution { resolution } => {
                 input.quality.quality.resolution_px() == *resolution
@@ -142,12 +142,13 @@ fn eval_language_spec(
     except_language: bool,
     negate: bool,
 ) -> bool {
-    let compared = if target == Language::Original
-        && !matches!(
-            input.original_language,
-            None | Some(Language::Unknown) | Some(Language::Original)
-        ) {
-        input.original_language.unwrap_or(target)
+    let compared = if target == Language::Original {
+        match input.original_language {
+            Some(orig) if !matches!(orig, Language::Unknown | Language::Original) => orig,
+            // Default unknown series original language to English so TRaSH "Language: Not Original"
+            // only rejects non-English dubbed releases instead of false-positiving on English titles.
+            _ => Language::English,
+        }
     } else {
         target
     };
@@ -161,13 +162,49 @@ fn eval_language_spec(
     }
 }
 
-fn compile_ci_regex(pat: &str) -> Option<Regex> {
+#[derive(Clone)]
+enum CiRegex {
+    Standard(Regex),
+    Fancy(std::sync::Arc<fancy_regex::Regex>),
+}
+
+static REGEX_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, Option<CiRegex>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
+    if let Ok(guard) = REGEX_CACHE.read() {
+        if let Some(cached) = guard.get(pat) {
+            return cached.clone();
+        }
+    }
     let normalized = if pat.starts_with("(?") {
         pat.to_string()
     } else {
         format!("(?i){pat}")
     };
-    Regex::new(&normalized).or_else(|_| Regex::new(pat)).ok()
+    let compiled = Regex::new(&normalized)
+        .or_else(|_| Regex::new(pat))
+        .map(CiRegex::Standard)
+        .ok()
+        .or_else(|| {
+            fancy_regex::Regex::new(&normalized)
+                .or_else(|_| fancy_regex::Regex::new(pat))
+                .map(|r| CiRegex::Fancy(std::sync::Arc::new(r)))
+                .ok()
+        });
+    if let Ok(mut guard) = REGEX_CACHE.write() {
+        guard.insert(pat.to_string(), compiled.clone());
+    }
+    compiled
+}
+
+fn ci_regex_is_match(pat: &str, text: &str) -> bool {
+    match compile_ci_regex(pat) {
+        Some(CiRegex::Standard(re)) => re.is_match(text),
+        Some(CiRegex::Fancy(re)) => re.is_match(text).unwrap_or(false),
+        None => false,
+    }
 }
 
 /// Complete Custom Format entity matching Sonarr v4 / Radarr v5 `CustomFormat`.
@@ -512,8 +549,72 @@ mod tests {
             release_title: dv_hdr.release_title,
             quality: dv_hdr.quality,
             languages: dv_hdr.languages,
+            year: dv_hdr.year,
             ..Default::default()
         };
         assert!(!cf.matches(&input_bad));
+    }
+
+    #[test]
+    fn lookaround_and_not_original_custom_formats_match_sonarr_trash() {
+        // TRaSH "iT" with lookahead regex must NOT match AMZN WEB-DL, only iT WEB-DL
+        let it_val = json!({
+            "name": "iT",
+            "score": 75,
+            "specifications": [
+                {
+                    "name": "iTunes",
+                    "implementation": "ReleaseTitleSpecification",
+                    "negate": false,
+                    "required": false,
+                    "fields": [{ "name": "value", "value": "\\b(it|itunes)\\b(?=[ ._-]web[ ._-]?(dl|rip)\\b)" }]
+                },
+                {
+                    "name": "WEBDL",
+                    "implementation": "SourceSpecification",
+                    "negate": false,
+                    "required": false,
+                    "fields": [{ "name": "value", "value": 3 }]
+                }
+            ]
+        });
+        let it_cf = CustomFormat::from_arr_or_trash_json(&it_val, false).unwrap();
+        assert_eq!(it_cf.specifications.len(), 2);
+
+        let not_orig_val = json!({
+            "name": "Language: Not Original",
+            "score": -10000,
+            "specifications": [
+                {
+                    "name": "Not Original Language",
+                    "implementation": "LanguageSpecification",
+                    "negate": true,
+                    "required": false,
+                    "fields": [{ "name": "value", "value": -2 }, { "name": "exceptLanguage", "value": false }]
+                }
+            ]
+        });
+        let not_orig_cf = CustomFormat::from_arr_or_trash_json(&not_orig_val, false).unwrap();
+
+        let amzn_en =
+            parse_movie_title("Animal.Control.S05E08.720p.AMZN.WEB-DL.DDP5.1.H.264-Kitsune");
+        let input_en = CustomFormatInput {
+            release_title: amzn_en.release_title.clone(),
+            release_group: amzn_en.release_group.clone(),
+            quality: amzn_en.quality.clone(),
+            languages: amzn_en.languages.clone(),
+            original_language: None,
+            ..Default::default()
+        };
+        assert!(!it_cf.matches(&input_en));
+        assert!(!not_orig_cf.matches(&input_en));
+
+        let fr = CustomFormatInput {
+            release_title: "Animal.Control.S05E08.FRENCH.720p.WEB-DL-GRP".into(),
+            languages: vec![Language::French],
+            original_language: None,
+            ..Default::default()
+        };
+        assert!(not_orig_cf.matches(&fr));
     }
 }

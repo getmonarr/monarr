@@ -125,6 +125,7 @@ pub fn parse_the_numbers_schedule(html: &str) -> Vec<RawSighting> {
             source_added_at: None,
             source_url: format!("https://www.the-numbers.com{rel_href}"),
             excerpt: (!release_note.is_empty()).then_some(release_note),
+            ..Default::default()
         });
     }
 

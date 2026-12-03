@@ -236,6 +236,9 @@ impl MediaManager {
                 let mut seen_keys = HashSet::new();
                 let mut errors = BTreeMap::new();
                 for q in &queries {
+                    if !all_candidates.is_empty() && q.tvdb_id.is_none() && q.text.is_some() {
+                        break;
+                    }
                     let report = self.indexers.search(q).await;
                     errors.extend(report.errors);
                     for c in report.results {
@@ -1156,6 +1159,8 @@ impl MediaManager {
                         "quality_profile": item.quality_profile,
                         "network": item.metadata_json.get("network").and_then(|v| v.as_str()),
                         "runtime": item.metadata_json.get("runtime").and_then(|v| v.as_u64()),
+                        "series_status": item.metadata_json.get("series_status").and_then(|v| v.as_str()),
+                        "source": "library",
                     }),
                 ));
             }
@@ -1192,6 +1197,7 @@ impl MediaManager {
                                 "runtime": if meta.runtime > 0 { Some(meta.runtime) } else { None },
                                 "minimum_availability": meta.minimum_availability,
                                 "certification": meta.certification.as_deref(),
+                                "source": "library",
                             }),
                         ));
                     }
@@ -1798,6 +1804,7 @@ impl MediaManager {
                         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                         .map(|d| d.with_timezone(&Utc));
                     let ep_meta = json!({
+                        "sonarr_episode_id": ep.get("id").and_then(Value::as_u64),
                         "tvdb_id": ep.get("tvdbId").and_then(Value::as_u64),
                         "absolute_episode_number": ep.get("absoluteEpisodeNumber").and_then(Value::as_i64),
                         "scene_season_number": ep.get("sceneSeasonNumber").and_then(Value::as_i64),

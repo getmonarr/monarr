@@ -173,6 +173,7 @@ pub fn parse_pogdesign_next_airing(html: &str, now: DateTime<Utc>) -> Result<Vec
             source_added_at: None,
             source_url,
             excerpt: Some(format!("PoGDesign countdown: {}", unt_raw.trim())),
+            ..Default::default()
         });
     }
 
@@ -293,6 +294,7 @@ pub fn parse_pogdesign_recent_additions(html: &str, now: DateTime<Utc>) -> Vec<R
             source_added_at: Some(now - Duration::seconds(idx as i64)),
             source_url: format!("https://www.pogdesign.co.uk{href}"),
             excerpt,
+            ..Default::default()
         });
     }
     out
@@ -440,6 +442,7 @@ fn parse_starting_section(
             source_added_at: None,
             source_url: format!("https://www.pogdesign.co.uk{href}"),
             excerpt,
+            ..Default::default()
         });
     }
     out

@@ -545,3 +545,179 @@ pub struct GuardianAuditEntry {
     pub missing_files: usize,
     pub recommended_action: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferPeerInfo {
+    pub ip: String,
+    pub port: u16,
+    pub client: String,
+    pub progress: f64,
+    pub download_rate_bps: u64,
+    pub upload_rate_bps: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub flags: String,
+    pub connection: String,
+    pub country: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferTrackerInfo {
+    pub url: String,
+    pub tier: Option<i64>,
+    pub status: String,
+    pub num_peers: Option<i64>,
+    pub num_seeds: Option<i64>,
+    pub num_leeches: Option<i64>,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TransferFilePriority {
+    DoNotDownload = 0,
+    Normal = 1,
+    High = 6,
+    Maximal = 7,
+}
+
+impl TransferFilePriority {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::DoNotDownload),
+            1 => Some(Self::Normal),
+            6 => Some(Self::High),
+            7 => Some(Self::Maximal),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferTuningPatch {
+    pub category: Option<String>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+    pub download_limit_bps: Option<i64>,
+    pub upload_limit_bps: Option<i64>,
+    pub ratio_limit: Option<f64>,
+    pub seeding_time_limit_mins: Option<i64>,
+    pub inactive_seeding_time_limit_mins: Option<i64>,
+    pub force_start: Option<bool>,
+    pub super_seeding: Option<bool>,
+    pub sequential_download: Option<bool>,
+    pub first_last_piece_prio: Option<bool>,
+    pub auto_tmm: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalSpeedLimits {
+    pub download_limit_bps: u64,
+    pub upload_limit_bps: u64,
+    pub alt_speed_enabled: bool,
+    pub current_dl_rate_bps: u64,
+    pub current_ul_rate_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferDetailView {
+    pub info: TransferInfo,
+    pub trackers: Vec<TransferTrackerInfo>,
+    pub peers: Vec<TransferPeerInfo>,
+    pub download_limit_bps: i64,
+    pub upload_limit_bps: i64,
+    pub ratio_limit: Option<f64>,
+    pub seeding_time_limit_mins: Option<i64>,
+    pub force_start: bool,
+    pub sequential_download: bool,
+    pub first_last_piece_prio: bool,
+    pub super_seeding: bool,
+    pub auto_tmm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigratedSeedStats {
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub seed_time_secs: u64,
+    pub added_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferDeltaCompletion {
+    pub info_hash: String,
+    pub name: String,
+    pub backend: TransferBackendKind,
+    pub save_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMigrationStatus {
+    Planned,
+    Migrated,
+    Skipped,
+    Failed,
+}
+
+fn default_migration_true() -> bool {
+    true
+}
+
+fn default_migration_settle_ms() -> u64 {
+    1500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferMigrationRequest {
+    pub source_backend: TransferBackendKind,
+    pub target_backend: TransferBackendKind,
+    #[serde(default)]
+    pub tracker_filter: Option<String>,
+    #[serde(default)]
+    pub info_hashes: Vec<String>,
+    #[serde(default = "default_migration_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub remove_source: bool,
+    #[serde(default)]
+    pub skip_hash_check: bool,
+    #[serde(default)]
+    pub start_paused: bool,
+    #[serde(default)]
+    pub flip_tracker_route: bool,
+    #[serde(default = "default_migration_settle_ms")]
+    pub settle_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferMigrationItem {
+    pub info_hash: String,
+    pub name: String,
+    pub tracker_domain: Option<String>,
+    pub save_path: PathBuf,
+    pub status: TransferMigrationStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferMigrationReport {
+    pub source_backend: TransferBackendKind,
+    pub target_backend: TransferBackendKind,
+    pub dry_run: bool,
+    pub total_candidates: usize,
+    pub migrated: usize,
+    pub planned: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub flipped_routes: Vec<(String, TransferBackendKind)>,
+    pub items: Vec<TransferMigrationItem>,
+}

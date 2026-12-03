@@ -196,6 +196,7 @@ fn build_bluray_sighting(
             link.trim().to_string()
         },
         excerpt: (!desc_clean.is_empty()).then(|| desc_clean.chars().take(320).collect()),
+        ..Default::default()
     })
 }
 

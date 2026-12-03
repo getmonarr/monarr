@@ -23,6 +23,20 @@ pub struct HorizonTitleRow {
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub popularity_users: u32,
+    #[serde(default)]
+    pub heat_score: u32,
+    #[serde(default)]
+    pub heat_signals: Value,
+    #[serde(default)]
+    pub show_type: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub series_status: Option<String>,
+    #[serde(default)]
+    pub is_streaming: bool,
     pub air_schedule: Option<String>,
     pub is_new_series: bool,
     pub first_seen_at: DateTime<Utc>,
@@ -46,6 +60,8 @@ pub struct HorizonEventRow {
     pub release_time_utc: DateTime<Utc>,
     pub has_exact_time: bool,
     pub overview: Option<String>,
+    #[serde(default)]
+    pub episode_flags: Vec<String>,
     pub primary_source: String,
     pub source_count: u32,
     pub confidence: f64,
@@ -73,6 +89,24 @@ pub struct HorizonNextEventView {
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub popularity_users: u32,
+    #[serde(default)]
+    pub heat_score: u32,
+    #[serde(default)]
+    pub heat_signals: Value,
+    #[serde(default)]
+    pub show_type: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub series_status: Option<String>,
+    #[serde(default)]
+    pub is_streaming: bool,
+    #[serde(default)]
+    pub is_new_series: bool,
+    #[serde(default)]
+    pub episode_flags: Vec<String>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
@@ -112,6 +146,20 @@ pub struct HorizonCardView {
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub popularity_users: u32,
+    #[serde(default)]
+    pub heat_score: u32,
+    #[serde(default)]
+    pub heat_signals: Value,
+    #[serde(default)]
+    pub show_type: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub series_status: Option<String>,
+    #[serde(default)]
+    pub is_streaming: bool,
     pub air_schedule: Option<String>,
     pub is_new_series: bool,
     pub curation_state: String,
@@ -253,6 +301,7 @@ pub struct HorizonNextQuery {
     pub kind: Option<String>,
     pub milestone: Option<String>,
     pub in_library_only: bool,
+    pub premieres_only: bool,
     pub from_utc: Option<DateTime<Utc>>,
     pub to_utc: Option<DateTime<Utc>>,
     pub q: Option<String>,
@@ -281,9 +330,21 @@ fn parse_opt_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
+fn parse_json_obj(raw: Option<String>) -> Value {
+    raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn parse_json_str_vec(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
 const TITLE_SELECT_COLS: &str = "id, kind, title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id, \
-    network, genre, overview, poster_url, backdrop_url, popularity_users, air_schedule, is_new_series, \
-    first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at";
+    network, genre, overview, poster_url, backdrop_url, popularity_users, \
+    heat_score, heat_signals_json, show_type, language, rating, series_status, is_streaming, \
+    air_schedule, is_new_series, first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at";
 
 fn map_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonTitleRow> {
     Ok(HorizonTitleRow {
@@ -302,14 +363,21 @@ fn map_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonTitleRow> {
         poster_url: row.get(12)?,
         backdrop_url: row.get(13)?,
         popularity_users: row.get::<_, i64>(14).unwrap_or(0).max(0) as u32,
-        air_schedule: row.get(15)?,
-        is_new_series: row.get::<_, i64>(16).unwrap_or(0) != 0,
-        first_seen_at: parse_dt(row.get(17)?),
-        source_added_at: parse_opt_dt(row.get(18)?),
-        status: row.get(19)?,
-        curation_state: row.get(20)?,
-        catalog_item_id: row.get(21)?,
-        updated_at: parse_dt(row.get(22)?),
+        heat_score: row.get::<_, i64>(15).unwrap_or(0).clamp(0, 100) as u32,
+        heat_signals: parse_json_obj(row.get::<_, Option<String>>(16).ok().flatten()),
+        show_type: row.get(17)?,
+        language: row.get(18)?,
+        rating: row.get(19)?,
+        series_status: row.get(20)?,
+        is_streaming: row.get::<_, i64>(21).unwrap_or(0) != 0,
+        air_schedule: row.get(22)?,
+        is_new_series: row.get::<_, i64>(23).unwrap_or(0) != 0,
+        first_seen_at: parse_dt(row.get(24)?),
+        source_added_at: parse_opt_dt(row.get(25)?),
+        status: row.get(26)?,
+        curation_state: row.get(27)?,
+        catalog_item_id: row.get(28)?,
+        updated_at: parse_dt(row.get(29)?),
     })
 }
 
@@ -418,12 +486,18 @@ impl Database {
     pub async fn horizon_upsert_title(&self, row: &HorizonTitleRow) -> Result<()> {
         let row = row.clone();
         self.with_conn(move |conn| {
+            let signals_json = if row.heat_signals.is_object() {
+                serde_json::to_string(&row.heat_signals).unwrap_or_else(|_| "{}".to_string())
+            } else {
+                "{}".to_string()
+            };
             conn.execute(
                 "INSERT INTO horizon_titles (
                     id, kind, title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id,
-                    network, genre, overview, poster_url, backdrop_url, popularity_users, air_schedule,
-                    is_new_series, first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    network, genre, overview, poster_url, backdrop_url, popularity_users,
+                    heat_score, heat_signals_json, show_type, language, rating, series_status, is_streaming,
+                    air_schedule, is_new_series, first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
                 ON CONFLICT(id) DO UPDATE SET
                     title = COALESCE(NULLIF(excluded.title, ''), horizon_titles.title),
                     normalized_title = COALESCE(NULLIF(excluded.normalized_title, ''), horizon_titles.normalized_title),
@@ -438,6 +512,13 @@ impl Database {
                     poster_url = COALESCE(excluded.poster_url, horizon_titles.poster_url),
                     backdrop_url = COALESCE(excluded.backdrop_url, horizon_titles.backdrop_url),
                     popularity_users = MAX(horizon_titles.popularity_users, excluded.popularity_users),
+                    heat_score = excluded.heat_score,
+                    heat_signals_json = excluded.heat_signals_json,
+                    show_type = COALESCE(excluded.show_type, horizon_titles.show_type),
+                    language = COALESCE(excluded.language, horizon_titles.language),
+                    rating = COALESCE(excluded.rating, horizon_titles.rating),
+                    series_status = COALESCE(excluded.series_status, horizon_titles.series_status),
+                    is_streaming = MAX(horizon_titles.is_streaming, excluded.is_streaming),
                     air_schedule = COALESCE(excluded.air_schedule, horizon_titles.air_schedule),
                     is_new_series = MAX(horizon_titles.is_new_series, excluded.is_new_series),
                     source_added_at = COALESCE(excluded.source_added_at, horizon_titles.source_added_at),
@@ -460,6 +541,13 @@ impl Database {
                     row.poster_url,
                     row.backdrop_url,
                     i64::from(row.popularity_users),
+                    i64::from(row.heat_score.min(100)),
+                    signals_json,
+                    row.show_type,
+                    row.language,
+                    row.rating,
+                    row.series_status,
+                    i64::from(row.is_streaming),
                     row.air_schedule,
                     i64::from(row.is_new_series),
                     row.first_seen_at.to_rfc3339(),
@@ -472,6 +560,56 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_update_title_heat(
+        &self,
+        title_id: &str,
+        heat_score: u32,
+        heat_signals: &Value,
+    ) -> Result<()> {
+        let tid = title_id.to_string();
+        let score = i64::from(heat_score.min(100));
+        let signals_json = serde_json::to_string(heat_signals).unwrap_or_else(|_| "{}".to_string());
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE horizon_titles SET heat_score = ?2, heat_signals_json = ?3, updated_at = ?4 WHERE id = ?1",
+                params![tid, score, signals_json, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn horizon_list_active_title_keys(
+        &self,
+    ) -> Result<Vec<(String, String, String, Value, Option<f64>, u32)>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.kind, t.normalized_title, t.heat_signals_json, t.rating,
+                            COALESCE((SELECT MAX(e.source_count) FROM horizon_events e WHERE e.title_id = t.id), 1)
+                     FROM horizon_titles t
+                     WHERE t.curation_state != 'ignored'",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        parse_json_obj(r.get::<_, Option<String>>(3).ok().flatten()),
+                        r.get::<_, Option<f64>>(4)?,
+                        r.get::<_, i64>(5).unwrap_or(1).max(1) as u32,
+                    ))
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -627,7 +765,7 @@ impl Database {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
-                        release_time_utc, has_exact_time, overview, primary_source,
+                        release_time_utc, has_exact_time, overview, episode_flags_json, primary_source,
                         source_count, confidence, pinned_observation_id, updated_at
                  FROM horizon_events
                  WHERE title_id = ?1
@@ -650,11 +788,12 @@ impl Database {
                         release_time_utc: parse_dt(row.get(8)?),
                         has_exact_time: row.get::<_, i64>(9)? != 0,
                         overview: row.get(10)?,
-                        primary_source: row.get(11)?,
-                        source_count: row.get::<_, i64>(12)? as u32,
-                        confidence: row.get(13)?,
-                        pinned_observation_id: row.get(14)?,
-                        updated_at: parse_dt(row.get(15)?),
+                        episode_flags: parse_json_str_vec(row.get::<_, Option<String>>(11).ok().flatten()),
+                        primary_source: row.get(12)?,
+                        source_count: row.get::<_, i64>(13)? as u32,
+                        confidence: row.get(14)?,
+                        pinned_observation_id: row.get(15)?,
+                        updated_at: parse_dt(row.get(16)?),
                     })
                 },
             )
@@ -669,7 +808,7 @@ impl Database {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
-                        release_time_utc, has_exact_time, overview, primary_source,
+                        release_time_utc, has_exact_time, overview, episode_flags_json, primary_source,
                         source_count, confidence, pinned_observation_id, updated_at
                  FROM horizon_events WHERE id = ?1",
                 params![event_id],
@@ -686,11 +825,12 @@ impl Database {
                         release_time_utc: parse_dt(row.get(8)?),
                         has_exact_time: row.get::<_, i64>(9)? != 0,
                         overview: row.get(10)?,
-                        primary_source: row.get(11)?,
-                        source_count: row.get::<_, i64>(12)? as u32,
-                        confidence: row.get(13)?,
-                        pinned_observation_id: row.get(14)?,
-                        updated_at: parse_dt(row.get(15)?),
+                        episode_flags: parse_json_str_vec(row.get::<_, Option<String>>(11).ok().flatten()),
+                        primary_source: row.get(12)?,
+                        source_count: row.get::<_, i64>(13)? as u32,
+                        confidence: row.get(14)?,
+                        pinned_observation_id: row.get(15)?,
+                        updated_at: parse_dt(row.get(16)?),
                     })
                 },
             )
@@ -703,12 +843,13 @@ impl Database {
     pub async fn horizon_upsert_event(&self, row: &HorizonEventRow) -> Result<()> {
         let row = row.clone();
         self.with_conn(move |conn| {
+            let flags_json = serde_json::to_string(&row.episode_flags).unwrap_or_else(|_| "[]".into());
             conn.execute(
                 "INSERT INTO horizon_events (
                     id, title_id, kind, milestone, premiere_kind, season, episode, episode_title,
-                    release_time_utc, has_exact_time, overview, primary_source,
+                    release_time_utc, has_exact_time, overview, episode_flags_json, primary_source,
                     source_count, confidence, pinned_observation_id, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(id) DO UPDATE SET
                     premiere_kind = COALESCE(excluded.premiere_kind, horizon_events.premiere_kind),
                     season = COALESCE(excluded.season, horizon_events.season),
@@ -717,6 +858,7 @@ impl Database {
                     release_time_utc = excluded.release_time_utc,
                     has_exact_time = excluded.has_exact_time,
                     overview = COALESCE(excluded.overview, horizon_events.overview),
+                    episode_flags_json = CASE WHEN excluded.episode_flags_json != '[]' THEN excluded.episode_flags_json ELSE horizon_events.episode_flags_json END,
                     primary_source = excluded.primary_source,
                     source_count = excluded.source_count,
                     confidence = excluded.confidence,
@@ -734,6 +876,7 @@ impl Database {
                     row.release_time_utc.to_rfc3339(),
                     i64::from(row.has_exact_time),
                     row.overview,
+                    flags_json,
                     row.primary_source,
                     row.source_count as i64,
                     row.confidence,
@@ -889,6 +1032,12 @@ impl Database {
             if q.in_library_only {
                 clauses.push("t.catalog_item_id IS NOT NULL".to_string());
             }
+            if q.premieres_only {
+                clauses.push(
+                    "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)"
+                        .to_string(),
+                );
+            }
             if let Some(from) = q.from_utc {
                 sql_params.push(rusqlite::types::Value::Text(from.to_rfc3339()));
                 clauses.push(format!("e.release_time_utc >= ?{}", sql_params.len()));
@@ -930,13 +1079,15 @@ impl Database {
                 "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind, e.season, e.episode,
                         e.episode_title, e.release_time_utc, e.has_exact_time, t.network, t.genre,
                         COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url, t.popularity_users,
+                        t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
+                        t.is_new_series, e.episode_flags_json,
                         t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id,
                         e.primary_source, e.source_count, e.confidence, e.pinned_observation_id,
                         t.catalog_item_id
                  FROM horizon_events e
                  JOIN horizon_titles t ON t.id = e.title_id
                  WHERE {where_sql}
-                 ORDER BY e.release_time_utc ASC, t.title ASC
+                 ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.title ASC
                  LIMIT ?{lim_idx} OFFSET ?{off_idx}"
             );
 
@@ -945,7 +1096,7 @@ impl Database {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
-                    let cat_id: Option<String> = row.get(26)?;
+                    let cat_id: Option<String> = row.get(35)?;
                     Ok(HorizonNextEventView {
                         event_id: row.get(0)?,
                         title_id: row.get(1)?,
@@ -965,14 +1116,23 @@ impl Database {
                         poster_url: row.get(15)?,
                         backdrop_url: row.get(16)?,
                         popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
-                        imdb_id: row.get(18)?,
-                        tmdb_id: row.get::<_, Option<i64>>(19)?.map(|v| v as u64),
-                        tvdb_id: row.get::<_, Option<i64>>(20)?.map(|v| v as u64),
-                        tvmaze_id: row.get::<_, Option<i64>>(21)?.map(|v| v as u64),
-                        primary_source: row.get(22)?,
-                        source_count: row.get::<_, i64>(23)? as u32,
-                        confidence: row.get(24)?,
-                        pinned_observation_id: row.get(25)?,
+                        heat_score: row.get::<_, i64>(18).unwrap_or(0).clamp(0, 100) as u32,
+                        heat_signals: parse_json_obj(row.get::<_, Option<String>>(19).ok().flatten()),
+                        show_type: row.get(20)?,
+                        language: row.get(21)?,
+                        rating: row.get(22)?,
+                        series_status: row.get(23)?,
+                        is_streaming: row.get::<_, i64>(24).unwrap_or(0) != 0,
+                        is_new_series: row.get::<_, i64>(25).unwrap_or(0) != 0,
+                        episode_flags: parse_json_str_vec(row.get::<_, Option<String>>(26).ok().flatten()),
+                        imdb_id: row.get(27)?,
+                        tmdb_id: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
+                        tvdb_id: row.get::<_, Option<i64>>(29)?.map(|v| v as u64),
+                        tvmaze_id: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
+                        primary_source: row.get(31)?,
+                        source_count: row.get::<_, i64>(32)? as u32,
+                        confidence: row.get(33)?,
+                        pinned_observation_id: row.get(34)?,
                         in_library: cat_id.is_some(),
                         catalog_item_id: cat_id,
                     })
@@ -1117,6 +1277,13 @@ impl Database {
                         poster_url: t.poster_url,
                         backdrop_url: t.backdrop_url,
                         popularity_users: t.popularity_users,
+                        heat_score: t.heat_score,
+                        heat_signals: t.heat_signals,
+                        show_type: t.show_type,
+                        language: t.language,
+                        rating: t.rating,
+                        series_status: t.series_status,
+                        is_streaming: t.is_streaming,
                         air_schedule: t.air_schedule,
                         is_new_series: t.is_new_series,
                         curation_state: t.curation_state,
@@ -1238,13 +1405,14 @@ impl Database {
                 "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind,
                         e.season, e.episode, e.episode_title, e.release_time_utc, e.has_exact_time,
                         t.network, t.genre, COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url,
-                        t.popularity_users, t.air_schedule, t.is_new_series, t.first_seen_at, t.source_added_at,
+                        t.popularity_users, t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
+                        t.air_schedule, t.is_new_series, t.first_seen_at, t.source_added_at,
                         t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id, t.curation_state, t.catalog_item_id,
                         e.primary_source, e.source_count, e.confidence
                  FROM horizon_events e
                  JOIN horizon_titles t ON t.id = e.title_id
                  WHERE {where_sql}
-                 ORDER BY e.release_time_utc ASC, t.popularity_users DESC, t.title ASC
+                 ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.popularity_users DESC, t.title ASC
                  LIMIT 600"
             );
 
@@ -1267,6 +1435,13 @@ impl Database {
                 poster_url: Option<String>,
                 backdrop_url: Option<String>,
                 popularity_users: u32,
+                heat_score: u32,
+                heat_signals: Value,
+                show_type: Option<String>,
+                language: Option<String>,
+                rating: Option<f64>,
+                series_status: Option<String>,
+                is_streaming: bool,
                 air_schedule: Option<String>,
                 is_new_series: bool,
                 first_seen_at: DateTime<Utc>,
@@ -1306,19 +1481,26 @@ impl Database {
                         poster_url: row.get(15)?,
                         backdrop_url: row.get(16)?,
                         popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
-                        air_schedule: row.get(18)?,
-                        is_new_series: row.get::<_, i64>(19).unwrap_or(0) != 0,
-                        first_seen_at: parse_dt(row.get(20)?),
-                        source_added_at: parse_opt_dt(row.get(21)?),
-                        imdb_id: row.get(22)?,
-                        tmdb_id: row.get::<_, Option<i64>>(23)?.map(|v| v as u64),
-                        tvdb_id: row.get::<_, Option<i64>>(24)?.map(|v| v as u64),
-                        tvmaze_id: row.get::<_, Option<i64>>(25)?.map(|v| v as u64),
-                        curation_state: row.get(26)?,
-                        catalog_item_id: row.get(27)?,
-                        primary_source: row.get(28)?,
-                        source_count: row.get::<_, i64>(29)? as u32,
-                        confidence: row.get(30)?,
+                        heat_score: row.get::<_, i64>(18).unwrap_or(0).clamp(0, 100) as u32,
+                        heat_signals: parse_json_obj(row.get::<_, Option<String>>(19).ok().flatten()),
+                        show_type: row.get(20)?,
+                        language: row.get(21)?,
+                        rating: row.get(22)?,
+                        series_status: row.get(23)?,
+                        is_streaming: row.get::<_, i64>(24).unwrap_or(0) != 0,
+                        air_schedule: row.get(25)?,
+                        is_new_series: row.get::<_, i64>(26).unwrap_or(0) != 0,
+                        first_seen_at: parse_dt(row.get(27)?),
+                        source_added_at: parse_opt_dt(row.get(28)?),
+                        imdb_id: row.get(29)?,
+                        tmdb_id: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
+                        tvdb_id: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
+                        tvmaze_id: row.get::<_, Option<i64>>(32)?.map(|v| v as u64),
+                        curation_state: row.get(33)?,
+                        catalog_item_id: row.get(34)?,
+                        primary_source: row.get(35)?,
+                        source_count: row.get::<_, i64>(36)? as u32,
+                        confidence: row.get(37)?,
                     })
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?
@@ -1398,6 +1580,13 @@ impl Database {
                                 poster_url: r.poster_url,
                                 backdrop_url: r.backdrop_url,
                                 popularity_users: r.popularity_users,
+                                heat_score: r.heat_score,
+                                heat_signals: r.heat_signals,
+                                show_type: r.show_type,
+                                language: r.language,
+                                rating: r.rating,
+                                series_status: r.series_status,
+                                is_streaming: r.is_streaming,
                                 air_schedule: r.air_schedule,
                                 is_new_series: is_new,
                                 curation_state: r.curation_state,
@@ -1443,6 +1632,13 @@ impl Database {
                                 poster_url: r.poster_url,
                                 backdrop_url: r.backdrop_url,
                                 popularity_users: r.popularity_users,
+                                heat_score: r.heat_score,
+                                heat_signals: r.heat_signals,
+                                show_type: r.show_type,
+                                language: r.language,
+                                rating: r.rating,
+                                series_status: r.series_status,
+                                is_streaming: r.is_streaming,
                                 air_schedule: r.air_schedule,
                                 is_new_series: false,
                                 curation_state: r.curation_state,

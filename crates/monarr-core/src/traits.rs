@@ -2,10 +2,12 @@ use crate::arr::{
     ArrModuleMeta, CatalogNode, DomainScoreResult, ExternalIdRef, PolicyBundleSpec,
     ReleaseGateStatus, SafetyVerdict,
 };
-use crate::error::Result;
+use crate::error::{MonarrError, Result};
 use crate::types::{
-    AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, ModuleId, ReleaseCandidate,
-    SearchQuery, TransferAction, TransferBackendKind, TransferInfo,
+    AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, GlobalSpeedLimits,
+    MigratedSeedStats, ModuleId, ReleaseCandidate, SearchQuery, TransferAction,
+    TransferBackendKind, TransferDeltaCompletion, TransferDetailView, TransferFilePriority,
+    TransferInfo, TransferTuningPatch,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,122 @@ pub trait TransferBackend: Send + Sync {
     /// Request an immediate tracker reannounce for a stalled or newly-added transfer.
     async fn reannounce_transfer(&self, _info_hash: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Export raw `.torrent` metainfo bytes for lossless migration across backends.
+    async fn export_torrent(&self, _info_hash: &str) -> Result<Vec<u8>> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "export_torrent not supported".into(),
+        })
+    }
+
+    /// Import a transfer migrated from another backend, optionally preserving prior seed statistics.
+    async fn import_migrated_transfer(
+        &self,
+        req: AddTransferRequest,
+        _seed_stats: Option<MigratedSeedStats>,
+    ) -> Result<TransferInfo> {
+        self.add_transfer(req).await
+    }
+
+    /// Inspect full live transfer details (trackers, peers, limits, flags).
+    async fn inspect_transfer(&self, info_hash: &str) -> Result<TransferDetailView> {
+        let info = self
+            .get_transfer(info_hash)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("transfer '{info_hash}' not found")))?;
+        Ok(TransferDetailView {
+            info,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            download_limit_bps: 0,
+            upload_limit_bps: 0,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            force_start: false,
+            sequential_download: false,
+            first_last_piece_prio: false,
+            super_seeding: false,
+            auto_tmm: false,
+        })
+    }
+
+    /// Apply per-transfer tuning parameters (category, tags, limits, flags).
+    async fn tune_transfer(&self, _info_hash: &str, _patch: &TransferTuningPatch) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "tune_transfer not supported".into(),
+        })
+    }
+
+    /// Relocate a transfer's save path cleanly within the backend.
+    async fn set_location(&self, _info_hash: &str, _new_path: &Path) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "set_location not supported".into(),
+        })
+    }
+
+    /// Set download priority for specific file indices in a multi-file transfer.
+    async fn set_file_priority(
+        &self,
+        _info_hash: &str,
+        _file_ids: &[usize],
+        _priority: TransferFilePriority,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "set_file_priority not supported".into(),
+        })
+    }
+
+    /// Add, remove, or replace announce URLs on a transfer.
+    async fn edit_trackers(
+        &self,
+        _info_hash: &str,
+        _add: &[String],
+        _remove: &[String],
+        _replace: Option<(&str, &str)>,
+    ) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "edit_trackers not supported".into(),
+        })
+    }
+
+    /// Ban specific peer endpoints (`ip:port`).
+    async fn ban_peers(&self, _peers: &[String]) -> Result<()> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "ban_peers not supported".into(),
+        })
+    }
+
+    /// Read global client speed limits and alt-speed state.
+    async fn get_global_limits(&self) -> Result<GlobalSpeedLimits> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "get_global_limits not supported".into(),
+        })
+    }
+
+    /// Update global client speed limits and/or toggle alt-speed mode.
+    async fn set_global_limits(
+        &self,
+        _dl_bps: Option<u64>,
+        _ul_bps: Option<u64>,
+        _toggle_alt: Option<bool>,
+    ) -> Result<GlobalSpeedLimits> {
+        Err(MonarrError::Transfer {
+            backend: self.name().into(),
+            message: "set_global_limits not supported".into(),
+        })
+    }
+
+    /// Poll incremental delta sync and return newly completed transfers since last poll.
+    async fn poll_delta_completions(&self) -> Result<Vec<TransferDeltaCompletion>> {
+        Ok(Vec::new())
     }
 }
 

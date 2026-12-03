@@ -474,6 +474,19 @@ impl SonarrDomain {
         };
 
         let mut queries = Vec::new();
+        if tvdb_id.is_some() && meta.series_type != SeriesType::Daily {
+            // Canonical Torznab ID lookup first (matches upstream Sonarr against BTN/Prowlarr).
+            queries.push(SearchQuery {
+                text: None,
+                kind: Some(MediaKind::Tv),
+                imdb_id: None,
+                tvdb_id,
+                season,
+                episode,
+                categories: cats.clone(),
+                ..Default::default()
+            });
+        }
         for title in &search_titles {
             let text = match meta.series_type {
                 SeriesType::Daily => {
@@ -515,10 +528,14 @@ impl SonarrDomain {
             queries.push(SearchQuery {
                 text: Some(text),
                 kind: Some(MediaKind::Tv),
-                imdb_id: imdb_id.clone(),
-                tvdb_id,
-                season,
-                episode,
+                imdb_id: if tvdb_id.is_some() {
+                    None
+                } else {
+                    imdb_id.clone()
+                },
+                tvdb_id: if tvdb_id.is_some() { None } else { tvdb_id },
+                season: if tvdb_id.is_some() { None } else { season },
+                episode: if tvdb_id.is_some() { None } else { episode },
                 categories: cats.clone(),
                 ..Default::default()
             });

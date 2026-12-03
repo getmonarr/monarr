@@ -19,6 +19,7 @@ subtitles = []
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 monarr-arr = { workspace = true, default-features = false, optional = true }
 monarr-clients.workspace = true
 monarr-core.workspace = true

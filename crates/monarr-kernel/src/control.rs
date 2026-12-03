@@ -253,6 +253,7 @@ pub trait ControlPlane: Send + Sync {
         _start: Option<&str>,
         _end: Option<&str>,
         _include_unmonitored: bool,
+        _horizon_overlay: Option<&str>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
@@ -328,5 +329,221 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn horizon_audit(&self, _limit: usize) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("horizon".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Deep BitTorrent Control, Per-Tracker Routing & Lossless Migration
+    // -------------------------------------------------------------------------
+
+    async fn inspect_transfer(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn tune_transfer(&self, _info_hash: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn set_transfer_location(&self, _info_hash: &str, _path: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn set_transfer_file_priority(
+        &self,
+        _info_hash: &str,
+        _file_ids: Vec<usize>,
+        _priority: u8,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn edit_transfer_trackers(&self, _info_hash: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn ban_transfer_peers(&self, _peers: Vec<String>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn transfer_global_limits(&self, _update: Option<Value>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn transfer_routing_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn update_transfer_route(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn migrate_transfers(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_native_telemetry(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native TV Automation & Temporary Sonarr v3 Compatibility Surface
+    // -------------------------------------------------------------------------
+
+    async fn tv_rss_sync(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn tv_refresh_metadata(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_lookup(&self, _term: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_series_list(&self, _tvdb_id: Option<u64>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_series_get(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_series_add(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_series_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_episodes(
+        &self,
+        _series_id: Option<u64>,
+        _episode_ids: Option<Vec<u64>>,
+        _episode_file_id: Option<u64>,
+        _include_episode_file: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_episode_update(&self, _id: u64, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_episode_files(
+        &self,
+        _series_id: Option<u64>,
+        _file_ids: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_root_folders(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_tags(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_tag_create(&self, _label: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_command(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_queue(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Email (MuddleMail Self-Provisioning + IMAP/POP3/SMTP Notifications)
+    // -------------------------------------------------------------------------
+
+    async fn email_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("email".into()))
+    }
+    async fn email_configure(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("email".into()))
+    }
+    async fn email_provision_muddlemail(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("email".into()))
+    }
+    async fn email_test(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("email".into()))
+    }
+    async fn email_send(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("email".into()))
+    }
+    async fn racer_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn tv_release_metrics(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn onboarding_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+    }
+    async fn onboarding_configure_irc_bridge(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+    }
+    async fn onboarding_provision_irc_bridge(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+    }
+    async fn onboarding_test_summary(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // YouTube OAuth Selectable Subscriptions & First-Class yt-dlp Feeds
+    // -------------------------------------------------------------------------
+
+    async fn youtube_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_config_save(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_device_start(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_device_poll(&self, _device_code: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_web_start(&self, _redirect_uri: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_web_callback(&self, _code: &str, _state: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_oauth_disconnect(&self, _account_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_sync_subscriptions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channels_list(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channel_add(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channel_update(&self, _channel_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channels_bulk_select(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channel_poll(
+        &self,
+        _channel_id: Option<&str>,
+        _backfill_limit: Option<usize>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_channel_delete(&self, _channel_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_videos_list(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_video_grab(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_video_action(&self, _video_id: &str, _action: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_process_queue(&self, _max_items: Option<usize>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
     }
 }
