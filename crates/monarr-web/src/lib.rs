@@ -54,8 +54,8 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
-const MAX_WANTED_CACHE_KEYS: usize = 8;
-const MAX_CONCURRENT_HEAVY_FETCHES: usize = 4;
+const MAX_WANTED_CACHE_KEYS: usize = 4;
+const MAX_CONCURRENT_HEAVY_FETCHES: usize = 2;
 
 /// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
 pub(crate) struct SingleFlightCache<T> {
@@ -224,8 +224,15 @@ impl WebReadCache {
 
     pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
         #[derive(Serialize)]
+        struct EnrichedCatalogItem<'a> {
+            #[serde(flatten)]
+            item: &'a CatalogItem,
+            availability_state: &'static str,
+            effective_release_date: Option<String>,
+        }
+        #[derive(Serialize)]
         struct LibraryPayload<'a> {
-            items: &'a [Value],
+            items: &'a [EnrichedCatalogItem<'a>],
             total: usize,
         }
         self.library_full_json
@@ -234,7 +241,13 @@ impl WebReadCache {
                 let now = chrono::Utc::now();
                 let mut enriched = Vec::with_capacity(items.len());
                 for item in items.iter() {
-                    enriched.push(enrich_library_item_value(item, now));
+                    let (availability_state, effective_release_date) =
+                        classify_movie_availability(item, now);
+                    enriched.push(EnrichedCatalogItem {
+                        item,
+                        availability_state,
+                        effective_release_date,
+                    });
                 }
                 let raw = serde_json::to_vec(&LibraryPayload {
                     items: enriched.as_slice(),
@@ -252,7 +265,7 @@ impl WebReadCache {
         kind: Option<MediaKind>,
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_missing(kind).await
@@ -266,7 +279,7 @@ impl WebReadCache {
         kind: Option<MediaKind>,
     ) -> Result<Arc<Value>> {
         let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_cutoff(kind).await
@@ -289,7 +302,7 @@ impl WebReadCache {
             media_kind_cache_key(kind),
             stage.unwrap_or("").trim()
         );
-        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
             st.control.wanted_unreleased(kind, stage).await
@@ -300,23 +313,26 @@ impl WebReadCache {
     pub(crate) async fn get_wanted_full_json<F, Fut>(
         &self,
         full_key: &str,
+        cacheable: bool,
         fetch_val: F,
     ) -> Result<Arc<Bytes>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Value>>>,
+        Fut: std::future::Future<Output = Result<Value>>,
     {
-        if full_key.len() > 40 {
+        if !cacheable || full_key.len() > 40 {
+            let _permit = self.acquire_heavy().await?;
             let val = fetch_val().await?;
             let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
         }
-        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(8));
+        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
             let val = fetch_val().await?;
             let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         })
         .await
@@ -444,7 +460,7 @@ impl WebReadCache {
     }
 
     pub(crate) async fn prune_expired(&self) {
-        let short = Duration::from_secs(12);
+        let short = Duration::from_secs(6);
         let tiny = Duration::from_secs(5);
         self.transfers.prune_if_expired(short).await;
         self.transfers_full_json.prune_if_expired(short).await;
@@ -2095,7 +2111,7 @@ fn build_router_with_telemetry(
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let reaper_cache = Arc::clone(&read_cache);
         handle.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(8));
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
@@ -3192,15 +3208,19 @@ async fn api_library_interactive_search(
     json_control_result(st.control.interactive_search(&id, req).await)
 }
 
-async fn serve_wanted_cached<F, Fut>(
+async fn serve_wanted_cached<FCached, FutCached, FDirect, FutDirect>(
     cache: &WebReadCache,
     full_key: &str,
+    cacheable: bool,
     params: &WantedParams,
-    fetch_val: F,
+    fetch_cached: FCached,
+    fetch_direct: FDirect,
 ) -> Response
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Arc<Value>>>,
+    FCached: FnOnce() -> FutCached,
+    FutCached: std::future::Future<Output = Result<Arc<Value>>>,
+    FDirect: FnOnce() -> FutDirect,
+    FutDirect: std::future::Future<Output = Result<Value>>,
 {
     let q_str = params
         .q
@@ -3210,12 +3230,15 @@ where
         .map(str::to_ascii_lowercase);
     let has_paging = params.offset.is_some() || params.limit.is_some() || q_str.is_some();
     if !has_paging {
-        return match cache.get_wanted_full_json(full_key, fetch_val).await {
+        return match cache
+            .get_wanted_full_json(full_key, cacheable, fetch_direct)
+            .await
+        {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
             Err(e) => json_err(err_status(&e), e.to_string()),
         };
     }
-    match fetch_val().await {
+    match fetch_cached().await {
         Ok(val) => paginate_wanted_value(&val, params, q_str.as_deref()),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -3286,7 +3309,15 @@ async fn api_wanted_missing(
         Err(resp) => return resp,
     };
     let full_key = format!("missing:{}", media_kind_cache_key(kind));
-    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_missing(&st, kind)).await
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        true,
+        &q,
+        || cache.get_wanted_missing(&st, kind),
+        || st.control.wanted_missing(kind),
+    )
+    .await
 }
 
 async fn api_wanted_unreleased(
@@ -3302,14 +3333,20 @@ async fn api_wanted_unreleased(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    let cacheable = is_cacheable_unreleased_stage(q.stage.as_deref());
     let full_key = format!(
         "unreleased:{}:{}",
         media_kind_cache_key(kind),
         q.stage.as_deref().unwrap_or("").trim()
     );
-    serve_wanted_cached(&cache, &full_key, &q, || {
-        cache.get_wanted_unreleased(&st, kind, q.stage.as_deref())
-    })
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        cacheable,
+        &q,
+        || cache.get_wanted_unreleased(&st, kind, q.stage.as_deref()),
+        || st.control.wanted_unreleased(kind, q.stage.as_deref()),
+    )
     .await
 }
 
@@ -3327,7 +3364,15 @@ async fn api_wanted_cutoff(
         Err(resp) => return resp,
     };
     let full_key = format!("cutoff:{}", media_kind_cache_key(kind));
-    serve_wanted_cached(&cache, &full_key, &q, || cache.get_wanted_cutoff(&st, kind)).await
+    serve_wanted_cached(
+        &cache,
+        &full_key,
+        true,
+        &q,
+        || cache.get_wanted_cutoff(&st, kind),
+        || st.control.wanted_cutoff(kind),
+    )
+    .await
 }
 
 async fn api_activity_queue(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -9103,5 +9148,89 @@ mod tests {
         assert!(cache.prune_if_expired(Duration::from_millis(10)).await);
         let v2 = cache.get_or_fetch(|| async { Ok(99usize) }).await.unwrap();
         assert_eq!(*v2, 99);
+    }
+
+    #[tokio::test]
+    async fn web_read_cache_library_enrichment_matches_and_wanted_full_skips_dom_cache() {
+        struct CompactCacheMock {
+            item: CatalogItem,
+        }
+        #[async_trait]
+        impl ControlPlane for CompactCacheMock {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![self.item.clone()])
+            }
+            async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
+                Ok(json!({ "count": 1, "items": [{ "id": "m1", "title": "Sample" }] }))
+            }
+        }
+
+        let now = chrono::Utc::now();
+        let item = CatalogItem {
+            id: "m1".into(),
+            kind: MediaKind::Movie,
+            title: "Sample Film".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::new(CompactCacheMock { item: item.clone() }),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = WebReadCache::new();
+        let full_lib_bytes = cache.get_library_full_json(&st).await.unwrap();
+        let parsed_lib: Value = serde_json::from_slice(&full_lib_bytes).unwrap();
+        assert_eq!(parsed_lib["total"], 1);
+        assert_eq!(parsed_lib["items"][0], enrich_library_item_value(&item, now));
+
+        let cache2 = Arc::new(WebReadCache::new());
+        let resp = api_wanted_missing(
+            State(st),
+            Extension(Arc::clone(&cache2)),
+            HeaderMap::new(),
+            Query(WantedParams {
+                kind: None,
+                stage: None,
+                q: None,
+                offset: None,
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(cache2.wanted_missing.lock().unwrap().is_empty());
+        assert_eq!(cache2.wanted_full_json.lock().unwrap().len(), 1);
     }
 }

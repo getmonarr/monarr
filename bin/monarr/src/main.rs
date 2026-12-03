@@ -357,8 +357,29 @@ fn init_logging(level: &str, json: bool, stderr_only: bool) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn configured_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("TOKIO_WORKER_THREADS") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.clamp(1, 32);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(4)
+        .clamp(1, 32)
+}
+
+fn main() -> Result<()> {
+    let workers = configured_worker_threads();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {

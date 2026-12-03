@@ -17,7 +17,7 @@ use monarr_core::{
 };
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -148,7 +148,7 @@ pub struct QbittorrentBackend {
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub(crate) struct QbitTorrentJson {
     hash: String,
     name: String,
@@ -861,6 +861,15 @@ impl TransferBackend for QbittorrentBackend {
                 t.tracker_status = Some(status);
             }
         }
+        let active_hashes: HashSet<&str> = transfers
+            .iter()
+            .filter(|t| t.backend == TransferBackendKind::Qbittorrent)
+            .map(|t| t.info_hash.as_str())
+            .collect();
+        self.file_cache
+            .write()
+            .await
+            .retain(|(h, _), _| active_hashes.contains(h.as_str()));
         Ok(())
     }
 
