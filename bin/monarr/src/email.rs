@@ -708,7 +708,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         .filter(|s| !s.is_empty())
         .or_else(|| prev.address.clone())
         .ok_or_else(|| {
-            MonarrError::Parse("missing 'address' (e.g. monarr@getmonarr.com)".into())
+            MonarrError::Parse("missing 'address' (e.g. monarr@example.com)".into())
         })?;
     let (_, addr_domain) = address
         .split_once('@')
@@ -2422,7 +2422,7 @@ mod tests {
     fn irc_bridge_email_parsing_security_and_reply_extraction() {
         assert_eq!(
             extract_bare_email("\"Alice Example\" <Alice.Example@Example.com>").as_deref(),
-            Some("alice@example.com")
+            Some("alice.example@example.com")
         );
         assert!(verify_bridge_sender_auth(
             &["mx.mail.example; dkim=pass header.d=gmail.com".into()],
@@ -2486,7 +2486,7 @@ mod tests {
         assert!(extract_clean_email_reply(emoji_reaction, 3).is_empty());
 
         let raw_mime = concat!(
-            "From: \"Steven\" <alice@example.com>\r\n",
+            "From: \"Alice\" <alice@example.com>\r\n",
             "Subject: Re: [IRC #BTN #12ab34cd] Message from alice (btn)\r\n",
             "In-Reply-To: <irc-12ab34cd@getmonarr.com>\r\n",
             "Authentication-Results: mail.muddlemail.com; dkim=pass\r\n",
@@ -2521,7 +2521,7 @@ mod tests {
         );
 
         let ooo_mime = concat!(
-            "From: \"Steven\" <alice@example.com>\r\n",
+            "From: \"Alice\" <alice@example.com>\r\n",
             "Subject: Automatic reply: Re: [IRC #BTN #12ab34cd]\r\n",
             "Auto-Submitted: auto-replied\r\n",
             "Content-Type: text/plain; charset=utf-8\r\n\r\n",
@@ -2531,7 +2531,7 @@ mod tests {
         assert!(is_automated_or_bounce_email(&parsed_ooo).is_some());
 
         let normal_mime = concat!(
-            "From: \"Steven\" <alice@example.com>\r\n",
+            "From: \"Alice\" <alice@example.com>\r\n",
             "Subject: Re: [IRC #BTN #12ab34cd]\r\n",
             "Auto-Submitted: no\r\n",
             "Content-Type: text/html; charset=utf-8\r\n\r\n",

@@ -11,7 +11,7 @@
     <string>--repo-dir</string>
     <string>/path/to/monarr</string>
     <string>--monarr-url</string>
-    <string>http://192.168.1.100:8787</string>
+    <string>http://127.0.0.1:8787</string>
     <string>--interval</string>
     <string>60</string>
   </array>

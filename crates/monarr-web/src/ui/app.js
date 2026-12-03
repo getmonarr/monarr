@@ -7547,6 +7547,16 @@
  let vaultPlexPinTimer = null;
  const vaultEntryByKey = new Map();
  const vaultHiddenSlots = new Set();
+ const vaultShownSlots = new Set();
+ const DEFAULT_OPT_IN_VAULT_IDS = new Set([
+  'btn',
+  'ptp',
+  'hdbits',
+  'bhd',
+  'filelist',
+  'prowlarr.api_key',
+  'irc.nickserv_password',
+ ]);
  const vaultTestResults = new Map();
  const vaultHiddenTrayGroups = new Set();
 
@@ -7661,11 +7671,28 @@
  }
 
  function syncHiddenSlotsFromResponse(data) {
-  if (!data || !Array.isArray(data.hidden_slots)) return;
-  vaultHiddenSlots.clear();
-  for (const s of data.hidden_slots) {
-   if (typeof s === 'string' && s.trim()) vaultHiddenSlots.add(s.trim());
+  if (!data) return;
+  if (Array.isArray(data.hidden_slots)) {
+   vaultHiddenSlots.clear();
+   for (const s of data.hidden_slots) {
+    if (typeof s === 'string' && s.trim()) vaultHiddenSlots.add(s.trim());
+   }
   }
+  if (Array.isArray(data.shown_slots)) {
+   vaultShownSlots.clear();
+   for (const s of data.shown_slots) {
+    if (typeof s === 'string' && s.trim()) vaultShownSlots.add(s.trim());
+   }
+  }
+ }
+
+ function isVaultCardHidden(card) {
+  if (!card) return false;
+  if (vaultHiddenSlots.has(card.id)) return true;
+  if (DEFAULT_OPT_IN_VAULT_IDS.has(card.id)) {
+   return !(card.configuredAny || vaultShownSlots.has(card.id));
+  }
+  return false;
  }
 
  const SECRET_WALKTHROUGHS = {
@@ -8695,15 +8722,17 @@
 
  window.restoreGroupVaultCards = async (cardIds) => {
   if (!Array.isArray(cardIds) || !cardIds.length) return;
-  const next = Array.from(vaultHiddenSlots).filter(id => !cardIds.includes(id));
+  const nextHidden = Array.from(vaultHiddenSlots).filter(id => !cardIds.includes(id));
+  const nextShownSet = new Set(vaultShownSlots);
+  for (const id of cardIds) nextShownSet.add(id);
   try {
    const res = await apiJson('/api/v1/secrets/visibility', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ hidden: next }),
+    body: JSON.stringify({ hidden: nextHidden, shown: Array.from(nextShownSet) }),
    });
    syncHiddenSlotsFromResponse(res);
-   toast(`Restored ${cardIds.length} hidden item(s)`, 'ok');
+   toast(`Added ${cardIds.length} tracker/service card(s)`, 'ok');
    await refreshVaultViews();
   } catch (_) {}
  };
@@ -9171,20 +9200,24 @@
  }
 
  function renderVaultGroupSection(groupName, allCards, onRefreshUI) {
-  const visibleCards = allCards.filter(c => !vaultHiddenSlots.has(c.id));
-  const hiddenCards = allCards.filter(c => vaultHiddenSlots.has(c.id));
-  const trayOpen = vaultHiddenTrayGroups.has(groupName);
+  const visibleCards = allCards.filter(c => !isVaultCardHidden(c));
+  const hiddenCards = allCards.filter(c => isVaultCardHidden(c));
+  const isTrackers = groupName === 'Trackers';
+  const trayOpen = vaultHiddenTrayGroups.has(groupName) || (isTrackers && visibleCards.length === 0 && hiddenCards.length > 0);
   const readyCnt = visibleCards.filter(c => c.ready).length;
 
   const headerRight = [
    pill(`${readyCnt}/${visibleCards.length} Ready`, readyCnt > 0 ? 'ok' : 'muted'),
   ];
   if (hiddenCards.length > 0) {
+   const toggleLabel = isTrackers
+    ? (trayOpen ? `Close Tracker Picker (${hiddenCards.length})` : `+ Add Tracker (${hiddenCards.length})`)
+    : (trayOpen ? `Close Hidden (${hiddenCards.length})` : `+ Add / Hidden (${hiddenCards.length})`);
    headerRight.push(
     el('button', {
      class: 'btn sm',
      type: 'button',
-     text: trayOpen ? `Close Hidden (${hiddenCards.length})` : `+ Add / Hidden (${hiddenCards.length})`,
+     text: toggleLabel,
      onclick: () => {
       if (vaultHiddenTrayGroups.has(groupName)) vaultHiddenTrayGroups.delete(groupName);
       else vaultHiddenTrayGroups.add(groupName);
@@ -9204,14 +9237,14 @@
   if (trayOpen && hiddenCards.length > 0) {
    children.push(
     el('div', { class: 'vault-hidden-tray' },
-     el('span', { class: 'small muted', text: 'Hidden:' }),
+     el('span', { class: 'small muted', text: isTrackers ? 'Available trackers:' : 'Hidden:' }),
      ...hiddenCards.map(hc =>
       el('span', { class: 'vault-hidden-chip' },
        el('span', { text: hc.title }),
        el('button', {
         class: 'btn sm',
         type: 'button',
-        text: '+ Restore',
+        text: DEFAULT_OPT_IN_VAULT_IDS.has(hc.id) && !vaultHiddenSlots.has(hc.id) ? '+ Add' : '+ Restore',
         onclick: () => window.restoreVaultCard(hc.id, hc.title),
        })
       )
@@ -9230,7 +9263,12 @@
   if (visibleCards.length > 0) {
    children.push(el('div', { class: 'onb-vault-grid' }, ...visibleCards.map(renderVaultCard)));
   } else {
-   children.push(el('div', { class: 'small muted', text: `All ${groupName} items are hidden. Click "+ Add / Hidden (${hiddenCards.length})" above to restore.` }));
+   children.push(el('div', {
+    class: 'small muted',
+    text: isTrackers
+     ? 'No trackers added yet — pick the private trackers or Prowlarr instance you use above.'
+     : `All ${groupName} items are hidden. Click "+ Add / Hidden (${hiddenCards.length})" above to restore.`,
+   }));
   }
 
   return el('div', { class: 'onb-card' }, ...children);
@@ -10237,7 +10275,7 @@
   const btn = document.getElementById('help-diagnose-btn');
   state.assistant.busy = true;
   if (btn) btn.disabled = true;
-  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Asking AGY (gemini-4-hydrogen-medium) on MediaCenter...' }));
+  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Asking AGY (gemini-4-hydrogen-medium) on assistant sidecar...' }));
   try {
    const d = await apiJson('/api/v1/assistant/diagnose', {
     method: 'POST',
@@ -10834,7 +10872,7 @@
   // Compute shared metrics for truthful rail & header status
   if (st && st.vault) syncHiddenSlotsFromResponse(st.vault);
   const vaultCards = groupVaultEntriesIntoCards(vaultSecrets);
-  const visibleVaultCards = vaultCards.filter(c => !vaultHiddenSlots.has(c.id));
+  const visibleVaultCards = vaultCards.filter(c => !isVaultCardHidden(c));
   const readyVaultCards = visibleVaultCards.filter(c => c.ready).length;
 
   const cov = meta.coverage || {};
@@ -11551,8 +11589,8 @@
    );
    if (sub === 'email') {
     // EMAIL ALERTS SUBTAB
-    const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
-    const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@getmonarr.com').split('@')[0], placeholder: 'monarr' });
+    const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || '', placeholder: 'example.com' });
+    const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@example.com').split('@')[0], placeholder: 'monarr' });
     const notifyInp = el('input', { id: 'onb-em-notify', type: 'email', value: (emailCfg.notify_to || [])[0] || '', placeholder: 'you@gmail.com' });
     const tokenInp = el('input', { id: 'onb-em-token', type: 'password', value: emailCfg.has_muddlemail_provision_token ? '[REDACTED]' : '', placeholder: 'Optional if already configured' });
     const imapHostInp = el('input', { id: 'onb-em-imaphost', type: 'text', value: emailCfg.imap_host || 'mail.muddlemail.com' });
@@ -11832,8 +11870,8 @@
     );
    } else {
     // TWO-WAY IRC EMAIL BRIDGE (irc@)
-    const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
-    const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@getmonarr.com').split('@')[0], placeholder: 'irc' });
+    const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || '', placeholder: 'example.com' });
+    const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@example.com').split('@')[0], placeholder: 'irc' });
     const replySendersInp = el('input', { type: 'text', value: (bridgeCfg.allowed_reply_senders || emailCfg.notify_to || []).join(', '), placeholder: 'you@gmail.com' });
     const blockedInp = el('input', { type: 'text', value: (bridgeCfg.blocked_outbound_channels || ['#BTN-Announce']).join(', '), placeholder: '#BTN-Announce' });
     const dkimChk = el('input', { type: 'checkbox', checked: bridgeCfg.require_dkim_or_spf_pass !== false });
@@ -11966,7 +12004,7 @@
    const installJob = aiCfg.install_job || {};
    const jobRunning = installJob.status === 'running';
    const authSess = aiCfg.auth_session || {};
-   const sshHint = aHealth.ssh_auth_hint || "ssh nas-host 'docker exec -it monarr-assistant agy'";
+   const sshHint = aHealth.ssh_auth_hint || "docker exec -it monarr-assistant agy";
    const stTest = onbState.summaryTestResult;
 
    const defaultCardsMeta = {
