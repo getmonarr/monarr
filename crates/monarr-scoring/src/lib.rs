@@ -1,9 +1,17 @@
+pub mod btn_taxonomy;
 pub mod custom_formats;
 pub mod decision;
 pub mod organizer;
 pub mod parser;
 pub mod profiles;
 pub mod quality;
+
+pub use btn_taxonomy::{
+    canonical_btn_group, canonical_btn_web_source, check_btn_forbidden_group, classify_btn_group,
+    classify_btn_web_source, is_btn_disallowed_format, BtnForbiddenGroupVerdict, BtnOrigin,
+    BtnWebSourcePolicy, BTN_APPROVED_WEB_SOURCES, BTN_FORBIDDEN_GROUPS_UNCONDITIONAL,
+    BTN_INTERNAL_GROUPS,
+};
 
 pub use custom_formats::{
     calculate_matching_custom_formats, CustomFormat, CustomFormatInput, CustomFormatSpecKind,
@@ -93,9 +101,11 @@ pub enum AudioFormat {
     Ddp,
     DdpAtmos,
     Dts,
+    DtsHdHra,
     DtsHdMa,
     TrueHd,
     TrueHdAtmos,
+    Lpcm,
     Flac,
     Flac24,
 }
@@ -724,32 +734,57 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
     };
 
     let has_atmos = has_token(raw_title, "atmos");
-    let audio = if has_token(raw_title, "truehd") && has_atmos {
+    let has_ddp_channel = has_any_btn_channel_token(&lower, &["ddp", "eac3"]);
+    let has_ddpa = has_token(raw_title, "ddpa") || has_any_btn_channel_token(&lower, &["ddpa"]);
+    let has_truehda =
+        has_token(raw_title, "truehda") || has_any_btn_channel_token(&lower, &["truehda"]);
+    let has_dd_channel = has_any_btn_channel_token(&lower, &["dd", "ac3"]);
+    let has_dts_hd_hra = lower.contains("dts-hd.hra")
+        || lower.contains("dts-hd hra")
+        || lower.contains("dtshd.hra")
+        || lower.contains("dtshd-hra")
+        || lower.contains("dts.hd.hra");
+    let audio = if has_truehda || (has_token(raw_title, "truehd") && has_atmos) {
         AudioFormat::TrueHdAtmos
     } else if has_token(raw_title, "truehd") {
         AudioFormat::TrueHd
+    } else if has_dts_hd_hra {
+        AudioFormat::DtsHdHra
     } else if has_token(raw_title, "dts-hd")
         || has_token(raw_title, "dtshd")
         || lower.contains("dts.hd")
     {
         AudioFormat::DtsHdMa
-    } else if (has_token(raw_title, "ddp") || has_token(raw_title, "eac3") || lower.contains("dd+"))
-        && has_atmos
+    } else if has_ddpa
+        || ((has_token(raw_title, "ddp")
+            || has_ddp_channel
+            || has_token(raw_title, "eac3")
+            || lower.contains("dd+"))
+            && has_atmos)
     {
         AudioFormat::DdpAtmos
-    } else if has_token(raw_title, "ddp") || has_token(raw_title, "eac3") || lower.contains("dd+") {
+    } else if has_token(raw_title, "ddp")
+        || has_ddp_channel
+        || has_token(raw_title, "eac3")
+        || lower.contains("dd+")
+    {
         AudioFormat::Ddp
+    } else if has_token(raw_title, "lpcm")
+        || has_token(raw_title, "pcm")
+        || has_any_btn_channel_token(&lower, &["lpcm", "pcm"])
+    {
+        AudioFormat::Lpcm
     } else if has_token(raw_title, "flac") && has_token(raw_title, "24") {
         AudioFormat::Flac24
-    } else if has_token(raw_title, "flac") {
+    } else if has_token(raw_title, "flac") || has_any_btn_channel_token(&lower, &["flac"]) {
         AudioFormat::Flac
-    } else if has_token(raw_title, "dts") {
+    } else if has_token(raw_title, "dts") || has_any_btn_channel_token(&lower, &["dts"]) {
         AudioFormat::Dts
-    } else if has_token(raw_title, "ac3") || lower.contains("dd5.1") {
+    } else if has_token(raw_title, "ac3") || has_dd_channel || lower.contains("dd5.1") {
         AudioFormat::Ac3
     } else if has_token(raw_title, "mp3") && has_token(raw_title, "320") {
         AudioFormat::Mp3320
-    } else if has_token(raw_title, "aac") {
+    } else if has_token(raw_title, "aac") || has_any_btn_channel_token(&lower, &["aac"]) {
         AudioFormat::Aac
     } else {
         AudioFormat::Unknown
@@ -768,6 +803,7 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
             | AudioFormat::TrueHd
             | AudioFormat::TrueHdAtmos
             | AudioFormat::DtsHdMa
+            | AudioFormat::Lpcm
     );
 
     let mut clean = raw_title.replace(['.', '_'], " ");
@@ -929,6 +965,19 @@ pub fn evaluate_release(raw_title: &str, profile: &QualityProfile) -> ScoreExpla
     }
 }
 
+fn has_any_btn_channel_token(lower: &str, prefixes: &[&str]) -> bool {
+    const CHANNELS: &[&str] = &["1.0", "2.0", "5.1", "7.1"];
+    for prefix in prefixes {
+        for ch in CHANNELS {
+            let needle = format!("{prefix}{ch}");
+            if has_token(lower, &needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,5 +1092,62 @@ mod tests {
         );
         assert!(comic.accepted);
         assert_eq!(comic.parsed.format_tag.as_deref(), Some("cbz"));
+    }
+
+    #[test]
+    fn parses_btn_audio_web_sources_origins_and_forbidden_groups() {
+        let p1 = parse_release("Severance.S02E01.1080p.ATVP.WEB-DL.DDPA5.1.H.265-NTb");
+        assert_eq!(p1.source, MediaSource::WebDl);
+        assert_eq!(p1.audio, AudioFormat::DdpAtmos);
+        assert_eq!(classify_btn_group("NTb"), BtnOrigin::Internal);
+
+        let p2 = parse_release("Show.S01E01.720p.iP.WEB-DL.DDP2.0.H.264-BTN");
+        assert_eq!(p2.source, MediaSource::WebDl);
+        assert_eq!(p2.audio, AudioFormat::Ddp);
+
+        let p3 = parse_release("Show.S01.1080p.BluRay.TrueHDA7.1.x264-CtrlHD");
+        assert_eq!(p3.audio, AudioFormat::TrueHdAtmos);
+        assert_eq!(classify_btn_group("CtrlHD"), BtnOrigin::P2p);
+
+        let p4 = parse_release("Show.S01E01.1080p.BluRay.DTS-HD.HRA5.1.x264-DIMENSION");
+        assert_eq!(p4.audio, AudioFormat::DtsHdHra);
+        assert_eq!(classify_btn_group("DIMENSION"), BtnOrigin::Scene);
+
+        let p5 = parse_release("Show.S01E01.1080p.BluRay.LPCM2.0.x264-NOGRP");
+        assert_eq!(p5.audio, AudioFormat::Lpcm);
+        assert_eq!(classify_btn_group("NOGRP"), BtnOrigin::None);
+
+        let p6 = parse_release("Show.S01E01.720p.HDTV.DD2.0.H.264-LOL");
+        assert_eq!(p6.audio, AudioFormat::Ac3);
+
+        assert_eq!(canonical_btn_web_source("ip"), Some("iP"));
+        assert_eq!(canonical_btn_web_source("it"), Some("iT"));
+        assert_eq!(
+            classify_btn_web_source("AMZN"),
+            BtnWebSourcePolicy::Approved
+        );
+        assert!(matches!(
+            classify_btn_web_source("VIKI"),
+            BtnWebSourcePolicy::Banned(_)
+        ));
+        assert!(matches!(
+            classify_btn_web_source("RED"),
+            BtnWebSourcePolicy::Banned(_)
+        ));
+        assert!(matches!(
+            classify_btn_web_source("VMEO"),
+            BtnWebSourcePolicy::ConditionalApproval(_)
+        ));
+
+        assert_eq!(
+            check_btn_forbidden_group("MeGusta"),
+            BtnForbiddenGroupVerdict::ForbiddenUnconditional
+        );
+        assert!(matches!(
+            check_btn_forbidden_group("ROBOTS"),
+            BtnForbiddenGroupVerdict::ForbiddenConditional(_)
+        ));
+        assert!(is_btn_disallowed_format("Show.S01E01.1080p.BRRip.x264-GRP").is_some());
+        assert!(is_btn_disallowed_format("Show.S01.BD5.x264-GRP").is_some());
     }
 }

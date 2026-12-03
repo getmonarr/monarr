@@ -1,4 +1,5 @@
 pub mod horizon;
+pub mod youtube;
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
@@ -17,6 +18,9 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_arr_ecosystem.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_sonarr_radarr_fidelity.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_horizon.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_horizon_heat_flags.sql");
+const MIGRATION_0006: &str = include_str!("../migrations/0006_youtube_feeds.sql");
+const MIGRATION_0007: &str = include_str!("../migrations/0007_tracker_snatch_ledger.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -191,6 +195,26 @@ pub struct MediaFileDetailsRow {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseTimingMetric {
+    pub id: String,
+    pub source: String,
+    pub tracker: String,
+    pub catalog_item_id: String,
+    pub series_title: String,
+    pub network: Option<String>,
+    pub origin_tz: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub release_title: String,
+    pub release_group: Option<String>,
+    pub scheduled_air_utc: DateTime<Utc>,
+    pub scheduled_local_iso: String,
+    pub first_seen_utc: DateTime<Utc>,
+    pub lag_minutes: f64,
+    pub is_dst: bool,
+}
+
 /// Thread-safe embedded SQLite database handle configured in WAL mode.
 /// All blocking SQLite operations are dispatched through `spawn_blocking` on a
 /// single serialized connection to eliminate `SQLITE_BUSY` write contention.
@@ -321,6 +345,63 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
+        let applied_v5: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 5",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v5.is_none() {
+            conn.execute_batch(MIGRATION_0005)
+                .map_err(|e| MonarrError::Database(format!("migration 0005 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v6: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 6",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v6.is_none() {
+            conn.execute_batch(MIGRATION_0006)
+                .map_err(|e| MonarrError::Database(format!("migration 0006 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v7: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 7",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v7.is_none() {
+            conn.execute_batch(MIGRATION_0007)
+                .map_err(|e| MonarrError::Database(format!("migration 0007 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,7 +413,29 @@ impl Database {
                 detail TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at);",
+            CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at);
+            CREATE TABLE IF NOT EXISTS release_timing_metrics (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                tracker TEXT NOT NULL,
+                catalog_item_id TEXT NOT NULL,
+                series_title TEXT NOT NULL,
+                network TEXT,
+                origin_tz TEXT NOT NULL,
+                season INTEGER,
+                episode INTEGER,
+                release_title TEXT NOT NULL,
+                release_group TEXT,
+                scheduled_air_utc TEXT NOT NULL,
+                scheduled_local_iso TEXT NOT NULL,
+                first_seen_utc TEXT NOT NULL,
+                lag_minutes REAL NOT NULL,
+                is_dst INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_rtm_dedup
+                ON release_timing_metrics(catalog_item_id, season, episode, release_group, source);
+            CREATE INDEX IF NOT EXISTS idx_rtm_first_seen
+                ON release_timing_metrics(first_seen_utc DESC);",
         )
         .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
         Ok(())
@@ -2688,6 +2791,94 @@ impl Database {
         .await
     }
 
+    pub async fn record_release_timing_metric(&self, m: &ReleaseTimingMetric) -> Result<()> {
+        let m = m.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO release_timing_metrics (
+                    id, source, tracker, catalog_item_id, series_title, network, origin_tz,
+                    season, episode, release_title, release_group,
+                    scheduled_air_utc, scheduled_local_iso, first_seen_utc, lag_minutes, is_dst
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    m.id,
+                    m.source,
+                    m.tracker,
+                    m.catalog_item_id,
+                    m.series_title,
+                    m.network,
+                    m.origin_tz,
+                    m.season,
+                    m.episode,
+                    m.release_title,
+                    m.release_group,
+                    m.scheduled_air_utc.to_rfc3339(),
+                    m.scheduled_local_iso,
+                    m.first_seen_utc.to_rfc3339(),
+                    m.lag_minutes,
+                    if m.is_dst { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_release_timing_metrics(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ReleaseTimingMetric>> {
+        let cap = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, source, tracker, catalog_item_id, series_title, network, origin_tz,
+                            season, episode, release_title, release_group,
+                            scheduled_air_utc, scheduled_local_iso, first_seen_utc, lag_minutes, is_dst
+                     FROM release_timing_metrics
+                     ORDER BY first_seen_utc DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![cap], |r| {
+                    let air_s: String = r.get(11)?;
+                    let seen_s: String = r.get(13)?;
+                    let dst_i: i64 = r.get(15)?;
+                    Ok(ReleaseTimingMetric {
+                        id: r.get(0)?,
+                        source: r.get(1)?,
+                        tracker: r.get(2)?,
+                        catalog_item_id: r.get(3)?,
+                        series_title: r.get(4)?,
+                        network: r.get(5)?,
+                        origin_tz: r.get(6)?,
+                        season: r.get(7)?,
+                        episode: r.get(8)?,
+                        release_title: r.get(9)?,
+                        release_group: r.get(10)?,
+                        scheduled_air_utc: DateTime::parse_from_rfc3339(&air_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        scheduled_local_iso: r.get(12)?,
+                        first_seen_utc: DateTime::parse_from_rfc3339(&seen_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        lag_minutes: r.get(14)?,
+                        is_dst: dst_i != 0,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn upsert_scene_mapping(&self, row: &SceneMappingRow) -> Result<()> {
         let r = row.clone();
         self.with_conn(move |conn| {
@@ -3225,6 +3416,208 @@ impl Database {
         })
         .await
     }
+
+    pub async fn upsert_tracker_snatch(&self, rec: &TrackerSnatchRecord) -> Result<()> {
+        let r = rec.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO tracker_snatches (
+                    tracker_domain, torrent_id, info_hash, release_title, size_bytes,
+                    release_kind, origin, snatched_at, seed_time_secs, uploaded_bytes,
+                    downloaded_bytes, hnr_active, satisfied
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(tracker_domain, info_hash) DO UPDATE SET
+                    torrent_id = COALESCE(excluded.torrent_id, tracker_snatches.torrent_id),
+                    release_title = CASE WHEN excluded.release_title <> '' THEN excluded.release_title ELSE tracker_snatches.release_title END,
+                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE tracker_snatches.size_bytes END,
+                    release_kind = CASE WHEN excluded.release_kind <> 'unknown' THEN excluded.release_kind ELSE tracker_snatches.release_kind END,
+                    origin = CASE WHEN excluded.origin <> 'unknown' THEN excluded.origin ELSE tracker_snatches.origin END,
+                    seed_time_secs = MAX(tracker_snatches.seed_time_secs, excluded.seed_time_secs),
+                    uploaded_bytes = MAX(tracker_snatches.uploaded_bytes, excluded.uploaded_bytes),
+                    downloaded_bytes = MAX(tracker_snatches.downloaded_bytes, excluded.downloaded_bytes),
+                    hnr_active = excluded.hnr_active,
+                    satisfied = MAX(tracker_snatches.satisfied, excluded.satisfied)",
+                params![
+                    r.tracker_domain.to_ascii_lowercase(),
+                    r.torrent_id,
+                    r.info_hash.to_ascii_lowercase(),
+                    r.release_title,
+                    r.size_bytes as i64,
+                    r.release_kind,
+                    r.origin,
+                    r.snatched_at.to_rfc3339(),
+                    r.seed_time_secs as i64,
+                    r.uploaded_bytes as i64,
+                    r.downloaded_bytes as i64,
+                    i64::from(r.hnr_active),
+                    i64::from(r.satisfied),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn has_been_snatched(
+        &self,
+        tracker_domain: &str,
+        info_hash: Option<&str>,
+        torrent_id: Option<&str>,
+    ) -> Result<bool> {
+        let dom = tracker_domain.trim().to_ascii_lowercase();
+        let hash = info_hash
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let tid = torrent_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if dom.is_empty() || (hash.is_none() && tid.is_none()) {
+            return Ok(false);
+        }
+        self.with_conn(move |conn| {
+            let count: i64 = match (hash, tid) {
+                (Some(h), Some(t)) => conn
+                    .query_row(
+                        "SELECT COUNT(1) FROM tracker_snatches WHERE tracker_domain = ?1 AND (info_hash = ?2 OR torrent_id = ?3)",
+                        params![dom, h, t],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?,
+                (Some(h), None) => conn
+                    .query_row(
+                        "SELECT COUNT(1) FROM tracker_snatches WHERE tracker_domain = ?1 AND info_hash = ?2",
+                        params![dom, h],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?,
+                (None, Some(t)) => conn
+                    .query_row(
+                        "SELECT COUNT(1) FROM tracker_snatches WHERE tracker_domain = ?1 AND torrent_id = ?2",
+                        params![dom, t],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?,
+                (None, None) => 0,
+            };
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    pub async fn list_tracker_snatches(
+        &self,
+        tracker_domain: &str,
+    ) -> Result<Vec<TrackerSnatchRecord>> {
+        let dom = tracker_domain.trim().to_ascii_lowercase();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT tracker_domain, torrent_id, info_hash, release_title, size_bytes,
+                            release_kind, origin, snatched_at, seed_time_secs, uploaded_bytes,
+                            downloaded_bytes, hnr_active, satisfied
+                     FROM tracker_snatches WHERE tracker_domain = ?1 ORDER BY snatched_at DESC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![dom], |row| {
+                    let snatched_s: String = row.get(7)?;
+                    let hnr_i: i64 = row.get(11)?;
+                    let sat_i: i64 = row.get(12)?;
+                    Ok(TrackerSnatchRecord {
+                        tracker_domain: row.get(0)?,
+                        torrent_id: row.get(1)?,
+                        info_hash: row.get(2)?,
+                        release_title: row.get(3)?,
+                        size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                        release_kind: row.get(5)?,
+                        origin: row.get(6)?,
+                        snatched_at: DateTime::parse_from_rfc3339(&snatched_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        seed_time_secs: row.get::<_, i64>(8)?.max(0) as u64,
+                        uploaded_bytes: row.get::<_, i64>(9)?.max(0) as u64,
+                        downloaded_bytes: row.get::<_, i64>(10)?.max(0) as u64,
+                        hnr_active: hnr_i != 0,
+                        satisfied: sat_i != 0,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn upsert_tracker_account_state(
+        &self,
+        state: &TrackerAccountStateRecord,
+    ) -> Result<()> {
+        let s = state.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO tracker_account_state (
+                    tracker_domain, hnr_count, bonus_points, lumens, user_class, last_web_login_at, synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(tracker_domain) DO UPDATE SET
+                    hnr_count = excluded.hnr_count,
+                    bonus_points = excluded.bonus_points,
+                    lumens = excluded.lumens,
+                    user_class = excluded.user_class,
+                    last_web_login_at = COALESCE(excluded.last_web_login_at, tracker_account_state.last_web_login_at),
+                    synced_at = excluded.synced_at",
+                params![
+                    s.tracker_domain.to_ascii_lowercase(),
+                    s.hnr_count,
+                    s.bonus_points,
+                    s.lumens,
+                    s.user_class,
+                    s.last_web_login_at.map(|d| d.to_rfc3339()),
+                    s.synced_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_tracker_account_state(
+        &self,
+        tracker_domain: &str,
+    ) -> Result<Option<TrackerAccountStateRecord>> {
+        let dom = tracker_domain.trim().to_ascii_lowercase();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT tracker_domain, hnr_count, bonus_points, lumens, user_class, last_web_login_at, synced_at
+                 FROM tracker_account_state WHERE tracker_domain = ?1",
+                params![dom],
+                |row| {
+                    let login_s: Option<String> = row.get(5)?;
+                    let sync_s: String = row.get(6)?;
+                    Ok(TrackerAccountStateRecord {
+                        tracker_domain: row.get(0)?,
+                        hnr_count: row.get(1)?,
+                        bonus_points: row.get(2)?,
+                        lumens: row.get(3)?,
+                        user_class: row.get(4)?,
+                        last_web_login_at: login_s
+                            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                            .map(|d| d.with_timezone(&Utc)),
+                        synced_at: DateTime::parse_from_rfc3339(&sync_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
 }
 
 fn map_catalog_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
@@ -3312,6 +3705,34 @@ fn map_media_file_details_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Media
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerSnatchRecord {
+    pub tracker_domain: String,
+    pub torrent_id: Option<String>,
+    pub info_hash: String,
+    pub release_title: String,
+    pub size_bytes: u64,
+    pub release_kind: String,
+    pub origin: String,
+    pub snatched_at: DateTime<Utc>,
+    pub seed_time_secs: u64,
+    pub uploaded_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub hnr_active: bool,
+    pub satisfied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerAccountStateRecord {
+    pub tracker_domain: String,
+    pub hnr_count: i64,
+    pub bonus_points: f64,
+    pub lumens: f64,
+    pub user_class: String,
+    pub last_web_login_at: Option<DateTime<Utc>>,
+    pub synced_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
@@ -3567,6 +3988,13 @@ mod tests {
             poster_url: None,
             backdrop_url: Some("https://example.com/backdrop.jpg".into()),
             popularity_users: 2500,
+            heat_score: 0,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
             air_schedule: None,
             is_new_series: false,
             first_seen_at: now,
@@ -3627,6 +4055,7 @@ mod tests {
             release_time_utc: now + chrono::Duration::days(2),
             has_exact_time: false,
             overview: None,
+            episode_flags: Vec::new(),
             primary_source: "dvdsreleasedates".into(),
             source_count: 1,
             confidence: 0.9,
@@ -3652,6 +4081,13 @@ mod tests {
             poster_url: None,
             backdrop_url: Some("https://pogd.es/assets/sibox/Trinity.jpg".into()),
             popularity_users: 2033,
+            heat_score: 0,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
             air_schedule: Some("Tuesday, 11:59 pm".into()),
             is_new_series: true,
             first_seen_at: now,
@@ -3674,6 +4110,7 @@ mod tests {
             release_time_utc: now + chrono::Duration::days(1),
             has_exact_time: true,
             overview: Some("Pilot episode".into()),
+            episode_flags: Vec::new(),
             primary_source: "pogdesign".into(),
             source_count: 2,
             confidence: 0.94,
@@ -3699,6 +4136,13 @@ mod tests {
             poster_url: None,
             backdrop_url: None,
             popularity_users: 4233,
+            heat_score: 0,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
             air_schedule: None,
             is_new_series: false,
             first_seen_at: now - chrono::Duration::days(1),
@@ -3721,6 +4165,7 @@ mod tests {
             release_time_utc: now + chrono::Duration::days(3),
             has_exact_time: true,
             overview: None,
+            episode_flags: Vec::new(),
             primary_source: "tvmaze".into(),
             source_count: 2,
             confidence: 0.94,
@@ -3847,5 +4292,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.horizon_list_audit(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tracker_snatch_ledger_prevents_repeat_snatch_and_tracks_account_state() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let rec = TrackerSnatchRecord {
+            tracker_domain: "broadcasthe.net".into(),
+            torrent_id: Some("987654".into()),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            release_title: "Show.S01E01.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb".into(),
+            size_bytes: 2_500_000_000,
+            release_kind: "episode".into(),
+            origin: "Internal".into(),
+            snatched_at: now,
+            seed_time_secs: 3600,
+            uploaded_bytes: 500_000,
+            downloaded_bytes: 2_500_000_000,
+            hnr_active: false,
+            satisfied: false,
+        };
+        db.upsert_tracker_snatch(&rec).await.unwrap();
+
+        assert!(db
+            .has_been_snatched(
+                "broadcasthe.net",
+                Some("0123456789abcdef0123456789abcdef01234567"),
+                None
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .has_been_snatched("broadcasthe.net", None, Some("987654"))
+            .await
+            .unwrap());
+        assert!(!db
+            .has_been_snatched("broadcasthe.net", Some("deadbeef"), Some("111"))
+            .await
+            .unwrap());
+
+        let rows = db.list_tracker_snatches("broadcasthe.net").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].release_kind, "episode");
+
+        let acct = TrackerAccountStateRecord {
+            tracker_domain: "broadcasthe.net".into(),
+            hnr_count: 0,
+            bonus_points: 125_000.5,
+            lumens: 12.0,
+            user_class: "Power User".into(),
+            last_web_login_at: Some(now),
+            synced_at: now,
+        };
+        db.upsert_tracker_account_state(&acct).await.unwrap();
+        let loaded = db
+            .get_tracker_account_state("broadcasthe.net")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.user_class, "Power User");
+        assert_eq!(loaded.hnr_count, 0);
     }
 }

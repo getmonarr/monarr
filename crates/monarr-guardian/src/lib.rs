@@ -9,7 +9,7 @@ use monarr_core::{
 use monarr_db::Database;
 use monarr_storage::StorageEngine;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,8 +153,20 @@ impl GuardianEngine {
                     .any(|p| s_low.contains(&p.to_ascii_lowercase()))
                 {
                     let age_secs = (Utc::now() - t.added_at).num_seconds();
-                    let grace_secs =
-                        i64::try_from(self.cfg.unregistered_grace_secs).unwrap_or(i64::MAX);
+                    let min_btn_grace = if t.tracker_domain.as_deref().is_some_and(|d| {
+                        let dl = d.trim().to_ascii_lowercase();
+                        dl == "broadcasthe.net"
+                            || dl.ends_with(".broadcasthe.net")
+                            || dl == "landof.tv"
+                            || dl.ends_with(".landof.tv")
+                    }) {
+                        900
+                    } else {
+                        0
+                    };
+                    let grace_secs = i64::try_from(self.cfg.unregistered_grace_secs)
+                        .unwrap_or(i64::MAX)
+                        .max(min_btn_grace);
                     if age_secs < grace_secs {
                         return entry(
                             GuardianClassification::PendingReannounce,
@@ -258,7 +270,7 @@ impl GuardianEngine {
         }
 
         let engine = self.clone();
-        let (entries, orphan_files) = tokio::task::spawn_blocking(move || {
+        let (mut entries, orphan_files) = tokio::task::spawn_blocking(move || {
             let entries: Vec<GuardianAuditEntry> = transfers
                 .iter()
                 .map(|t| engine.classify_transfer(t))
@@ -273,6 +285,52 @@ impl GuardianEngine {
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("guardian audit blocking task failed: {e}")))?;
+
+        // Fleet-wide Unregistered outage protection: if a tracker shows a mass unregistered
+        // wave (>= 5 torrents OR >= 30% across >= 3 torrents on the same domain), suppress
+        // all deletions for that domain as PendingReannounce so temporary tracker DB outages
+        // never cause mass client removal or H&Rs.
+        let mut domain_totals: HashMap<String, (usize, usize)> = HashMap::new();
+        for e in &entries {
+            if let Some(ref domain) = e.tracker_domain {
+                let d_low = domain.trim().to_ascii_lowercase();
+                if d_low.is_empty() {
+                    continue;
+                }
+                let counts = domain_totals.entry(d_low).or_insert((0, 0));
+                counts.0 += 1;
+                if e.classification == GuardianClassification::Unregistered {
+                    counts.1 += 1;
+                }
+            }
+        }
+        let outage_domains: HashMap<String, (usize, usize)> = domain_totals
+            .into_iter()
+            .filter(|(_, (total, unreg))| {
+                *unreg >= 5 || (*total >= 3 && (*unreg as f64 / *total as f64) >= 0.30)
+            })
+            .collect();
+        if !outage_domains.is_empty() {
+            warn!(
+                domains = ?outage_domains.keys().collect::<Vec<_>>(),
+                "fleet-wide tracker unregistered spike detected; suppressing deletions as PendingReannounce — DO NOT stop or remove torrents"
+            );
+            for e in &mut entries {
+                if e.classification == GuardianClassification::Unregistered {
+                    if let Some(ref d) = e.tracker_domain {
+                        let d_low = d.trim().to_ascii_lowercase();
+                        if let Some(&(total, unreg)) = outage_domains.get(&d_low) {
+                            e.classification = GuardianClassification::PendingReannounce;
+                            e.reason = format!(
+                                "tracker-wide outage safeguard for '{d_low}' ({unreg}/{total} unregistered): suppressing deletion — DO NOT stop client ({})",
+                                e.reason
+                            );
+                            e.recommended_action = "wait_tracker_outage".to_string();
+                        }
+                    }
+                }
+            }
+        }
 
         let total_transfers = entries.len();
         let mut protected_hnr_count = 0usize;
@@ -442,6 +500,169 @@ impl GuardianEngine {
             pruned,
             skipped,
         })
+    }
+}
+
+/// BTN release category determining minimum required seeding hours within the 14-day window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BtnTorrentKind {
+    Episode,
+    SeasonPack,
+}
+
+impl BtnTorrentKind {
+    pub fn required_seed_hours(self) -> f64 {
+        match self {
+            Self::Episode => 24.0,
+            Self::SeasonPack => 120.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum BtnHnrStatus {
+    ExemptPartialUnder10Pct,
+    Satisfied,
+    Pending { remaining_hours: f64 },
+    PartialPackTrap,
+    HitAndRun,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BtnHnrEvaluation {
+    pub status: BtnHnrStatus,
+    pub required_seed_hours: f64,
+    pub seeded_hours: f64,
+    pub progress_pct: f64,
+    pub age_hours: f64,
+    pub alerts: Vec<String>,
+}
+
+const BTN_HNR_WINDOW_HOURS: f64 = 14.0 * 24.0;
+const BTN_SOLE_SEEDER_PRUNE_WARNING_DAYS: f64 = 42.0;
+const BTN_INACTIVITY_REMINDER_DAYS: i64 = 75;
+
+/// Evaluate a torrent against BTN H&R and heartbeat rules (`kb.php?id=139`):
+/// - `<10%` downloaded is exempt.
+/// - `>=10%` and `<100%` triggers the partial-pack trap (full H&R obligation, zero seed time).
+/// - Must complete `24h` (Episode) or `120h` (SeasonPack) OR achieve `1:1` ratio within 14 days.
+/// - Alerts at `6h` (stalled/unseeded) and `9h` before missing 12h tracker heartbeats, and on active H&Rs (`>=1`, `>15`).
+pub fn evaluate_btn_hnr(
+    kind: BtnTorrentKind,
+    progress: f64,
+    uploaded_bytes: u64,
+    downloaded_bytes: u64,
+    seed_time_secs: u64,
+    age_secs: i64,
+    active_hnr_count: u32,
+) -> BtnHnrEvaluation {
+    let required_seed_hours = kind.required_seed_hours();
+    let seeded_hours = seed_time_secs as f64 / 3600.0;
+    let progress_pct = progress.clamp(0.0, 1.0) * 100.0;
+    let age_hours = (age_secs.max(0) as f64) / 3600.0;
+    let ratio = if downloaded_bytes > 0 {
+        uploaded_bytes as f64 / downloaded_bytes as f64
+    } else {
+        0.0
+    };
+
+    let mut alerts = Vec::new();
+    if active_hnr_count > 15 {
+        alerts.push(format!(
+            "CRITICAL: {active_hnr_count} active BTN H&Rs (>15 disables account); restore seeding immediately"
+        ));
+    } else if active_hnr_count >= 1 {
+        alerts.push(format!(
+            "BTN H&R warning: {active_hnr_count} active H&R(s) halt all Bonus Point earning and class promotion"
+        ));
+    }
+
+    let status = if progress < 0.10 {
+        BtnHnrStatus::ExemptPartialUnder10Pct
+    } else if ratio >= 1.0 || (progress >= 1.0 && seeded_hours >= required_seed_hours) {
+        BtnHnrStatus::Satisfied
+    } else if progress < 1.0 {
+        alerts.push(format!(
+            "BTN partial-pack trap ({progress_pct:.1}%): >=10% and <100% downloaded incurs H&R liability yet accrues ZERO seed time; complete to 100% or drop below 10%"
+        ));
+        BtnHnrStatus::PartialPackTrap
+    } else if age_hours >= BTN_HNR_WINDOW_HOURS {
+        alerts.push(format!(
+            "BTN Hit & Run: 14-day window elapsed with {seeded_hours:.1}h/{required_seed_hours:.1}h seeded"
+        ));
+        BtnHnrStatus::HitAndRun
+    } else {
+        let remaining_hours = (required_seed_hours - seeded_hours).max(0.0);
+        if age_hours >= 9.0 && remaining_hours > 0.0 {
+            alerts.push(format!(
+                "9h BTN heartbeat critical warning: {remaining_hours:.1}h seed time remaining — ensure client remains active before 12h inactive threshold"
+            ));
+        } else if age_hours >= 6.0 && seeded_hours < 0.25 {
+            alerts.push(
+                "6h BTN heartbeat warning: torrent has negligible recorded seed time — check port forwarding and announce status"
+                    .to_string(),
+            );
+        }
+        BtnHnrStatus::Pending { remaining_hours }
+    };
+
+    BtnHnrEvaluation {
+        status,
+        required_seed_hours,
+        seeded_hours,
+        progress_pct,
+        age_hours,
+        alerts,
+    }
+}
+
+/// Estimate daily BTN Bonus Points (`months * max(1, 5/seeders) * GB * 15`, doubled for `Internal`
+/// `2.0x` releases), plus a retention warning when pruning a sole seeder past the 42-day inactivity
+/// deletion horizon.
+pub fn btn_bonus_points_per_day(
+    size_bytes: u64,
+    seeders: u32,
+    seeding_age_days: f64,
+    is_internal: bool,
+    is_sole_seeder: bool,
+) -> (f64, Vec<String>) {
+    let months = (seeding_age_days / 30.0).max(0.0);
+    let size_gb = size_bytes as f64 / 1_073_741_824.0;
+    let rarity_multiplier = (5.0 / (seeders.max(1) as f64)).max(1.0);
+    let internal_multiplier = if is_internal { 2.0 } else { 1.0 };
+    let bp_per_day = months * rarity_multiplier * size_gb * 15.0 * internal_multiplier;
+
+    let mut notes = Vec::new();
+    if is_sole_seeder && seeding_age_days >= BTN_SOLE_SEEDER_PRUNE_WARNING_DAYS {
+        notes.push(format!(
+            "BTN sole-seeder retention alert: torrent is {}+ days old and has only 1 seeder — unseeded torrents are pruned after 42 days",
+            BTN_SOLE_SEEDER_PRUNE_WARNING_DAYS as u32
+        ));
+    } else if is_sole_seeder {
+        notes.push(
+            "BTN sole-seeder bonus: keep seeding (5x rarity BP multiplier and prevents 42-day swarm extinction)"
+                .to_string(),
+        );
+    }
+    if is_internal {
+        notes.push("BTN Internal release (2.0x Bonus Points multiplier)".to_string());
+    }
+    (bp_per_day, notes)
+}
+
+/// Passive reminder if last interactive BTN website login is `>= 75` days old (account prunes at ~90d).
+pub fn check_btn_inactivity_reminder(
+    last_web_login: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let last = last_web_login?;
+    let days = (now - last).num_days();
+    if days >= BTN_INACTIVITY_REMINDER_DAYS {
+        Some(format!(
+            "BTN inactivity reminder: last logged website login was {days} days ago (BTN auto-disables inactive accounts after 90 days; IRC/API/seeding do NOT count as login)"
+        ))
+    } else {
+        None
     }
 }
 
@@ -788,6 +1009,75 @@ mod tests {
         assert!(
             rows.iter().all(|(_, _, ts)| ts == first_ts),
             "batch transaction should share one created_at timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn btn_grace_window_and_outage_safeguard_suppress_mass_unregistered_prune() {
+        let db = Database::open_in_memory().unwrap();
+        let mut transfers = Vec::new();
+        for i in 0..5 {
+            let mut t = sample_transfer(100, 1.0, None);
+            t.id = format!("btn{i}");
+            t.info_hash = format!("btn{i}");
+            t.tracker_domain = Some("landof.tv".into());
+            t.tracker_status = Some("Unregistered Torrent".into());
+            t.added_at = Utc::now() - chrono::Duration::seconds(3600);
+            transfers.push(t);
+        }
+        // Single torrent under 900s grace on BTN with low config grace must stay PendingReannounce.
+        let mut recent = sample_transfer(10, 0.0, None);
+        recent.id = "recent_other".into();
+        recent.info_hash = "recent_other".into();
+        recent.tracker_domain = Some("broadcasthe.net".into());
+        recent.tracker_status = Some("Unregistered Torrent".into());
+        recent.added_at = Utc::now() - chrono::Duration::seconds(600);
+        transfers.push(recent);
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(MockBackend { transfers }))
+            .await;
+
+        let cfg = GuardianConfig {
+            unregistered_grace_secs: 60,
+            dry_run: true,
+            ..Default::default()
+        };
+        let g = GuardianEngine::new(cfg, vec![], db, router, EventBus::default());
+        let report = g.audit().await.unwrap();
+        assert_eq!(report.unregistered_count, 0);
+        assert_eq!(report.pending_reannounce_count, 6);
+    }
+
+    #[test]
+    fn btn_hnr_bp_and_inactivity_helpers_enforce_thresholds() {
+        let exempt = evaluate_btn_hnr(BtnTorrentKind::SeasonPack, 0.09, 0, 90, 0, 400 * 3600, 0);
+        assert_eq!(exempt.status, BtnHnrStatus::ExemptPartialUnder10Pct);
+
+        let trap = evaluate_btn_hnr(BtnTorrentKind::SeasonPack, 0.50, 0, 500, 0, 10 * 3600, 0);
+        assert_eq!(trap.status, BtnHnrStatus::PartialPackTrap);
+        assert!(trap.alerts.iter().any(|a| a.contains("partial-pack trap")));
+
+        let pending = evaluate_btn_hnr(BtnTorrentKind::Episode, 1.0, 0, 100, 60, 10 * 3600, 2);
+        assert!(matches!(pending.status, BtnHnrStatus::Pending { .. }));
+        assert!(pending
+            .alerts
+            .iter()
+            .any(|a| a.contains("9h BTN heartbeat")));
+        assert!(pending.alerts.iter().any(|a| a.contains("2 active H&R")));
+
+        let (bp_internal, notes) =
+            btn_bonus_points_per_day(10 * 1_073_741_824, 1, 60.0, true, true);
+        assert!((bp_internal - (2.0 * 5.0 * 10.0 * 15.0 * 2.0)).abs() < 0.01);
+        assert!(notes.iter().any(|n| n.contains("42 days")));
+
+        let now = Utc::now();
+        assert!(
+            check_btn_inactivity_reminder(Some(now - chrono::Duration::days(76)), now).is_some()
+        );
+        assert!(
+            check_btn_inactivity_reminder(Some(now - chrono::Duration::days(30)), now).is_none()
         );
     }
 }

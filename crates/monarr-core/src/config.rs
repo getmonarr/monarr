@@ -27,6 +27,7 @@ pub struct MonarrConfig {
     pub mediaserver: MediaServerConfig,
     pub arr: ArrEcosystemConfig,
     pub horizon: HorizonConfig,
+    pub email: EmailConfig,
 }
 
 impl MonarrConfig {
@@ -109,9 +110,14 @@ fn keep_if_redacted(new_opt: &mut Option<SecretString>, old_opt: &Option<SecretS
 
 fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     keep_if_redacted(&mut updated.web.auth_token, &prev.web.auth_token);
+    keep_if_redacted(
+        &mut updated.web.sonarr_compat_api_key,
+        &prev.web.sonarr_compat_api_key,
+    );
     keep_if_redacted(&mut updated.mcp.auth_token, &prev.mcp.auth_token);
     keep_if_redacted(&mut updated.media.tmdb_api_key, &prev.media.tmdb_api_key);
     keep_if_redacted(&mut updated.media.tvdb_api_key, &prev.media.tvdb_api_key);
+    keep_if_redacted(&mut updated.media.plex_token, &prev.media.plex_token);
     keep_if_redacted(
         &mut updated.media.opensubtitles_api_key,
         &prev.media.opensubtitles_api_key,
@@ -147,6 +153,7 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         if let Some(old) = prev.racer.irc_networks.iter().find(|n| n.name == net.name) {
             keep_if_redacted(&mut net.nickserv_password, &old.nickserv_password);
             keep_if_redacted(&mut net.sasl_password, &old.sasl_password);
+            keep_if_redacted(&mut net.invite_command, &old.invite_command);
         }
     }
     for src in &mut updated.arr_sync {
@@ -179,6 +186,18 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         &mut updated.horizon.curator.api_key,
         &prev.horizon.curator.api_key,
     );
+    keep_if_redacted(
+        &mut updated.email.muddlemail_provision_token,
+        &prev.email.muddlemail_provision_token,
+    );
+    keep_if_redacted(&mut updated.email.password, &prev.email.password);
+    keep_if_redacted(
+        &mut updated.racer.irc_bridge.password,
+        &prev.racer.irc_bridge.password,
+    );
+    if updated.arr.feeds.oauth.client_secret.expose_secret() == "[REDACTED]" {
+        updated.arr.feeds.oauth.client_secret = prev.arr.feeds.oauth.client_secret.clone();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +211,9 @@ pub struct GeneralConfig {
     pub shutdown_timeout_secs: u64,
     /// When true, ControlPlane refuses runtime module toggles, config patches, and write operations.
     pub lock_runtime_mutations: bool,
+    /// When true, TV-domain mutations (`tv-sonarr` grabs/imports/monitoring/compat) are allowed
+    /// even while `lock_runtime_mutations` keeps Movies/Radarr, Guardian, and config patches locked.
+    pub allow_tv_mutations_in_shadow: bool,
 }
 
 impl Default for GeneralConfig {
@@ -204,6 +226,7 @@ impl Default for GeneralConfig {
             log_json: false,
             shutdown_timeout_secs: 15,
             lock_runtime_mutations: false,
+            allow_tv_mutations_in_shadow: false,
         }
     }
 }
@@ -373,10 +396,21 @@ pub struct WebConfig {
     /// "Disabled for Local Addresses"). Automatically refuses bypass when proxy
     /// forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`) are present.
     pub auth_bypass_local_lan: bool,
+    /// Opt-in escape hatch permitting non-loopback `bind_addr` without `auth_token`.
+    #[serde(default)]
+    pub allow_unauthenticated_non_loopback: bool,
     pub enable_ui: bool,
     pub enable_mcp_http: bool,
     /// Opt-in qBittorrent WebUI API v2 compatibility shim mounted at `/qbit/api/v2/...`.
     pub enable_qbit_compat: bool,
+    /// Temporary, opt-in Sonarr v3/v4 API compatibility shim mounted at `/sonarr/api/v3/...`.
+    pub enable_sonarr_compat: bool,
+    /// Optional dedicated API key for `/sonarr/api/v3/*` (falls back to `web.auth_token` if unset).
+    pub sonarr_compat_api_key: Option<SecretString>,
+    /// Optional URL of the local `monarr-assistant` sidecar (`http://127.0.0.1:8788`).
+    pub assistant_url: Option<String>,
+    /// Optional URL of the living-room TV gateway alert queue (`http://127.0.0.1:8765`).
+    pub tv_gateway_url: Option<String>,
 }
 
 impl Default for WebConfig {
@@ -385,9 +419,14 @@ impl Default for WebConfig {
             bind_addr: "127.0.0.1:8787".to_string(),
             auth_token: None,
             auth_bypass_local_lan: false,
+            allow_unauthenticated_non_loopback: false,
             enable_ui: true,
             enable_mcp_http: true,
             enable_qbit_compat: false,
+            enable_sonarr_compat: false,
+            sonarr_compat_api_key: None,
+            assistant_url: Some("http://127.0.0.1:8788".to_string()),
+            tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
         }
     }
 }
@@ -454,14 +493,23 @@ pub struct BtNativeConfig {
     pub max_peers_per_torrent: usize,
     pub peer_id_prefix: String,
     pub user_agent: String,
-    /// Safe-by-default BEP-27 guard: `private=1` torrents strictly disable DHT/PEX/LSD.
-    /// Only set true if you explicitly intend to override BEP-27 (strongly discouraged on private trackers).
+    /// Deprecated no-op field kept for config compatibility; BEP-27 `private=1` is always enforced.
     pub allow_private_override: bool,
     pub enable_dht_public: bool,
     pub enable_pex_public: bool,
     pub enable_lsd_public: bool,
     pub announce_timeout_secs: u64,
     pub shutdown_announce_timeout_secs: u64,
+    /// Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked).
+    #[serde(default)]
+    pub approved_private_trackers: Vec<String>,
+    /// Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`.
+    #[serde(default = "default_bt_telemetry_interval_secs")]
+    pub telemetry_interval_secs: u64,
+}
+
+fn default_bt_telemetry_interval_secs() -> u64 {
+    60
 }
 
 impl Default for BtNativeConfig {
@@ -479,6 +527,8 @@ impl Default for BtNativeConfig {
             enable_lsd_public: false,
             announce_timeout_secs: 15,
             shutdown_announce_timeout_secs: 5,
+            approved_private_trackers: Vec::new(),
+            telemetry_interval_secs: default_bt_telemetry_interval_secs(),
         }
     }
 }
@@ -501,10 +551,23 @@ pub struct ExternalClientsConfig {
     /// Grace window in seconds for automatic unregistered reannounce retries.
     #[serde(default = "default_reannounce_grace_secs")]
     pub reannounce_grace_secs: u64,
+    /// Poll external clients using incremental delta sync (`/api/v2/sync/maindata`) when supported.
+    #[serde(default = "default_true")]
+    pub enable_delta_sync: bool,
+    /// Interval in seconds between delta-sync polls.
+    #[serde(default = "default_sync_interval_secs")]
+    pub sync_interval_secs: u64,
+    /// Optional egress binding group label for multi-client/seedbox isolation.
+    #[serde(default)]
+    pub egress_group: Option<String>,
 }
 
 fn default_reannounce_grace_secs() -> u64 {
     300
+}
+
+fn default_sync_interval_secs() -> u64 {
+    5
 }
 
 impl Default for ExternalClientsConfig {
@@ -517,6 +580,9 @@ impl Default for ExternalClientsConfig {
             transmission: None,
             auto_reannounce_unregistered: false,
             reannounce_grace_secs: default_reannounce_grace_secs(),
+            enable_delta_sync: true,
+            sync_interval_secs: default_sync_interval_secs(),
+            egress_group: None,
         }
     }
 }
@@ -530,9 +596,13 @@ pub struct QbittorrentConfig {
     pub password: SecretString,
     #[serde(default)]
     pub default_category: Option<String>,
-    /// When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed.
+    /// When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed
+    /// unless `add_transfer` matches `allowed_write_categories`.
     #[serde(default)]
     pub read_only: bool,
+    /// Optional category allowlist (e.g. `["tv-sonarr"]`) permitted for `add_transfer` even while `read_only = true`.
+    #[serde(default)]
+    pub allowed_write_categories: Vec<String>,
     /// Bounded concurrency for per-torrent `/torrents/files` and `/torrents/trackers` hydration.
     #[serde(default = "default_qbit_concurrency")]
     pub audit_concurrency: usize,
@@ -561,6 +631,7 @@ pub enum IndexerKind {
     Newznab,
     Gazelle,
     Unit3d,
+    BtnJsonRpc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +665,15 @@ pub struct IndexerConfig {
     /// Whether background BacklogHunt (Huntarr) may query this indexer.
     #[serde(default = "default_true")]
     pub hunt_enabled: bool,
+    /// Optional static proxy URL for approved single-IP egress; disabled by default.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// When true (default for private/BTN), ignore HTTP(S)_PROXY/ALL_PROXY environment variables.
+    #[serde(default)]
+    pub ignore_env_proxy: Option<bool>,
+    /// Optional egress group tag for static-IP accountability.
+    #[serde(default)]
+    pub egress_group: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -657,6 +737,53 @@ pub struct MediaConfig {
     pub subtitle_languages: Vec<String>,
     pub rss_sync_interval_secs: u64,
     pub auto_import_on_complete: bool,
+    /// Master toggle for automated TV RSS sync and backlog grabbing.
+    pub tv_automation_enabled: bool,
+    /// Safe default: simulate TV RSS grabs until ready for canary/cutover.
+    pub tv_automation_dry_run: bool,
+    /// When non-empty, restrict automated TV RSS grabs and unbound TV completion imports to these item IDs.
+    pub tv_canary_item_ids: Vec<String>,
+    /// Category assigned to TV downloads in qBittorrent (e.g. `"tv-sonarr"`).
+    pub tv_download_category: String,
+    /// Interval in seconds between periodic TV metadata/episode refreshes.
+    pub tv_metadata_refresh_interval_secs: u64,
+    /// Optional Plex server base URL (e.g. `"http://127.0.0.1:32400"`).
+    pub plex_refresh_url: Option<String>,
+    /// Optional Plex authentication token (`X-Plex-Token`).
+    pub plex_token: Option<SecretString>,
+    /// Optional single Plex TV section ID to refresh on TV import.
+    pub plex_tv_section_id: Option<u32>,
+    /// Optional list of Plex TV section IDs to refresh on TV import (e.g. `[2, 6]` for TV + Kids TV).
+    pub plex_tv_section_ids: Vec<u32>,
+    /// When true, scale TV RSS polling between `rss_hot_interval_secs` (near predicted air/drop windows)
+    /// and `rss_quiet_interval_secs` (off-hours) using timezone/DST-aware release-lag history.
+    #[serde(default = "default_true")]
+    pub adaptive_rss_windows: bool,
+    /// Off-window TV RSS polling interval in seconds (default 45m).
+    #[serde(default = "default_rss_quiet_interval_secs")]
+    pub rss_quiet_interval_secs: u64,
+    /// Hot-window TV RSS polling interval in seconds (default 10m).
+    #[serde(default = "default_rss_hot_interval_secs")]
+    pub rss_hot_interval_secs: u64,
+}
+
+fn default_rss_quiet_interval_secs() -> u64 {
+    2700
+}
+fn default_rss_hot_interval_secs() -> u64 {
+    600
+}
+
+impl MediaConfig {
+    pub fn resolved_plex_tv_section_ids(&self) -> Vec<u32> {
+        let mut ids = self.plex_tv_section_ids.clone();
+        if let Some(single) = self.plex_tv_section_id {
+            if !ids.contains(&single) {
+                ids.push(single);
+            }
+        }
+        ids
+    }
 }
 
 impl Default for MediaConfig {
@@ -673,6 +800,18 @@ impl Default for MediaConfig {
             subtitle_languages: vec!["en".to_string()],
             rss_sync_interval_secs: 900,
             auto_import_on_complete: true,
+            tv_automation_enabled: false,
+            tv_automation_dry_run: true,
+            tv_canary_item_ids: Vec::new(),
+            tv_download_category: "tv-sonarr".to_string(),
+            tv_metadata_refresh_interval_secs: 21600,
+            plex_refresh_url: None,
+            plex_token: None,
+            plex_tv_section_id: None,
+            plex_tv_section_ids: Vec::new(),
+            adaptive_rss_windows: true,
+            rss_quiet_interval_secs: 2700,
+            rss_hot_interval_secs: 600,
         }
     }
 }
@@ -778,16 +917,116 @@ pub struct TrackerGuardianRule {
     pub categories: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct RacerConfig {
-    pub irc_networks: Vec<IrcNetworkConfig>,
-    pub filters: Vec<RacerFilterConfig>,
+pub struct IrcEmailBridgeConfig {
+    pub enabled: bool,
+    pub bridge_address: Option<String>,
+    pub display_name: Option<String>,
+    pub notify_to: Vec<String>,
+    pub allowed_reply_senders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_dkim_or_spf_pass: bool,
+    pub imap_host: Option<String>,
+    #[serde(default = "default_imaps_port")]
+    pub imap_port: u16,
+    #[serde(default = "default_true")]
+    pub imap_tls: bool,
+    pub smtp_host: Option<String>,
+    #[serde(default = "default_smtp_starttls_port")]
+    pub smtp_port: u16,
+    #[serde(default = "default_true")]
+    pub smtp_tls: bool,
+    pub username: Option<String>,
+    pub password: Option<SecretString>,
+    #[serde(default = "default_bridge_poll_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_bridge_context_lines")]
+    pub context_lines: usize,
+    #[serde(default = "default_true")]
+    pub summarize_with_assistant: bool,
+    #[serde(default = "default_blocked_irc_channels")]
+    pub blocked_outbound_channels: Vec<String>,
+    #[serde(default = "default_bridge_max_reply_lines")]
+    pub max_reply_lines: usize,
+}
+
+fn default_imaps_port() -> u16 {
+    993
+}
+fn default_smtp_starttls_port() -> u16 {
+    587
+}
+fn default_bridge_poll_secs() -> u64 {
+    20
+}
+fn default_bridge_context_lines() -> usize {
+    50
+}
+fn default_blocked_irc_channels() -> Vec<String> {
+    vec!["#BTN-Announce".to_string()]
+}
+fn default_bridge_max_reply_lines() -> usize {
+    3
+}
+
+impl Default for IrcEmailBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bridge_address: None,
+            display_name: Some("Monarr IRC Bridge".to_string()),
+            notify_to: Vec::new(),
+            allowed_reply_senders: Vec::new(),
+            require_dkim_or_spf_pass: true,
+            imap_host: None,
+            imap_port: default_imaps_port(),
+            imap_tls: true,
+            smtp_host: None,
+            smtp_port: default_smtp_starttls_port(),
+            smtp_tls: true,
+            username: None,
+            password: None,
+            poll_interval_secs: default_bridge_poll_secs(),
+            context_lines: default_bridge_context_lines(),
+            summarize_with_assistant: true,
+            blocked_outbound_channels: default_blocked_irc_channels(),
+            max_reply_lines: default_bridge_max_reply_lines(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RacerConfig {
+    /// Strict safety guard: when true, IRC listener only records announces & release-time metrics
+    /// (never fetches `.torrent` files, never sends unsolicited channel messages, and never grabs releases).
+    #[serde(default = "default_true")]
+    pub listen_only: bool,
+    pub irc_networks: Vec<IrcNetworkConfig>,
+    pub filters: Vec<RacerFilterConfig>,
+    #[serde(default)]
+    pub irc_bridge: IrcEmailBridgeConfig,
+}
+
+impl Default for RacerConfig {
+    fn default() -> Self {
+        Self {
+            listen_only: true,
+            irc_networks: Vec::new(),
+            filters: Vec::new(),
+            irc_bridge: IrcEmailBridgeConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IrcNetworkConfig {
     pub name: String,
+    /// Tracker parser preset: `"btn"` | `"ptp"` | `"generic"` (defaults to `"generic"`).
+    #[serde(default)]
+    pub tracker_preset: Option<String>,
     pub server: String,
     #[serde(default = "default_irc_port")]
     pub port: u16,
@@ -800,19 +1039,64 @@ pub struct IrcNetworkConfig {
     pub sasl_username: Option<String>,
     #[serde(default)]
     pub sasl_password: Option<SecretString>,
+    /// Optional invite bot nick (e.g. `"BroBot"` for BTN, `"Hummingbird"` for PTP).
+    #[serde(default)]
+    pub invite_bot: Option<String>,
+    /// Optional exact command sent once via `/msg <invite_bot> <invite_command>` after connect.
+    #[serde(default)]
+    pub invite_command: Option<SecretString>,
+    /// When true, wait for server `INVITE` after sending `invite_command` instead of blindly `JOIN`ing.
+    #[serde(default)]
+    pub join_on_invite_only: bool,
     pub channels: Vec<String>,
     pub announce_bot: Option<String>,
     #[serde(default)]
     pub announce_regex: Option<String>,
     #[serde(default = "default_irc_reconnect_secs")]
     pub reconnect_delay_secs: u64,
+    #[serde(default = "default_irc_max_backoff_secs")]
+    pub max_reconnect_delay_secs: u64,
+    /// Hard cap on invite commands sent per rolling hour to avoid triggering tracker flood protection.
+    #[serde(default = "default_max_invites_per_hour")]
+    pub max_invites_per_hour: u32,
+}
+
+impl Default for IrcNetworkConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            tracker_preset: None,
+            server: String::new(),
+            port: default_irc_port(),
+            use_tls: true,
+            nick: String::new(),
+            nickserv_password: None,
+            sasl_username: None,
+            sasl_password: None,
+            invite_bot: None,
+            invite_command: None,
+            join_on_invite_only: false,
+            channels: Vec::new(),
+            announce_bot: None,
+            announce_regex: None,
+            reconnect_delay_secs: default_irc_reconnect_secs(),
+            max_reconnect_delay_secs: default_irc_max_backoff_secs(),
+            max_invites_per_hour: default_max_invites_per_hour(),
+        }
+    }
 }
 
 fn default_irc_port() -> u16 {
     6697
 }
 fn default_irc_reconnect_secs() -> u64 {
-    15
+    30
+}
+fn default_irc_max_backoff_secs() -> u64 {
+    600
+}
+fn default_max_invites_per_hour() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -829,9 +1113,16 @@ pub struct RacerFilterConfig {
     pub freeleech_only: bool,
     #[serde(default)]
     pub delay_secs: u64,
+    #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub max_grabs_per_hour: Option<u32>,
+    #[serde(default)]
+    pub except_uploaders: Vec<String>,
+    #[serde(default)]
+    pub exclude_foreign: bool,
+    #[serde(default)]
+    pub require_dual_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1218,10 +1509,50 @@ impl Default for MangaDomainConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct YouTubeOAuthConfig {
+    pub client_id: String,
+    pub client_secret: SecretString,
+    pub redirect_uri: Option<String>,
+    pub default_download_enabled: bool,
+    pub auto_poll_enabled: bool,
+}
+
+impl Default for YouTubeOAuthConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: SecretString::default(),
+            redirect_uri: None,
+            default_download_enabled: false,
+            auto_poll_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FeedsDomainConfig {
     pub root_path: PathBuf,
     pub poll_interval_secs: u64,
+    pub subscription_sync_interval_secs: u64,
     pub retention_days: u32,
+    pub yt_dlp_bin: String,
+    pub ffmpeg_bin: String,
+    pub max_concurrent_downloads: usize,
+    pub default_quality: String,
+    pub container_format: String,
+    pub embed_subtitles: bool,
+    pub subtitle_languages: Vec<String>,
+    pub embed_thumbnail: bool,
+    pub embed_chapters: bool,
+    pub sponsorblock_mode: String,
+    pub sponsorblock_categories: Vec<String>,
+    pub write_nfo: bool,
+    pub skip_shorts_default: bool,
+    pub min_duration_secs_default: Option<u32>,
+    pub sleep_between_downloads_secs: u64,
+    pub cookies_file: Option<PathBuf>,
+    pub oauth: YouTubeOAuthConfig,
 }
 
 impl Default for FeedsDomainConfig {
@@ -1229,7 +1560,25 @@ impl Default for FeedsDomainConfig {
         Self {
             root_path: PathBuf::from("./monarr-data/media/feeds"),
             poll_interval_secs: 3600,
+            subscription_sync_interval_secs: 21600,
             retention_days: 90,
+            yt_dlp_bin: "yt-dlp".to_string(),
+            ffmpeg_bin: "ffmpeg".to_string(),
+            max_concurrent_downloads: 1,
+            default_quality: "1080p".to_string(),
+            container_format: "mkv".to_string(),
+            embed_subtitles: true,
+            subtitle_languages: vec!["en".to_string()],
+            embed_thumbnail: true,
+            embed_chapters: true,
+            sponsorblock_mode: "mark".to_string(),
+            sponsorblock_categories: vec!["sponsor".to_string()],
+            write_nfo: true,
+            skip_shorts_default: true,
+            min_duration_secs_default: Some(65),
+            sleep_between_downloads_secs: 5,
+            cookies_file: None,
+            oauth: YouTubeOAuthConfig::default(),
         }
     }
 }
@@ -1278,6 +1627,7 @@ pub struct HorizonSourcesConfig {
     pub wikipedia: bool,
     pub tmdb: bool,
     pub tvdb: bool,
+    pub reddit_buzz: bool,
 }
 
 impl Default for HorizonSourcesConfig {
@@ -1292,6 +1642,7 @@ impl Default for HorizonSourcesConfig {
             wikipedia: true,
             tmdb: true,
             tvdb: true,
+            reddit_buzz: true,
         }
     }
 }
@@ -1331,6 +1682,66 @@ impl Default for HorizonCuratorConfig {
     }
 }
 
+/// First-class outbound notification & mailbox configuration supporting
+/// MuddleMail self-provisioning (via MCP) as well as standard IMAP/POP3 + SMTP credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailConfig {
+    pub enabled: bool,
+    /// Integration mode: `"muddlemail"` | `"imap_pop"`
+    pub mode: String,
+    pub address: Option<String>,
+    pub display_name: Option<String>,
+    pub notify_to: Vec<String>,
+    pub notify_on_events: bool,
+    pub muddlemail_url: Option<String>,
+    pub muddlemail_mcp_url: Option<String>,
+    pub muddlemail_domain: Option<String>,
+    pub muddlemail_provision_token: Option<SecretString>,
+    /// Incoming mailbox protocol for test/polling: `"imap"` | `"pop3"`
+    pub incoming_protocol: String,
+    pub imap_host: Option<String>,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub pop3_host: Option<String>,
+    pub pop3_port: u16,
+    pub pop3_tls: bool,
+    pub smtp_host: Option<String>,
+    pub smtp_port: u16,
+    pub smtp_tls: bool,
+    pub username: Option<String>,
+    pub password: Option<SecretString>,
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "muddlemail".to_string(),
+            address: None,
+            display_name: Some("Monarr".to_string()),
+            notify_to: Vec::new(),
+            notify_on_events: true,
+            muddlemail_url: None,
+            muddlemail_mcp_url: None,
+            muddlemail_domain: None,
+            muddlemail_provision_token: None,
+            incoming_protocol: "imap".to_string(),
+            imap_host: None,
+            imap_port: 993,
+            imap_tls: true,
+            pop3_host: None,
+            pop3_port: 995,
+            pop3_tls: true,
+            smtp_host: None,
+            smtp_port: 587,
+            smtp_tls: true,
+            username: None,
+            password: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,16 +1751,29 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.web.auth_token = Some(SecretString::new("top-secret-token"));
         cfg.horizon.curator.api_key = Some(SecretString::new("curator-secret-key"));
+        cfg.email.muddlemail_provision_token = Some(SecretString::new("mbx_provision_secret"));
+        cfg.email.password = Some(SecretString::new("mailbox-secret-pw"));
         cfg.modules.racer = false;
 
         let redacted = cfg.to_redacted_json().unwrap();
         assert_eq!(redacted["web"]["auth_token"], "[REDACTED]");
         assert_eq!(redacted["horizon"]["curator"]["api_key"], "[REDACTED]");
+        assert_eq!(
+            redacted["email"]["muddlemail_provision_token"],
+            "[REDACTED]"
+        );
+        assert_eq!(redacted["email"]["password"], "[REDACTED]");
 
         let patch = serde_json::json!({
             "modules": { "racer": true },
             "web": { "auth_token": "[REDACTED]", "bind_addr": "0.0.0.0:9000" },
-            "horizon": { "curator": { "api_key": "[REDACTED]", "enabled": true, "backend": "ollama" } }
+            "horizon": { "curator": { "api_key": "[REDACTED]", "enabled": true, "backend": "ollama" } },
+            "email": {
+                "enabled": true,
+                "address": "monarr@getmonarr.com",
+                "muddlemail_provision_token": "[REDACTED]",
+                "password": "[REDACTED]"
+            }
         });
         cfg.apply_json_patch(&patch).unwrap();
         assert!(cfg.modules.racer);
@@ -1368,6 +1792,20 @@ mod tests {
                 .unwrap()
                 .expose_secret(),
             "curator-secret-key"
+        );
+        assert!(cfg.email.enabled);
+        assert_eq!(cfg.email.address.as_deref(), Some("monarr@getmonarr.com"));
+        assert_eq!(
+            cfg.email
+                .muddlemail_provision_token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "mbx_provision_secret"
+        );
+        assert_eq!(
+            cfg.email.password.as_ref().unwrap().expose_secret(),
+            "mailbox-secret-pw"
         );
     }
 

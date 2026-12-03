@@ -4,6 +4,7 @@ use monarr_bt::bencode::BencodeValue;
 use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::config::MakerConfig;
 use monarr_core::{Module, ModuleId, MonarrError, Result};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -21,8 +22,267 @@ pub struct MakeTorrentOptions {
     pub private: bool,
     pub piece_length: Option<u64>,
     pub source_tag: Option<String>,
+    pub entropy: Option<i64>,
+    pub randomize_entropy: bool,
     pub comment: Option<String>,
     pub created_by: String,
+}
+
+impl MakeTorrentOptions {
+    /// Preset for BroadcasTheNet uploads complying with the July 1, 2023 rule:
+    /// `info.private = 1`, `info.source = "BTN"`, and randomized `info.entropy`.
+    pub fn btn_preset(input_path: PathBuf, announce_urls: Vec<String>, created_by: String) -> Self {
+        Self {
+            input_path,
+            announce_urls,
+            private: true,
+            piece_length: None,
+            source_tag: Some("BTN".to_string()),
+            entropy: None,
+            randomize_entropy: true,
+            comment: None,
+            created_by,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnUploadPreflightReport {
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+const BTN_ALLOWED_RELEASE_CHARS: fn(char) -> bool =
+    |c| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+
+const BTN_FORBIDDEN_GROUPS_UNCONDITIONAL: &[&str] = &[
+    "3lton",
+    "4yeo",
+    "7vfr33104d",
+    "afg",
+    "anihls",
+    "animerg",
+    "aniurl",
+    "deadfish",
+    "elite",
+    "esc",
+    "evo",
+    "fenix",
+    "fgt",
+    "fum",
+    "galaxytv",
+    "haiku",
+    "hi10",
+    "ion10",
+    "jive",
+    "load",
+    "megusta",
+    "msd",
+    "nhanc3",
+    "noivtc",
+    "playsd",
+    "playxd",
+    "pr1m371m3",
+    "rapidcows",
+    "resurrection",
+    "rmteam",
+    "spasm",
+    "telly",
+    "tm",
+    "uranime",
+    "w45ps",
+    "xred",
+    "xs",
+    "zkbl",
+    "zmn",
+    "zmnt",
+    "[oj]",
+];
+
+const BTN_FORBIDDEN_GROUPS_CONDITIONAL: &[(&str, &str)] = &[
+    ("graniten", "re-encoded WEB-DLs are forbidden on BTN"),
+    ("jff", "re-encoded WEB-DLs are forbidden on BTN"),
+    (
+        "phoenix",
+        "SD WEB releases (re-encode/watermarked) are forbidden on BTN",
+    ),
+    ("robots", "Scene INTERNAL releases are forbidden on BTN"),
+    ("rubik", "SD WEB releases (re-encodes) are forbidden on BTN"),
+    ("vision", "Xvid re-encodes are forbidden on BTN"),
+];
+
+const BTN_BANNED_WEB_TAGS: &[&str] = &[
+    "viki",
+    "youtube",
+    "twitch",
+    "dailymotion",
+    "steam",
+    "facebook",
+];
+
+/// Validate BTN upload rules (`rules.php?p=upload`, `kb.php?id=246`, `kb.php?id=257`, `kb.php?id=1880`)
+/// before building or submitting a `.torrent`.
+pub fn validate_btn_upload_preflight(
+    input_path: &Path,
+    release_name: &str,
+    is_season_pack: bool,
+) -> Result<BtnUploadPreflightReport> {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    if !input_path.exists() {
+        return Err(MonarrError::NotFound(format!(
+            "input path '{}' does not exist",
+            input_path.display()
+        )));
+    }
+
+    if release_name.is_empty() || !release_name.chars().all(BTN_ALLOWED_RELEASE_CHARS) {
+        errors.push(format!(
+            "release name '{release_name}' violates BTN charset [A-Za-z0-9.-]"
+        ));
+    }
+
+    if let Some((_, grp_raw)) = release_name.rsplit_once('-') {
+        let grp = grp_raw.to_ascii_lowercase();
+        if BTN_FORBIDDEN_GROUPS_UNCONDITIONAL.contains(&grp.as_str()) {
+            errors.push(format!(
+                "release group '{grp_raw}' is unconditionally forbidden on BTN (kb.php?id=1880)"
+            ));
+        } else if let Some((_, reason)) = BTN_FORBIDDEN_GROUPS_CONDITIONAL
+            .iter()
+            .find(|(g, _)| *g == grp)
+        {
+            warnings.push(format!(
+                "release group '{grp_raw}' has conditional BTN ban: {reason}"
+            ));
+        }
+    }
+
+    let upper_tokens: Vec<String> = release_name
+        .split('.')
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    for banned in BTN_BANNED_WEB_TAGS {
+        if upper_tokens.iter().any(|t| t == banned) {
+            errors.push(format!("WEB source '{banned}' is disallowed on BTN"));
+        }
+    }
+    if upper_tokens.iter().any(|t| t == "red")
+        && upper_tokens.iter().any(|t| t == "web-dl" || t == "webrip")
+    {
+        errors.push(
+            "WEB source 'RED' (YouTube Red) is banned on BTN (kb.php?id=284 Sec 6.2.1)".into(),
+        );
+    }
+
+    let is_dir = input_path.is_dir();
+    if !is_season_pack && is_dir {
+        errors.push(
+            "single-episode BTN uploads must be a single file with no wrapping folder".into(),
+        );
+    }
+    if is_season_pack && !is_dir {
+        errors.push("season-pack BTN uploads must be packaged in a single flat folder".into());
+    }
+
+    if is_dir {
+        if let Some(folder_name) = input_path.file_name().and_then(|n| n.to_str()) {
+            let fl = folder_name.trim().to_ascii_lowercase();
+            if fl.starts_with("season ") || fl == "season" {
+                errors.push(format!(
+                    "season-pack folder '{folder_name}' must match the release name, never 'Season X'"
+                ));
+            }
+            if is_season_pack && folder_name != release_name {
+                warnings.push(format!(
+                    "season-pack folder '{folder_name}' should match release name '{release_name}'"
+                ));
+            }
+        }
+
+        let mut is_disc_layout = false;
+        for entry in WalkDir::new(input_path)
+            .min_depth(1)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let rel = entry
+                .path()
+                .strip_prefix(input_path)
+                .unwrap_or(entry.path());
+            let parts: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            if parts.iter().any(|p| p == "VIDEO_TS" || p == "BDMV") {
+                is_disc_layout = true;
+            }
+            if entry.file_type().is_dir() && !is_disc_layout {
+                let top = parts.first().map(|s| s.as_str()).unwrap_or("");
+                if top != "VIDEO_TS" && top != "BDMV" {
+                    errors.push(format!(
+                        "nested folder '{}' is forbidden on BTN season packs (except VIDEO_TS/BDMV)",
+                        rel.display()
+                    ));
+                }
+            } else if entry.file_type().is_file() {
+                check_btn_forbidden_file(entry.path(), &mut errors);
+            }
+        }
+    } else {
+        check_btn_forbidden_file(input_path, &mut errors);
+    }
+
+    Ok(BtnUploadPreflightReport {
+        ok: errors.is_empty(),
+        errors,
+        warnings,
+    })
+}
+
+fn check_btn_forbidden_file(path: &Path, errors: &mut Vec<String>) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if fname == "thumbs.db" || fname == ".ds_store" || fname.contains("sample") {
+        errors.push(format!(
+            "forbidden extra/sample file '{fname}' (kb.php?id=246)"
+        ));
+        return;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_rar_part =
+        ext.starts_with('r') && ext.len() == 3 && ext[1..].chars().all(|c| c.is_ascii_digit());
+    let banned_ext = matches!(
+        ext.as_str(),
+        "rar"
+            | "zip"
+            | "7z"
+            | "nfo"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "txt"
+            | "srt"
+            | "sub"
+            | "idx"
+            | "ass"
+            | "ssa"
+            | "sfv"
+    ) || is_rar_part;
+    if banned_ext {
+        errors.push(format!(
+            "forbidden file '{fname}' (archives, NFOs, images, loose subtitles, and text files are disallowed on BTN)"
+        ));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +404,16 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
             );
         }
     }
+    let entropy_val = if let Some(v) = opts.entropy {
+        Some(v)
+    } else if opts.randomize_entropy {
+        Some(rand::thread_rng().gen_range(1_000_000_i64..=i64::MAX / 2))
+    } else {
+        None
+    };
+    if let Some(ev) = entropy_val {
+        info.insert(b"entropy".to_vec(), BencodeValue::Int(ev));
+    }
 
     if is_dir {
         let file_entries = files
@@ -229,6 +499,13 @@ impl MakerEngine {
             private: self.cfg.default_private,
             piece_length: None,
             source_tag: self.cfg.default_source.clone(),
+            entropy: None,
+            randomize_entropy: self
+                .cfg
+                .default_source
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("BTN"))
+                .unwrap_or(false),
             comment: None,
             created_by: self.cfg.created_by.clone(),
         })
@@ -280,6 +557,8 @@ mod tests {
             private: true,
             piece_length: Some(16384),
             source_tag: Some("MONARR".into()),
+            entropy: Some(424242),
+            randomize_entropy: false,
             comment: Some("Built by Monarr".into()),
             created_by: "Monarr/0.1.0".into(),
         })
@@ -295,5 +574,79 @@ mod tests {
             .unwrap();
         assert_eq!(ok, total);
         assert!(total >= 3);
+    }
+
+    #[test]
+    fn btn_preset_embeds_private_source_and_random_entropy() {
+        let dir = tempdir().unwrap();
+        let f = dir
+            .path()
+            .join("Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv");
+        std::fs::write(&f, vec![0x33u8; 32_768]).unwrap();
+
+        let opts1 = MakeTorrentOptions::btn_preset(
+            f.clone(),
+            vec!["https://landof.tv/announce".into()],
+            "Monarr/0.1.0".into(),
+        );
+        let opts2 = MakeTorrentOptions::btn_preset(
+            f,
+            vec!["https://landof.tv/announce".into()],
+            "Monarr/0.1.0".into(),
+        );
+        let b1 = build_torrent(&opts1).unwrap();
+        let b2 = build_torrent(&opts2).unwrap();
+
+        assert!(b1.metainfo.is_private);
+        assert_eq!(b1.metainfo.source.as_deref(), Some("BTN"));
+        assert_ne!(
+            b1.metainfo.info_hash_v1_hex, b2.metainfo.info_hash_v1_hex,
+            "BTN preset must inject distinct random info.entropy"
+        );
+        let root = monarr_bt::bencode::decode(&b1.bytes).unwrap();
+        let info = root
+            .as_dict()
+            .unwrap()
+            .get(b"info".as_slice())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(matches!(info.get(b"entropy".as_slice()), Some(BencodeValue::Int(v)) if *v > 0));
+    }
+
+    #[test]
+    fn btn_upload_preflight_catches_junk_nested_folders_charset_and_banned_groups() {
+        let dir = tempdir().unwrap();
+        let bad_season = dir.path().join("Season 1");
+        let nested = bad_season.join("Extras");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(bad_season.join("ep1.mkv"), b"vid").unwrap();
+        std::fs::write(bad_season.join("release.nfo"), b"nfo").unwrap();
+
+        let rep =
+            validate_btn_upload_preflight(&bad_season, "Show S01! 1080p-MeGusta", true).unwrap();
+        assert!(!rep.ok);
+        assert!(rep.errors.iter().any(|e| e.contains("charset")));
+        assert!(rep.errors.iter().any(|e| e.contains("forbidden on BTN")));
+        assert!(rep.errors.iter().any(|e| e.contains("Season X")));
+        assert!(rep.errors.iter().any(|e| e.contains("nested folder")));
+        assert!(rep.errors.iter().any(|e| e.contains("forbidden file")));
+
+        let good_pack = dir
+            .path()
+            .join("Show.S01.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb");
+        std::fs::create_dir_all(&good_pack).unwrap();
+        std::fs::write(
+            good_pack.join("Show.S01E01.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.mkv"),
+            b"vid",
+        )
+        .unwrap();
+        let rep_ok = validate_btn_upload_preflight(
+            &good_pack,
+            "Show.S01.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb",
+            true,
+        )
+        .unwrap();
+        assert!(rep_ok.ok, "unexpected errors: {:?}", rep_ok.errors);
     }
 }

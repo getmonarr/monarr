@@ -49,6 +49,15 @@ impl McpServer {
         }
     }
 
+    pub fn with_config(control: Arc<dyn ControlPlane>, cfg: McpConfig) -> Self {
+        Self {
+            control,
+            cfg,
+            db: None,
+            confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
     pub fn with_config_and_db(
         control: Arc<dyn ControlPlane>,
         cfg: McpConfig,
@@ -60,6 +69,10 @@ impl McpServer {
             db: Some(db),
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn auth_token(&self) -> Option<&monarr_core::SecretString> {
+        self.cfg.auth_token.as_ref().filter(|s| !s.is_empty())
     }
 
     pub fn tool_definitions() -> Value {
@@ -271,6 +284,97 @@ impl McpServer {
             Value::Array(a) => a,
             _ => Vec::new(),
         };
+        if let Value::Array(bt_ops) = json!([
+            {
+                "name": "monarr_transfer_inspect",
+                "description": "Inspect live details for a transfer: files, trackers, peers, limits, and BitTorrent flags.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["info_hash"],
+                    "properties": {
+                        "info_hash": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_transfer_tune",
+                "description": "Tune a transfer's category, tags, speed/ratio/seed limits, flags, save location, file priorities, or trackers.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["info_hash"],
+                    "properties": {
+                        "info_hash": { "type": "string" },
+                        "category": { "type": "string" },
+                        "add_tags": { "type": "array", "items": { "type": "string" } },
+                        "remove_tags": { "type": "array", "items": { "type": "string" } },
+                        "download_limit_bps": { "type": "integer" },
+                        "upload_limit_bps": { "type": "integer" },
+                        "ratio_limit": { "type": "number" },
+                        "seeding_time_limit_mins": { "type": "integer" },
+                        "force_start": { "type": "boolean" },
+                        "super_seeding": { "type": "boolean" },
+                        "sequential_download": { "type": "boolean" },
+                        "first_last_piece_prio": { "type": "boolean" },
+                        "auto_tmm": { "type": "boolean" },
+                        "location": { "type": "string" },
+                        "file_ids": { "type": "array", "items": { "type": "integer" } },
+                        "priority": { "type": "integer" },
+                        "trackers": { "type": "object" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_transfer_limits",
+                "description": "Read or update global BitTorrent download/upload speed limits and alt-speed mode.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "download_limit_bps": { "type": "integer" },
+                        "upload_limit_bps": { "type": "integer" },
+                        "alt_speed_enabled": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_transfer_route",
+                "description": "View or update per-tracker BitTorrent backend routing (e.g. switch passthepopcorn.me or broadcasthe.net between qbittorrent and native_bt).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tracker": { "type": "string" },
+                        "backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission", "usenet"] },
+                        "remove_tracker": { "type": "string" },
+                        "default_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission", "usenet"] }
+                    }
+                }
+            },
+            {
+                "name": "monarr_transfer_migrate",
+                "description": "Losslessly migrate transfers between qbittorrent and native_bt (dry-run by default; set dry_run=false to execute).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["source_backend", "target_backend"],
+                    "properties": {
+                        "source_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission"] },
+                        "target_backend": { "type": "string", "enum": ["qbittorrent", "native_bt", "transmission"] },
+                        "tracker_filter": { "type": "string" },
+                        "info_hashes": { "type": "array", "items": { "type": "string" } },
+                        "dry_run": { "type": "boolean" },
+                        "remove_source": { "type": "boolean" },
+                        "skip_hash_check": { "type": "boolean" },
+                        "start_paused": { "type": "boolean" },
+                        "flip_tracker_route": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "monarr_bt_telemetry",
+                "description": "Inspect live telemetry, piece/tracker/wire counters, RSS/disk cache metrics, and runtime BTN/BEP-27 compliance audit for native_bt.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }
+        ]) {
+            base.extend(bt_ops);
+        }
         if let Value::Array(eco) = json!([
             {
                 "name": "monarr_ecosystem_overview",
@@ -619,6 +723,186 @@ impl McpServer {
         ]) {
             base.extend(eco);
         }
+        base.extend([
+            json!({
+                "name": "monarr_email_status",
+                "description": "Inspect Monarr email configuration, mode (muddlemail or imap_pop), and redacted secret flags.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_racer_status",
+                "description": "Inspect listen-only IRC racer status, connected networks, invite caps, and recent announces (read-only).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_tv_release_metrics",
+                "description": "Inspect IANA timezone/DST-aware TV release lag metrics by network/series and upcoming 48h drop windows (read-only).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_email_configure",
+                "description": "Configure Monarr email settings manually using POP3/IMAP + SMTP credentials or MuddleMail settings (persists to DB).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "mode": { "type": "string", "enum": ["muddlemail", "imap_pop"] },
+                        "address": { "type": "string" },
+                        "display_name": { "type": "string" },
+                        "notify_to": { "type": "array", "items": { "type": "string" } },
+                        "notify_on_events": { "type": "boolean" },
+                        "incoming_protocol": { "type": "string", "enum": ["imap", "pop3"] },
+                        "imap_host": { "type": "string" },
+                        "imap_port": { "type": "integer" },
+                        "imap_tls": { "type": "boolean" },
+                        "pop3_host": { "type": "string" },
+                        "pop3_port": { "type": "integer" },
+                        "pop3_tls": { "type": "boolean" },
+                        "smtp_host": { "type": "string" },
+                        "smtp_port": { "type": "integer" },
+                        "smtp_tls": { "type": "boolean" },
+                        "username": { "type": "string" },
+                        "password": { "type": "string" },
+                        "muddlemail_url": { "type": "string" },
+                        "muddlemail_mcp_url": { "type": "string" },
+                        "muddlemail_domain": { "type": "string" },
+                        "muddlemail_provision_token": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_email_provision_muddlemail",
+                "description": "Self-provision a domain and/or mailbox against a MuddleMail MCP server, store SMTP/IMAPS credentials in DB, and return required DNS records.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["muddlemail_url", "address"],
+                    "properties": {
+                        "muddlemail_url": { "type": "string" },
+                        "muddlemail_mcp_url": { "type": "string" },
+                        "domain": { "type": "string" },
+                        "address": { "type": "string" },
+                        "display_name": { "type": "string" },
+                        "provision_token": { "type": "string" },
+                        "password": { "type": "string" },
+                        "is_agent": { "type": "boolean" },
+                        "notify_to": { "type": "array", "items": { "type": "string" } },
+                        "notify_on_events": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_email_test",
+                "description": "Test live IMAP/IMAPS or POP3/POP3S incoming login and INBOX status for the configured Monarr mailbox.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_email_send",
+                "description": "Send an outbound notification email via the configured SMTP server (defaults to configured notify_to recipients).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["subject", "body"],
+                    "properties": {
+                        "to": { "type": "array", "items": { "type": "string" } },
+                        "subject": { "type": "string" },
+                        "body": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_status",
+                "description": "Report YouTube/yt-dlp status, binary availability, OAuth account connection state, and channel/video counts.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_youtube_channels",
+                "description": "List YouTube channels (both OAuth-synced subscriptions and manual channels) with selection/download state and filter settings.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q": { "type": "string" },
+                        "download_enabled": { "type": "boolean" },
+                        "source": { "type": "string", "enum": ["oauth_subscription", "manual"] },
+                        "limit": { "type": "integer" },
+                        "offset": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_videos",
+                "description": "List discovered, queued, downloading, downloaded, skipped, or failed YouTube/yt-dlp videos.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "channel_id": { "type": "string" },
+                        "status": { "type": "string", "enum": ["discovered", "queued", "downloading", "downloaded", "skipped", "failed", "deleted"] },
+                        "q": { "type": "string" },
+                        "limit": { "type": "integer" },
+                        "offset": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_sync_subscriptions",
+                "description": "Sync subscriptions from the linked YouTube OAuth account without overwriting existing per-channel download_enabled selections.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "monarr_youtube_channel_select",
+                "description": "Select/deselect one or many YouTube channels for auto-download and optionally apply per-channel quality/filter overrides.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["download_enabled"],
+                    "properties": {
+                        "channel_id": { "type": "string" },
+                        "channel_ids": { "type": "array", "items": { "type": "string" } },
+                        "download_enabled": { "type": "boolean" },
+                        "set_cutoff_if_empty": { "type": "boolean" },
+                        "quality_override": { "type": ["string", "null"] },
+                        "skip_shorts": { "type": ["boolean", "null"] },
+                        "min_duration_secs": { "type": ["integer", "null"] },
+                        "retention_days": { "type": ["integer", "null"] }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_channel_add",
+                "description": "Add a YouTube channel manually by @handle, channel URL, or UC... ID.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["input"],
+                    "properties": {
+                        "input": { "type": "string" },
+                        "download_enabled": { "type": "boolean" },
+                        "backfill_limit": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_poll",
+                "description": "Poll a specific YouTube channel (optionally with yt-dlp backfill) or all auto-download-enabled channels.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "channel_id": { "type": "string" },
+                        "backfill_limit": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "monarr_youtube_grab",
+                "description": "Queue a single YouTube/yt-dlp URL or existing discovered video_id for download.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "video_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "title": { "type": "string" },
+                        "quality": { "type": "string" },
+                        "channel_id": { "type": "string" }
+                    }
+                }
+            }),
+        ]);
         Value::Array(base)
     }
 
@@ -806,6 +1090,7 @@ impl McpServer {
     }
 
     fn fence_payload(&self, mut val: Value) -> Value {
+        monarr_core::secret::redact_json_secrets(&mut val);
         if !self.cfg.fence_untrusted_data {
             return val;
         }
@@ -1050,6 +1335,95 @@ impl McpServer {
                     }
                 }
             }
+            "monarr_transfer_inspect" => {
+                let hash = args
+                    .get("info_hash")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                let detail = self.control.inspect_transfer(hash).await?;
+                Ok(self.fence_payload(detail))
+            }
+            "monarr_transfer_tune" => {
+                self.check_read_only(name, "transfer_tune").await?;
+                let hash = args
+                    .get("info_hash")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?
+                    .to_string();
+                let res = self.control.tune_transfer(&hash, args.clone()).await?;
+                if let Some(loc) = args.get("location").and_then(|v| v.as_str()) {
+                    self.control.set_transfer_location(&hash, loc).await?;
+                }
+                if let (Some(ids_v), Some(prio)) = (
+                    args.get("file_ids"),
+                    args.get("priority")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u8::try_from(n).ok()),
+                ) {
+                    let file_ids: Vec<usize> = serde_json::from_value(ids_v.clone())
+                        .map_err(|e| MonarrError::Parse(format!("invalid file_ids: {e}")))?;
+                    self.control
+                        .set_transfer_file_priority(&hash, file_ids, prio)
+                        .await?;
+                }
+                if let Some(tr) = args.get("trackers") {
+                    self.control
+                        .edit_transfer_trackers(&hash, tr.clone())
+                        .await?;
+                }
+                self.audit(name, "transfer_tune", false, true, "ok", &hash)
+                    .await;
+                Ok(res)
+            }
+            "monarr_transfer_limits" => {
+                let has_update = args.get("download_limit_bps").is_some()
+                    || args.get("upload_limit_bps").is_some()
+                    || args.get("alt_speed_enabled").is_some();
+                if has_update {
+                    self.check_read_only(name, "transfer_limits").await?;
+                    let res = self.control.transfer_global_limits(Some(args)).await?;
+                    self.audit(name, "transfer_limits", false, true, "ok", "updated")
+                        .await;
+                    Ok(res)
+                } else {
+                    self.control.transfer_global_limits(None).await
+                }
+            }
+            "monarr_transfer_route" => {
+                let has_update = args.get("tracker").is_some()
+                    || args.get("remove_tracker").is_some()
+                    || args.get("default_backend").is_some();
+                if has_update {
+                    self.check_read_only(name, "transfer_route").await?;
+                    let res = self.control.update_transfer_route(args).await?;
+                    self.audit(name, "transfer_route", false, true, "ok", "updated")
+                        .await;
+                    Ok(res)
+                } else {
+                    self.control.transfer_routing_status().await
+                }
+            }
+            "monarr_transfer_migrate" => {
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !dry_run {
+                    self.check_read_only(name, "transfer_migrate").await?;
+                }
+                let res = self.control.migrate_transfers(args).await?;
+                self.audit(
+                    name,
+                    "transfer_migrate",
+                    dry_run,
+                    !dry_run,
+                    "ok",
+                    "completed",
+                )
+                .await;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_bt_telemetry" => self.control.bt_native_telemetry().await,
             "monarr_library_list" => {
                 let kind = args
                     .get("kind")
@@ -1574,6 +1948,106 @@ impl McpServer {
                     .await;
                 Ok(res)
             }
+            "monarr_email_status" => self.control.email_status().await,
+            "monarr_racer_status" => self.control.racer_status().await,
+            "monarr_tv_release_metrics" => self.control.tv_release_metrics().await,
+            "monarr_email_configure" => {
+                self.check_read_only(name, "email_configure").await?;
+                let res = self.control.email_configure(args).await?;
+                self.audit(name, "email_configure", false, true, "ok", "configured")
+                    .await;
+                Ok(res)
+            }
+            "monarr_email_provision_muddlemail" => {
+                self.check_read_only(name, "email_provision_muddlemail")
+                    .await?;
+                let res = self.control.email_provision_muddlemail(args).await?;
+                self.audit(
+                    name,
+                    "email_provision_muddlemail",
+                    false,
+                    true,
+                    "ok",
+                    "provisioned",
+                )
+                .await;
+                Ok(res)
+            }
+            "monarr_email_test" => self.control.email_test().await,
+            "monarr_email_send" => {
+                self.check_read_only(name, "email_send").await?;
+                let res = self.control.email_send(args).await?;
+                self.audit(name, "email_send", false, true, "ok", "sent")
+                    .await;
+                Ok(res)
+            }
+            "monarr_youtube_status" => self.control.youtube_status().await,
+            "monarr_youtube_channels" => self.control.youtube_channels_list(args).await,
+            "monarr_youtube_videos" => self.control.youtube_videos_list(args).await,
+            "monarr_youtube_sync_subscriptions" => {
+                self.check_read_only(name, "youtube_sync_subscriptions")
+                    .await?;
+                let res = self.control.youtube_sync_subscriptions().await?;
+                self.audit(
+                    name,
+                    "youtube_sync_subscriptions",
+                    false,
+                    true,
+                    "ok",
+                    "synced",
+                )
+                .await;
+                Ok(res)
+            }
+            "monarr_youtube_channel_select" => {
+                self.check_read_only(name, "youtube_channel_select").await?;
+                let res = if let Some(cid) = args
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    self.control.youtube_channel_update(&cid, args).await?
+                } else {
+                    self.control.youtube_channels_bulk_select(args).await?
+                };
+                self.audit(
+                    name,
+                    "youtube_channel_select",
+                    false,
+                    true,
+                    "ok",
+                    "selected",
+                )
+                .await;
+                Ok(res)
+            }
+            "monarr_youtube_channel_add" => {
+                self.check_read_only(name, "youtube_channel_add").await?;
+                let res = self.control.youtube_channel_add(args).await?;
+                self.audit(name, "youtube_channel_add", false, true, "ok", "added")
+                    .await;
+                Ok(res)
+            }
+            "monarr_youtube_poll" => {
+                self.check_read_only(name, "youtube_poll").await?;
+                let cid = args.get("channel_id").and_then(Value::as_str);
+                let backfill = args
+                    .get("backfill_limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let res = self.control.youtube_channel_poll(cid, backfill).await?;
+                self.audit(name, "youtube_poll", false, true, "ok", "polled")
+                    .await;
+                Ok(res)
+            }
+            "monarr_youtube_grab" => {
+                self.check_read_only(name, "youtube_grab").await?;
+                let mut res = self.control.youtube_video_grab(args).await?;
+                monarr_core::secret::redact_json_secrets(&mut res);
+                self.audit(name, "youtube_grab", false, true, "ok", "queued")
+                    .await;
+                Ok(res)
+            }
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -1653,6 +2127,7 @@ fn sanitize_untrusted_text(s: &str) -> String {
 }
 
 fn sanitize_value(val: &mut Value) {
+    monarr_core::secret::redact_json_secrets(val);
     match val {
         Value::String(s) => {
             *s = sanitize_untrusted_text(s);
@@ -1798,6 +2273,54 @@ mod tests {
                 }
             }))
         }
+        async fn email_status(&self) -> Result<Value> {
+            self.cfg
+                .read()
+                .await
+                .to_redacted_json()
+                .map(|v| v["email"].clone())
+        }
+        async fn email_configure(&self, body: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                json!({ "configured": true, "mode": body.get("mode").cloned().unwrap_or(json!("imap_pop")) }),
+            )
+        }
+        async fn email_provision_muddlemail(&self, body: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                json!({ "provisioned": true, "address": body.get("address").cloned().unwrap_or(json!("monarr@getmonarr.com")) }),
+            )
+        }
+        async fn email_test(&self) -> Result<Value> {
+            Ok(json!({ "ok": true, "protocol": "imap" }))
+        }
+        async fn email_send(&self, body: Value) -> Result<Value> {
+            Ok(
+                json!({ "sent": true, "subject": body.get("subject").cloned().unwrap_or(json!("test")) }),
+            )
+        }
+        async fn youtube_status(&self) -> Result<Value> {
+            Ok(
+                json!({ "module_enabled": true, "stats": { "channels_total": 1, "channels_enabled": 0 } }),
+            )
+        }
+        async fn youtube_channels_list(&self, _query: Value) -> Result<Value> {
+            Ok(
+                json!({ "total": 1, "count": 1, "items": [{ "channel_id": "UC1", "download_enabled": false }] }),
+            )
+        }
+        async fn youtube_videos_list(&self, _query: Value) -> Result<Value> {
+            Ok(json!({ "total": 0, "count": 0, "items": [] }))
+        }
+        async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "updated": 1, "req": req }))
+        }
+        async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "queued": true, "req": req }))
+        }
     }
 
     #[tokio::test]
@@ -1902,11 +2425,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3["result"]["isError"], true);
+
+        let r4 = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_email_configure",
+                    "arguments": { "mode": "imap_pop" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r4["result"]["isError"], true);
+
+        let r5 = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_email_provision_muddlemail",
+                    "arguments": { "muddlemail_url": "https://mail.muddlemail.com", "address": "monarr@getmonarr.com" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r5["result"]["isError"], true);
+
+        let r6 = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_email_status",
+                    "arguments": {}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r6["result"]["isError"], false);
+
         assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 0);
         assert_eq!(ctrl.prune_calls.load(Ordering::SeqCst), 0);
 
         let rows = db.list_mcp_audit(20).await.unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|r| r.outcome == "rejected_read_only"));
     }
 
@@ -2181,6 +2747,19 @@ mod tests {
             "monarr_horizon_sync",
             "monarr_horizon_curate",
             "monarr_horizon_resolve",
+            "monarr_transfer_inspect",
+            "monarr_transfer_tune",
+            "monarr_transfer_limits",
+            "monarr_transfer_route",
+            "monarr_transfer_migrate",
+            "monarr_youtube_status",
+            "monarr_youtube_channels",
+            "monarr_youtube_videos",
+            "monarr_youtube_sync_subscriptions",
+            "monarr_youtube_channel_select",
+            "monarr_youtube_channel_add",
+            "monarr_youtube_poll",
+            "monarr_youtube_grab",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
@@ -2235,5 +2814,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied_horizon_sync["result"]["isError"], true);
+
+        let denied_yt_grab = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_youtube_grab",
+                    "arguments": { "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied_yt_grab["result"]["isError"], true);
+
+        let allowed_yt_channels = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_youtube_channels",
+                    "arguments": {}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(allowed_yt_channels["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn mcp_redacts_download_urls_and_secrets_even_with_fencing_disabled() {
+        let mut cfg = MonarrConfig::default();
+        cfg.mcp.fence_untrusted_data = false;
+        cfg.web.auth_token = Some(SecretString::new("secret-token"));
+        let mcp = McpServer::with_config_and_db(
+            Arc::new(DummyControl::new(cfg.clone())),
+            cfg.mcp.clone(),
+            Database::open_in_memory().unwrap(),
+        );
+
+        let mut payload = json!({
+            "results": [{
+                "title": "Show.S01E01",
+                "download_url": "https://broadcasthe.net/torrents.php?action=download&id=99&authkey=leak_auth_123&torrent_pass=leak_tp_456",
+                "passkey": "leak_passkey_789",
+                "email": "member@example.com"
+            }]
+        });
+        sanitize_value(&mut payload);
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("leak_auth_123"));
+        assert!(!serialized.contains("leak_tp_456"));
+        assert!(!serialized.contains("leak_passkey_789"));
+        assert!(!serialized.contains("member@example.com"));
+
+        // Unfenced fence_payload still scrubs secrets.
+        let fenced_off = mcp.fence_payload(json!({
+            "download_url": "https://landof.tv/announce/0123456789abcdef0123456789abcdef/dl?authkey=ak123&torrent_pass=tp456"
+        }));
+        let out = fenced_off.to_string();
+        assert!(!out.contains("0123456789abcdef0123456789abcdef"));
+        assert!(!out.contains("ak123"));
+        assert!(!out.contains("tp456"));
     }
 }

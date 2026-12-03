@@ -1,3 +1,4 @@
+mod email;
 mod runtime;
 
 use anyhow::Result;
@@ -97,6 +98,48 @@ enum Commands {
     Horizon {
         #[command(subcommand)]
         action: HorizonCommands,
+    },
+    /// Inspect or update per-tracker BitTorrent backend routes (e.g. qbittorrent vs native_bt)
+    BtRoute {
+        /// Tracker domain pattern to route (e.g. passthepopcorn.me)
+        #[arg(long)]
+        tracker: Option<String>,
+        /// Target backend (qbittorrent | native_bt | transmission | usenet)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Remove an existing tracker route
+        #[arg(long)]
+        remove: Option<String>,
+        /// Set the default transfer backend
+        #[arg(long)]
+        default: Option<String>,
+    },
+    /// Losslessly migrate transfers between backends (dry-run by default; pass --execute to apply)
+    BtMigrate {
+        /// Source backend (qbittorrent | native_bt | transmission)
+        #[arg(long, default_value = "qbittorrent")]
+        from: String,
+        /// Target backend (qbittorrent | native_bt | transmission)
+        #[arg(long, default_value = "native_bt")]
+        to: String,
+        /// Filter by tracker domain substring (e.g. passthepopcorn.me)
+        #[arg(long)]
+        tracker: Option<String>,
+        /// Restrict to specific info_hash(es), repeatable
+        #[arg(long = "hash")]
+        hashes: Vec<String>,
+        /// Apply migration (omit for safe dry-run)
+        #[arg(long)]
+        execute: bool,
+        /// Remove migrated transfers from source client (torrent-only; never deletes files)
+        #[arg(long)]
+        remove_source: bool,
+        /// Skip piece re-hash check on target when files are verified on disk
+        #[arg(long)]
+        skip_hash_check: bool,
+        /// Flip tracker_routes to target backend if all migrated transfers succeed
+        #[arg(long)]
+        flip_route: bool,
     },
 }
 
@@ -241,15 +284,34 @@ async fn main() -> Result<()> {
         } => {
             #[cfg(feature = "maker")]
             {
-                let built = monarr_maker::build_torrent(&monarr_maker::MakeTorrentOptions {
-                    input_path: input.clone(),
-                    announce_urls: announce,
-                    private: !public,
-                    piece_length: None,
-                    source_tag: source,
-                    comment: None,
-                    created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
-                })?;
+                let is_btn = source
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case("BTN"))
+                    .unwrap_or(false)
+                    || announce.iter().any(|u| {
+                        u.to_ascii_lowercase().contains("landof.tv")
+                            || u.to_ascii_lowercase().contains("broadcasthe.net")
+                    });
+                let opts = if is_btn && !public {
+                    monarr_maker::MakeTorrentOptions::btn_preset(
+                        input.clone(),
+                        announce,
+                        format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                    )
+                } else {
+                    monarr_maker::MakeTorrentOptions {
+                        input_path: input.clone(),
+                        announce_urls: announce,
+                        private: !public,
+                        piece_length: None,
+                        source_tag: source,
+                        entropy: None,
+                        randomize_entropy: false,
+                        comment: None,
+                        created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                    }
+                };
+                let built = monarr_maker::build_torrent(&opts)?;
                 let out_path = output.unwrap_or_else(|| {
                     let name = input
                         .file_name()
@@ -409,6 +471,63 @@ async fn main() -> Result<()> {
                 let _ = (kind, url, api_key, apply);
                 anyhow::bail!("at least one 'media-*' Cargo feature is required for import-arr");
             }
+        }
+        Commands::BtRoute {
+            tracker,
+            backend,
+            remove,
+            default,
+        } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let has_mutation = tracker.is_some() || remove.is_some() || default.is_some();
+            let res = if has_mutation {
+                let mut patch = serde_json::Map::new();
+                if let Some(t) = tracker {
+                    patch.insert("tracker".to_string(), serde_json::Value::String(t));
+                }
+                if let Some(b) = backend {
+                    patch.insert("backend".to_string(), serde_json::Value::String(b));
+                }
+                if let Some(r) = remove {
+                    patch.insert("remove_tracker".to_string(), serde_json::Value::String(r));
+                }
+                if let Some(d) = default {
+                    patch.insert("default_backend".to_string(), serde_json::Value::String(d));
+                }
+                rt.update_transfer_route(serde_json::Value::Object(patch))
+                    .await?
+            } else {
+                rt.transfer_routing_status().await?
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            return Ok(());
+        }
+        Commands::BtMigrate {
+            from,
+            to,
+            tracker,
+            hashes,
+            execute,
+            remove_source,
+            skip_hash_check,
+            flip_route,
+        } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let req = serde_json::json!({
+                "source_backend": from,
+                "target_backend": to,
+                "tracker_filter": tracker,
+                "info_hashes": hashes,
+                "dry_run": !execute,
+                "remove_source": remove_source,
+                "skip_hash_check": skip_hash_check,
+                "flip_tracker_route": flip_route,
+            });
+            let res = rt.migrate_transfers(req).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            return Ok(());
         }
         Commands::Mcp => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;

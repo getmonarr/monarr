@@ -51,7 +51,9 @@ fn check_qbit_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     };
     for pair in cookie_hdr.split(';') {
         if let Some((k, v)) = pair.trim().split_once('=') {
-            if k.trim() == "SID" && v.trim() == expected.expose_secret() {
+            if k.trim() == "SID"
+                && monarr_core::SecretString::new(v.trim().to_string()) == *expected
+            {
                 return true;
             }
         }
@@ -68,7 +70,7 @@ async fn qbit_login(State(st): State<WebAppState>, body: Bytes) -> Response {
     }
 
     if let Some(ref expected) = st.cfg.auth_token {
-        if !expected.is_empty() && password != expected.expose_secret() {
+        if !expected.is_empty() && monarr_core::SecretString::new(password) != *expected {
             return (StatusCode::OK, "Fails.").into_response();
         }
     }
@@ -82,7 +84,7 @@ async fn qbit_login(State(st): State<WebAppState>, body: Bytes) -> Response {
         .unwrap_or_else(|| "monarr-local".to_string());
 
     let mut headers = HeaderMap::new();
-    if let Ok(val) = format!("SID={sid}; Path=/; HttpOnly").parse() {
+    if let Ok(val) = format!("SID={sid}; Path=/; HttpOnly; SameSite=Strict").parse() {
         headers.insert(header::SET_COOKIE, val);
     }
     (StatusCode::OK, headers, "Ok.").into_response()

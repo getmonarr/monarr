@@ -979,6 +979,9 @@ async fn interactive_search_ranks_candidates_and_explains_rejections() {
         max_queries_per_hour: None,
         interactive_reserve: None,
         hunt_enabled: true,
+        proxy_url: None,
+        ignore_env_proxy: None,
+        egress_group: None,
     };
     let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone()).unwrap();
     let storage = StorageEngine::new(db.clone());

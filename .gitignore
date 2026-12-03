@@ -7,3 +7,6 @@ monarr.toml
 .DS_Store
 *.log
 .turbocalm_vault/
+docs/private-trackers/
+soak-run/
+

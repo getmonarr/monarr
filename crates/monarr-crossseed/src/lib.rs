@@ -4,10 +4,10 @@ use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_clients::TransferRouter;
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
-    AddTransferRequest, EventBus, ImportMode, InodeRecord, Module, ModuleId, MonarrError,
-    MonarrEvent, Result, TransferBackend, TransferSource,
+    redact_url_secrets, AddTransferRequest, EventBus, ImportMode, InodeRecord, Module, ModuleId,
+    MonarrError, MonarrEvent, Result, TransferBackend, TransferInfo, TransferSource,
 };
-use monarr_db::Database;
+use monarr_db::{Database, TrackerSnatchRecord};
 use monarr_storage::StorageEngine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -77,13 +77,16 @@ impl CrossSeedEngine {
         dry_run: bool,
     ) -> Result<CrossSeedMatchReport> {
         const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
-        let resp =
-            self.http.get(download_url).send().await.map_err(|e| {
-                MonarrError::Network(format!("crossseed fetch '{download_url}': {e}"))
-            })?;
+        let safe_url = redact_url_secrets(download_url);
+        let resp = self.http.get(download_url).send().await.map_err(|e| {
+            MonarrError::Network(format!(
+                "crossseed fetch '{safe_url}': {}",
+                redact_url_secrets(&e.to_string())
+            ))
+        })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
-                "crossseed fetch '{download_url}' HTTP {}",
+                "crossseed fetch '{safe_url}' HTTP {}",
                 resp.status()
             )));
         }
@@ -112,6 +115,49 @@ impl CrossSeedEngine {
             .tracker_domain()
             .unwrap_or_else(|| "unknown-tracker".to_string());
         let total_files = meta.files.len();
+        let is_strict_tracker = monarr_clients::is_strict_whitelist_tracker_domain(&tracker);
+
+        // Guard against duplicate cross-seed injection or re-snatching an already recorded hash.
+        if let Ok(Some(existing)) = self.transfers.get_transfer(&meta.info_hash_v1_hex).await {
+            return Ok(CrossSeedMatchReport {
+                candidate_info_hash: meta.info_hash_v1_hex,
+                candidate_name: meta.name,
+                tracker_domain: tracker,
+                matched_files: 0,
+                total_files,
+                partial_match: false,
+                missing_bytes: 0,
+                piece_verified: false,
+                injected: false,
+                link_root: None,
+                reason: format!(
+                    "skipping: infohash already present on '{}' (prevent duplicate snatch / cross-client collision)",
+                    existing.backend
+                ),
+            });
+        }
+        if is_strict_tracker
+            && self
+                .db
+                .has_been_snatched(&tracker, Some(&meta.info_hash_v1_hex), None)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(CrossSeedMatchReport {
+                candidate_info_hash: meta.info_hash_v1_hex,
+                candidate_name: meta.name,
+                tracker_domain: tracker,
+                matched_files: 0,
+                total_files,
+                partial_match: false,
+                missing_bytes: 0,
+                piece_verified: false,
+                injected: false,
+                link_root: None,
+                reason: "skipping: already recorded in tracker_snatches ledger (rules.php 1.11)"
+                    .into(),
+            });
+        }
 
         let mut matched_paths: Vec<Option<PathBuf>> = Vec::with_capacity(total_files);
         let mut matched_count: usize = 0;
@@ -175,6 +221,27 @@ impl CrossSeedEngine {
         }
 
         let is_partial = missing_bytes > 0;
+        if is_partial && is_strict_tracker && meta.total_size > 0 {
+            let missing_ratio = missing_bytes as f64 / meta.total_size as f64;
+            if missing_ratio >= 0.10 {
+                return Ok(CrossSeedMatchReport {
+                    candidate_info_hash: meta.info_hash_v1_hex,
+                    candidate_name: meta.name,
+                    tracker_domain: tracker,
+                    matched_files: matched_count,
+                    total_files,
+                    partial_match: true,
+                    missing_bytes,
+                    piece_verified: false,
+                    injected: false,
+                    link_root: None,
+                    reason: format!(
+                        "BTN/strict-tracker partial-pack guard: {:.1}% missing bytes (>=10% threshold risks H&R with zero seed time); refusing partial inject",
+                        missing_ratio * 100.0
+                    ),
+                });
+            }
+        }
 
         // Exact piece verification before injecting guarantees zero ratio-harming false positives.
         let piece_verified = if self.cfg.verify_pieces_before_inject && !meta.pieces_v1.is_empty() {
@@ -262,9 +329,9 @@ impl CrossSeedEngine {
             }
         }
 
-        // Partial matches inject paused and force client hash verification so only the tiny
-        // missing sidecar is fetched cleanly without falsely claiming 100% seed state.
-        let inject_paused = if is_partial {
+        // Partial matches AND strict-whitelist cross-seeds inject paused and force client hash verification so
+        // missing sidecars are never silently pulled and client verification never causes ratio/H&R churn.
+        let inject_paused = if is_partial || is_strict_tracker {
             true
         } else {
             self.cfg.inject_paused
@@ -295,6 +362,28 @@ impl CrossSeedEngine {
                 true,
             )
             .await?;
+        let _ = self
+            .db
+            .upsert_tracker_snatch(&TrackerSnatchRecord {
+                tracker_domain: tracker.clone(),
+                torrent_id: None,
+                info_hash: meta.info_hash_v1_hex.clone(),
+                release_title: meta.name.clone(),
+                size_bytes: meta.total_size,
+                release_kind: if meta.files.len() > 1 {
+                    "season".to_string()
+                } else {
+                    "episode".to_string()
+                },
+                origin: "crossseed".to_string(),
+                snatched_at: Utc::now(),
+                seed_time_secs: 0,
+                uploaded_bytes: 0,
+                downloaded_bytes: 0,
+                hnr_active: false,
+                satisfied: false,
+            })
+            .await;
 
         self.events.publish(MonarrEvent::CrossSeedMatched {
             source_info_hash: source_hash,
@@ -458,9 +547,9 @@ impl Module for CrossSeedEngine {
                         }
                         Ok(MonarrEvent::ReleaseAnnounced { download_url, title, .. }) => {
                             if self.cfg.enabled_on_announce {
-                                debug!(title = %title, url = %download_url, "evaluating announced release for cross-seed");
+                                debug!(title = %title, url = %redact_url_secrets(&download_url), "evaluating announced release for cross-seed");
                                 if let Err(e) = self.handle_announce_url(&download_url, false).await {
-                                    warn!(title = %title, error = %e, "announce-triggered cross-seed failed");
+                                    warn!(title = %title, error = %redact_url_secrets(&e.to_string()), "announce-triggered cross-seed failed");
                                 }
                             }
                         }
@@ -471,6 +560,66 @@ impl Module for CrossSeedEngine {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtnSeasonPackDeferredItem {
+    pub info_hash: String,
+    pub remaining_hnr_hours: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BtnSeasonPackMigrationPlan {
+    pub safe_to_replace: Vec<String>,
+    pub deferred_hnr_risk: Vec<BtnSeasonPackDeferredItem>,
+}
+
+/// Evaluate individual episode transfers against a candidate season pack (`pack_meta`).
+/// Only episodes whose files are wholly covered by the pack AND have already satisfied BTN's
+/// 24h (or 1:1 ratio) episode requirement are marked `safe_to_replace`; others wait in
+/// `deferred_hnr_risk` to avoid H&Rs.
+pub fn plan_season_pack_migration(
+    episode_transfers: &[TransferInfo],
+    pack_meta: &TorrentMetainfo,
+) -> BtnSeasonPackMigrationPlan {
+    let pack_entries: std::collections::HashSet<(String, u64)> = pack_meta
+        .files
+        .iter()
+        .filter_map(|f| {
+            f.relative_path
+                .file_name()
+                .map(|n| (n.to_string_lossy().to_ascii_lowercase(), f.length))
+        })
+        .collect();
+
+    let mut plan = BtnSeasonPackMigrationPlan::default();
+    for t in episode_transfers {
+        if t.files.is_empty() {
+            continue;
+        }
+        let wholly_covered = t.files.iter().all(|tf| {
+            tf.path
+                .file_name()
+                .map(|n| {
+                    pack_entries
+                        .contains(&(n.to_string_lossy().to_ascii_lowercase(), tf.size_bytes))
+                })
+                .unwrap_or(false)
+        });
+        if !wholly_covered {
+            continue;
+        }
+        let seed_hours = t.seed_time_secs as f64 / 3600.0;
+        if seed_hours >= 24.0 || t.ratio >= 1.0 {
+            plan.safe_to_replace.push(t.info_hash.clone());
+        } else {
+            plan.deferred_hnr_risk.push(BtnSeasonPackDeferredItem {
+                info_hash: t.info_hash.clone(),
+                remaining_hnr_hours: (24.0 - seed_hours).max(0.0),
+            });
+        }
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -820,5 +969,172 @@ mod tests {
 
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn btn_crossseed_redacts_errors_skips_snatched_enforces_10pct_and_paused() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let xseed = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                inject_paused: false,
+                allow_partial_match: true,
+                max_size_diff_bytes: 500_000,
+                verify_pieces_before_inject: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage,
+            router,
+            events,
+        );
+
+        // Secret download URL redaction on network errors.
+        let err = xseed
+            .handle_announce_url(
+                "http://127.0.0.1:9/torrents.php?action=download&id=1&authkey=topsecret_auth&torrent_pass=topsecret_pass",
+                false,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("topsecret_auth"));
+        assert!(!msg.contains("topsecret_pass"));
+
+        // Seed episode vs season-pack migration helper check.
+        let mut pack_files = BTreeMap::new();
+        let file_a = dir.path().join("ep1.mkv");
+        std::fs::write(&file_a, vec![7u8; 1024]).unwrap();
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(1024));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"ep1.mkv".to_vec())]),
+        );
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"Show.S01.Pack".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(f1)]),
+        );
+        pack_files.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://landof.tv/announce/pass".to_vec()),
+        );
+        pack_files.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let pack_bytes = BencodeValue::Dict(pack_files).encode();
+        let pack_meta = TorrentMetainfo::from_bytes(&pack_bytes).unwrap();
+
+        let satisfied_ep = TransferInfo {
+            id: "ep1".into(),
+            info_hash: "ep1".into(),
+            name: "Show.S01E01".into(),
+            backend: monarr_core::TransferBackendKind::Qbittorrent,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: Some("landof.tv".into()),
+            tracker_status: None,
+            category: None,
+            tags: vec![],
+            save_path: dir.path().to_path_buf(),
+            total_bytes: 1024,
+            downloaded_bytes: 1024,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 0.2,
+            seed_time_secs: 25 * 3600,
+            added_at: Utc::now(),
+            completed_at: None,
+            files: vec![monarr_core::TransferFile {
+                path: dir.path().join("ep1.mkv"),
+                size_bytes: 1024,
+                progress: 1.0,
+            }],
+        };
+        let mut hnr_ep = satisfied_ep.clone();
+        hnr_ep.info_hash = "ep2".into();
+        hnr_ep.seed_time_secs = 2 * 3600;
+        let plan = plan_season_pack_migration(&[satisfied_ep, hnr_ep], &pack_meta);
+        assert_eq!(plan.safe_to_replace, vec!["ep1".to_string()]);
+        assert_eq!(plan.deferred_hnr_risk.len(), 1);
+
+        // Partial match missing >= 10% on BTN refuses injection.
+        let mut big_missing = BTreeMap::new();
+        big_missing.insert(b"length".to_vec(), BencodeValue::Int(2048));
+        big_missing.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"ep2_missing.mkv".to_vec())]),
+        );
+        let mut p_info = BTreeMap::new();
+        p_info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"Show.S01.Partial".to_vec()),
+        );
+        p_info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        p_info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        p_info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        // Add existing local file matched via db so matched_count > 0.
+        let mut present = BTreeMap::new();
+        present.insert(b"length".to_vec(), BencodeValue::Int(1024));
+        present.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"ep1.mkv".to_vec())]),
+        );
+        p_info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Dict(present),
+                BencodeValue::Dict(big_missing),
+            ]),
+        );
+        let mut p_root = BTreeMap::new();
+        p_root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://landof.tv/announce/pass".to_vec()),
+        );
+        p_root.insert(b"info".to_vec(), BencodeValue::Dict(p_info));
+        let p_bytes = BencodeValue::Dict(p_root).encode();
+        xseed.storage.scan_root(dir.path(), false).await.unwrap();
+        let rep = xseed.try_match_and_inject(&p_bytes, false).await.unwrap();
+        assert!(!rep.injected);
+        assert!(rep.reason.contains("10%"));
+
+        // Ledger entry prevents duplicate re-snatch.
+        db.upsert_tracker_snatch(&TrackerSnatchRecord {
+            tracker_domain: "landof.tv".into(),
+            torrent_id: None,
+            info_hash: pack_meta.info_hash_v1_hex.clone(),
+            release_title: "Show.S01.Pack".into(),
+            size_bytes: pack_meta.total_size,
+            release_kind: "season".into(),
+            origin: "test".into(),
+            snatched_at: Utc::now(),
+            seed_time_secs: 0,
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            hnr_active: false,
+            satisfied: false,
+        })
+        .await
+        .unwrap();
+        let dup = xseed
+            .try_match_and_inject(&pack_bytes, false)
+            .await
+            .unwrap();
+        assert!(!dup.injected);
+        assert!(dup.reason.contains("tracker_snatches"));
     }
 }

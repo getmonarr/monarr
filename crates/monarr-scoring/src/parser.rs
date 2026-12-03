@@ -376,8 +376,9 @@ pub fn parse_quality(raw_title: &str, _is_movie: bool) -> QualityModel {
     let is_webdl = has_any_token(
         &lower,
         &[
-            "web-dl", "webdl", "web.dl", "web", "amzn", "nf", "dsnp", "atvp", "hmax", "pcok",
-            "pmtp", "stan", "cr",
+            "web-dl", "webdl", "web.dl", "web", "amzn", "nf", "dsnp", "atvp", "atv", "hmax",
+            "pcok", "pmtp", "stan", "cr", "hulu", "ip", "it", "play", "sho", "stz", "shdr", "dscp",
+            "epix", "skst", "roko", "roku", "tubi", "funi", "hidi", "brav",
         ],
     ) && !has_any_token(&lower, &["webrip", "web-rip", "web.rip"]);
     let is_webrip = has_any_token(&lower, &["webrip", "web-rip", "web.rip"]);
@@ -494,7 +495,7 @@ pub fn parse_languages(raw_title: &str) -> Vec<Language> {
             ],
             Language::French,
         ),
-        (&["german", "deutsch", "ger", "dl"], Language::German),
+        (&["german", "deutsch", "ger", "gerdub"], Language::German),
         (&["spanish", "castellano", "esp", "spa"], Language::Spanish),
         (
             &["latino", "lat", "spanish.latino"],

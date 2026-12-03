@@ -1,4 +1,5 @@
 pub mod qbit_compat;
+pub mod sonarr_compat;
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -6,20 +7,23 @@ use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module, ModuleId,
-    MonarrError, Result, SearchQuery, TransferAction, TransferSource, TransferState,
+    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
+    ModuleId, MonarrError, Result, SearchQuery, SecretString, TransferAction, TransferSource,
+    TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
 use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -74,6 +78,7 @@ struct CalendarParams {
     start: Option<String>,
     end: Option<String>,
     include_unmonitored: Option<bool>,
+    horizon_overlay: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,8 +177,10 @@ struct RenameApplyBody {
 #[derive(Debug, Deserialize)]
 struct AddTransferBody {
     magnet: Option<String>,
+    torrent_base64: Option<String>,
     category: Option<String>,
     paused: Option<bool>,
+    preferred_backend: Option<monarr_core::TransferBackendKind>,
     tracker_hint: Option<String>,
 }
 
@@ -232,6 +239,122 @@ fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
     PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
 }
 
+const MAX_CACHED_SEARCH_URLS: usize = 2048;
+
+struct SearchUrlCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl SearchUrlCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, key: String, real_url: String) {
+        if !self.map.contains_key(&key) {
+            if self.order.len() >= MAX_CACHED_SEARCH_URLS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, real_url);
+    }
+}
+
+static SEARCH_URL_CACHE: LazyLock<Mutex<SearchUrlCache>> =
+    LazyLock::new(|| Mutex::new(SearchUrlCache::new()));
+
+fn cache_and_redact_search_urls(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            if let Some(dl_val) = map.get("download_url").and_then(|v| v.as_str()) {
+                let raw = dl_val.to_string();
+                let redacted = redact_url_secrets(&raw);
+                if redacted != raw {
+                    let indexer_id = map.get("indexer_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = map.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut cache = SEARCH_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if !id.is_empty() {
+                        cache.insert(format!("cand:{indexer_id}:{id}"), raw.clone());
+                    }
+                    cache.insert(format!("redacted:{redacted}"), raw);
+                    map.insert("download_url".to_string(), Value::String(redacted));
+                }
+            }
+            for child in map.values_mut() {
+                cache_and_redact_search_urls(child);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                cache_and_redact_search_urls(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_cached_search_url(body: &mut Value) {
+    let Some(cand) = body.get_mut("candidate").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let current_dl = cand
+        .get("download_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !current_dl.contains("REDACTED") && !current_dl.is_empty() {
+        return;
+    }
+    let indexer_id = cand
+        .get("indexer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let id = cand.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let cache = SEARCH_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = (!id.is_empty())
+        .then(|| cache.map.get(&format!("cand:{indexer_id}:{id}")))
+        .flatten()
+        .or_else(|| cache.map.get(&format!("redacted:{current_dl}")))
+        .cloned();
+    if let Some(real_url) = resolved {
+        cand.insert("download_url".to_string(), Value::String(real_url));
+    }
+}
+
+fn host_without_port(host_hdr: &str) -> String {
+    let trimmed = host_hdr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip.to_ascii_lowercase();
+        }
+    }
+    trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Fail closed if configured to bind non-loopback without `auth_token` (unless explicitly opted out).
+pub fn validate_web_bind_security(cfg: &WebConfig) -> Result<()> {
+    let addr_trim = cfg.bind_addr.trim();
+    let is_loopback = if let Ok(sa) = addr_trim.parse::<SocketAddr>() {
+        sa.ip().is_loopback()
+    } else {
+        let host = host_without_port(addr_trim);
+        matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    };
+    let has_token = cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty());
+    if !is_loopback && !has_token && !cfg.allow_unauthenticated_non_loopback {
+        return Err(MonarrError::Policy(format!(
+            "refusing unauthenticated non-loopback web bind on '{addr_trim}': set web.auth_token (or explicitly set web.allow_unauthenticated_non_loopback = true)"
+        )));
+    }
+    Ok(())
+}
+
 async fn local_lan_auth_middleware(
     State(st): State<WebAppState>,
     mut req: axum::extract::Request,
@@ -239,15 +362,62 @@ async fn local_lan_auth_middleware(
 ) -> Response {
     // Always strip any client-supplied internal header to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
+
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(sa)| sa.ip());
+
     if st.cfg.auth_bypass_local_lan && !has_proxy_forwarding_header(req.headers()) {
-        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            if is_local_lan_ip(peer.ip()) {
+        if let Some(ip) = peer_ip {
+            if is_local_lan_ip(ip) {
                 if let Ok(val) = HeaderValue::from_str(&LAN_BYPASS_NONCE) {
                     req.headers_mut().insert(INTERNAL_LAN_BYPASS_HEADER, val);
                 }
             }
         }
     }
+
+    // CSRF Origin check on browser state-mutating requests when an Origin header is sent.
+    if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        if let Some(origin_raw) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let origin_host = url::Url::parse(origin_raw.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            let expected_host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(host_without_port)
+                .filter(|h| !h.is_empty());
+            match (origin_host, expected_host) {
+                (Some(oh), Some(eh)) if oh == eh => {}
+                _ => {
+                    return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+                }
+            }
+        }
+    }
+
+    // Require auth on non-loopback /media/* requests when auth_token is configured.
+    if req.uri().path().starts_with("/media") {
+        let is_non_loopback = peer_ip.is_some_and(|ip| !ip.is_loopback());
+        if is_non_loopback && !check_auth(&st.cfg, req.headers()) {
+            let query_tok = req.uri().query().and_then(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .find(|(k, _)| k == "token")
+                    .map(|(_, v)| v.into_owned())
+            });
+            if !check_ws_query_token(&st.cfg, query_tok.as_deref()) {
+                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+        }
+    }
+
     next.run(req).await
 }
 
@@ -273,7 +443,7 @@ pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
         return false;
     };
     auth.strip_prefix("Bearer ")
-        .map(|tok| tok == expected.expose_secret())
+        .map(|tok| SecretString::new(tok.to_string()) == *expected)
         .unwrap_or(false)
 }
 
@@ -285,7 +455,7 @@ fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool {
         return true;
     }
     token
-        .map(|tok| tok == expected.expose_secret())
+        .map(|tok| SecretString::new(tok.to_string()) == *expected)
         .unwrap_or(false)
 }
 
@@ -325,9 +495,30 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
         .route("/api/v1/transfers", post(api_transfer_add))
+        .route("/api/v1/transfers/limits", get(api_transfer_limits_get))
+        .route("/api/v1/transfers/limits", post(api_transfer_limits_set))
+        .route("/api/v1/transfers/routing", get(api_transfer_routing_get))
+        .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
+        .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
+        .route("/api/v1/transfers/migrate", post(api_transfer_migrate))
+        .route("/api/v1/transfers/ban-peers", post(api_transfer_ban_peers))
+        .route("/api/v1/transfers/{hash}", get(api_transfer_inspect))
         .route(
             "/api/v1/transfers/{hash}/control",
             post(api_transfer_control),
+        )
+        .route("/api/v1/transfers/{hash}/tune", patch(api_transfer_tune))
+        .route(
+            "/api/v1/transfers/{hash}/location",
+            post(api_transfer_location),
+        )
+        .route(
+            "/api/v1/transfers/{hash}/file-priority",
+            post(api_transfer_file_priority),
+        )
+        .route(
+            "/api/v1/transfers/{hash}/trackers",
+            post(api_transfer_trackers),
         )
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
@@ -447,13 +638,125 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
             post(api_horizon_set_title_state),
         )
         .route("/api/v1/events/recent", get(api_events_recent))
+        .route("/api/v1/assistant/status", get(api_assistant_status))
+        .route(
+            "/api/v1/assistant/config",
+            get(api_assistant_config_get).post(api_assistant_config_set),
+        )
+        .route("/api/v1/assistant/install", post(api_assistant_install))
+        .route(
+            "/api/v1/assistant/install/status",
+            get(api_assistant_install_status),
+        )
+        .route(
+            "/api/v1/assistant/auth/start",
+            post(api_assistant_auth_start),
+        )
+        .route(
+            "/api/v1/assistant/auth/submit",
+            post(api_assistant_auth_submit),
+        )
+        .route(
+            "/api/v1/assistant/auth/status",
+            get(api_assistant_auth_status),
+        )
+        .route(
+            "/api/v1/assistant/ollama/pull",
+            post(api_assistant_ollama_pull),
+        )
+        .route("/api/v1/assistant/diagnose", post(api_assistant_diagnose))
+        .route("/api/v1/assistant/repair", post(api_assistant_repair))
+        .route(
+            "/api/v1/tv-alerts",
+            get(api_tv_alerts_list).post(api_tv_alerts_create),
+        )
+        .route("/api/v1/tv-alerts/clear-all", post(api_tv_alerts_clear_all))
+        .route("/api/v1/tv-alerts/{id}/clear", post(api_tv_alerts_clear))
+        .route("/api/v1/tv/rss-sync", post(api_tv_rss_sync))
+        .route("/api/v1/tv/refresh-metadata", post(api_tv_refresh_metadata))
+        .route("/api/v1/tv/release-metrics", get(api_tv_release_metrics))
+        .route("/api/v1/racer/status", get(api_racer_status))
+        .route("/api/v1/email/status", get(api_email_status))
+        .route("/api/v1/email/config", put(api_email_config))
+        .route("/api/v1/email/provision", post(api_email_provision))
+        .route("/api/v1/email/test", post(api_email_test))
+        .route("/api/v1/email/send", post(api_email_send))
+        .route("/api/v1/onboarding/status", get(api_onboarding_status))
+        .route(
+            "/api/v1/onboarding/irc-bridge",
+            put(api_onboarding_irc_bridge),
+        )
+        .route(
+            "/api/v1/onboarding/irc-bridge/provision",
+            post(api_onboarding_provision_irc_bridge),
+        )
+        .route(
+            "/api/v1/onboarding/test-summary",
+            post(api_onboarding_test_summary),
+        )
+        .route("/api/v1/youtube/status", get(api_youtube_status))
+        .route(
+            "/api/v1/youtube/oauth/config",
+            post(api_youtube_oauth_config),
+        )
+        .route(
+            "/api/v1/youtube/oauth/device/start",
+            post(api_youtube_oauth_device_start),
+        )
+        .route(
+            "/api/v1/youtube/oauth/device/poll",
+            post(api_youtube_oauth_device_poll),
+        )
+        .route(
+            "/api/v1/youtube/oauth/start",
+            post(api_youtube_oauth_web_start),
+        )
+        .route(
+            "/api/v1/youtube/oauth/callback",
+            get(api_youtube_oauth_web_callback),
+        )
+        .route(
+            "/api/v1/youtube/oauth/disconnect",
+            post(api_youtube_oauth_disconnect),
+        )
+        .route(
+            "/api/v1/youtube/subscriptions/sync",
+            post(api_youtube_sync_subscriptions),
+        )
+        .route(
+            "/api/v1/youtube/channels",
+            get(api_youtube_channels_list).post(api_youtube_channel_add),
+        )
+        .route(
+            "/api/v1/youtube/channels/bulk-select",
+            post(api_youtube_channels_bulk_select),
+        )
+        .route(
+            "/api/v1/youtube/channels/{id}",
+            patch(api_youtube_channel_update).delete(api_youtube_channel_delete),
+        )
+        .route(
+            "/api/v1/youtube/channels/{id}/poll",
+            post(api_youtube_channel_poll_one),
+        )
+        .route("/api/v1/youtube/poll", post(api_youtube_poll_all))
+        .route("/api/v1/youtube/videos", get(api_youtube_videos_list))
+        .route("/api/v1/youtube/grab", post(api_youtube_grab))
+        .route(
+            "/api/v1/youtube/videos/{id}/action",
+            post(api_youtube_video_action),
+        )
+        .route("/api/v1/youtube/queue/run", post(api_youtube_queue_run))
         .route("/ws/events", get(ws_events))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
     let layer_state = state.clone();
     if state.cfg.enable_qbit_compat {
-        app = app.nest("/qbit", qbit_compat::router().with_state(state));
+        app = app.nest("/qbit", qbit_compat::router().with_state(state.clone()));
+    }
+    if state.cfg.enable_sonarr_compat {
+        app = app.nest("/sonarr", sonarr_compat::router().with_state(state));
     }
 
     if let Some(media_router) = extra_media_router {
@@ -597,7 +900,10 @@ async fn api_search(
         ..Default::default()
     };
     match st.control.search_indexers(query).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            cache_and_redact_search_urls(&mut v);
+            Json(v).into_response()
+        }
         Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
 }
@@ -710,19 +1016,34 @@ async fn api_transfer_add(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(magnet) = body.magnet else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'magnet'");
+    let source = if let Some(b64) = body.torrent_base64 {
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim()) {
+            Ok(bytes) => TransferSource::TorrentBytes(bytes),
+            Err(e) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid 'torrent_base64': {e}"),
+                );
+            }
+        }
+    } else if let Some(magnet) = body.magnet {
+        TransferSource::Magnet(magnet)
+    } else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing 'magnet' or 'torrent_base64'",
+        );
     };
     match st
         .control
         .add_transfer(AddTransferRequest {
-            source: TransferSource::Magnet(magnet),
+            source,
             save_path: None,
             category: body.category,
             tags: vec!["web".into()],
             paused: body.paused.unwrap_or(false),
             skip_hash_check: false,
-            preferred_backend: None,
+            preferred_backend: body.preferred_backend,
             tracker_hint: body.tracker_hint,
         })
         .await
@@ -755,6 +1076,192 @@ async fn api_transfer_control(
     };
     match st.control.control_transfer(&hash, action, policy).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_inspect(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.inspect_transfer(&hash).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_tune(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    Json(patch): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.tune_transfer(&hash, patch).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_location(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(path) = body
+        .get("location")
+        .or_else(|| body.get("path"))
+        .and_then(|v| v.as_str())
+    else {
+        return json_err(StatusCode::BAD_REQUEST, "missing 'location'");
+    };
+    match st.control.set_transfer_location(&hash, path).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_file_priority(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let file_ids: Vec<usize> = body
+        .get("file_ids")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let Some(prio) = body
+        .get("priority")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u8::try_from(n).ok())
+    else {
+        return json_err(StatusCode::BAD_REQUEST, "missing or invalid 'priority'");
+    };
+    match st
+        .control
+        .set_transfer_file_priority(&hash, file_ids, prio)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_trackers(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.edit_transfer_trackers(&hash, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_ban_peers(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let peers: Vec<String> = body
+        .get("peers")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    match st.control.ban_transfer_peers(peers).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_limits_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.transfer_global_limits(None).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_limits_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.transfer_global_limits(Some(body)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_routing_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.transfer_routing_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_telemetry().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_routing_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.update_transfer_route(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transfer_migrate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.migrate_transfers(body).await {
+        Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -1065,6 +1572,7 @@ async fn api_calendar(
             q.start.as_deref(),
             q.end.as_deref(),
             q.include_unmonitored.unwrap_or(false),
+            q.horizon_overlay.as_deref(),
         )
         .await
     {
@@ -1386,6 +1894,38 @@ async fn api_library_rename_apply(
     json_control_result(st.control.rename_apply(&id, dry_run).await)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TvRssSyncQuery {
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TvRefreshQuery {
+    item_id: Option<String>,
+}
+
+async fn api_tv_rss_sync(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRssSyncQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.tv_rss_sync(q.dry_run).await)
+}
+
+async fn api_tv_refresh_metadata(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TvRefreshQuery>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.tv_refresh_metadata(q.item_id.as_deref()).await)
+}
+
 async fn api_profiles_quality_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -1585,7 +2125,10 @@ async fn api_library_search(
     };
     let profile = payload.get("profile").and_then(|v| v.as_str());
     match st.control.library_item_search(&id, profile).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            cache_and_redact_search_urls(&mut v);
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -1594,11 +2137,12 @@ async fn api_library_grab(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    resolve_cached_search_url(&mut body);
     match st.control.library_item_grab(&id, body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -2292,6 +2836,523 @@ async fn api_horizon_resolve_conflict(
     }
 }
 
+async fn api_email_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.email_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_racer_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.racer_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_tv_release_metrics(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.tv_release_metrics().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_email_config(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.email_configure(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_email_provision(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.email_provision_muddlemail(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_email_test(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.email_test().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_email_send(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.email_send(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_onboarding_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.onboarding_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_onboarding_irc_bridge(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.onboarding_configure_irc_bridge(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_onboarding_provision_irc_bridge(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.onboarding_provision_irc_bridge(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_onboarding_test_summary(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.onboarding_test_summary().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YouTubeChannelsParams {
+    q: Option<String>,
+    download_enabled: Option<bool>,
+    source: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YouTubeVideosParams {
+    channel_id: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YouTubeOAuthCallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YouTubePollBody {
+    backfill_limit: Option<usize>,
+}
+
+fn html_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn api_youtube_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_oauth_config(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_oauth_config_save(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_oauth_device_start(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_oauth_device_start().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_oauth_device_poll(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let device_code = body
+        .get("device_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match st.control.youtube_oauth_device_poll(device_code).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_oauth_web_start(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let explicit_redirect = body
+        .as_ref()
+        .and_then(|b| b.0.get("redirect_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let derived_redirect = explicit_redirect.or_else(|| {
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|h| format!("http://{h}/api/v1/youtube/oauth/callback"))
+    });
+    match st
+        .control
+        .youtube_oauth_web_start(derived_redirect.as_deref())
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_oauth_web_callback(
+    State(st): State<WebAppState>,
+    Query(q): Query<YouTubeOAuthCallbackParams>,
+) -> Response {
+    let html_page = |title: &str, msg: &str, ok: bool| -> Response {
+        let color = if ok { "#27ae60" } else { "#e74c3c" };
+        let body = format!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>{}</title>\
+            <style>body{{font-family:system-ui,sans-serif;background:#181b20;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}\
+            .card{{background:#22262e;border:1px solid #30363d;border-radius:10px;padding:28px;max-width:460px;text-align:center;}}\
+            h2{{margin:0 0 10px;color:{color};}}p{{color:#9ba3b0;line-height:1.5;}}\
+            a.btn{{display:inline-block;margin-top:16px;padding:9px 18px;background:#3a9efd;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;}}</style></head>\
+            <body><div class='card'><h2>{}</h2><p>{}</p><a class='btn' href='/'>Return to Monarr</a></div>\
+            <script>if(window.opener){{try{{window.opener.postMessage({{type:'monarr-youtube-oauth',ok:{}}},window.location.origin);}}catch(_){{}}}}</script></body></html>",
+            html_escape_text(title),
+            html_escape_text(title),
+            html_escape_text(msg),
+            ok,
+        );
+        (StatusCode::OK, Html(body)).into_response()
+    };
+
+    if let Some(err) = q.error {
+        let detail = q.error_description.unwrap_or(err);
+        return html_page("YouTube OAuth Cancelled", &detail, false);
+    }
+    let code = q.code.as_deref().unwrap_or("");
+    let state = q.state.as_deref().unwrap_or("");
+    match st.control.youtube_oauth_web_callback(code, state).await {
+        Ok(v) => {
+            let label = v
+                .get("account")
+                .and_then(|a| a.get("account_label"))
+                .and_then(Value::as_str)
+                .unwrap_or("YouTube Account");
+            html_page(
+                "YouTube Connected",
+                &format!(
+                    "Linked {label}. You can close this window and sync subscriptions in Monarr."
+                ),
+                true,
+            )
+        }
+        Err(e) => html_page("YouTube OAuth Failed", &e.to_string(), false),
+    }
+}
+
+async fn api_youtube_oauth_disconnect(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let account_id = body
+        .as_ref()
+        .and_then(|b| b.0.get("account_id"))
+        .and_then(Value::as_str);
+    match st.control.youtube_oauth_disconnect(account_id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_sync_subscriptions(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_sync_subscriptions().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channels_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<YouTubeChannelsParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query = json!({
+        "q": q.q,
+        "download_enabled": q.download_enabled,
+        "source": q.source,
+        "limit": q.limit.unwrap_or(200),
+        "offset": q.offset.unwrap_or(0),
+    });
+    match st.control.youtube_channels_list(query).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channel_add(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_channel_add(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channels_bulk_select(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_channels_bulk_select(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channel_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_channel_update(&id, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channel_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_channel_delete(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_channel_poll_one(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<YouTubePollBody>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let backfill = body.and_then(|b| b.0.backfill_limit);
+    match st.control.youtube_channel_poll(Some(&id), backfill).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_poll_all(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_channel_poll(None, None).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_videos_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<YouTubeVideosParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let query = json!({
+        "channel_id": q.channel_id,
+        "status": q.status,
+        "q": q.q,
+        "limit": q.limit.unwrap_or(100),
+        "offset": q.offset.unwrap_or(0),
+    });
+    match st.control.youtube_videos_list(query).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_grab(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_video_grab(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_video_action(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    match st.control.youtube_video_action(&id, action).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_youtube_queue_run(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let max_items = body
+        .as_ref()
+        .and_then(|b| b.0.get("max_items"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    match st.control.youtube_process_queue(max_items).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn mcp_http_handler(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2300,12 +3361,24 @@ async fn mcp_http_handler(
     if !st.cfg.enable_mcp_http {
         return json_err(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
     }
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let Some(ref mcp) = st.mcp else {
+        if !check_auth(&st.cfg, &headers) {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "MCP module not compiled");
     };
+    if let Some(mcp_tok) = mcp.auth_token() {
+        let authorized = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok);
+        if !authorized {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    } else if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     match mcp.handle_jsonrpc(req).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -2322,6 +3395,258 @@ async fn api_events_recent(
     }
     let limit = params.limit.unwrap_or(40).clamp(1, 64);
     Json(json!({ "events": st.events.recent(limit) })).into_response()
+}
+
+fn assistant_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(180))
+            .build()
+            .expect("assistant proxy http client")
+    })
+}
+
+fn resolved_assistant_url(cfg: &WebConfig) -> String {
+    cfg.assistant_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8788")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
+    cfg.tv_gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8765")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+async fn proxy_json_get(url: String, timeout_secs: u64) -> Value {
+    match assistant_http_client()
+        .get(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<Value>().await {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") }),
+        },
+        Err(e) => json!({ "ok": false, "error": format!("unreachable: {e}") }),
+    }
+}
+
+async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (StatusCode, Value) {
+    match assistant_http_client()
+        .post(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let body = match resp.json::<Value>().await {
+                Ok(v) => v,
+                Err(e) => {
+                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
+                }
+            };
+            (status, body)
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            json!({ "ok": false, "error": format!("upstream unreachable: {e}") }),
+        ),
+    }
+}
+
+async fn api_assistant_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let a_url = format!("{}/health", resolved_assistant_url(&st.cfg));
+    let tv_url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
+    let (assistant, tv_alerts) = tokio::join!(proxy_json_get(a_url, 5), proxy_json_get(tv_url, 5));
+    Json(json!({
+        "ok": true,
+        "assistant": assistant,
+        "tv_alerts": tv_alerts,
+    }))
+    .into_response()
+}
+
+async fn api_assistant_diagnose(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+    }
+    let url = format!("{}/v1/diagnose", resolved_assistant_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, body, 110).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn api_assistant_repair(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+    }
+    let url = format!("{}/v1/repair", resolved_assistant_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, body, 175).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn assistant_proxy_get(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    path: &str,
+    timeout_secs: u64,
+) -> Response {
+    if !check_auth(&st.cfg, headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    Json(proxy_json_get(url, timeout_secs).await).into_response()
+}
+
+async fn assistant_proxy_post(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    path: &str,
+    body: Value,
+    timeout_secs: u64,
+) -> Response {
+    if !check_auth(&st.cfg, headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    let (status, payload) = proxy_json_post(url, body, timeout_secs).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn api_assistant_config_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/config", 8).await
+}
+
+async fn api_assistant_config_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/config", body, 15).await
+}
+
+async fn api_assistant_install(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/backends/install", body, 15).await
+}
+
+async fn api_assistant_install_status(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/backends/install/status", 8).await
+}
+
+async fn api_assistant_auth_start(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/auth/start", json!({}), 25).await
+}
+
+async fn api_assistant_auth_submit(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/auth/submit", body, 35).await
+}
+
+async fn api_assistant_auth_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/auth/status", 8).await
+}
+
+async fn api_assistant_ollama_pull(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/ollama/pull", body, 15).await
+}
+
+async fn api_tv_alerts_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
+    Json(proxy_json_get(url, 5).await).into_response()
+}
+
+async fn api_tv_alerts_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts", resolved_tv_gateway_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, body, 6).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn api_tv_alerts_clear(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let clean_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(80)
+        .collect();
+    if clean_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "invalid alert id");
+    }
+    let url = format!(
+        "{}/v1/alerts/{clean_id}/clear",
+        resolved_tv_gateway_url(&st.cfg)
+    );
+    let (status, payload) = proxy_json_post(url, json!({}), 6).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn api_tv_alerts_clear_all(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts/clear-all", resolved_tv_gateway_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, json!({}), 6).await;
+    (status, Json(payload)).into_response()
 }
 
 async fn ws_events(
@@ -2401,6 +3726,7 @@ impl Module for WebServerModule {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        validate_web_bind_security(&self.state.cfg)?;
         let addr = self.state.cfg.bind_addr.clone();
         let app = build_router(self.state.clone(), self.media_router.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -2516,6 +3842,23 @@ mod tests {
             self.transfers.write().await.push(info.clone());
             Ok(info)
         }
+        async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
+            Ok(json!({ "info": { "info_hash": info_hash }, "trackers": [], "peers": [] }))
+        }
+        async fn transfer_routing_status(&self) -> Result<Value> {
+            Ok(json!({
+                "default_backend": "native_bt",
+                "tracker_routes": { "passthepopcorn.me": "qbittorrent" },
+                "registered_backends": ["qbittorrent", "native_bt"]
+            }))
+        }
+        async fn migrate_transfers(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true),
+                "planned": 1,
+                "migrated": 0
+            }))
+        }
         async fn control_transfer(
             &self,
             _info_hash: &str,
@@ -2578,6 +3921,105 @@ mod tests {
                 ));
             }
             Ok(json!({ "dry_run": dry_run.unwrap_or(true) }))
+        }
+        async fn tv_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+            Ok(json!({ "dry_run": dry_run.unwrap_or(true), "grabbed": [] }))
+        }
+        async fn tv_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+            Ok(json!({ "refreshed": 1, "item_id": item_id }))
+        }
+        async fn sonarr_compat_lookup(&self, term: &str) -> Result<Value> {
+            Ok(json!([{ "title": term, "tvdbId": 371980 }]))
+        }
+        async fn sonarr_compat_series_list(&self, _tvdb_id: Option<u64>) -> Result<Value> {
+            Ok(json!([{ "id": 15, "title": "Severance", "tvdbId": 371980, "qualityProfileId": 7 }]))
+        }
+        async fn sonarr_compat_series_get(&self, id: u64) -> Result<Value> {
+            Ok(json!({ "id": id, "title": "Severance", "tvdbId": 371980, "qualityProfileId": 7 }))
+        }
+        async fn sonarr_compat_series_add(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "id": 16, "title": body["title"], "tvdbId": body["tvdbId"] }))
+        }
+        async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn sonarr_compat_episodes(
+            &self,
+            series_id: Option<u64>,
+            _episode_ids: Option<Vec<u64>>,
+            _episode_file_id: Option<u64>,
+            _include_episode_file: bool,
+        ) -> Result<Value> {
+            Ok(json!([{ "id": 101, "seriesId": series_id.unwrap_or(15), "episodeFileId": 999 }]))
+        }
+        async fn sonarr_compat_episode_update(&self, id: u64, body: Value) -> Result<Value> {
+            Ok(json!({ "id": id, "monitored": body["monitored"] }))
+        }
+        async fn sonarr_compat_episode_files(
+            &self,
+            series_id: Option<u64>,
+            _file_ids: Option<Vec<u64>>,
+        ) -> Result<Value> {
+            Ok(
+                json!([{ "id": 999, "seriesId": series_id.unwrap_or(15), "path": "/data/Library/tv/Severance/Season 01/S01E01.mkv" }]),
+            )
+        }
+        async fn sonarr_compat_root_folders(&self) -> Result<Value> {
+            Ok(json!([{ "id": 1, "path": "/data/Library/tv", "accessible": true }]))
+        }
+        async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
+            Ok(json!([{ "id": 7, "name": "HD-720p First TV" }]))
+        }
+        async fn sonarr_compat_tags(&self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn sonarr_compat_tag_create(&self, label: &str) -> Result<Value> {
+            Ok(json!({ "id": 11, "label": label }))
+        }
+        async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
+            Ok(json!({ "ok": true, "command": body["name"] }))
+        }
+        async fn sonarr_compat_release_push(&self, _body: Value) -> Result<Value> {
+            Ok(json!([{ "approved": true, "rejections": [] }]))
+        }
+        async fn sonarr_compat_queue(&self) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 0, "records": [] }))
+        }
+        async fn sonarr_compat_history(&self, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
+            Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 0, "records": [] }))
+        }
+        async fn youtube_status(&self) -> Result<Value> {
+            Ok(json!({
+                "module_enabled": true,
+                "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
+            }))
+        }
+        async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+            Ok(json!({
+                "total": 1,
+                "count": 1,
+                "query": query,
+                "items": [{ "channel_id": "UC_TEST", "title": "Test Channel", "download_enabled": false }]
+            }))
+        }
+        async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "updated": req.get("channel_ids").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "download_enabled": req.get("download_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            }))
+        }
+        async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "queued": true, "req": req }))
+        }
+        async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
+            if state == "valid-state" && code == "auth-code" {
+                Ok(json!({ "status": "connected", "account": { "account_label": "Demo Account" } }))
+            } else {
+                Err(MonarrError::Policy("invalid OAuth state".into()))
+            }
         }
     }
 
@@ -3734,6 +5176,7 @@ mod tests {
                 _start: Option<&str>,
                 _end: Option<&str>,
                 include_unmonitored: bool,
+                _horizon_overlay: Option<&str>,
             ) -> Result<Value> {
                 Ok(
                     json!({ "include_unmonitored": include_unmonitored, "count": 1, "items": [{ "event_type": "episode_air" }] }),
@@ -3806,6 +5249,38 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
+            async fn youtube_status(&self) -> Result<Value> {
+                Ok(json!({
+                    "module_enabled": true,
+                    "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
+                }))
+            }
+            async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+                Ok(json!({
+                    "total": 1,
+                    "count": 1,
+                    "query": query,
+                    "items": [{ "channel_id": "UC_TEST", "title": "Test Channel", "download_enabled": false }]
+                }))
+            }
+            async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+                Ok(json!({
+                    "updated": req.get("channel_ids").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                    "download_enabled": req.get("download_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                }))
+            }
+            async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "queued": true, "req": req }))
+            }
+            async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
+                if state == "valid-state" && code == "auth-code" {
+                    Ok(
+                        json!({ "status": "connected", "account": { "account_label": "Demo Account" } }),
+                    )
+                } else {
+                    Err(MonarrError::Policy("invalid OAuth state".into()))
+                }
+            }
         }
 
         let app = build_router(
@@ -3848,7 +5323,7 @@ mod tests {
             Some("no-cache")
         );
         let html = String::from_utf8(
-            axum::body::to_bytes(ui.into_body(), 262_144)
+            axum::body::to_bytes(ui.into_body(), 524_288)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -4173,6 +5648,38 @@ mod tests {
                 Ok(
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
+            }
+            async fn youtube_status(&self) -> Result<Value> {
+                Ok(json!({
+                    "module_enabled": true,
+                    "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
+                }))
+            }
+            async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+                Ok(json!({
+                    "total": 1,
+                    "count": 1,
+                    "query": query,
+                    "items": [{ "channel_id": "UC_TEST", "title": "Test Channel", "download_enabled": false }]
+                }))
+            }
+            async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+                Ok(json!({
+                    "updated": req.get("channel_ids").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                    "download_enabled": req.get("download_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                }))
+            }
+            async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "queued": true, "req": req }))
+            }
+            async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
+                if state == "valid-state" && code == "auth-code" {
+                    Ok(
+                        json!({ "status": "connected", "account": { "account_label": "Demo Account" } }),
+                    )
+                } else {
+                    Err(MonarrError::Policy("invalid OAuth state".into()))
+                }
             }
         }
 
@@ -4654,9 +6161,33 @@ mod tests {
 
     #[test]
     fn rendered_dashboard_contains_multi_view_calendar_and_inlined_assets() {
+        assert!(
+            UI_APP_CSS.contains(":root {") || UI_APP_CSS.contains(":root{"),
+            "app.css must contain valid :root selector block"
+        );
+        assert!(
+            !UI_APP_CSS.contains(":root--bg:"),
+            "app.css appears corrupted with stripped CSS braces"
+        );
+        let open_braces = UI_APP_CSS.matches('{').count();
+        let close_braces = UI_APP_CSS.matches('}').count();
+        assert_eq!(
+            open_braces, close_braces,
+            "app.css must have balanced CSS braces ({open_braces} != {close_braces})"
+        );
+        assert!(
+            open_braces >= 350,
+            "expected >=350 CSS rule blocks in app.css, found {open_braces}"
+        );
+        assert!(
+            UI_APP_CSS.contains("flex-shrink: 0"),
+            "app.css must prevent flex event items from shrinking into slivers"
+        );
         let html = RENDERED_DASHBOARD_HTML.as_str();
         assert!(!html.contains("/*__MONARR_CSS__*/"));
         assert!(!html.contains("/*__MONARR_JS__*/"));
+        assert!(!html.contains(r#"data-tab="horizon""#));
+        assert!(!html.contains(r#"id="tab-horizon""#));
         for marker in [
             r#"data-cal-view="month""#,
             r#"data-cal-view="week""#,
@@ -4664,13 +6195,503 @@ mod tests {
             r#"data-cal-view="forecast""#,
             r#"id="cal-stage""#,
             r#"id="cal-status-chips""#,
+            r#"id="cal-horizon-mode""#,
+            r#"id="cal-radar-ops-btn""#,
+            r#"id="horizon-drawer""#,
+            r#"id="ui-scale-label""#,
+            r#"id="tv-nag-banner""#,
+            r#"id="help-assistant-modal""#,
             ".cal-month-layout",
+            ".cal-radar-new",
             "function classifyCalendarItem",
+            "function collapseBingeDrops",
+            "function renderHeatMeter",
+            "window.stepUiScale",
+            "window.openHelpAssistant",
         ] {
             assert!(
                 html.contains(marker),
                 "expected rendered dashboard HTML to contain '{marker}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bt_control_routing_and_migration_endpoints_coexist_with_hash_routes() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let routing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/routing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(routing_resp.status(), StatusCode::OK);
+        let routing_bytes = axum::body::to_bytes(routing_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let routing_json: Value = serde_json::from_slice(&routing_bytes).unwrap();
+        assert_eq!(
+            routing_json["tracker_routes"]["passthepopcorn.me"],
+            "qbittorrent"
+        );
+
+        let inspect_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/deadbeef1234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspect_resp.status(), StatusCode::OK);
+        let inspect_bytes = axum::body::to_bytes(inspect_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let inspect_json: Value = serde_json::from_slice(&inspect_bytes).unwrap();
+        assert_eq!(inspect_json["info"]["info_hash"], "deadbeef1234");
+
+        let mig_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/migrate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source_backend": "qbittorrent",
+                            "target_backend": "native_bt"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mig_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_disabled_by_default_and_serves_v3_routes_with_apikey_when_enabled() {
+        let disabled_app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r404 = disabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("main-token")),
+                    enable_sonarr_compat: true,
+                    sonarr_compat_api_key: Some(SecretString::new("sonarr-shim-key")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (uri, header_key) in [
+            ("/sonarr/api", true),
+            ("/sonarr/api/v3/system/status", true),
+            ("/sonarr/api/v3/rootfolder", true),
+            ("/sonarr/api/v3/rootFolder", true),
+            ("/sonarr/api/v3/qualityprofile", true),
+            ("/sonarr/api/v3/qualityProfile", true),
+            ("/sonarr/api/v3/profile", true),
+            ("/sonarr/api/v3/series", true),
+            ("/sonarr/api/v3/series/", true),
+            ("/sonarr/api/v3/episode?seriesId=15", true),
+            ("/sonarr/api/v3/episodefile?seriesId=15", true),
+            ("/sonarr/api/v3/episodeFile?seriesId=15", true),
+            ("/sonarr/api/v3/queue?apikey=sonarr-shim-key", false),
+            (
+                "/sonarr/api/v3/wanted/missing?apikey=sonarr-shim-key",
+                false,
+            ),
+        ] {
+            let mut rb = Request::builder().uri(uri);
+            if header_key {
+                rb = rb.header("X-Api-Key", "sonarr-shim-key");
+            }
+            let resp = app
+                .clone()
+                .oneshot(rb.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed GET {uri}");
+        }
+
+        let put_series_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/sonarr/api/v3/series")
+                    .header("X-Api-Key", "sonarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "id": 15, "monitored": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_series_resp.status(), StatusCode::OK);
+
+        let ep_mon_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/sonarr/api/v3/episode/monitor")
+                    .header("X-Api-Key", "sonarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "episodeIds": [101], "monitored": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ep_mon_resp.status(), StatusCode::OK);
+
+        let cmd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/sonarr/api/v3/command")
+                    .header("X-Api-Key", "sonarr-shim-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "name": "RssSync" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::CREATED);
+        let cmd_bytes = axum::body::to_bytes(cmd_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let cmd_json: Value = serde_json::from_slice(&cmd_bytes).unwrap();
+        assert_eq!(cmd_json["status"], "completed");
+
+        let rss_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tv/rss-sync?dry_run=true")
+                    .header(header::AUTHORIZATION, "Bearer main-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rss_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn youtube_endpoints_enforce_auth_and_handle_bulk_select_grab_and_oauth_callback() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("secret")),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Unauthenticated status & bulk-select must fail closed
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/youtube/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated status & channels
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/youtube/status")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+
+        let bulk_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/channels/bulk-select")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "channel_ids": ["UC1", "UC2"], "download_enabled": true })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bulk_resp.status(), StatusCode::OK);
+        let bulk_bytes = axum::body::to_bytes(bulk_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let bulk_json: Value = serde_json::from_slice(&bulk_bytes).unwrap();
+        assert_eq!(bulk_json["updated"], 2);
+
+        let grab_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/grab")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "quality": "1080p" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grab_resp.status(), StatusCode::CREATED);
+
+        // OAuth callback renders HTML without Bearer header, authenticated by state
+        let cb_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/youtube/oauth/callback?code=auth-code&state=valid-state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_ok.status(), StatusCode::OK);
+        let cb_html = String::from_utf8_lossy(
+            &axum::body::to_bytes(cb_ok.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(cb_html.contains("Demo Account"));
+    }
+
+    #[tokio::test]
+    async fn wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_redaction() {
+        // 1. Fail-closed non-loopback bind check.
+        let unauth_non_loop = WebConfig {
+            bind_addr: "0.0.0.0:8787".into(),
+            auth_token: None,
+            allow_unauthenticated_non_loopback: false,
+            ..Default::default()
+        };
+        assert!(validate_web_bind_security(&unauth_non_loop).is_err());
+        let allowed_with_token = WebConfig {
+            bind_addr: "0.0.0.0:8787".into(),
+            auth_token: Some(SecretString::new("tok")),
+            ..Default::default()
+        };
+        assert!(validate_web_bind_security(&allowed_with_token).is_ok());
+        assert!(validate_web_bind_security(&WebConfig::default()).is_ok());
+
+        // 2. Search URL caching & redaction preserves grab resolution.
+        let mut search_payload = json!({
+            "results": [{
+                "id": "99001",
+                "indexer_id": "btn-rpc",
+                "title": "Severance.S02E01.1080p",
+                "download_url": "https://broadcasthe.net/torrents.php?action=download&id=99001&authkey=ak_secret&torrent_pass=tp_secret"
+            }]
+        });
+        cache_and_redact_search_urls(&mut search_payload);
+        let red_str = search_payload.to_string();
+        assert!(!red_str.contains("ak_secret"));
+        assert!(!red_str.contains("tp_secret"));
+        assert!(red_str.contains("REDACTED"));
+
+        let mut grab_req = json!({
+            "candidate": search_payload["results"][0].clone()
+        });
+        resolve_cached_search_url(&mut grab_req);
+        assert!(grab_req["candidate"]["download_url"]
+            .as_str()
+            .unwrap()
+            .contains("ak_secret"));
+
+        // 3. Dedicated McpConfig::auth_token + SameSite=Strict + CSRF + /media non-loopback auth.
+        let mut monarr_cfg = MonarrConfig::default();
+        monarr_cfg.web.auth_token = Some(SecretString::new("web-secret"));
+        monarr_cfg.web.enable_mcp_http = true;
+        monarr_cfg.web.enable_qbit_compat = true;
+        monarr_cfg.mcp.auth_token = Some(SecretString::new("dedicated-mcp-secret"));
+        let control = Arc::new(TestControl::with_cfg(monarr_cfg.clone()));
+        let mcp = McpServer::with_config(
+            Arc::clone(&control) as Arc<dyn ControlPlane>,
+            monarr_cfg.mcp.clone(),
+        );
+        let state = WebAppState {
+            cfg: monarr_cfg.web.clone(),
+            control,
+            mcp: Some(mcp),
+            events: EventBus::default(),
+        };
+        let media_router = Router::new().route("/test.mkv", get(|| async { "ok" }));
+        let app = build_router(state, Some(media_router));
+
+        // qBit login sets SameSite=Strict on SID cookie.
+        let qbit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/auth/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=web-secret"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let set_cookie = qbit_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("SameSite=Strict"));
+
+        // /mcp refuses web-secret when McpConfig::auth_token is configured, accepts dedicated token.
+        let mcp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_bad.status(), StatusCode::UNAUTHORIZED);
+
+        let mcp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer dedicated-mcp-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_ok.status(), StatusCode::OK);
+
+        // Cross-origin POST blocked by CSRF middleware.
+        let csrf_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::HOST, "localhost:8787")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_bad.status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback /media/* without auth is rejected (401); with Bearer token is allowed.
+        let mut media_unauth_req = Request::builder()
+            .uri("/media/test.mkv")
+            .body(Body::empty())
+            .unwrap();
+        media_unauth_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 5555))));
+        let media_unauth = app.clone().oneshot(media_unauth_req).await.unwrap();
+        assert_eq!(media_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let mut media_auth_req = Request::builder()
+            .uri("/media/test.mkv")
+            .header(header::AUTHORIZATION, "Bearer web-secret")
+            .body(Body::empty())
+            .unwrap();
+        media_auth_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 5555))));
+        let media_auth = app.oneshot(media_auth_req).await.unwrap();
+        assert_eq!(media_auth.status(), StatusCode::OK);
     }
 }

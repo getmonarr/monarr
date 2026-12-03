@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tracing::warn;
 use walkdir::{DirEntry, WalkDir};
 
 #[cfg(unix)]
@@ -164,8 +165,19 @@ impl StorageEngine {
             let _ = fs::remove_file(&tmp_dest);
         }
 
+        let effective_mode = if mode == ImportMode::Move && source_transfer_hash.is_some() {
+            warn!(
+                source = %source.display(),
+                dest = %dest.display(),
+                "refusing ImportMode::Move for active transfer source (BTN/private H&R protection); falling back to HardlinkOrCopy"
+            );
+            ImportMode::HardlinkOrCopy
+        } else {
+            mode
+        };
+
         let (mut hardlinked, mut copied, mut moved) = (false, false, false);
-        match mode {
+        match effective_mode {
             ImportMode::Hardlink => {
                 fs::hard_link(source, &tmp_dest).map_err(|e| {
                     MonarrError::Storage(format!(
@@ -632,5 +644,32 @@ mod tests {
         assert_eq!(report.stats.total_bytes, 4096 * 2 + 2048);
         assert_eq!(report.stats.unique_bytes, 4096 + 2048);
         assert_eq!(report.stats.saved_bytes, 4096);
+    }
+
+    #[tokio::test]
+    async fn move_mode_falls_back_to_hardlink_when_transfer_hash_present() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let src = dir.path().join("downloads/Show.S01E01.mkv");
+        let dest = dir.path().join("library/Show/Season 01/Show - S01E01.mkv");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"seeding-payload").unwrap();
+
+        let outcome = storage
+            .import_file(
+                &src,
+                &dest,
+                ImportMode::Move,
+                Some("0123456789abcdef".to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert!(!outcome.moved);
+        assert!(outcome.hardlinked || outcome.copied);
+        assert!(src.exists(), "seeding source must remain untouched");
+        assert!(dest.exists());
     }
 }

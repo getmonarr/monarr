@@ -17,7 +17,10 @@ use monarr_core::SearchQuery;
     feature = "crossseed",
     feature = "guardian"
 ))]
-use monarr_core::{AddTransferRequest, TransferAction, TransferInfo};
+use monarr_core::{
+    AddTransferRequest, TransferAction, TransferBackend, TransferBackendKind, TransferFilePriority,
+    TransferInfo, TransferMigrationRequest, TransferTuningPatch,
+};
 #[cfg(any(
     feature = "media-tv",
     feature = "media-movies",
@@ -36,6 +39,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 #[cfg(feature = "bt-external")]
 use monarr_arr::lifecycle::cleanuperr::CleanuperrEngine;
@@ -110,20 +114,21 @@ use monarr_usenet::UsenetEngine;
 #[cfg(feature = "web")]
 use monarr_web::{WebAppState, WebServerModule};
 
-#[cfg(any(
-    feature = "bt-native",
-    feature = "bt-external",
-    feature = "usenet",
-    feature = "crossseed",
-    feature = "guardian"
-))]
-use monarr_core::TransferBackend;
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct IrcBridgeTelemetry {
+    pub replies_relayed: u64,
+    pub replies_rejected: u64,
+    pub last_poll_at: Option<String>,
+    pub last_reply_at: Option<String>,
+    pub last_error: Option<String>,
+}
 
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
     pub storage: StorageEngine,
     pub registry: ModuleRegistry,
+    pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
 
     #[cfg(feature = "indexers")]
     pub indexers: IndexerHub,
@@ -135,6 +140,8 @@ pub struct MonarrRuntime {
         feature = "guardian"
     ))]
     pub transfers: TransferRouter,
+    #[cfg(feature = "bt-native")]
+    pub bt_native: NativeBtEngine,
     #[cfg(any(
         feature = "media-tv",
         feature = "media-movies",
@@ -175,14 +182,52 @@ pub struct MonarrRuntime {
     pub dispatcharr: LiveTvEngine,
     #[cfg(feature = "horizon")]
     pub horizon: Arc<HorizonEngine>,
+    #[cfg(feature = "racer")]
+    pub racer: RacerEngine,
+    #[cfg(feature = "media-feeds")]
+    pub youtube: monarr_arr::domains::youtube::YouTubeEngine,
 }
 
 impl MonarrRuntime {
-    pub async fn build(cfg: MonarrConfig) -> Result<Arc<Self>> {
+    pub async fn build(mut cfg: MonarrConfig) -> Result<Arc<Self>> {
         let db = Database::open(&cfg.resolved_db_path())?;
+        if let Ok(Some(val)) = db.get_kv("clients:tracker_routes").await {
+            if let Ok(routes) = serde_json::from_value::<
+                std::collections::BTreeMap<String, monarr_core::TransferBackendKind>,
+            >(val)
+            {
+                cfg.clients.tracker_routes = routes;
+            }
+        }
+        if let Ok(Some(val)) = db.get_kv("clients:default_backend").await {
+            if let Ok(kind) = serde_json::from_value::<monarr_core::TransferBackendKind>(val) {
+                cfg.clients.default_backend = kind;
+            }
+        }
+        match crate::email::load_email_config_from_db(&db).await {
+            Ok(Some(saved_email)) => {
+                cfg.email = saved_email;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "failed to load persisted email_config from database");
+            }
+        }
+        match crate::email::load_irc_bridge_config_from_db(&db).await {
+            Ok(Some(saved_bridge)) => {
+                cfg.racer.irc_bridge = saved_bridge;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "failed to load persisted irc_email_bridge from database");
+            }
+        }
         let storage = StorageEngine::new(db.clone());
         let events = EventBus::default();
         let cancel = CancellationToken::new();
+        let email_cancel = cancel.clone();
+        let bridge_cancel = cancel.clone();
+        let email_events = events.clone();
         let registry = ModuleRegistry::new(events.clone(), cancel);
 
         #[cfg(feature = "indexers")]
@@ -210,7 +255,7 @@ impl MonarrRuntime {
         let transfers = TransferRouter::new(cfg.clients.clone());
 
         #[cfg(feature = "bt-native")]
-        {
+        let bt_native = {
             let bt = NativeBtEngine::new(
                 cfg.bt_native.clone(),
                 db.clone(),
@@ -219,9 +264,13 @@ impl MonarrRuntime {
             )?;
             transfers.register_backend(Arc::new(bt.clone())).await;
             registry
-                .register(Arc::new(bt), cfg.modules.is_enabled(ModuleId::BtNative))
+                .register(
+                    Arc::new(bt.clone()),
+                    cfg.modules.is_enabled(ModuleId::BtNative),
+                )
                 .await;
-        }
+            bt
+        };
 
         #[cfg(feature = "bt-external")]
         {
@@ -239,7 +288,10 @@ impl MonarrRuntime {
             }
             registry
                 .register(
-                    Arc::new(ExternalClientsModule::new(transfers.clone())),
+                    Arc::new(ExternalClientsModule::with_events(
+                        transfers.clone(),
+                        events.clone(),
+                    )),
                     cfg.modules.is_enabled(ModuleId::BtExternal),
                 )
                 .await;
@@ -346,9 +398,11 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "racer")]
+        let racer = RacerEngine::new(cfg.racer.clone(), events.clone());
+        #[cfg(feature = "racer")]
         registry
             .register(
-                Arc::new(RacerEngine::new(cfg.racer.clone(), events.clone())),
+                Arc::new(racer.clone()),
                 cfg.modules.is_enabled(ModuleId::Racer),
             )
             .await;
@@ -408,11 +462,16 @@ impl MonarrRuntime {
             )
             .await;
         #[cfg(feature = "media-feeds")]
+        let youtube = monarr_arr::domains::youtube::YouTubeEngine::new(
+            cfg.arr.feeds.clone(),
+            db.clone(),
+            events.clone(),
+        );
+        #[cfg(feature = "media-feeds")]
         registry
             .register(
                 Arc::new(monarr_arr::domains::feeds::FeedsMediaModule::new(
-                    db.clone(),
-                    cfg.arr.feeds.clone(),
+                    youtube.clone(),
                 )),
                 cfg.modules.is_enabled(ModuleId::MediaFeeds),
             )
@@ -546,11 +605,13 @@ impl MonarrRuntime {
             )
             .await;
 
+        let irc_bridge_telemetry = Arc::new(std::sync::Mutex::new(IrcBridgeTelemetry::default()));
         let runtime = Arc::new(Self {
             config: shared_cfg,
             db,
             storage,
             registry: registry.clone(),
+            irc_bridge_telemetry,
             #[cfg(feature = "indexers")]
             indexers,
             #[cfg(any(
@@ -561,6 +622,8 @@ impl MonarrRuntime {
                 feature = "guardian"
             ))]
             transfers,
+            #[cfg(feature = "bt-native")]
+            bt_native,
             #[cfg(any(
                 feature = "media-tv",
                 feature = "media-movies",
@@ -601,6 +664,10 @@ impl MonarrRuntime {
             dispatcharr,
             #[cfg(feature = "horizon")]
             horizon,
+            #[cfg(feature = "racer")]
+            racer,
+            #[cfg(feature = "media-feeds")]
+            youtube,
         });
 
         #[cfg(feature = "mcp")]
@@ -647,6 +714,380 @@ impl MonarrRuntime {
                 .await;
         }
 
+        // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
+        let email_cfg_handle = Arc::clone(&runtime.config);
+        let email_db = runtime.db.clone();
+        tokio::spawn(async move {
+            let mut rx = email_events.subscribe();
+            loop {
+                tokio::select! {
+                    _ = email_cancel.cancelled() => break,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(monarr_core::MonarrEvent::IrcMentioned {
+                                network,
+                                channel,
+                                sender,
+                                is_direct_message,
+                                message,
+                                context_lines,
+                                at,
+                            }) => {
+                                let cfg_snapshot = email_cfg_handle.read().await.clone();
+                                let bcfg = cfg_snapshot.racer.irc_bridge.clone();
+                                if bcfg.enabled {
+                                    let recipients = if !bcfg.notify_to.is_empty() {
+                                        bcfg.notify_to.clone()
+                                    } else {
+                                        cfg_snapshot.email.notify_to.clone()
+                                    };
+                                    let from_opt = bcfg
+                                        .bridge_address
+                                        .as_deref()
+                                        .or(bcfg.username.as_deref())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+                                    let pass_opt = bcfg
+                                        .password
+                                        .as_ref()
+                                        .map(|s| s.expose_secret().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    let smtp_opt = bcfg
+                                        .smtp_host
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+
+                                    if let (Some(from_addr), Some(password), Some(smtp_host)) =
+                                        (from_opt, pass_opt, smtp_opt)
+                                    {
+                                        if !recipients.is_empty() {
+                                            let db_clone = email_db.clone();
+                                            let assistant_url = cfg_snapshot
+                                                .web
+                                                .assistant_url
+                                                .clone()
+                                                .unwrap_or_else(|| "http://127.0.0.1:8788".into());
+                                            let own_nick = cfg_snapshot
+                                                .racer
+                                                .irc_networks
+                                                .iter()
+                                                .find(|n| n.name.eq_ignore_ascii_case(&network))
+                                                .map(|n| n.nick.clone())
+                                                .unwrap_or_else(|| "testusr".into());
+                                            tokio::spawn(async move {
+                                                let thread_id: String =
+                                                    uuid::Uuid::new_v4().simple().to_string()[..8]
+                                                        .to_string();
+                                                let target = if is_direct_message {
+                                                    sender.clone()
+                                                } else {
+                                                    channel.clone()
+                                                };
+                                                let _ = crate::email::save_irc_bridge_thread(
+                                                    &db_clone,
+                                                    crate::email::IrcBridgeThread {
+                                                        thread_id: thread_id.clone(),
+                                                        network: network.clone(),
+                                                        target,
+                                                        is_dm: is_direct_message,
+                                                        original_sender: sender.clone(),
+                                                        created_at: at.to_rfc3339(),
+                                                    },
+                                                )
+                                                .await;
+
+                                                let keep_n = bcfg.context_lines.clamp(5, 50);
+                                                let slice_start =
+                                                    context_lines.len().saturating_sub(keep_n);
+                                                let tail_ctx = &context_lines[slice_start..];
+                                                let ai_summary = if bcfg.summarize_with_assistant {
+                                                    crate::email::summarize_irc_context_via_assistant(
+                                                        &assistant_url,
+                                                        &json!({
+                                                            "network": network,
+                                                            "channel": channel,
+                                                            "nick": own_nick,
+                                                            "sender": sender,
+                                                            "is_direct_message": is_direct_message,
+                                                            "trigger_message": message,
+                                                            "context_lines": tail_ctx,
+                                                        }),
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                } else {
+                                                    None
+                                                };
+
+                                                let (subject, body) =
+                                                    crate::email::format_irc_bridge_email(
+                                                        &network,
+                                                        &channel,
+                                                        &sender,
+                                                        is_direct_message,
+                                                        &message,
+                                                        tail_ctx,
+                                                        ai_summary.as_deref(),
+                                                        &thread_id,
+                                                    );
+                                                let domain = from_addr
+                                                    .split_once('@')
+                                                    .map(|(_, d)| d)
+                                                    .unwrap_or("localhost");
+                                                let msg_id = format!("<irc-{thread_id}@{domain}>");
+                                                let username = bcfg
+                                                    .username
+                                                    .as_deref()
+                                                    .unwrap_or(&from_addr);
+                                                if let Err(err) =
+                                                    crate::email::send_smtp_email_custom(
+                                                        &smtp_host,
+                                                        bcfg.smtp_port,
+                                                        bcfg.smtp_tls,
+                                                        bcfg.display_name.as_deref(),
+                                                        &from_addr,
+                                                        username,
+                                                        &password,
+                                                        &recipients,
+                                                        &subject,
+                                                        &body,
+                                                        Some(&from_addr),
+                                                        Some(&msg_id),
+                                                    )
+                                                    .await
+                                                {
+                                                    warn!(error = %err, subject = %subject, "failed to send IRC bridge notification email");
+                                                }
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                // Fallback to general email notifier if dedicated IRC bridge is disabled
+                                let ev = monarr_core::MonarrEvent::IrcMentioned {
+                                    network,
+                                    channel,
+                                    sender,
+                                    is_direct_message,
+                                    message,
+                                    context_lines,
+                                    at,
+                                };
+                                let Some((subject, body)) = crate::email::format_event_notification(&ev) else {
+                                    continue;
+                                };
+                                let email_cfg = cfg_snapshot.email;
+                                if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
+                                    continue;
+                                }
+                                tokio::spawn(async move {
+                                    if let Err(err) = crate::email::send_smtp_email(&email_cfg, None, &subject, &body).await {
+                                        warn!(error = %err, subject = %subject, "failed to send event notification email");
+                                    }
+                                });
+                            }
+                            Ok(ev) => {
+                                let Some((subject, body)) = crate::email::format_event_notification(&ev) else {
+                                    continue;
+                                };
+                                let email_cfg = email_cfg_handle.read().await.email.clone();
+                                if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
+                                    continue;
+                                }
+                                tokio::spawn(async move {
+                                    if let Err(err) = crate::email::send_smtp_email(&email_cfg, None, &subject, &body).await {
+                                        warn!(error = %err, subject = %subject, "failed to send event notification email");
+                                    }
+                                });
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "email notification event subscriber lagged");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Background IMAP reply poller for irc@ email-to-IRC bridge (strict sender/DKIM + thread verification).
+        #[cfg(feature = "racer")]
+        {
+            let poll_cfg = Arc::clone(&runtime.config);
+            let poll_db = runtime.db.clone();
+            let poll_racer = runtime.racer.clone();
+            let poll_tel = Arc::clone(&runtime.irc_bridge_telemetry);
+            tokio::spawn(async move {
+                loop {
+                    let bcfg = poll_cfg.read().await.racer.irc_bridge.clone();
+                    let sleep_secs = if bcfg.enabled {
+                        bcfg.poll_interval_secs.max(10)
+                    } else {
+                        30
+                    };
+
+                    if bcfg.enabled {
+                        let poll_ts = chrono::Utc::now().to_rfc3339();
+                        match crate::email::fetch_unseen_imap_messages(&bcfg).await {
+                            Ok(messages) => {
+                                {
+                                    let mut guard =
+                                        poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.last_poll_at = Some(poll_ts);
+                                    guard.last_error = None;
+                                }
+                                if !messages.is_empty() {
+                                    let mut seen_uids = crate::email::load_seen_uids(&poll_db)
+                                        .await
+                                        .unwrap_or_default();
+                                    let mut seen_dirty = false;
+                                    let allowed: Vec<String> =
+                                        if !bcfg.allowed_reply_senders.is_empty() {
+                                            bcfg.allowed_reply_senders
+                                                .iter()
+                                                .map(|s| s.trim().to_ascii_lowercase())
+                                                .collect()
+                                        } else {
+                                            bcfg.notify_to
+                                                .iter()
+                                                .map(|s| s.trim().to_ascii_lowercase())
+                                                .collect()
+                                        };
+
+                                    for msg in messages {
+                                        if seen_uids.contains(&msg.uid) {
+                                            continue;
+                                        }
+                                        seen_uids.push(msg.uid);
+                                        seen_dirty = true;
+
+                                        let sender_email = msg
+                                            .from
+                                            .as_deref()
+                                            .and_then(crate::email::extract_bare_email);
+                                        let sender_ok = sender_email
+                                            .as_deref()
+                                            .is_some_and(|e| allowed.iter().any(|a| a == e));
+                                        let auth_ok = crate::email::verify_bridge_sender_auth(
+                                            &msg.auth_results,
+                                            bcfg.require_dkim_or_spf_pass,
+                                        );
+                                        if !sender_ok || !auth_ok {
+                                            let mut guard =
+                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.replies_rejected += 1;
+                                            warn!(
+                                                uid = msg.uid,
+                                                sender_ok,
+                                                auth_ok,
+                                                "rejected inbound IRC bridge email (unauthorized sender or missing DKIM/SPF)"
+                                            );
+                                            continue;
+                                        }
+
+                                        if let Some(auto_reason) =
+                                            crate::email::is_automated_or_bounce_email(&msg)
+                                        {
+                                            let mut guard =
+                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.replies_rejected += 1;
+                                            warn!(
+                                                uid = msg.uid,
+                                                reason = auto_reason,
+                                                "rejected automated/vacation/bounce IRC bridge email"
+                                            );
+                                            continue;
+                                        }
+
+                                        let Some(tid) = crate::email::extract_thread_id(
+                                            msg.in_reply_to.as_deref(),
+                                            msg.references.as_deref(),
+                                            &msg.subject,
+                                        ) else {
+                                            let mut guard =
+                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.replies_rejected += 1;
+                                            warn!(uid = msg.uid, "rejected inbound IRC bridge email without valid thread ID");
+                                            continue;
+                                        };
+
+                                        let Ok(Some(thread)) =
+                                            crate::email::lookup_irc_bridge_thread(&poll_db, &tid)
+                                                .await
+                                        else {
+                                            let mut guard =
+                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.replies_rejected += 1;
+                                            warn!(uid = msg.uid, thread_id = %tid, "unknown IRC bridge thread ID");
+                                            continue;
+                                        };
+
+                                        let reply_lines = crate::email::extract_clean_email_reply(
+                                            &msg.text_body,
+                                            bcfg.max_reply_lines,
+                                        );
+                                        if reply_lines.is_empty() {
+                                            continue;
+                                        }
+
+                                        let reply_proof = monarr_racer::EmailBridgeReplyProof {
+                                            email_uid: msg.uid,
+                                            thread_id: tid.clone(),
+                                            sender_email: sender_email.clone().unwrap_or_default(),
+                                        };
+                                        match poll_racer.send_irc_reply(
+                                            &thread.network,
+                                            &thread.target,
+                                            reply_lines,
+                                            &bcfg.blocked_outbound_channels,
+                                            reply_proof,
+                                        ) {
+                                            Ok(_cnt) => {
+                                                let mut guard = poll_tel
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.replies_relayed += 1;
+                                                guard.last_reply_at =
+                                                    Some(chrono::Utc::now().to_rfc3339());
+                                            }
+                                            Err(err) => {
+                                                let mut guard = poll_tel
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.replies_rejected += 1;
+                                                guard.last_error = Some(err.clone());
+                                                warn!(error = %err, thread_id = %tid, "failed to relay email reply to IRC");
+                                            }
+                                        }
+                                    }
+
+                                    if seen_dirty {
+                                        let _ = crate::email::save_seen_uids(&poll_db, &seen_uids)
+                                            .await;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let mut guard = poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.last_poll_at = Some(poll_ts);
+                                guard.last_error = Some(err.to_string());
+                                warn!(error = %err, "IRC email bridge IMAP poll failed");
+                            }
+                        }
+                    }
+
+                    tokio::select! {
+                        _ = bridge_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
+                    }
+                }
+            });
+        }
+
         Ok(runtime)
     }
 
@@ -674,6 +1115,38 @@ impl MonarrRuntime {
             )));
         }
         Ok(())
+    }
+
+    async fn ensure_tv_mutations_allowed(&self, action: &str) -> Result<()> {
+        let g = &self.config.read().await.general;
+        if g.lock_runtime_mutations && !g.allow_tv_mutations_in_shadow {
+            return Err(MonarrError::Policy(format!(
+                "runtime mutations are locked in config; '{action}' refused"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn ensure_item_mutations_allowed(&self, item_id: &str, action: &str) -> Result<()> {
+        let is_tv = self
+            .db
+            .get_catalog_item(item_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|i| i.kind == MediaKind::Tv);
+        if is_tv {
+            self.ensure_tv_mutations_allowed(action).await
+        } else {
+            self.ensure_mutations_allowed(action).await
+        }
     }
 }
 
@@ -1038,6 +1511,265 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
+        let detail = self.transfers.inspect_transfer(info_hash).await?;
+        serde_json::to_value(detail).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn tune_transfer(&self, info_hash: &str, patch: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("tune_transfer").await?;
+        let parsed: TransferTuningPatch = serde_json::from_value(patch)
+            .map_err(|e| MonarrError::Parse(format!("invalid transfer tune patch: {e}")))?;
+        self.transfers.tune_transfer(info_hash, &parsed).await?;
+        Ok(json!({ "ok": true, "info_hash": info_hash }))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn set_transfer_location(&self, info_hash: &str, path: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("set_transfer_location")
+            .await?;
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Config("location path cannot be empty".into()));
+        }
+        self.transfers
+            .set_location(info_hash, std::path::Path::new(trimmed))
+            .await?;
+        Ok(json!({ "ok": true, "info_hash": info_hash, "location": trimmed }))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn set_transfer_file_priority(
+        &self,
+        info_hash: &str,
+        file_ids: Vec<usize>,
+        priority: u8,
+    ) -> Result<Value> {
+        self.ensure_mutations_allowed("set_transfer_file_priority")
+            .await?;
+        let prio = TransferFilePriority::from_u8(priority).ok_or_else(|| {
+            MonarrError::Config(format!(
+                "invalid file priority {priority}; expected 0 (skip), 1 (normal), 6 (high), or 7 (maximal)"
+            ))
+        })?;
+        self.transfers
+            .set_file_priority(info_hash, &file_ids, prio)
+            .await?;
+        Ok(
+            json!({ "ok": true, "info_hash": info_hash, "file_ids": file_ids, "priority": priority }),
+        )
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn edit_transfer_trackers(&self, info_hash: &str, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("edit_transfer_trackers")
+            .await?;
+        let add: Vec<String> = req
+            .get("add")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let remove: Vec<String> = req
+            .get("remove")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let replace_pair = req
+            .get("replace")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| {
+                let orig = obj.get("orig")?.as_str()?;
+                let new_u = obj.get("new")?.as_str()?;
+                Some((orig, new_u))
+            });
+        self.transfers
+            .edit_trackers(info_hash, &add, &remove, replace_pair)
+            .await?;
+        Ok(json!({ "ok": true, "info_hash": info_hash }))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value> {
+        self.ensure_mutations_allowed("ban_transfer_peers").await?;
+        self.transfers.ban_peers(&peers).await?;
+        Ok(json!({ "ok": true, "banned_count": peers.len() }))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value> {
+        let limits = match update {
+            None => self.transfers.get_global_limits().await?,
+            Some(v) => {
+                self.ensure_mutations_allowed("transfer_global_limits")
+                    .await?;
+                let dl = v.get("download_limit_bps").and_then(|x| x.as_u64());
+                let ul = v.get("upload_limit_bps").and_then(|x| x.as_u64());
+                let alt = v.get("alt_speed_enabled").and_then(|x| x.as_bool());
+                self.transfers.set_global_limits(dl, ul, alt).await?
+            }
+        };
+        serde_json::to_value(limits).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn transfer_routing_status(&self) -> Result<Value> {
+        let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
+        let registered = self.transfers.registered_kinds().await;
+        let versions = self.transfers.client_versions().await;
+        Ok(json!({
+            "default_backend": default_backend,
+            "tracker_routes": tracker_routes,
+            "registered_backends": registered,
+            "clients": versions,
+        }))
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_telemetry(&self) -> Result<Value> {
+        let snap = self.bt_native.telemetry_snapshot().await;
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn update_transfer_route(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("update_transfer_route")
+            .await?;
+        if let Some(def_val) = req.get("default_backend") {
+            let kind: TransferBackendKind = serde_json::from_value(def_val.clone())
+                .map_err(|e| MonarrError::Parse(format!("invalid default_backend: {e}")))?;
+            self.transfers.set_default_backend(kind);
+        }
+        if let Some(rm) = req.get("remove_tracker").and_then(|v| v.as_str()) {
+            self.transfers.remove_tracker_route(rm);
+        }
+        if let Some(tracker) = req.get("tracker").and_then(|v| v.as_str()) {
+            let backend_val = req
+                .get("backend")
+                .ok_or_else(|| MonarrError::Parse("missing 'backend' for tracker route".into()))?;
+            let kind: TransferBackendKind = serde_json::from_value(backend_val.clone())
+                .map_err(|e| MonarrError::Parse(format!("invalid backend: {e}")))?;
+            self.transfers
+                .try_set_tracker_route(tracker.to_string(), kind)?;
+        }
+        if let Some(routes_val) = req.get("tracker_routes") {
+            let map: std::collections::BTreeMap<String, TransferBackendKind> =
+                serde_json::from_value(routes_val.clone())
+                    .map_err(|e| MonarrError::Parse(format!("invalid tracker_routes: {e}")))?;
+            for (k, v) in map {
+                self.transfers.try_set_tracker_route(k, v)?;
+            }
+        }
+
+        let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
+        {
+            let mut cfg = self.config.write().await;
+            cfg.clients.default_backend = default_backend;
+            cfg.clients.tracker_routes = tracker_routes.clone();
+        }
+        let _ = self
+            .db
+            .set_kv(
+                "clients:tracker_routes",
+                &serde_json::to_value(&tracker_routes).unwrap_or_default(),
+            )
+            .await;
+        let _ = self
+            .db
+            .set_kv(
+                "clients:default_backend",
+                &serde_json::to_value(default_backend).unwrap_or_default(),
+            )
+            .await;
+
+        self.transfer_routing_status().await
+    }
+
+    #[cfg(any(
+        feature = "bt-native",
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn migrate_transfers(&self, req: Value) -> Result<Value> {
+        let parsed: TransferMigrationRequest = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid migration request: {e}")))?;
+        if !parsed.dry_run {
+            self.ensure_mutations_allowed("migrate_transfers").await?;
+        }
+        let report = self.transfers.migrate_transfers(&parsed).await?;
+        if !report.flipped_routes.is_empty() {
+            let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
+            {
+                let mut cfg = self.config.write().await;
+                cfg.clients.default_backend = default_backend;
+                cfg.clients.tracker_routes = tracker_routes.clone();
+            }
+            let _ = self
+                .db
+                .set_kv(
+                    "clients:tracker_routes",
+                    &serde_json::to_value(&tracker_routes).unwrap_or_default(),
+                )
+                .await;
+        }
+        serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(any(
         feature = "media-tv",
         feature = "media-movies",
         feature = "media-music",
@@ -1056,9 +1788,13 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn add_library_item(&self, req: Value) -> Result<CatalogItem> {
-        self.ensure_mutations_allowed("add_library_item").await?;
         let parsed: AddCatalogRequest = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
+        if parsed.kind == MediaKind::Tv {
+            self.ensure_tv_mutations_allowed("add_library_item").await?;
+        } else {
+            self.ensure_mutations_allowed("add_library_item").await?;
+        }
         self.media.add_item(parsed).await
     }
 
@@ -1604,7 +2340,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn library_item_grab(&self, item_id: &str, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("library_item_grab").await?;
+        self.ensure_item_mutations_allowed(item_id, "library_item_grab")
+            .await?;
         let candidate: monarr_core::ReleaseCandidate =
             serde_json::from_value(req.get("candidate").cloned().unwrap_or_else(|| req.clone()))
                 .map_err(|e| MonarrError::Parse(format!("invalid candidate payload: {e}")))?;
@@ -2077,7 +2814,8 @@ impl ControlPlane for MonarrRuntime {
         {
             return Err(MonarrError::ModuleUnavailable("media-tv".into()));
         }
-        self.ensure_mutations_allowed("tv_apply_monitoring").await?;
+        self.ensure_tv_mutations_allowed("tv_apply_monitoring")
+            .await?;
         self.media
             .apply_series_monitoring(item_id, monitor_type)
             .await
@@ -2096,7 +2834,7 @@ impl ControlPlane for MonarrRuntime {
         node_id: &str,
         monitored: bool,
     ) -> Result<Value> {
-        self.ensure_mutations_allowed("library_node_monitor")
+        self.ensure_item_mutations_allowed(item_id, "library_node_monitor")
             .await?;
         let node = self
             .media
@@ -2232,6 +2970,7 @@ impl ControlPlane for MonarrRuntime {
         start: Option<&str>,
         end: Option<&str>,
         include_unmonitored: bool,
+        horizon_overlay: Option<&str>,
     ) -> Result<Value> {
         let parse_dt = |s: &str, end_of_day: bool| -> Result<chrono::DateTime<chrono::Utc>> {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
@@ -2270,37 +3009,133 @@ impl ControlPlane for MonarrRuntime {
                     cfg.modules.is_enabled(ModuleId::Horizon),
                 )
             };
-            if merge_cal && dop_enabled {
+            let overlay_mode = horizon_overlay.map(|s| s.trim().to_ascii_lowercase());
+            let should_merge = match overlay_mode.as_deref() {
+                Some("off") => false,
+                Some("premieres") | Some("all") => dop_enabled,
+                _ => merge_cal && dop_enabled,
+            };
+
+            if dop_enabled {
+                if let Ok(st) = self.horizon.status().await {
+                    if let Some(obj) = cal.as_object_mut() {
+                        obj.insert(
+                            "horizon_stats".to_string(),
+                            json!({
+                                "titles_total": st.stats.titles_total,
+                                "open_conflicts": st.stats.open_conflicts,
+                                "upcoming_events": st.stats.upcoming_events,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            if should_merge {
+                let (in_library_only, premieres_only) = match overlay_mode.as_deref() {
+                    Some("premieres") => (false, true),
+                    Some("all") => (false, false),
+                    _ => (!include_unmonitored, false),
+                };
                 let s_dt =
                     start_dt.unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::days(1));
                 let e_dt =
                     end_dt.unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::days(14));
                 if let Ok(extra) = self
                     .horizon
-                    .calendar_entries_for_window(s_dt, e_dt, include_unmonitored)
+                    .calendar_entries_for_window(s_dt, e_dt, in_library_only, premieres_only)
                     .await
                 {
                     if let Some(items) = cal.get_mut("items").and_then(Value::as_array_mut) {
-                        let existing_keys: std::collections::HashSet<(String, String)> = items
-                            .iter()
-                            .filter_map(|it| {
-                                let cid = it.get("catalog_item_id")?.as_str()?.to_string();
-                                let rd = it.get("release_date")?.as_str()?.to_string();
-                                Some((cid, rd))
-                            })
-                            .collect();
+                        let mut by_cat_date: std::collections::HashMap<(String, String), usize> =
+                            std::collections::HashMap::new();
+                        let mut by_title_date: std::collections::HashMap<
+                            (String, String, String),
+                            usize,
+                        > = std::collections::HashMap::new();
+                        for (idx, it) in items.iter().enumerate() {
+                            let rd = it
+                                .get("release_date")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(cid) = it.get("catalog_item_id").and_then(Value::as_str) {
+                                by_cat_date
+                                    .entry((cid.to_string(), rd.clone()))
+                                    .or_insert(idx);
+                            }
+                            let kind = it
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let raw_t = it
+                                .get("series_title")
+                                .and_then(Value::as_str)
+                                .or_else(|| it.get("title").and_then(Value::as_str))
+                                .unwrap_or("");
+                            let norm = monarr_db::horizon::normalize_title_key(raw_t);
+                            if !norm.is_empty() {
+                                by_title_date.entry((kind, norm, rd)).or_insert(idx);
+                            }
+                        }
+
                         for ev in extra {
-                            let dup = ev
+                            let rd = ev
+                                .get("release_date")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let matched_idx = ev
                                 .get("catalog_item_id")
                                 .and_then(Value::as_str)
-                                .zip(ev.get("release_date").and_then(Value::as_str))
-                                .is_some_and(|(c, d)| {
-                                    existing_keys.contains(&(c.to_string(), d.to_string()))
+                                .and_then(|cid| {
+                                    by_cat_date.get(&(cid.to_string(), rd.clone())).copied()
+                                })
+                                .or_else(|| {
+                                    let kind = ev
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let raw_t = ev
+                                        .get("series_title")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| ev.get("title").and_then(Value::as_str))
+                                        .unwrap_or("");
+                                    let norm = monarr_db::horizon::normalize_title_key(raw_t);
+                                    by_title_date.get(&(kind, norm, rd)).copied()
                                 });
-                            if !dup {
+
+                            if let Some(idx) = matched_idx {
+                                if let Some(lib_obj) = items[idx].as_object_mut() {
+                                    for k in [
+                                        "heat_score",
+                                        "heat_signals",
+                                        "rating",
+                                        "show_type",
+                                        "language",
+                                        "premiere_kind",
+                                        "flags",
+                                        "overview",
+                                        "backdrop_url",
+                                        "poster_url",
+                                        "imdb_id",
+                                        "title_id",
+                                        "is_streaming",
+                                    ] {
+                                        if let Some(val) = ev.get(k) {
+                                            if !val.is_null() {
+                                                lib_obj.insert(k.to_string(), val.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
                                 items.push(ev);
                             }
                         }
+
                         items.sort_by(|a, b| {
                             let da = a.get("release_date").and_then(Value::as_str).unwrap_or("");
                             let db_s = b.get("release_date").and_then(Value::as_str).unwrap_or("");
@@ -2338,7 +3173,8 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn rename_apply(&self, item_id: &str, dry_run: bool) -> Result<Value> {
         if !dry_run {
-            self.ensure_mutations_allowed("rename_apply").await?;
+            self.ensure_item_mutations_allowed(item_id, "rename_apply")
+                .await?;
         }
         self.media.apply_rename(item_id, dry_run).await
     }
@@ -2747,5 +3583,689 @@ impl ControlPlane for MonarrRuntime {
             .set_title_curation_state(title_id, state)
             .await?;
         Ok(json!({ "ok": true, "title_id": title_id, "curation_state": state }))
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn tv_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+        let effective_dry = match dry_run {
+            Some(v) => v,
+            None => self.config.read().await.media.tv_automation_dry_run,
+        };
+        if !effective_dry {
+            self.ensure_tv_mutations_allowed("tv_rss_sync").await?;
+        }
+        let rep = self.media.run_tv_rss_sync_cycle(dry_run).await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn tv_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("tv_refresh_metadata")
+            .await?;
+        self.media.refresh_tv_series_metadata(item_id).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_lookup(&self, term: &str) -> Result<Value> {
+        self.media.sonarr_compat_lookup(term).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_series_list(&self, tvdb_id: Option<u64>) -> Result<Value> {
+        self.media.sonarr_compat_series_list(tvdb_id).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_series_get(&self, id: u64) -> Result<Value> {
+        self.media.sonarr_compat_series_get(id).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_series_add(&self, body: Value) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_series_add")
+            .await?;
+        self.media.sonarr_compat_series_add(body).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_series_update")
+            .await?;
+        self.media.sonarr_compat_series_update(id, body).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episodes(
+        &self,
+        series_id: Option<u64>,
+        episode_ids: Option<Vec<u64>>,
+        episode_file_id: Option<u64>,
+        include_episode_file: bool,
+    ) -> Result<Value> {
+        let rows = self
+            .media
+            .sonarr_compat_episodes(
+                series_id,
+                episode_ids,
+                episode_file_id,
+                include_episode_file,
+            )
+            .await?;
+        Ok(Value::Array(rows))
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episode_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_episode_update")
+            .await?;
+        self.media.sonarr_compat_episode_update(id, body).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episode_files(
+        &self,
+        series_id: Option<u64>,
+        file_ids: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        let rows = self
+            .media
+            .sonarr_compat_episode_files(series_id, file_ids)
+            .await?;
+        Ok(Value::Array(rows))
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_root_folders(&self) -> Result<Value> {
+        self.media.sonarr_compat_root_folders().await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
+        self.media.sonarr_compat_quality_profiles().await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_tags(&self) -> Result<Value> {
+        self.media.sonarr_compat_tags().await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_tag_create(&self, label: &str) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_tag_create")
+            .await?;
+        self.media.sonarr_compat_tag_create(label).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_command")
+            .await?;
+        self.media.sonarr_compat_execute_command(&body).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_release_push(&self, body: Value) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_release_push")
+            .await?;
+        self.media.sonarr_compat_release_push(body).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_queue(&self) -> Result<Value> {
+        self.media.sonarr_compat_queue().await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_history(&self, page_size: usize) -> Result<Value> {
+        self.media.sonarr_compat_history(page_size).await
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.media.sonarr_compat_wanted(cutoff, page_size).await
+    }
+
+    async fn email_status(&self) -> Result<Value> {
+        let cfg = self.config.read().await;
+        Ok(crate::email::redacted_email_status(&cfg.email))
+    }
+
+    async fn email_configure(&self, body: Value) -> Result<Value> {
+        let next = {
+            let guard = self.config.read().await;
+            crate::email::merge_email_config(&guard.email, &body)?
+        };
+        crate::email::save_email_config_to_db(&self.db, &next).await?;
+        let status = crate::email::redacted_email_status(&next);
+        self.config.write().await.email = next;
+        Ok(status)
+    }
+
+    async fn email_provision_muddlemail(&self, body: Value) -> Result<Value> {
+        let prev = self.config.read().await.email.clone();
+        let report = crate::email::provision_with_muddlemail(&prev, &body).await?;
+        crate::email::save_email_config_to_db(&self.db, &report.config).await?;
+        self.config.write().await.email = report.config;
+        Ok(report.details)
+    }
+
+    async fn email_test(&self) -> Result<Value> {
+        let email_cfg = self.config.read().await.email.clone();
+        crate::email::test_incoming_connection(&email_cfg).await
+    }
+
+    async fn email_send(&self, body: Value) -> Result<Value> {
+        let email_cfg = self.config.read().await.email.clone();
+        let recipients = body
+            .get("to")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        let subject = body
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing 'subject'".into()))?;
+        let text_body = body
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MonarrError::Parse("missing 'body'".into()))?;
+        crate::email::send_smtp_email(&email_cfg, recipients, subject, text_body).await
+    }
+
+    #[cfg(feature = "racer")]
+    async fn racer_status(&self) -> Result<Value> {
+        let mut st = self.racer.status_snapshot();
+        let module_enabled = self.config.read().await.modules.is_enabled(ModuleId::Racer);
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("module_enabled".to_string(), json!(module_enabled));
+        }
+        Ok(st)
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn tv_release_metrics(&self) -> Result<Value> {
+        self.media.tv_release_metrics().await
+    }
+
+    async fn onboarding_status(&self) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        let email_val = crate::email::redacted_email_status(&cfg.email);
+        let email_ready = cfg.email.enabled
+            && cfg.email.address.as_deref().is_some_and(|s| !s.is_empty())
+            && !cfg.email.notify_to.is_empty();
+
+        #[cfg(feature = "racer")]
+        let racer_snap = self.racer.status_snapshot();
+        #[cfg(not(feature = "racer"))]
+        let racer_snap = json!({ "listen_only": true, "networks": [], "recent_announces": [] });
+
+        let racer_enabled = cfg.modules.is_enabled(ModuleId::Racer);
+        let irc_connected = racer_snap
+            .get("networks")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|n| n.get("connected").and_then(Value::as_bool) == Some(true))
+            });
+        let irc_ready = racer_enabled && irc_connected;
+
+        let bridge = &cfg.racer.irc_bridge;
+        let bridge_tel = self
+            .irc_bridge_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bridge_ready = bridge.enabled
+            && bridge
+                .bridge_address
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && bridge
+                .password
+                .as_ref()
+                .is_some_and(|s| !s.expose_secret().is_empty());
+
+        let assistant_url = cfg
+            .web
+            .assistant_url
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:8788".into());
+        let assistant_health = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+        {
+            Ok(client) => match client
+                .get(format!("{}/health", assistant_url.trim_end_matches('/')))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            },
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        };
+        let assistant_ready = assistant_health.get("ok").and_then(Value::as_bool) == Some(true);
+
+        let qbit_read_only = cfg
+            .clients
+            .qbittorrent
+            .as_ref()
+            .map(|q| q.read_only)
+            .unwrap_or(true);
+        let qbit_allowed_write_categories = cfg
+            .clients
+            .qbittorrent
+            .as_ref()
+            .map(|q| q.allowed_write_categories.clone())
+            .unwrap_or_default();
+
+        Ok(json!({
+            "email": {
+                "ready": email_ready,
+                "config": email_val,
+            },
+            "irc": {
+                "ready": irc_ready,
+                "module_enabled": racer_enabled,
+                "snapshot": racer_snap,
+            },
+            "irc_bridge": {
+                "ready": bridge_ready,
+                "config": crate::email::redacted_irc_bridge_status(bridge),
+                "telemetry": bridge_tel,
+            },
+            "assistant": {
+                "ready": assistant_ready,
+                "url": assistant_url,
+                "health": assistant_health,
+            },
+            "safety": {
+                "racer_listen_only": cfg.racer.listen_only,
+                "lock_runtime_mutations": cfg.general.lock_runtime_mutations,
+                "guardian_dry_run": cfg.guardian.lock_dry_run || cfg.guardian.dry_run,
+                "qbit_read_only": qbit_read_only,
+                "qbit_allowed_write_categories": qbit_allowed_write_categories,
+                "blocked_outbound_channels": bridge.blocked_outbound_channels,
+                "require_dkim_or_spf_pass": bridge.require_dkim_or_spf_pass,
+            },
+            "readiness": {
+                "email_ready": email_ready,
+                "irc_ready": irc_ready,
+                "irc_bridge_ready": bridge_ready,
+                "assistant_ready": assistant_ready,
+                "all_ready": email_ready && irc_ready && bridge_ready && assistant_ready,
+            }
+        }))
+    }
+
+    async fn onboarding_configure_irc_bridge(&self, body: Value) -> Result<Value> {
+        let next = {
+            let guard = self.config.read().await;
+            crate::email::merge_irc_bridge_config(&guard.racer.irc_bridge, &body)?
+        };
+        crate::email::save_irc_bridge_config_to_db(&self.db, &next).await?;
+        let status = crate::email::redacted_irc_bridge_status(&next);
+        self.config.write().await.racer.irc_bridge = next.clone();
+        let test = match crate::email::test_irc_bridge_connection(&next).await {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        };
+        Ok(json!({
+            "ok": true,
+            "config": status,
+            "test": test,
+        }))
+    }
+
+    async fn onboarding_provision_irc_bridge(&self, mut body: Value) -> Result<Value> {
+        let snapshot = self.config.read().await.clone();
+        let mut seed_cfg = snapshot.email.clone();
+        seed_cfg.address = None;
+        seed_cfg.password = None;
+        if let Some(obj) = body.as_object_mut() {
+            let domain = obj
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| seed_cfg.muddlemail_domain.clone())
+                .ok_or_else(|| {
+                    MonarrError::Parse("missing 'domain' for IRC bridge provisioning".into())
+                })?;
+            seed_cfg.muddlemail_domain = Some(domain.clone());
+            if obj
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                let local = obj
+                    .get("localpart")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("irc");
+                obj.insert("address".to_string(), json!(format!("{local}@{domain}")));
+            }
+            if !obj.contains_key("display_name") {
+                obj.insert("display_name".to_string(), json!("Monarr IRC Bridge"));
+            }
+        }
+        let report = crate::email::provision_with_muddlemail(&seed_cfg, &body).await?;
+        let provisioned = &report.config;
+
+        let notify_to = if !provisioned.notify_to.is_empty() {
+            provisioned.notify_to.clone()
+        } else {
+            snapshot.email.notify_to.clone()
+        };
+        let allowed_reply_senders: Vec<String> = body
+            .get("allowed_reply_senders")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                notify_to
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect()
+            });
+
+        let mut bridge_cfg = snapshot.racer.irc_bridge.clone();
+        bridge_cfg.enabled = true;
+        bridge_cfg.bridge_address = provisioned.address.clone();
+        bridge_cfg.display_name = Some("Monarr IRC Bridge".to_string());
+        bridge_cfg.notify_to = notify_to;
+        bridge_cfg.allowed_reply_senders = allowed_reply_senders;
+        bridge_cfg.require_dkim_or_spf_pass = true;
+        bridge_cfg.imap_host = provisioned.imap_host.clone();
+        bridge_cfg.imap_port = provisioned.imap_port;
+        bridge_cfg.imap_tls = provisioned.imap_tls;
+        bridge_cfg.smtp_host = provisioned.smtp_host.clone();
+        bridge_cfg.smtp_port = provisioned.smtp_port;
+        bridge_cfg.smtp_tls = provisioned.smtp_tls;
+        bridge_cfg.username = provisioned
+            .username
+            .clone()
+            .or_else(|| provisioned.address.clone());
+        bridge_cfg.password = provisioned.password.clone();
+        if bridge_cfg.blocked_outbound_channels.is_empty() {
+            bridge_cfg.blocked_outbound_channels = vec!["#BTN-Announce".to_string()];
+        }
+
+        crate::email::save_irc_bridge_config_to_db(&self.db, &bridge_cfg).await?;
+        let status = crate::email::redacted_irc_bridge_status(&bridge_cfg);
+        self.config.write().await.racer.irc_bridge = bridge_cfg.clone();
+
+        let test = match crate::email::test_irc_bridge_connection(&bridge_cfg).await {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        };
+
+        Ok(json!({
+            "ok": true,
+            "config": status,
+            "test": test,
+            "details": report.details,
+        }))
+    }
+
+    async fn onboarding_test_summary(&self) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
+        let assistant_url = cfg
+            .web
+            .assistant_url
+            .unwrap_or_else(|| "http://127.0.0.1:8788".to_string());
+        let own_nick = cfg
+            .racer
+            .irc_networks
+            .first()
+            .map(|n| n.nick.clone())
+            .unwrap_or_else(|| "testusr".to_string());
+        let demo = json!({
+            "network": "btn",
+            "channel": "#BTN",
+            "nick": own_nick,
+            "sender": "alice",
+            "is_direct_message": false,
+            "trigger_message": format!("{own_nick}: hey, did Abbott Elementary S06E07 land on BTN yet?"),
+            "context_lines": [
+                "[21:01Z] <charlie> waiting on tonight's ABC WEB-DL drops",
+                "[21:02Z] <alice> yeah NTb usually posts around 35 mins after air",
+                "[21:03Z] <charlie> nice, let me know when you see it",
+            ],
+        });
+        match crate::email::summarize_irc_context_via_assistant(&assistant_url, &demo).await {
+            Ok(summary) => Ok(json!({
+                "ok": true,
+                "auth_required": false,
+                "summary": summary,
+            })),
+            Err(MonarrError::Policy(msg)) => Ok(json!({
+                "ok": false,
+                "auth_required": true,
+                "error": msg,
+            })),
+            Err(e) => Ok(json!({
+                "ok": false,
+                "auth_required": false,
+                "error": e.to_string(),
+            })),
+        }
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_status(&self) -> Result<Value> {
+        let mut st = self.youtube.status().await?;
+        let module_enabled = self
+            .config
+            .read()
+            .await
+            .modules
+            .is_enabled(ModuleId::MediaFeeds);
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("module_enabled".to_string(), json!(module_enabled));
+        }
+        Ok(st)
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_config_save(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_config_save")
+            .await?;
+        let parsed: monarr_arr::domains::youtube::OAuthConfigSaveReq = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid oauth config payload: {e}")))?;
+        self.youtube.save_oauth_config(parsed).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_device_start(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_device_start")
+            .await?;
+        self.youtube.start_device_auth().await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_device_poll(&self, device_code: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_device_poll")
+            .await?;
+        self.youtube.poll_device_auth(device_code).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_web_start(&self, redirect_uri: Option<&str>) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_web_start")
+            .await?;
+        self.youtube.start_web_oauth(redirect_uri).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_web_callback")
+            .await?;
+        self.youtube.complete_web_oauth(code, state).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_oauth_disconnect(&self, account_id: Option<&str>) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_oauth_disconnect")
+            .await?;
+        self.youtube.disconnect_oauth(account_id).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_sync_subscriptions(&self) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_sync_subscriptions")
+            .await?;
+        self.youtube.sync_oauth_subscriptions().await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+        let q = query.get("q").and_then(Value::as_str);
+        let download_enabled = query.get("download_enabled").and_then(Value::as_bool);
+        let source = query.get("source").and_then(Value::as_str);
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(200);
+        let offset = query
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        self.youtube
+            .list_channels(q, download_enabled, source, limit, offset)
+            .await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channel_add(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_channel_add").await?;
+        let parsed: monarr_arr::domains::youtube::AddChannelReq = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid add channel payload: {e}")))?;
+        self.youtube.add_channel(parsed).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channel_update(&self, channel_id: &str, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_channel_update")
+            .await?;
+        let patch: monarr_db::youtube::YouTubeChannelPatch = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid channel patch payload: {e}")))?;
+        let updated = self.youtube.update_channel(channel_id, patch).await?;
+        serde_json::to_value(updated).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_channels_bulk_select")
+            .await?;
+        let channel_ids: Vec<String> = req
+            .get("channel_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let download_enabled = req
+            .get("download_enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| MonarrError::Parse("missing 'download_enabled' boolean".into()))?;
+        let set_cutoff_if_empty = req
+            .get("set_cutoff_if_empty")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.youtube
+            .bulk_select_channels(&channel_ids, download_enabled, set_cutoff_if_empty)
+            .await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channel_poll(
+        &self,
+        channel_id: Option<&str>,
+        backfill_limit: Option<usize>,
+    ) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_channel_poll")
+            .await?;
+        match channel_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => self.youtube.poll_channel(cid, backfill_limit).await,
+            None => self.youtube.poll_enabled_channels().await,
+        }
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_channel_delete(&self, channel_id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_channel_delete")
+            .await?;
+        self.youtube.delete_channel(channel_id).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_videos_list(&self, query: Value) -> Result<Value> {
+        let channel_id = query.get("channel_id").and_then(Value::as_str);
+        let status = query.get("status").and_then(Value::as_str);
+        let q = query.get("q").and_then(Value::as_str);
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(100);
+        let offset = query
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        self.youtube
+            .list_videos(channel_id, status, q, limit, offset)
+            .await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_video_grab").await?;
+        let parsed: monarr_arr::domains::youtube::GrabVideoReq = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid grab payload: {e}")))?;
+        self.youtube.grab_video_or_url(parsed).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_video_action(&self, video_id: &str, action: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_video_action")
+            .await?;
+        self.youtube.video_action(video_id, action).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_process_queue(&self, max_items: Option<usize>) -> Result<Value> {
+        self.ensure_mutations_allowed("youtube_process_queue")
+            .await?;
+        self.youtube
+            .process_queue_batch(max_items.unwrap_or(8))
+            .await
     }
 }

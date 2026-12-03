@@ -1,0 +1,647 @@
+use crate::qbit_sync::parse_qbit_tracker_rows;
+use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
+use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_core::{
+    GlobalSpeedLimits, MonarrError, Result, TransferDetailView, TransferFile, TransferFilePriority,
+    TransferPeerInfo, TransferTuningPatch,
+};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitPropertiesJson {
+    #[serde(default)]
+    dl_limit: i64,
+    #[serde(default)]
+    up_limit: i64,
+    #[serde(default)]
+    share_ratio: f64,
+    #[serde(default)]
+    seeding_time: u64,
+    #[serde(default)]
+    is_private: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitFilePrioCheckJson {
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    priority: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitRawTorrentFlags {
+    #[serde(default)]
+    dl_limit: i64,
+    #[serde(default)]
+    up_limit: i64,
+    #[serde(default)]
+    ratio_limit: f64,
+    #[serde(default)]
+    seeding_time_limit: i64,
+    #[serde(default)]
+    inactive_seeding_time_limit: i64,
+    #[serde(default)]
+    force_start: bool,
+    #[serde(default)]
+    seq_dl: bool,
+    #[serde(default)]
+    f_l_piece_prio: bool,
+    #[serde(default)]
+    super_seeding: bool,
+    #[serde(default)]
+    auto_tmm: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitPeersResponse {
+    #[serde(default)]
+    peers: HashMap<String, QbitPeerJson>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QbitPeerJson {
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    progress: f64,
+    #[serde(default)]
+    dl_speed: u64,
+    #[serde(default)]
+    up_speed: u64,
+    #[serde(default)]
+    downloaded: u64,
+    #[serde(default)]
+    uploaded: u64,
+    #[serde(default)]
+    flags: String,
+    #[serde(default)]
+    connection: String,
+    #[serde(default)]
+    country: Option<String>,
+}
+
+impl QbittorrentBackend {
+    pub(crate) async fn post_form_with_retry(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<String> {
+        if self.cfg.read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+        self.ensure_auth().await?;
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(self.endpoint(path))
+                .form(params)
+                .send()
+                .await
+                .map_err(|e| MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: e.to_string(),
+                })?;
+            if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+                self.login().await?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!("{path} HTTP {}", resp.status()),
+                });
+            }
+            return resp.text().await.map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("{path} body read failed: {e}"),
+            });
+        }
+        Err(MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: format!("{path} failed after auth retry"),
+        })
+    }
+
+    pub(crate) async fn post_form_with_404_fallback(
+        &self,
+        primary: &str,
+        fallback: &str,
+        params: &[(&str, &str)],
+    ) -> Result<()> {
+        match self.post_form_with_retry(primary, params).await {
+            Ok(_) => Ok(()),
+            Err(MonarrError::Transfer { message, .. }) if message.contains("HTTP 404") => self
+                .post_form_with_retry(fallback, params)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) async fn export_torrent_impl(&self, info_hash: &str) -> Result<Vec<u8>> {
+        self.ensure_auth().await?;
+        let raw = self
+            .get_bytes_with_retry(&format!("/api/v2/torrents/export?hash={info_hash}"))
+            .await?;
+        let _ = TorrentMetainfo::from_bytes(&raw)?;
+        Ok(raw)
+    }
+
+    async fn fetch_torrent_raw(
+        &self,
+        info_hash: &str,
+    ) -> Result<(QbitTorrentJson, QbitRawTorrentFlags)> {
+        let body = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/info?hashes={info_hash}"))
+            .await?;
+        let mut infos: Vec<QbitTorrentJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid JSON from /torrents/info: {e}"),
+            })?;
+        let flags: Vec<QbitRawTorrentFlags> = serde_json::from_str(&body).unwrap_or_default();
+        if infos.is_empty() {
+            return Err(MonarrError::NotFound(format!(
+                "transfer '{info_hash}' not found on qBittorrent"
+            )));
+        }
+        let flag_item = flags.into_iter().next().unwrap_or_default();
+        Ok((infos.remove(0), flag_item))
+    }
+
+    pub(crate) async fn inspect_transfer_impl(
+        &self,
+        info_hash: &str,
+    ) -> Result<TransferDetailView> {
+        self.ensure_auth().await?;
+        let (raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
+        let mut info = Self::to_transfer_info(raw_info);
+
+        if let Ok(files_body) = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={info_hash}"))
+            .await
+        {
+            if let Ok(rows) = serde_json::from_str::<Vec<QbitFileJson>>(&files_body) {
+                let files: Vec<TransferFile> = rows
+                    .into_iter()
+                    .map(|f| TransferFile {
+                        path: info.save_path.join(&f.name),
+                        size_bytes: f.size,
+                        progress: f.progress,
+                    })
+                    .collect();
+                if !files.is_empty() {
+                    info.files = files;
+                }
+            }
+        }
+
+        let trackers = match self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/trackers?hash={info_hash}"))
+            .await
+        {
+            Ok(body) => serde_json::from_str::<Vec<QbitTrackerJson>>(&body)
+                .map(parse_qbit_tracker_rows)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let peers = match self
+            .get_json_or_text_with_retry(&format!(
+                "/api/v2/sync/torrentPeers?hash={info_hash}&rid=0"
+            ))
+            .await
+        {
+            Ok(body) => serde_json::from_str::<QbitPeersResponse>(&body)
+                .map(|r| {
+                    r.peers
+                        .into_values()
+                        .map(|p| TransferPeerInfo {
+                            ip: p.ip,
+                            port: p.port,
+                            client: p.client,
+                            progress: p.progress,
+                            download_rate_bps: p.dl_speed,
+                            upload_rate_bps: p.up_speed,
+                            downloaded_bytes: p.downloaded,
+                            uploaded_bytes: p.uploaded,
+                            flags: p.flags,
+                            connection: p.connection,
+                            country: p.country,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let props = match self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/properties?hash={info_hash}"))
+            .await
+        {
+            Ok(body) => serde_json::from_str::<QbitPropertiesJson>(&body).unwrap_or_default(),
+            Err(_) => QbitPropertiesJson::default(),
+        };
+
+        let dl_limit = if flags.dl_limit > 0 {
+            flags.dl_limit
+        } else {
+            props.dl_limit
+        };
+        let ul_limit = if flags.up_limit > 0 {
+            flags.up_limit
+        } else {
+            props.up_limit
+        };
+        if info.ratio == 0.0 && props.share_ratio > 0.0 {
+            info.ratio = props.share_ratio;
+        }
+        if info.seed_time_secs == 0 && props.seeding_time > 0 {
+            info.seed_time_secs = props.seeding_time;
+        }
+
+        let ratio_limit = if flags.ratio_limit >= 0.0 {
+            Some(flags.ratio_limit)
+        } else {
+            None
+        };
+        let seeding_time_limit_mins = if flags.seeding_time_limit >= 0 {
+            Some(flags.seeding_time_limit)
+        } else {
+            None
+        };
+
+        Ok(TransferDetailView {
+            info,
+            trackers,
+            peers,
+            download_limit_bps: dl_limit,
+            upload_limit_bps: ul_limit,
+            ratio_limit,
+            seeding_time_limit_mins,
+            force_start: flags.force_start,
+            sequential_download: flags.seq_dl,
+            first_last_piece_prio: flags.f_l_piece_prio,
+            super_seeding: flags.super_seeding,
+            auto_tmm: flags.auto_tmm,
+        })
+    }
+
+    pub(crate) async fn tune_transfer_impl(
+        &self,
+        info_hash: &str,
+        patch: &TransferTuningPatch,
+    ) -> Result<()> {
+        if self.cfg.read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+
+        let need_existing_flags = patch.ratio_limit.is_some()
+            || patch.seeding_time_limit_mins.is_some()
+            || patch.inactive_seeding_time_limit_mins.is_some()
+            || patch.sequential_download.is_some()
+            || patch.first_last_piece_prio.is_some();
+
+        let existing = if need_existing_flags {
+            Some(self.fetch_torrent_raw(info_hash).await?.1)
+        } else {
+            None
+        };
+
+        if let Some(ref category) = patch.category {
+            self.post_form_with_retry(
+                "/api/v2/torrents/setCategory",
+                &[("hashes", info_hash), ("category", category.as_str())],
+            )
+            .await?;
+        }
+        if !patch.add_tags.is_empty() {
+            let joined = patch.add_tags.join(",");
+            self.post_form_with_retry(
+                "/api/v2/torrents/addTags",
+                &[("hashes", info_hash), ("tags", joined.as_str())],
+            )
+            .await?;
+        }
+        if !patch.remove_tags.is_empty() {
+            let joined = patch.remove_tags.join(",");
+            self.post_form_with_retry(
+                "/api/v2/torrents/removeTags",
+                &[("hashes", info_hash), ("tags", joined.as_str())],
+            )
+            .await?;
+        }
+        if let Some(dl) = patch.download_limit_bps {
+            let v = dl.to_string();
+            self.post_form_with_retry(
+                "/api/v2/torrents/setDownloadLimit",
+                &[("hashes", info_hash), ("limit", v.as_str())],
+            )
+            .await?;
+        }
+        if let Some(ul) = patch.upload_limit_bps {
+            let v = ul.to_string();
+            self.post_form_with_retry(
+                "/api/v2/torrents/setUploadLimit",
+                &[("hashes", info_hash), ("limit", v.as_str())],
+            )
+            .await?;
+        }
+        if patch.ratio_limit.is_some()
+            || patch.seeding_time_limit_mins.is_some()
+            || patch.inactive_seeding_time_limit_mins.is_some()
+        {
+            let ex = existing.as_ref();
+            let ratio_s = match patch.ratio_limit {
+                Some(r) => r.to_string(),
+                None => ex
+                    .map(|f| f.ratio_limit.to_string())
+                    .unwrap_or_else(|| "-2".to_string()),
+            };
+            let seed_s = match patch.seeding_time_limit_mins {
+                Some(m) => m.to_string(),
+                None => ex
+                    .map(|f| f.seeding_time_limit.to_string())
+                    .unwrap_or_else(|| "-2".to_string()),
+            };
+            let inact_s = match patch.inactive_seeding_time_limit_mins {
+                Some(m) => m.to_string(),
+                None => ex
+                    .map(|f| f.inactive_seeding_time_limit.to_string())
+                    .unwrap_or_else(|| "-2".to_string()),
+            };
+            self.post_form_with_retry(
+                "/api/v2/torrents/setShareLimits",
+                &[
+                    ("hashes", info_hash),
+                    ("ratioLimit", ratio_s.as_str()),
+                    ("seedingTimeLimit", seed_s.as_str()),
+                    ("inactiveSeedingTimeLimit", inact_s.as_str()),
+                ],
+            )
+            .await?;
+        }
+        if let Some(force) = patch.force_start {
+            let v = if force { "true" } else { "false" };
+            self.post_form_with_retry(
+                "/api/v2/torrents/setForceStart",
+                &[("hashes", info_hash), ("value", v)],
+            )
+            .await?;
+        }
+        if let Some(super_seed) = patch.super_seeding {
+            let v = if super_seed { "true" } else { "false" };
+            self.post_form_with_retry(
+                "/api/v2/torrents/setSuperSeeding",
+                &[("hashes", info_hash), ("value", v)],
+            )
+            .await?;
+        }
+        if let Some(auto_tmm) = patch.auto_tmm {
+            let v = if auto_tmm { "true" } else { "false" };
+            self.post_form_with_retry(
+                "/api/v2/torrents/setAutoManagement",
+                &[("hashes", info_hash), ("enable", v)],
+            )
+            .await?;
+        }
+        if let Some(want_seq) = patch.sequential_download {
+            if want_seq && self.is_torrent_private_impl(info_hash).await {
+                return Err(MonarrError::Policy(
+                    "refusing to enable sequential download on a private torrent".into(),
+                ));
+            }
+            if existing.as_ref().is_none_or(|f| f.seq_dl != want_seq) {
+                self.post_form_with_retry(
+                    "/api/v2/torrents/toggleSequentialDownload",
+                    &[("hashes", info_hash)],
+                )
+                .await?;
+            }
+        }
+        if let Some(want_flp) = patch.first_last_piece_prio {
+            if existing
+                .as_ref()
+                .is_none_or(|f| f.f_l_piece_prio != want_flp)
+            {
+                self.post_form_with_retry(
+                    "/api/v2/torrents/toggleFirstLastPiecePrio",
+                    &[("hashes", info_hash)],
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn is_torrent_private_impl(&self, info_hash: &str) -> bool {
+        if let Ok(body) = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/properties?hash={info_hash}"))
+            .await
+        {
+            if let Ok(props) = serde_json::from_str::<QbitPropertiesJson>(&body) {
+                if props.is_private {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) async fn set_location_impl(&self, info_hash: &str, new_path: &Path) -> Result<()> {
+        let loc = new_path.to_string_lossy();
+        self.post_form_with_retry(
+            "/api/v2/torrents/setLocation",
+            &[("hashes", info_hash), ("location", loc.as_ref())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn set_file_priority_impl(
+        &self,
+        info_hash: &str,
+        file_ids: &[usize],
+        priority: TransferFilePriority,
+    ) -> Result<()> {
+        if file_ids.is_empty() {
+            return Err(MonarrError::Config(
+                "file_ids cannot be empty when setting file priority".into(),
+            ));
+        }
+        if priority == TransferFilePriority::DoNotDownload
+            && self.is_torrent_private_impl(info_hash).await
+        {
+            if let Ok(body) = self
+                .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={info_hash}"))
+                .await
+            {
+                if let Ok(files) = serde_json::from_str::<Vec<QbitFilePrioCheckJson>>(&body) {
+                    if files.len() > 1 {
+                        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+                        let selected_bytes: u64 = files
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, f)| !file_ids.contains(idx) && f.priority > 0)
+                            .map(|(_, f)| f.size)
+                            .sum();
+                        if total_bytes > 0 && selected_bytes > 0 && selected_bytes < total_bytes {
+                            let ratio = selected_bytes as f64 / total_bytes as f64;
+                            if (0.10..1.0).contains(&ratio) {
+                                return Err(MonarrError::Policy(format!(
+                                    "refusing partial file deselection ({:.1}% selected) on private multi-file torrent '{}': BTN requires 100% seeding (>=10% and <100% accrues zero seed time)",
+                                    ratio * 100.0,
+                                    info_hash
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ids: String = file_ids
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        let prio = priority.as_u8().to_string();
+        self.post_form_with_retry(
+            "/api/v2/torrents/filePrio",
+            &[
+                ("hash", info_hash),
+                ("id", ids.as_str()),
+                ("priority", prio.as_str()),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn edit_trackers_impl(
+        &self,
+        info_hash: &str,
+        add: &[String],
+        remove: &[String],
+        replace: Option<(&str, &str)>,
+    ) -> Result<()> {
+        if !add.is_empty() {
+            if self.is_torrent_private_impl(info_hash).await {
+                return Err(MonarrError::Policy(format!(
+                    "refusing to merge/add tracker URLs onto private torrent '{info_hash}' (BEP-27 / BTN isolation)"
+                )));
+            }
+            let urls = add.join("\n");
+            self.post_form_with_retry(
+                "/api/v2/torrents/addTrackers",
+                &[("hash", info_hash), ("urls", urls.as_str())],
+            )
+            .await?;
+        }
+        if !remove.is_empty() {
+            let urls = remove.join("|");
+            self.post_form_with_retry(
+                "/api/v2/torrents/removeTrackers",
+                &[("hash", info_hash), ("urls", urls.as_str())],
+            )
+            .await?;
+        }
+        if let Some((orig_url, new_url)) = replace {
+            self.post_form_with_retry(
+                "/api/v2/torrents/editTracker",
+                &[
+                    ("hash", info_hash),
+                    ("origUrl", orig_url),
+                    ("newUrl", new_url),
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn ban_peers_impl(&self, peers: &[String]) -> Result<()> {
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let joined = peers.join("|");
+        self.post_form_with_retry("/api/v2/transfer/banPeers", &[("peers", joined.as_str())])
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn get_global_limits_impl(&self) -> Result<GlobalSpeedLimits> {
+        self.ensure_auth().await?;
+        let dl_str = self
+            .get_json_or_text_with_retry("/api/v2/transfer/downloadLimit")
+            .await?;
+        let ul_str = self
+            .get_json_or_text_with_retry("/api/v2/transfer/uploadLimit")
+            .await?;
+        let alt_str = self
+            .get_json_or_text_with_retry("/api/v2/transfer/speedLimitsMode")
+            .await
+            .unwrap_or_else(|_| "0".to_string());
+        let cached = self
+            .cached_global_limits(std::time::Duration::from_secs(60))
+            .await;
+
+        Ok(GlobalSpeedLimits {
+            download_limit_bps: dl_str.trim().parse::<u64>().unwrap_or(0),
+            upload_limit_bps: ul_str.trim().parse::<u64>().unwrap_or(0),
+            alt_speed_enabled: alt_str.trim() == "1",
+            current_dl_rate_bps: cached.as_ref().map_or(0, |c| c.current_dl_rate_bps),
+            current_ul_rate_bps: cached.as_ref().map_or(0, |c| c.current_ul_rate_bps),
+        })
+    }
+
+    pub(crate) async fn set_global_limits_impl(
+        &self,
+        dl_bps: Option<u64>,
+        ul_bps: Option<u64>,
+        toggle_alt: Option<bool>,
+    ) -> Result<GlobalSpeedLimits> {
+        if self.cfg.read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+        if let Some(dl) = dl_bps {
+            let s = dl.to_string();
+            self.post_form_with_retry(
+                "/api/v2/transfer/setDownloadLimit",
+                &[("limit", s.as_str())],
+            )
+            .await?;
+        }
+        if let Some(ul) = ul_bps {
+            let s = ul.to_string();
+            self.post_form_with_retry("/api/v2/transfer/setUploadLimit", &[("limit", s.as_str())])
+                .await?;
+        }
+        if let Some(want_alt) = toggle_alt {
+            let cur = self
+                .get_json_or_text_with_retry("/api/v2/transfer/speedLimitsMode")
+                .await
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false);
+            if cur != want_alt {
+                self.post_form_with_retry("/api/v2/transfer/toggleSpeedLimitsMode", &[])
+                    .await?;
+            }
+        }
+        self.get_global_limits_impl().await
+    }
+}

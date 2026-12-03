@@ -1,3 +1,5 @@
+pub mod btn_rpc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
@@ -116,6 +118,7 @@ impl TorznabAdapter {
         let mut current_tag = String::new();
         let mut cur_title = String::new();
         let mut cur_link = String::new();
+        let mut cur_link_tag = String::new();
         let mut cur_size: u64 = 0;
         let mut cur_pub_date: Option<DateTime<Utc>> = None;
         let mut cur_seeders: Option<u32> = None;
@@ -131,6 +134,7 @@ impl TorznabAdapter {
 
         let reset_item = |title: &mut String,
                           link: &mut String,
+                          link_tag: &mut String,
                           size: &mut u64,
                           pub_date: &mut Option<DateTime<Utc>>,
                           seeders: &mut Option<u32>,
@@ -145,6 +149,7 @@ impl TorznabAdapter {
                           extra: &mut BTreeMap<String, String>| {
             title.clear();
             link.clear();
+            link_tag.clear();
             *size = 0;
             *pub_date = None;
             *seeders = None;
@@ -174,6 +179,7 @@ impl TorznabAdapter {
                         reset_item(
                             &mut cur_title,
                             &mut cur_link,
+                            &mut cur_link_tag,
                             &mut cur_size,
                             &mut cur_pub_date,
                             &mut cur_seeders,
@@ -232,13 +238,16 @@ impl TorznabAdapter {
                     );
                 }
                 Ok(XmlEvent::Text(ref e)) if in_item => {
-                    let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                    let text = e
+                        .decode()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).trim().to_string());
                     if text.is_empty() {
                         continue;
                     }
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
-                        "link" if cur_link.is_empty() => cur_link = text,
+                        "link" => cur_link_tag.push_str(&text),
                         "size" => {
                             if let Ok(sz) = text.parse::<u64>() {
                                 cur_size = sz;
@@ -254,11 +263,28 @@ impl TorznabAdapter {
                         _ => {}
                     }
                 }
+                Ok(XmlEvent::GeneralRef(ref e)) if in_item => {
+                    let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        ch.to_string()
+                    } else {
+                        let raw = e.decode().unwrap_or_default();
+                        quick_xml::escape::resolve_xml_entity(&raw)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    if !resolved.is_empty() {
+                        match current_tag.as_str() {
+                            "title" => cur_title.push_str(&resolved),
+                            "link" => cur_link_tag.push_str(&resolved),
+                            _ => {}
+                        }
+                    }
+                }
                 Ok(XmlEvent::CData(ref e)) if in_item => {
                     let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
-                        "link" if cur_link.is_empty() => cur_link = text,
+                        "link" => cur_link_tag.push_str(&text),
                         _ => {}
                     }
                 }
@@ -271,7 +297,12 @@ impl TorznabAdapter {
                         .to_ascii_lowercase();
                     if local == "item" && in_item {
                         in_item = false;
-                        if !cur_title.is_empty() && !cur_link.is_empty() {
+                        let final_link = if !cur_link.is_empty() {
+                            cur_link.clone()
+                        } else {
+                            cur_link_tag.trim().to_string()
+                        };
+                        if !cur_title.is_empty() && !final_link.is_empty() {
                             let leechers = match (cur_peers, cur_seeders) {
                                 (Some(p), Some(s)) => Some(p.saturating_sub(s)),
                                 _ => None,
@@ -281,7 +312,7 @@ impl TorznabAdapter {
                                 indexer_id: indexer_id.to_string(),
                                 indexer_name: indexer_name.to_string(),
                                 title: cur_title.clone(),
-                                download_url: cur_link.clone(),
+                                download_url: final_link,
                                 info_hash: cur_info_hash.clone(),
                                 size_bytes: cur_size,
                                 seeders: cur_seeders,
@@ -334,7 +365,10 @@ impl TorznabAdapter {
         if local_tag == "enclosure" {
             for attr in e.attributes().flatten() {
                 let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                let v = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string());
                 if k == "url" && !v.is_empty() {
                     *cur_link = v;
                 } else if k == "length" {
@@ -350,7 +384,10 @@ impl TorznabAdapter {
             let mut k_val = String::new();
             for attr in e.attributes().flatten() {
                 let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                let v = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string());
                 if k == "name" {
                     k_name = v.to_ascii_lowercase();
                 } else if k == "value" {
@@ -972,6 +1009,7 @@ pub struct IndexerHub {
     static_configs: Vec<IndexerConfig>,
     arr_sources: Arc<Vec<ArrSourceConfig>>,
     http: Client,
+    http_no_proxy: Client,
     indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
     last_synced_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
@@ -995,14 +1033,16 @@ impl IndexerHub {
             .user_agent("Monarr/0.1.0")
             .build()
             .map_err(|e| MonarrError::Network(format!("http client build failed: {e}")))?;
+        let http_no_proxy = btn_rpc::build_no_proxy_http_client("indexer_hub")?;
 
-        let mut list = Self::build_static_managed(&http, configs);
+        let mut list = Self::build_static_managed(&http, &http_no_proxy, configs);
         Self::sort_managed(&mut list);
 
         Ok(Self {
             static_configs: configs.to_vec(),
             arr_sources: Arc::new(arr_sources.to_vec()),
             http,
+            http_no_proxy,
             indexers: Arc::new(RwLock::new(list)),
             last_synced_at: Arc::new(RwLock::new(None)),
             last_sync_sources: Arc::new(RwLock::new(Vec::new())),
@@ -1013,23 +1053,72 @@ impl IndexerHub {
 
     fn build_managed_indexer(
         http: &Client,
+        http_no_proxy: &Client,
         cfg: IndexerConfig,
         meta: IndexerMeta,
     ) -> ManagedIndexer {
+        let url_low = cfg.url.to_ascii_lowercase();
+        let name_low = cfg.name.to_ascii_lowercase();
+        let impl_low = meta
+            .implementation
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let is_btn = cfg.kind == IndexerKind::BtnJsonRpc
+            || name_low.contains("broadcasthenet")
+            || name_low.contains("btn")
+            || impl_low.contains("broadcasthenet")
+            || impl_low.contains("btn")
+            || url_low.contains("broadcasthe.net");
+        let is_private = is_btn
+            || cfg.ignore_env_proxy == Some(true)
+            || meta
+                .privacy
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("private"))
+            || url_low.contains("passthepopcorn.me");
+        let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
+        let custom_proxy_http = cfg.proxy_url.as_deref().and_then(|purl| {
+            let trimmed = purl.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                reqwest::Proxy::all(trimmed).ok().and_then(|p| {
+                    Client::builder()
+                        .proxy(p)
+                        .timeout(Duration::from_secs(20))
+                        .user_agent("Monarr/0.1.0")
+                        .build()
+                        .ok()
+                })
+            }
+        });
+        let active_http =
+            custom_proxy_http
+                .as_ref()
+                .unwrap_or(if use_no_proxy { http_no_proxy } else { http });
+        if is_btn {
+            let active_proxies = btn_rpc::detect_active_env_proxies();
+            if !active_proxies.is_empty() && use_no_proxy && custom_proxy_http.is_none() {
+                warn!(
+                    indexer = %cfg.id,
+                    env_vars = ?active_proxies,
+                    "BTN/private indexer ignoring proxy env vars via .no_proxy()"
+                );
+            }
+        }
         let client: Arc<dyn IndexerClient> = match cfg.kind {
             IndexerKind::Torznab | IndexerKind::Newznab => {
-                Arc::new(TorznabAdapter::new(cfg.clone(), http.clone()))
+                Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
             }
-            IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), http.clone())),
-            IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), http.clone())),
+            IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone())),
+            IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone())),
+            IndexerKind::BtnJsonRpc => {
+                let rpc = btn_rpc::BtnJsonRpcClient::new_with_client(&cfg, active_http.clone())
+                    .expect("btn_rpc construction is infallible");
+                Arc::new(rpc)
+            }
         };
-        let is_btn = cfg.name.to_ascii_lowercase().contains("broadcasthenet")
-            || cfg.name.to_ascii_lowercase().contains("btn")
-            || meta
-                .implementation
-                .as_deref()
-                .map(|s| s.to_ascii_lowercase())
-                .is_some_and(|s| s.contains("broadcasthenet") || s.contains("btn"));
         let max_qph = cfg
             .max_queries_per_hour
             .unwrap_or(if is_btn { 150 } else { 300 });
@@ -1064,7 +1153,11 @@ impl IndexerHub {
         }
     }
 
-    fn build_static_managed(http: &Client, configs: &[IndexerConfig]) -> Vec<ManagedIndexer> {
+    fn build_static_managed(
+        http: &Client,
+        http_no_proxy: &Client,
+        configs: &[IndexerConfig],
+    ) -> Vec<ManagedIndexer> {
         configs
             .iter()
             .map(|cfg| {
@@ -1076,6 +1169,7 @@ impl IndexerHub {
                 let categories_count = cfg.categories.len();
                 Self::build_managed_indexer(
                     http,
+                    http_no_proxy,
                     cfg.clone(),
                     IndexerMeta {
                         source_app: "config".to_string(),
@@ -1196,6 +1290,7 @@ impl IndexerHub {
 
     async fn fetch_prowlarr_indexers(
         http: &Client,
+        http_no_proxy: &Client,
         src: &ArrSourceConfig,
     ) -> std::result::Result<Vec<ManagedIndexer>, String> {
         let base = src.url.trim_end_matches('/');
@@ -1333,10 +1428,14 @@ impl IndexerHub {
                 max_queries_per_hour: None,
                 interactive_reserve: None,
                 hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: None,
+                egress_group: None,
             };
 
             out.push(Self::build_managed_indexer(
                 http,
+                http_no_proxy,
                 cfg,
                 IndexerMeta {
                     source_app: src.id.clone(),
@@ -1355,6 +1454,7 @@ impl IndexerHub {
 
     async fn fetch_arr_app_indexers(
         http: &Client,
+        http_no_proxy: &Client,
         src: &ArrSourceConfig,
     ) -> std::result::Result<Vec<ManagedIndexer>, String> {
         let base = src.url.trim_end_matches('/');
@@ -1458,10 +1558,14 @@ impl IndexerHub {
                 max_queries_per_hour: None,
                 interactive_reserve: None,
                 hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: None,
+                egress_group: None,
             };
 
             out.push(Self::build_managed_indexer(
                 http,
+                http_no_proxy,
                 cfg,
                 IndexerMeta {
                     source_app: src.id.clone(),
@@ -1479,7 +1583,8 @@ impl IndexerHub {
     }
 
     pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
-        let mut new_list = Self::build_static_managed(&self.http, &self.static_configs);
+        let mut new_list =
+            Self::build_static_managed(&self.http, &self.http_no_proxy, &self.static_configs);
         let mut sources = Vec::new();
         let mut errors = BTreeMap::new();
         let mut synced_count = 0usize;
@@ -1489,13 +1594,17 @@ impl IndexerHub {
                 continue;
             }
             let fetched = match src.kind {
-                ArrAppKind::Prowlarr => Self::fetch_prowlarr_indexers(&self.http, src).await,
+                ArrAppKind::Prowlarr => {
+                    Self::fetch_prowlarr_indexers(&self.http, &self.http_no_proxy, src).await
+                }
                 ArrAppKind::Sonarr
                 | ArrAppKind::Radarr
                 | ArrAppKind::Lidarr
                 | ArrAppKind::Readarr
                 | ArrAppKind::Chaptarr
-                | ArrAppKind::Whisparr => Self::fetch_arr_app_indexers(&self.http, src).await,
+                | ArrAppKind::Whisparr => {
+                    Self::fetch_arr_app_indexers(&self.http, &self.http_no_proxy, src).await
+                }
                 ArrAppKind::Bazarr
                 | ArrAppKind::Kapowarr
                 | ArrAppKind::Seerr
@@ -1974,6 +2083,9 @@ mod tests {
                 max_queries_per_hour: None,
                 interactive_reserve: None,
                 hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: None,
+                egress_group: None,
             },
             IndexerConfig {
                 id: "good-tracker".into(),
@@ -1991,6 +2103,9 @@ mod tests {
                 max_queries_per_hour: None,
                 interactive_reserve: None,
                 hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: None,
+                egress_group: None,
             },
         ];
 
@@ -2383,6 +2498,9 @@ mod tests {
             max_queries_per_hour: Some(3),
             interactive_reserve: Some(2),
             hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: None,
+            egress_group: None,
         }];
         let db = Database::open_in_memory().unwrap();
         let hub = IndexerHub::from_configs(&cfgs, db, EventBus::default()).unwrap();
@@ -2435,6 +2553,9 @@ mod tests {
                 max_queries_per_hour: None,
                 interactive_reserve: None,
                 hunt_enabled: true,
+                proxy_url: None,
+                ignore_env_proxy: None,
+                egress_group: None,
             },
             Client::new(),
         );
@@ -2467,5 +2588,32 @@ mod tests {
         let tag_val = parsed[0].extra.get("tag").map(String::as_str).unwrap_or("");
         assert!(tag_val.contains("freeleech"));
         assert!(tag_val.contains("internal"));
+    }
+
+    #[test]
+    fn parse_torznab_unescapes_xml_entities_in_links_and_enclosures() {
+        let xml = r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <item>
+              <title>Dexter.Resurrection.S02E05.720p</title>
+              <link>http://127.0.0.1:9696/2/download?apikey=secret&amp;link=abc&amp;file=test</link>
+              <enclosure url="http://127.0.0.1:9696/2/download?apikey=secret&amp;link=enc&amp;file=test" length="1000" type="application/x-bittorrent" />
+            </item>
+            <item>
+              <title>Dexter.Resurrection.S02E05.LinkOnly</title>
+              <link>http://127.0.0.1:9696/2/download?apikey=secret&amp;link=only&amp;file=test2</link>
+            </item>
+          </channel></rss>"#;
+        let parsed =
+            TorznabAdapter::parse_torznab_xml("prowlarr:2", "BTN", "torrent", xml).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].download_url,
+            "http://127.0.0.1:9696/2/download?apikey=secret&link=enc&file=test"
+        );
+        assert_eq!(
+            parsed[1].download_url,
+            "http://127.0.0.1:9696/2/download?apikey=secret&link=only&file=test2"
+        );
     }
 }

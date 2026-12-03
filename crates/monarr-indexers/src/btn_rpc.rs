@@ -1,0 +1,1025 @@
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use monarr_core::config::IndexerConfig;
+use monarr_core::{
+    redact_url_secrets, IndexerClient, IndexerSearchIntent, MonarrError, ReleaseCandidate, Result,
+    SearchQuery, SecretString,
+};
+use reqwest::Client;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tracing::warn;
+
+const BTN_DEFAULT_API_URL: &str = "https://api.broadcasthe.net/";
+const BTN_DEFAULT_HOURLY_CAP: u32 = 150;
+const BTN_DEFAULT_RESERVE: u32 = 30;
+const BTN_DEFAULT_TTL_SECS: u64 = 120;
+const BTN_MAX_CACHE_ENTRIES: usize = 256;
+
+/// Environment variables checked so private-tracker HTTP clients warn when proxy env vars exist
+/// while `.no_proxy()` bypasses them.
+const ENV_PROXY_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+pub fn detect_active_env_proxies() -> Vec<String> {
+    ENV_PROXY_VARS
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|_| (*name).to_string())
+        })
+        .collect()
+}
+
+/// Build an HTTP client that unconditionally ignores process proxy environment variables
+/// (`.no_proxy()`), logging a warning if proxy env vars are present.
+pub fn build_no_proxy_http_client(context: &str) -> Result<Client> {
+    let active_proxies = detect_active_env_proxies();
+    if !active_proxies.is_empty() {
+        warn!(
+            context = %context,
+            env_vars = ?active_proxies,
+            "proxy environment variables detected; forcing direct .no_proxy() transport for strict private tracker compliance"
+        );
+    }
+    Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .user_agent("Monarr/0.1.0")
+        .build()
+        .map_err(|e| MonarrError::Network(format!("no_proxy http client build failed: {e}")))
+}
+
+/// Escape SQL `LIKE` special characters (`\`, `%`, `_`) before sending partial filters
+/// to BTN's `getTorrents` JSON-RPC v1 API.
+pub fn escape_btn_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Strict BTN JSON-RPC v1 `1.1.0` category values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BtnCategory {
+    Episode,
+    Season,
+}
+
+impl BtnCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Episode => "Episode",
+            Self::Season => "Season",
+        }
+    }
+}
+
+/// Strict BTN JSON-RPC v1 `1.1.0` origin values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BtnOrigin {
+    Scene,
+    P2P,
+    Internal,
+    None,
+}
+
+impl BtnOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scene => "Scene",
+            Self::P2P => "P2P",
+            Self::Internal => "Internal",
+            Self::None => "None",
+        }
+    }
+}
+
+/// Strict BTN JSON-RPC v1 `1.1.0` resolution values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BtnResolution {
+    #[serde(rename = "SD")]
+    Sd,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "1080i")]
+    I1080,
+    #[serde(rename = "2160p")]
+    P2160,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtnSearchFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tvdb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tvrage: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imdb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<BtnCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<BtnOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<BtnResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age: Option<String>,
+}
+
+fn de_u64_lenient<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    parse_value_u64(&val).ok_or_else(|| serde::de::Error::custom("expected u64 or numeric string"))
+}
+
+fn de_opt_u64_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| parse_value_u64(&v)))
+}
+
+fn de_opt_u32_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val
+        .and_then(|v| parse_value_u64(&v))
+        .and_then(|n| u32::try_from(n).ok()))
+}
+
+fn de_opt_i64_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| match v {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }))
+}
+
+fn parse_value_u64(val: &serde_json::Value) -> Option<u64> {
+    match val {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parse BTN `Ratio` values where `"--"` represents infinite/uninitialized (`None`)
+/// and `"-0.00"` normalizes cleanly to `Some(0.0)`.
+pub fn parse_btn_ratio(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "--" {
+        return None;
+    }
+    if trimmed == "-0.00" || trimmed == "-0" || trimmed == "-0.0" {
+        return Some(0.0);
+    }
+    trimmed.parse::<f64>().ok()
+}
+
+fn de_opt_ratio_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => parse_btn_ratio(&s),
+        _ => None,
+    }))
+}
+
+/// Parse BTN `SnatchTime` (`YYYY-MM-DD HH:MM:SS` UTC or Unix epoch string/number).
+pub fn parse_btn_snatch_time(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0000-00-00 00:00:00" {
+        return None;
+    }
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        if ts > 0 {
+            return DateTime::from_timestamp(ts, 0);
+        }
+        return None;
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn de_torrents_map_or_empty<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, BtnTorrent>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(HashMap::new()),
+        Some(serde_json::Value::Array(arr)) if arr.is_empty() => Ok(HashMap::new()),
+        Some(other) => serde_json::from_value(other).map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BtnTorrent {
+    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TorrentID")]
+    pub group_id: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TorrentId")]
+    pub torrent_id: Option<u64>,
+    #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub series_banner: Option<String>,
+    #[serde(default)]
+    pub series_poster: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TvdbID")]
+    pub tvdb_id: Option<u64>,
+    #[serde(default, alias = "ImdbID")]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub release_name: String,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub container: String,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub resolution: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub size: u64,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    pub seeders: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient")]
+    pub leechers: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    pub snatched: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_i64_lenient")]
+    pub time: Option<i64>,
+    #[serde(default)]
+    pub info_hash: Option<String>,
+    #[serde(default, alias = "DownloadURL")]
+    pub download_url: SecretString,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BtnGetTorrentsResult {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub results: u64,
+    #[serde(default, deserialize_with = "de_torrents_map_or_empty")]
+    pub torrents: HashMap<String, BtnTorrent>,
+}
+
+/// Sanitized `userInfo` projection: PII (`Username`, `Email`) is held behind `SecretString`
+/// so debug logs and serialized reports never expose member identity.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BtnUserInfo {
+    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "UserID")]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub username: SecretString,
+    #[serde(default)]
+    pub email: SecretString,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    pub upload: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    pub download: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_ratio_lenient")]
+    pub ratio: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    pub bonus: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    pub lumens: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u32_lenient", alias = "HnR")]
+    pub hn_r: Option<u32>,
+    #[serde(default)]
+    pub snatch_time: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpc10Request<'a> {
+    method: &'a str,
+    params: serde_json::Value,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpc10Error {
+    code: i64,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpc10Response {
+    result: Option<serde_json::Value>,
+    error: Option<JsonRpc10Error>,
+    #[allow(dead_code)]
+    id: Option<serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct BtnHourlyBudget {
+    max_per_hour: u32,
+    interactive_reserve: u32,
+    timestamps: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl BtnHourlyBudget {
+    fn new(max_per_hour: u32, interactive_reserve: u32) -> Self {
+        let cap = max_per_hour.max(1);
+        let reserve = interactive_reserve.min(cap.saturating_sub(1));
+        Self {
+            max_per_hour: cap,
+            interactive_reserve: reserve,
+            timestamps: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn try_acquire(&self, intent: IndexerSearchIntent) -> std::result::Result<(), String> {
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        let mut guard = self.timestamps.lock().expect("btn hourly budget lock");
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= window {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        let used = u32::try_from(guard.len()).unwrap_or(u32::MAX);
+        let remaining = self.max_per_hour.saturating_sub(used);
+        if remaining == 0 {
+            return Err(format!(
+                "BTN API hourly quota exhausted ({used}/{})",
+                self.max_per_hour
+            ));
+        }
+        if intent == IndexerSearchIntent::BacklogHunt && remaining <= self.interactive_reserve {
+            return Err(format!(
+                "BTN backlog_hunt yielded: remaining quota {remaining}/{} <= reserve {}",
+                self.max_per_hour, self.interactive_reserve
+            ));
+        }
+        guard.push_back(now);
+        Ok(())
+    }
+}
+
+pub struct BtnJsonRpcClient {
+    indexer_id: String,
+    indexer_name: String,
+    endpoint: String,
+    api_key: SecretString,
+    http: Client,
+    next_id: AtomicU64,
+    cache_ttl: Duration,
+    cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
+    budget: BtnHourlyBudget,
+}
+
+impl BtnJsonRpcClient {
+    pub fn from_config(cfg: &IndexerConfig) -> Result<Self> {
+        let http = build_no_proxy_http_client(&cfg.id)?;
+        Self::new_with_client(cfg, http)
+    }
+
+    pub fn new_with_client(cfg: &IndexerConfig, http: Client) -> Result<Self> {
+        let endpoint = if cfg.url.trim().is_empty() {
+            BTN_DEFAULT_API_URL.to_string()
+        } else {
+            cfg.url.trim().to_string()
+        };
+        let api_key = cfg.api_key.clone().unwrap_or_else(|| SecretString::new(""));
+        let cap = cfg
+            .max_queries_per_hour
+            .unwrap_or(BTN_DEFAULT_HOURLY_CAP)
+            .min(BTN_DEFAULT_HOURLY_CAP);
+        let reserve = cfg.interactive_reserve.unwrap_or(BTN_DEFAULT_RESERVE);
+        Ok(Self {
+            indexer_id: cfg.id.clone(),
+            indexer_name: cfg.name.clone(),
+            endpoint,
+            api_key,
+            http,
+            next_id: AtomicU64::new(1),
+            cache_ttl: Duration::from_secs(BTN_DEFAULT_TTL_SECS),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            budget: BtnHourlyBudget::new(cap, reserve),
+        })
+    }
+
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    /// Execute a raw JSON-RPC 1.0 request against BTN (`method`, `params` array, non-empty `id`,
+    /// no `"jsonrpc"` key). Responses are cached in-memory up to `cache_ttl`.
+    pub async fn call_raw(
+        &self,
+        method: &str,
+        params: Vec<serde_json::Value>,
+        intent: IndexerSearchIntent,
+    ) -> Result<serde_json::Value> {
+        if self.api_key.is_empty() {
+            return Err(MonarrError::Config(format!(
+                "BTN indexer '{}' requires a non-empty api_key",
+                self.indexer_id
+            )));
+        }
+        let cache_key = format!(
+            "{method}:{}",
+            serde_json::to_string(&params).unwrap_or_default()
+        );
+        if !self.cache_ttl.is_zero() {
+            let guard = self.cache.read().await;
+            if let Some((cached_at, val)) = guard.get(&cache_key) {
+                if cached_at.elapsed() < self.cache_ttl {
+                    return Ok(val.clone());
+                }
+            }
+        }
+
+        self.budget
+            .try_acquire(intent)
+            .map_err(|msg| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: msg,
+            })?;
+
+        let mut full_params = Vec::with_capacity(1 + params.len());
+        full_params.push(serde_json::Value::String(
+            self.api_key.expose_secret().to_string(),
+        ));
+        full_params.extend(params);
+
+        let req_id = format!(
+            "monarr-btn-{}",
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let payload = JsonRpc10Request {
+            method,
+            params: serde_json::Value::Array(full_params),
+            id: req_id,
+        };
+
+        let resp = self
+            .http
+            .post(&self.endpoint)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!(
+                    "BTN JSON-RPC request failed ({}): {e}",
+                    redact_url_secrets(&self.endpoint)
+                ),
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("BTN JSON-RPC HTTP {}", resp.status()),
+            });
+        }
+
+        let rpc_resp: JsonRpc10Response = resp.json().await.map_err(|e| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: format!("invalid BTN JSON-RPC response: {e}"),
+        })?;
+
+        if let Some(err) = rpc_resp.error {
+            return Err(match err.code {
+                -32004 => MonarrError::Policy(format!(
+                    "BTN API IP approval required (-32004): {} — authorize this server's static egress IP in BTN User Settings before retrying (non-retryable)",
+                    err.message
+                )),
+                -32002 => MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: format!(
+                        "BTN API rate/call limit exceeded (-32002): {} — backoff until hourly quota resets",
+                        err.message
+                    ),
+                },
+                other => MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: format!("BTN JSON-RPC error ({other}): {}", err.message),
+                },
+            });
+        }
+
+        let result = rpc_resp.result.ok_or_else(|| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: "BTN JSON-RPC response missing both result and error".into(),
+        })?;
+
+        if !self.cache_ttl.is_zero() {
+            let mut guard = self.cache.write().await;
+            if guard.len() >= BTN_MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), result.clone()));
+        }
+
+        Ok(result)
+    }
+
+    pub async fn get_torrents(
+        &self,
+        filter: &BtnSearchFilter,
+        results_limit: usize,
+        offset: usize,
+        intent: IndexerSearchIntent,
+    ) -> Result<BtnGetTorrentsResult> {
+        let filter_val = serde_json::to_value(filter)
+            .map_err(|e| MonarrError::Internal(format!("BTN filter serialize failed: {e}")))?;
+        let raw = self
+            .call_raw(
+                "getTorrents",
+                vec![
+                    filter_val,
+                    serde_json::json!(results_limit.clamp(1, 250)),
+                    serde_json::json!(offset),
+                ],
+                intent,
+            )
+            .await?;
+        serde_json::from_value::<BtnGetTorrentsResult>(raw).map_err(|e| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: format!("failed to decode BTN getTorrents payload: {e}"),
+        })
+    }
+
+    pub async fn user_info(&self) -> Result<BtnUserInfo> {
+        let raw = self
+            .call_raw("userInfo", Vec::new(), IndexerSearchIntent::Interactive)
+            .await?;
+        serde_json::from_value::<BtnUserInfo>(raw).map_err(|e| MonarrError::Indexer {
+            indexer: self.indexer_id.clone(),
+            message: format!("failed to decode BTN userInfo payload: {e}"),
+        })
+    }
+
+    fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
+        let mut filter = BtnSearchFilter::default();
+        if let Some(tvdb) = query.tvdb_id {
+            filter.tvdb = Some(tvdb);
+        }
+        if let Some(ref imdb) = query.imdb_id {
+            let cleaned = imdb.trim().trim_start_matches("tt");
+            if !cleaned.is_empty() {
+                filter.imdb = Some(cleaned.to_string());
+            }
+        }
+        if let (Some(season), Some(episode)) = (query.season, query.episode) {
+            filter.category = Some(BtnCategory::Episode);
+            filter.name = Some(format!("S{season:02}E{episode:02}"));
+        } else if let Some(season) = query.season {
+            filter.category = Some(BtnCategory::Season);
+            filter.name = Some(format!("Season {season}"));
+        }
+        if let Some(ref text) = query.text {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let escaped = escape_btn_like(trimmed);
+                if filter.tvdb.is_none() && filter.imdb.is_none() {
+                    filter.series = Some(escaped);
+                } else if filter.release.is_none() && filter.name.is_none() {
+                    filter.release = Some(escaped);
+                }
+            }
+        }
+        filter
+    }
+
+    fn map_torrent_to_candidate(&self, key_id: &str, t: &BtnTorrent) -> ReleaseCandidate {
+        let id = t
+            .torrent_id
+            .or(t.group_id)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| key_id.to_string());
+        let title = if !t.release_name.trim().is_empty() {
+            t.release_name.clone()
+        } else if !t.group_name.trim().is_empty() {
+            format!("{} - {}", t.series, t.group_name)
+        } else {
+            t.series.clone()
+        };
+        let mut extra = BTreeMap::new();
+        if !t.origin.is_empty() {
+            extra.insert("origin".to_string(), t.origin.clone());
+        }
+        if !t.category.is_empty() {
+            extra.insert("category".to_string(), t.category.clone());
+        }
+        if !t.container.is_empty() {
+            extra.insert("container".to_string(), t.container.clone());
+        }
+        if !t.codec.is_empty() {
+            extra.insert("codec".to_string(), t.codec.clone());
+        }
+        if !t.source.is_empty() {
+            extra.insert("source".to_string(), t.source.clone());
+        }
+        if !t.resolution.is_empty() {
+            extra.insert("resolution".to_string(), t.resolution.clone());
+        }
+        let published_at = t.time.and_then(|ts| DateTime::from_timestamp(ts, 0));
+        ReleaseCandidate {
+            id,
+            indexer_id: self.indexer_id.clone(),
+            indexer_name: self.indexer_name.clone(),
+            title,
+            download_url: t.download_url.expose_secret().to_string(),
+            info_hash: t.info_hash.as_ref().map(|h| h.to_ascii_lowercase()),
+            size_bytes: t.size,
+            seeders: t.seeders,
+            leechers: t.leechers,
+            is_freeleech: true,
+            download_volume_factor: 0.0,
+            upload_volume_factor: 1.0,
+            published_at,
+            categories: vec![5000],
+            imdb_id: t.imdb_id.clone().map(|s| {
+                if s.starts_with("tt") {
+                    s
+                } else {
+                    format!("tt{s}")
+                }
+            }),
+            tmdb_id: None,
+            tvdb_id: t.tvdb_id,
+            protocol: "torrent".to_string(),
+            extra,
+        }
+    }
+}
+
+#[async_trait]
+impl IndexerClient for BtnJsonRpcClient {
+    fn id(&self) -> &str {
+        &self.indexer_id
+    }
+
+    fn name(&self) -> &str {
+        &self.indexer_name
+    }
+
+    fn kind_label(&self) -> &'static str {
+        "btn_json_rpc"
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
+        let filter = Self::build_filter_from_query(query);
+        let limit = query.limit.unwrap_or(50).clamp(1, 250);
+        let resp = self
+            .get_torrents(&filter, limit, 0, IndexerSearchIntent::Interactive)
+            .await?;
+        let mut out: Vec<ReleaseCandidate> = resp
+            .torrents
+            .iter()
+            .map(|(k, t)| self.map_torrent_to_candidate(k, t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.seeders
+                .cmp(&a.seeders)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(out)
+    }
+
+    async fn test_connection(&self) -> Result<String> {
+        let info = self.user_info().await?;
+        Ok(format!(
+            "BTN JSON-RPC v1 OK (class: {}, lumens: {})",
+            if info.class.is_empty() {
+                "Member"
+            } else {
+                &info.class
+            },
+            info.lumens.or(info.bonus).unwrap_or(0)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use monarr_core::config::IndexerKind;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    fn test_cfg(url: String) -> IndexerConfig {
+        IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::Torznab,
+            url,
+            api_key: Some(SecretString::new("btn_secret_api_key_0123456789")),
+            cookie: None,
+            enabled: true,
+            requests_per_minute: 2,
+            burst: 2,
+            priority: 10,
+            categories: vec![5000],
+            rss_interval_secs: None,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(30),
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: Some(true),
+            egress_group: None,
+        }
+    }
+
+    #[test]
+    fn helpers_parse_btn_edge_cases_and_redact_secrets() {
+        assert_eq!(escape_btn_like(r"100%_Show\Name"), r"100\%\_Show\\Name");
+        assert_eq!(parse_btn_ratio("--"), None);
+        assert_eq!(parse_btn_ratio("-0.00"), Some(0.0));
+        assert_eq!(parse_btn_ratio("3.25"), Some(3.25));
+        assert_eq!(parse_btn_snatch_time("0000-00-00 00:00:00"), None);
+        let ts = parse_btn_snatch_time("2025-02-14 08:30:00").unwrap();
+        assert_eq!(
+            ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "2025-02-14 08:30:00"
+        );
+
+        let info: BtnUserInfo = serde_json::from_value(serde_json::json!({
+            "UserID": "42",
+            "Username": "secret_user_name",
+            "Email": "secret_user@example.com",
+            "Class": "Master",
+            "Ratio": "--",
+            "Lumens": 12345
+        }))
+        .unwrap();
+        let dbg = format!("{info:?}");
+        assert!(!dbg.contains("secret_user_name"));
+        assert!(!dbg.contains("secret_user@example.com"));
+        assert_eq!(info.ratio, None);
+    }
+
+    #[tokio::test]
+    async fn json_rpc_10_validates_payload_handles_errors_omitted_torrents_and_caches() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let c = Arc::clone(&calls_c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    // JSON-RPC 1.0 must NOT send "jsonrpc" and MUST send non-empty "id".
+                    assert!(body.get("jsonrpc").is_none());
+                    assert!(body
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty()));
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "getTorrents" => {
+                            let filter = body.pointer("/params/1").cloned().unwrap_or_default();
+                            if filter.get("series").and_then(|v| v.as_str()) == Some("EmptyShow") {
+                                return Json(serde_json::json!({
+                                    "id": body["id"],
+                                    "result": { "results": "0" },
+                                    "error": null
+                                }));
+                            }
+                            if filter.get("series").and_then(|v| v.as_str()) == Some("UnapprovedIp")
+                            {
+                                return Json(serde_json::json!({
+                                    "id": body["id"],
+                                    "result": null,
+                                    "error": { "code": -32004, "message": "Invalid IP Address" }
+                                }));
+                            }
+                            if filter.get("series").and_then(|v| v.as_str()) == Some("RateLimited")
+                            {
+                                return Json(serde_json::json!({
+                                    "id": body["id"],
+                                    "result": null,
+                                    "error": { "code": -32002, "message": "Call Limit Exceeded" }
+                                }));
+                            }
+                            Json(serde_json::json!({
+                                "id": body["id"],
+                                "result": {
+                                    "results": "1",
+                                    "torrents": {
+                                        "999001": {
+                                            "GroupID": "555",
+                                            "TorrentID": 999001,
+                                            "Series": "Severance",
+                                            "TvdbID": "371980",
+                                            "ReleaseName": "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.H.265-NTb",
+                                            "GroupName": "NTb",
+                                            "Category": "Episode",
+                                            "Origin": "Internal",
+                                            "Container": "MKV",
+                                            "Codec": "H.265",
+                                            "Source": "WEB-DL",
+                                            "Resolution": "2160p",
+                                            "Size": "4500000000",
+                                            "Seeders": "88",
+                                            "Leechers": 2,
+                                            "Time": "1737000000",
+                                            "DownloadURL": "https://broadcasthe.net/torrents.php?action=download&id=999001&authkey=abc&torrent_pass=xyz"
+                                        }
+                                    }
+                                },
+                                "error": null
+                            }))
+                        }
+                        "userInfo" => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "UserID": 7,
+                                "Username": "member",
+                                "Email": "member@example.com",
+                                "Class": "Guru",
+                                "Ratio": "-0.00",
+                                "Lumens": "999"
+                            },
+                            "error": null
+                        })),
+                        _ => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": null,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })),
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+
+        // 1. Omitted `torrents` field parses as empty cleanly.
+        let empty = client
+            .get_torrents(
+                &BtnSearchFilter {
+                    series: Some("EmptyShow".into()),
+                    ..Default::default()
+                },
+                50,
+                0,
+                IndexerSearchIntent::Interactive,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.results, 0);
+        assert!(empty.torrents.is_empty());
+
+        // 2. -32004 returns non-retryable Policy error.
+        let ip_err = client
+            .get_torrents(
+                &BtnSearchFilter {
+                    series: Some("UnapprovedIp".into()),
+                    ..Default::default()
+                },
+                50,
+                0,
+                IndexerSearchIntent::Interactive,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(ip_err, MonarrError::Policy(_)));
+
+        // 3. -32002 returns Indexer rate-limit error.
+        let rate_err = client
+            .get_torrents(
+                &BtnSearchFilter {
+                    series: Some("RateLimited".into()),
+                    ..Default::default()
+                },
+                50,
+                0,
+                IndexerSearchIntent::Interactive,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(rate_err, MonarrError::Indexer { .. }));
+
+        // 4. Search maps string/int fields + caches repeated calls.
+        let before = calls.load(Ordering::Relaxed);
+        let q = SearchQuery {
+            tvdb_id: Some(371980),
+            season: Some(2),
+            episode: Some(1),
+            ..Default::default()
+        };
+        let first = client.search(&q).await.unwrap();
+        let second = client.search(&q).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].seeders, Some(88));
+        assert!(first[0].is_freeleech);
+        assert_eq!(
+            first[0].extra.get("origin").map(String::as_str),
+            Some("Internal")
+        );
+
+        // 5. test_connection works without exposing PII.
+        let msg = client.test_connection().await.unwrap();
+        assert!(msg.contains("Guru"));
+        assert!(!msg.contains("member@example.com"));
+    }
+
+    #[tokio::test]
+    async fn btn_hourly_budget_caps_at_150_calls() {
+        let cfg = IndexerConfig {
+            max_queries_per_hour: Some(500),
+            ..test_cfg("http://127.0.0.1:9/".into())
+        };
+        let client = BtnJsonRpcClient::from_config(&cfg).unwrap();
+        assert_eq!(client.budget.max_per_hour, 150);
+        for _ in 0..150 {
+            assert!(client
+                .budget
+                .try_acquire(IndexerSearchIntent::Interactive)
+                .is_ok());
+        }
+        assert!(client
+            .budget
+            .try_acquire(IndexerSearchIntent::Interactive)
+            .is_err());
+    }
+}
