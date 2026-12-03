@@ -40,8 +40,9 @@ use std::time::{Duration, Instant};
 use storage_io::{Bitfield, DiskIoEngine, PieceMap};
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_telemetry_jsonl, check_resume_file_permissions, read_process_rss_bytes,
-    BtComplianceAuditReport, BtEngineTelemetry, BtTelemetryCounters, BtTorrentTelemetry,
+    append_security_event_jsonl, append_telemetry_jsonl, check_resume_file_permissions,
+    read_process_rss_bytes, BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent,
+    BtTelemetryCounters, BtTorrentTelemetry,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -600,6 +601,7 @@ impl NativeBtEngine {
                 overall_compliant: violations.is_empty(),
                 violations,
             },
+            recent_security_events: self.telemetry.recent_security_events_snapshot(),
             torrents,
         }
     }
@@ -683,6 +685,13 @@ impl NativeBtEngine {
             self.telemetry
                 .strict_whitelist_blocks
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "strict_whitelist_blocked",
+                "warn",
+                None,
+                Some(&meta.info_hash_v1_hex),
+                e.to_string(),
+            );
             return Err(e);
         }
         let hash = meta.info_hash_v1_hex.clone();
@@ -690,6 +699,13 @@ impl NativeBtEngine {
             self.telemetry
                 .infohash_collision_blocks
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "infohash_collision_blocked",
+                "info",
+                None,
+                Some(&hash),
+                "refused duplicate active info_hash",
+            );
             return Err(MonarrError::Policy(format!(
                 "refusing duplicate active info_hash '{hash}'"
             )));
@@ -1261,6 +1277,18 @@ impl Module for NativeBtEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let (sec_tx, mut sec_rx) = tokio::sync::mpsc::channel::<BtSecurityEvent>(2048);
+        self.telemetry.set_security_log_sender(sec_tx);
+        let sec_resume_dir = self.cfg.resume_dir.clone();
+        let sec_writer_handle = tokio::spawn(async move {
+            while let Some(ev) = sec_rx.recv().await {
+                let dir = sec_resume_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || append_security_event_jsonl(&dir, &ev))
+                    .await;
+            }
+        });
+        let _ = &sec_writer_handle;
+
         if !self.coordinator.listener_running.load(Ordering::Relaxed) {
             if let Err(e) = self.coordinator.start_listener(cancel.clone()).await {
                 warn!(addr = %self.cfg.listen_addr, error = %e, "native_bt TCP listener bind failed (continuing outbound-only)");

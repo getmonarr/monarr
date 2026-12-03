@@ -727,6 +727,8 @@ mod tests {
             inbound_connections_accepted: 0,
             inbound_connections_rejected_banned: 0,
             inbound_connections_rejected_unknown: 0,
+            inbound_connections_rejected_cap: 0,
+            inbound_connections_rejected_ip_limit: 0,
             outbound_dials_attempted: 0,
             outbound_dials_succeeded: 0,
             outbound_dials_failed: 0,
@@ -813,6 +815,7 @@ mod tests {
                 overall_compliant: true,
                 violations: Vec::new(),
             },
+            recent_security_events: Vec::new(),
             torrents: vec![BtTorrentTelemetry {
                 info_hash: "aa".repeat(20),
                 name: "test".to_string(),

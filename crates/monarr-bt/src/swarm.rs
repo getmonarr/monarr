@@ -38,6 +38,7 @@ const MAX_PIPELINE_DEPTH: usize = 1024;
 const MAX_PENDING_UPLOADS_PER_PEER: usize = 64;
 const MAX_UNCHOKED_PEERS: usize = 5;
 const STRIKES_BEFORE_BAN: u32 = 3;
+const MAX_INBOUND_CONNS_PER_IP: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 enum CandidateInsertMode {
@@ -621,6 +622,26 @@ impl TorrentRuntimeEntry {
     }
 }
 
+/// Leak-proof RAII guard enforcing `MAX_INBOUND_CONNS_PER_IP` per source IP.
+struct InboundIpGuard {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for InboundIpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.counts.lock() {
+            if let Some(cnt) = g.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    g.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Leak-proof RAII slot guard tracking live peer sessions across all swarms.
 struct GlobalPeerGuard(Arc<AtomicUsize>);
 
@@ -645,6 +666,7 @@ pub struct SwarmCoordinator {
     pub telemetry: Arc<BtTelemetryCounters>,
     pub dials: Arc<BtTuningDials>,
     pub global_active_peers: Arc<AtomicUsize>,
+    pub inbound_per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     pub banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
     pub corrupt_strikes: Arc<Mutex<HashMap<IpAddr, u32>>>,
     pub global_dl_limit: Arc<BandwidthLimiter>,
@@ -692,6 +714,7 @@ impl SwarmCoordinator {
             telemetry,
             dials,
             global_active_peers: Arc::new(AtomicUsize::new(0)),
+            inbound_per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             banned_ips: Arc::new(Mutex::new(HashSet::new())),
             corrupt_strikes: Arc::new(Mutex::new(HashMap::new())),
             global_dl_limit,
@@ -715,6 +738,19 @@ impl SwarmCoordinator {
             .ok()
             .and_then(|g| *g)
             .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn try_acquire_inbound_ip_slot(&self, ip: IpAddr) -> Option<InboundIpGuard> {
+        let mut g = self.inbound_per_ip_counts.lock().ok()?;
+        let cur = g.get(&ip).copied().unwrap_or(0);
+        if cur >= MAX_INBOUND_CONNS_PER_IP {
+            return None;
+        }
+        g.insert(ip, cur + 1);
+        Some(InboundIpGuard {
+            ip,
+            counts: Arc::clone(&self.inbound_per_ip_counts),
+        })
     }
 
     fn try_acquire_global_peer_slot(&self, is_downloading: bool) -> Option<GlobalPeerGuard> {
@@ -846,9 +882,23 @@ impl SwarmCoordinator {
             self.telemetry
                 .corrupt_auto_bans
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "peer_auto_banned",
+                "warn",
+                Some(ip),
+                None,
+                format!("auto-banned after {strikes} corrupt pieces"),
+            );
             warn!(ip = %ip, strikes, "auto-banned peer after repeated corrupt pieces");
             return true;
         }
+        self.telemetry.record_security_event(
+            "corrupt_piece_strike",
+            "info",
+            Some(ip),
+            None,
+            format!("corrupt SHA-1 piece strike #{strikes}"),
+        );
         false
     }
 
@@ -888,8 +938,28 @@ impl SwarmCoordinator {
             self.telemetry
                 .inbound_connections_rejected_banned
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_banned",
+                "warn",
+                Some(addr.ip()),
+                None,
+                "rejected inbound peer on IP ban list",
+            );
             return;
         }
+        let Some(ip_guard) = self.try_acquire_inbound_ip_slot(addr.ip()) else {
+            self.telemetry
+                .inbound_connections_rejected_ip_limit
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_ip_limit",
+                "warn",
+                Some(addr.ip()),
+                None,
+                format!("exceeded max {MAX_INBOUND_CONNS_PER_IP} inbound connections per IP"),
+            );
+            return;
+        };
         let Ok(Ok(remote_hs)) =
             tokio::time::timeout(Duration::from_secs(5), Handshake::read_from(&mut stream)).await
         else {
@@ -910,6 +980,13 @@ impl SwarmCoordinator {
             self.telemetry
                 .inbound_connections_rejected_unknown
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_unknown",
+                "info",
+                Some(addr.ip()),
+                Some(&hash_hex),
+                "rejected inbound peer for unknown info_hash",
+            );
             return;
         };
         if matches!(
@@ -919,6 +996,13 @@ impl SwarmCoordinator {
             self.telemetry
                 .inbound_connections_rejected_unknown
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_unknown",
+                "info",
+                Some(addr.ip()),
+                Some(&hash_hex),
+                "rejected inbound peer for paused or errored torrent",
+            );
             return;
         }
         let swarm_cancel = match entry.swarm_cancel.lock() {
@@ -930,11 +1014,31 @@ impl SwarmCoordinator {
         };
         let max_peers = (self.dials.max_peers_per_torrent.load(Ordering::Relaxed) as usize).max(1);
         if entry.peers.lock().map(|g| g.len()).unwrap_or(0) >= max_peers {
+            self.telemetry
+                .inbound_connections_rejected_cap
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_cap",
+                "info",
+                Some(addr.ip()),
+                Some(&hash_hex),
+                "per-torrent max_peers_per_torrent cap reached",
+            );
             return;
         }
         let Some(global_guard) =
             self.try_acquire_global_peer_slot(entry.current_state() == TransferState::Downloading)
         else {
+            self.telemetry
+                .inbound_connections_rejected_cap
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "inbound_rejected_cap",
+                "info",
+                Some(addr.ip()),
+                Some(&hash_hex),
+                "global max_global_peers cap reached",
+            );
             return;
         };
 
@@ -965,6 +1069,7 @@ impl SwarmCoordinator {
             true,
             None,
             global_guard,
+            Some(ip_guard),
         )
         .await;
     }
@@ -1753,6 +1858,7 @@ impl SwarmCoordinator {
             false,
             connect_rtt_ms,
             global_guard,
+            None,
         )
         .await;
     }
@@ -1825,6 +1931,7 @@ impl SwarmCoordinator {
         is_inbound: bool,
         connect_rtt_ms: Option<u32>,
         _global_peer_guard: GlobalPeerGuard,
+        _inbound_ip_guard: Option<InboundIpGuard>,
     ) {
         let _ = stream.set_nodelay(true);
         let peer_supports_fast = remote_hs.supports_fast();
@@ -2125,8 +2232,15 @@ impl SwarmCoordinator {
                     for burst_idx in 0..burst_limit {
                         let msg = match next_res {
                             Some(Ok(m)) => m,
-                            Some(Err(monarr_core::MonarrError::Parse(_))) => {
+                            Some(Err(monarr_core::MonarrError::Parse(err))) => {
                                 self.telemetry.protocol_errors.fetch_add(1, Ordering::Relaxed);
+                                self.telemetry.record_security_event(
+                                    "protocol_error",
+                                    "info",
+                                    Some(addr.ip()),
+                                    Some(&entry.metainfo.info_hash_v1_hex),
+                                    format!("malformed peer-wire message: {err}"),
+                                );
                                 broken = true;
                                 break;
                             }
@@ -2232,6 +2346,13 @@ impl SwarmCoordinator {
                     self.telemetry
                         .bep10_private_drops
                         .fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.record_security_event(
+                        "bep10_private_dropped",
+                        "warn",
+                        Some(addr.ip()),
+                        Some(&entry.metainfo.info_hash_v1_hex),
+                        "dropped BEP-10 extended frame on strict/private torrent",
+                    );
                     debug!(peer = %addr, "ignoring BEP-10 extended message on strict/private torrent");
                     return true;
                 }
@@ -3130,5 +3251,38 @@ mod tests {
         );
         coord.stop_swarm(&entry, false).await;
         assert!(entry.piece_buf_pool.is_empty());
+    }
+
+    #[test]
+    fn inbound_per_ip_guard_enforces_limit_and_cleans_up_on_drop() {
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig::default(),
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let mut guards = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNS_PER_IP {
+            guards.push(
+                coord
+                    .try_acquire_inbound_ip_slot(ip)
+                    .expect("slot within per-IP limit"),
+            );
+        }
+        assert!(coord.try_acquire_inbound_ip_slot(ip).is_none());
+        drop(guards);
+        assert!(
+            coord.inbound_per_ip_counts.lock().unwrap().is_empty(),
+            "dropping guards must remove zeroed IP entries without leaking map memory"
+        );
+        assert!(coord.try_acquire_inbound_ip_slot(ip).is_some());
     }
 }
