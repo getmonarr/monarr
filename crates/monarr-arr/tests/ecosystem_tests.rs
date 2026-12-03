@@ -3,8 +3,10 @@ use monarr_arr::domains::{
     chaptarr::ChaptarrDomain, feeds::FeedsDomain, kaizoku::KaizokuDomain, kapowarr::KapowarrDomain,
     lidarr::LidarrDomain, radarr::RadarrDomain, sonarr::SonarrDomain, whisparr::WhisparrDomain,
 };
-use monarr_arr::lifecycle::cleanuperr::{CleanuperrEngine, HygieneVerdict};
-use monarr_arr::ops::dispatcharr::LiveTvEngine;
+use monarr_arr::lifecycle::cleanuperr::{
+    CleanupActionKind, CleanuperrEngine, HygieneVerdict,
+};
+use monarr_arr::ops::dispatcharr::{parse_m3u_playlist, LiveTvEngine};
 use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::NotificationsEngine;
 use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
@@ -12,9 +14,9 @@ use monarr_arr::ops::tautulli::TelemetryEngine;
 use monarr_arr::ops::wizarr::InvitesEngine;
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
 use monarr_arr::postops::bazarr::BazarrEngine;
-use monarr_arr::postops::checkrr::IntegrityEngine;
+use monarr_arr::postops::checkrr::{stream_sha256_file, IntegrityEngine};
 use monarr_arr::postops::kometa::CollectionsEngine;
-use monarr_arr::postops::tdarr::TranscodeEngine;
+use monarr_arr::postops::tdarr::{cow_output_path, TranscodeActionMode, TranscodeEngine};
 use monarr_arr::signal::huntarr::HuntarrEngine;
 use monarr_arr::{compute_safety_verdict, ArrEcosystemRegistry};
 use monarr_core::config::{
@@ -29,7 +31,7 @@ use monarr_core::{
     TransferInfo, TransferState,
 };
 use monarr_db::{Database, MediaFileEntry};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 fn sample_item(id: &str, kind: MediaKind, title: &str) -> CatalogItem {
@@ -754,7 +756,6 @@ async fn tautulli_sql_summary_and_retain_days_prune() {
     let eng = TelemetryEngine::new(
         TelemetryModuleConfig {
             retain_days: 30,
-            ..Default::default()
         },
         db.clone(),
         events,
@@ -1006,4 +1007,535 @@ async fn bazarr_sidecar_ext_strip_embedded_mkv_mp4_probe_and_opensubtitles_mock(
     assert_eq!(std::fs::read(&video_file).unwrap(), b"untouched-video-bytes");
 
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tdarr_execute_transcode_cow_hardlink_safe_inplace_and_block() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("tdarr_exec.db")).unwrap();
+    let events = EventBus::default();
+
+    // Executable stub ffmpeg that writes dummy bytes to its last CLI argument.
+    let stub_ffmpeg = dir.path().join("stub_ffmpeg.sh");
+    std::fs::write(
+        &stub_ffmpeg,
+        "#!/bin/sh\neval out=\\${$#}\nprintf 'TRANSCODED-HEVC-PAYLOAD' > \"$out\"\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&stub_ffmpeg).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub_ffmpeg, perms).unwrap();
+
+    // 1. Hardlinked file (nlink == 2) -> CopyOnWrite preserves original inode & seed bytes.
+    let lib_mkv = dir.path().join("BladeRunner.mkv");
+    let seed_mkv = dir.path().join("seed-BladeRunner.mkv");
+    std::fs::write(&lib_mkv, b"ORIGINAL-SEED-BYTES").unwrap();
+    std::fs::hard_link(&lib_mkv, &seed_mkv).unwrap();
+    let orig_ino = std::fs::metadata(&lib_mkv).unwrap().ino();
+    assert_eq!(std::fs::metadata(&lib_mkv).unwrap().nlink(), 2);
+
+    // 2. Unlinked standalone file (nlink == 1) -> SafeInPlace atomic replace.
+    let standalone_mkv = dir.path().join("Standalone.mkv");
+    std::fs::write(&standalone_mkv, b"OLD-STANDALONE-BYTES").unwrap();
+
+    let item = sample_item("mv-tdarr", MediaKind::Movie, "Blade Runner");
+    db.upsert_catalog_item(&item).await.unwrap();
+    db.insert_media_file(&MediaFileEntry {
+        id: "mf-hl".into(),
+        catalog_item_id: item.id.clone(),
+        path: lib_mkv.clone(),
+        size_bytes: 19,
+        dev: 1,
+        ino: orig_ino,
+        quality_label: "1080p".into(),
+        score: 1000,
+        source_info_hash: None,
+        imported_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    db.insert_media_file(&MediaFileEntry {
+        id: "mf-single".into(),
+        catalog_item_id: item.id.clone(),
+        path: standalone_mkv.clone(),
+        size_bytes: 20,
+        dev: 1,
+        ino: 99,
+        quality_label: "1080p".into(),
+        score: 1000,
+        source_info_hash: None,
+        imported_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    let tdarr = TranscodeEngine::new(
+        TranscodeModuleConfig {
+            dry_run: true,
+            target_codec: "hevc".into(),
+            copy_on_write_on_hardlink: true,
+            respect_hnr_lock: true,
+        },
+        db.clone(),
+        events.clone(),
+    );
+    let plan = tdarr.plan_library_transcodes(Some(true)).await.unwrap();
+    let hl_job = plan
+        .jobs
+        .iter()
+        .find(|j| j.media_file_id == "mf-hl")
+        .unwrap()
+        .clone();
+    let single_job = plan
+        .jobs
+        .iter()
+        .find(|j| j.media_file_id == "mf-single")
+        .unwrap()
+        .clone();
+
+    // Dry-run does not spawn or write output, and updates postprocess_jobs status.
+    let expected_cow = cow_output_path(&lib_mkv);
+    let dry_out = tdarr
+        .execute_transcode_job(&hl_job, Some(&stub_ffmpeg), None)
+        .await
+        .unwrap();
+    assert!(dry_out.dry_run);
+    assert!(!dry_out.executed);
+    assert_eq!(dry_out.mode, TranscodeActionMode::CopyOnWrite);
+    assert_eq!(dry_out.output_path, expected_cow);
+    assert!(!expected_cow.exists());
+    let db_jobs = db
+        .list_postprocess_jobs(Some(item.id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        db_jobs
+            .iter()
+            .find(|r| r.id == hl_job.id)
+            .unwrap()
+            .status,
+        "dry_run_copy_on_write"
+    );
+
+    // Live CoW transcode creates `<stem>.transcoded.<ext>` on a new inode and keeps original seed intact.
+    let cow_out = tdarr
+        .execute_transcode_job(&hl_job, Some(&stub_ffmpeg), Some(false))
+        .await
+        .unwrap();
+    assert!(!cow_out.dry_run);
+    assert!(cow_out.executed);
+    assert_eq!(cow_out.mode, TranscodeActionMode::CopyOnWrite);
+    assert_eq!(cow_out.output_path, expected_cow);
+    assert!(expected_cow.exists());
+    assert_eq!(
+        std::fs::read(&expected_cow).unwrap(),
+        b"TRANSCODED-HEVC-PAYLOAD"
+    );
+    assert_eq!(std::fs::metadata(&lib_mkv).unwrap().ino(), orig_ino);
+    assert_eq!(std::fs::metadata(&seed_mkv).unwrap().ino(), orig_ino);
+    assert_ne!(std::fs::metadata(&expected_cow).unwrap().ino(), orig_ino);
+    assert_eq!(std::fs::read(&seed_mkv).unwrap(), b"ORIGINAL-SEED-BYTES");
+
+    // Live SafeInPlace atomically replaces standalone file.
+    let single_out = tdarr
+        .execute_transcode_job(&single_job, Some(&stub_ffmpeg), Some(false))
+        .await
+        .unwrap();
+    assert_eq!(single_out.mode, TranscodeActionMode::SafeInPlace);
+    assert_eq!(
+        std::fs::read(&standalone_mkv).unwrap(),
+        b"TRANSCODED-HEVC-PAYLOAD"
+    );
+    assert!(!dir.path().join("Standalone.tmp.mkv").exists());
+
+    // Block mode when copy_on_write_on_hardlink == false refuses execution.
+    let strict_tdarr = TranscodeEngine::new(
+        TranscodeModuleConfig {
+            dry_run: false,
+            target_codec: "hevc".into(),
+            copy_on_write_on_hardlink: false,
+            respect_hnr_lock: true,
+        },
+        db,
+        events,
+    );
+    let err = strict_tdarr
+        .execute_transcode_job(&hl_job, Some(&stub_ffmpeg), Some(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, monarr_core::MonarrError::Policy(_)));
+    assert_eq!(std::fs::read(&seed_mkv).unwrap(), b"ORIGINAL-SEED-BYTES");
+}
+
+#[tokio::test]
+async fn checkrr_streaming_sha256_and_ffprobe_graceful_fallback() {
+    use sha2::Digest;
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("checkrr_exec.db")).unwrap();
+    let events = EventBus::default();
+
+    // > 256 KiB MKV file (300 KiB) so streaming reads across multiple 64 KiB chunks.
+    let large_mkv = dir.path().join("LargeStream.mkv");
+    let mut bytes = vec![0x1A, 0x45, 0xDF, 0xA3];
+    for i in 4..(300 * 1024) {
+        bytes.push((i % 251) as u8);
+    }
+    std::fs::write(&large_mkv, &bytes).unwrap();
+
+    let expected_hex = {
+        let mut h = sha2::Sha256::new();
+        h.update(&bytes);
+        let d = h.finalize();
+        let mut s = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+
+    let streamed_hex = stream_sha256_file(&large_mkv).unwrap();
+    assert_eq!(streamed_hex, expected_hex);
+
+    let item = sample_item("mv-chk", MediaKind::Movie, "Large Stream");
+    db.upsert_catalog_item(&item).await.unwrap();
+    db.insert_media_file(&MediaFileEntry {
+        id: "mf-large".into(),
+        catalog_item_id: item.id,
+        path: large_mkv.clone(),
+        size_bytes: bytes.len() as u64,
+        dev: 1,
+        ino: 101,
+        quality_label: "1080p".into(),
+        score: 1000,
+        source_info_hash: None,
+        imported_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    let checkrr = IntegrityEngine::new(IntegrityModuleConfig::default(), db, events);
+    let detailed = checkrr
+        .scan_detailed(
+            None,
+            None,
+            Some(Path::new("/nonexistent/monarr-missing-ffprobe")),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(detailed.report.scanned, 1);
+    assert_eq!(detailed.report.healthy, 1);
+    assert_eq!(detailed.entries[0].probe.probe_method, "magic_tail_fallback");
+    assert!(!detailed.entries[0].probe.ffprobe_available);
+    assert_eq!(
+        detailed.entries[0].probe.sha256.as_deref(),
+        Some(expected_hex.as_str())
+    );
+}
+
+#[tokio::test]
+async fn kometa_mock_plex_collection_sync_honors_dry_run_and_token_header() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let recorded_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let req_count = Arc::clone(&req_count);
+        let recorded_reqs = Arc::clone(&recorded_reqs);
+        async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                req_count.fetch_add(1, Ordering::SeqCst);
+                recorded_reqs.lock().unwrap().push(req.clone());
+
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /library/sections/1/all") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "MediaContainer": {
+                                "Metadata": [
+                                    { "ratingKey": "777", "title": "Dune: Part Two" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("PUT /library/sections/1/all") {
+                    ("200 OK", "{}".to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("kometa_sync.db")).unwrap();
+    let mut item = sample_item("mv-kometa", MediaKind::Movie, "Dune: Part Two");
+    item.quality_profile = "uhd-remux".into();
+    db.upsert_catalog_item(&item).await.unwrap();
+
+    let kometa = CollectionsEngine::new(CollectionsModuleConfig::default(), db)
+        .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let plex_url = format!("http://{addr}");
+
+    // 1. Dry-run skips all HTTP requests to Plex.
+    let dry = kometa
+        .sync_collections_to_plex(&plex_url, "secret-plex-tok", 1, Some(true))
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.collections_synced, 0);
+    assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+    // 2. Live sync sends GET + PUT with X-Plex-Token header (never in URL query).
+    let live = kometa
+        .sync_collections_to_plex(&plex_url, "secret-plex-tok", 1, Some(false))
+        .await
+        .unwrap();
+    assert!(!live.dry_run);
+    assert_eq!(live.collections_synced, 2); // 4K / UHD Movies + Missing / Wanted Movies
+    assert_eq!(live.items_tagged, 2);
+    assert_eq!(req_count.load(Ordering::SeqCst), 3);
+
+    let reqs = recorded_reqs.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.starts_with("PUT /library/sections/1/all")));
+    for r in reqs.iter() {
+        assert!(r
+            .to_ascii_lowercase()
+            .contains("x-plex-token: secret-plex-tok"));
+        let first_line = r.lines().next().unwrap_or("");
+        assert!(!first_line.contains("secret-plex-tok"));
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wizarr_invite_redemption_quota_and_expiry_enforcement() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("wizarr_test.db")).unwrap();
+    let wizarr = InvitesEngine::new(InvitesModuleConfig::default(), db.clone());
+
+    // 1. Valid multi-use invite redemption + quota exhaustion.
+    let inv = wizarr
+        .create_invite("admin", Some(2), Some(24))
+        .await
+        .unwrap();
+    let r1 = wizarr
+        .redeem_invite_for_user(&inv.code, "alice", "alice@example.org")
+        .await
+        .unwrap();
+    assert_eq!(r1.invite.uses, 1);
+    assert_eq!(r1.remaining_uses, 1);
+    assert_eq!(r1.username, "alice");
+
+    let r2 = wizarr
+        .redeem_invite_for_user(&inv.code, "bob", "bob@example.org")
+        .await
+        .unwrap();
+    assert_eq!(r2.invite.uses, 2);
+    assert_eq!(r2.remaining_uses, 0);
+
+    let exhausted = wizarr
+        .redeem_invite_for_user(&inv.code, "charlie", "charlie@example.org")
+        .await
+        .unwrap_err();
+    assert!(matches!(exhausted, monarr_core::MonarrError::Policy(_)));
+    assert_eq!(wizarr.list_redemptions().await.unwrap().len(), 2);
+
+    // 2. Expired invite rejection.
+    let expired_rec = monarr_core::InviteRecord {
+        id: "inv-expired".into(),
+        code: "EXPIRED1".into(),
+        created_by: "admin".into(),
+        expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+        max_uses: 5,
+        uses: 0,
+    };
+    let mut all = wizarr.list_invites().await.unwrap();
+    all.push(expired_rec);
+    db.set_kv("wizarr_invites", &serde_json::to_value(&all).unwrap())
+        .await
+        .unwrap();
+
+    let exp_err = wizarr
+        .redeem_invite_for_user("EXPIRED1", "dave", "dave@example.org")
+        .await
+        .unwrap_err();
+    assert!(matches!(exp_err, monarr_core::MonarrError::Policy(_)));
+}
+
+#[test]
+fn dispatcharr_m3u_playlist_parsing_and_unsafe_scheme_filtering() {
+    let playlist = "\
+#EXTM3U
+#EXTINF:-1 tvg-id=\"bbc1.uk\" tvg-name=\"BBC One, HD\" tvg-logo=\"https://cdn.example/bbc1.png\" tvg-chno=\"101\" group-title=\"UK\",BBC One HD
+#EXTVLCOPT:http-user-agent=Monarr/1.0
+https://stream.example.com/bbc1/live.m3u8
+#EXTINF:-1 tvg-id=\"local.bad\" tvg-logo=\"javascript:alert(1)\" group-title=\"Evil\",Local File Exploit
+file:///etc/passwd
+#EXTINF:-1 tvg-id=\"xss.bad\" group-title=\"Evil\",JS Scheme
+javascript:alert(1)
+#EXTINF:-1 tvg-id=\"good.http\" group-title=\"News\",World News
+http://10.0.0.5:8080/live/news.ts
+";
+
+    let parsed = parse_m3u_playlist(playlist);
+    assert_eq!(parsed.len(), 2);
+
+    assert_eq!(parsed[0].tvg_id.as_deref(), Some("bbc1.uk"));
+    assert_eq!(parsed[0].tvg_name.as_deref(), Some("BBC One, HD"));
+    assert_eq!(
+        parsed[0].tvg_logo.as_deref(),
+        Some("https://cdn.example/bbc1.png")
+    );
+    assert_eq!(parsed[0].tvg_chno, Some(101));
+    assert_eq!(parsed[0].group_title.as_deref(), Some("UK"));
+    assert_eq!(parsed[0].display_name, "BBC One HD");
+    assert_eq!(
+        parsed[0].stream_url,
+        "https://stream.example.com/bbc1/live.m3u8"
+    );
+
+    assert_eq!(parsed[1].tvg_id.as_deref(), Some("good.http"));
+    assert_eq!(parsed[1].stream_url, "http://10.0.0.5:8080/live/news.ts");
+}
+
+#[test]
+fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
+    let engine = CleanuperrEngine::default();
+    let old = Utc::now() - ChronoDuration::hours(3);
+
+    let make_tr = |hash: &str, name: &str, cat: Option<&str>, is_priv: bool| TransferInfo {
+        id: hash.into(),
+        info_hash: hash.into(),
+        name: name.into(),
+        backend: TransferBackendKind::Qbittorrent,
+        state: TransferState::Downloading,
+        is_private: is_priv,
+        tracker_domain: None,
+        tracker_status: None,
+        category: cat.map(ToOwned::to_owned),
+        tags: vec![],
+        save_path: PathBuf::from("/dl"),
+        total_bytes: 1000,
+        downloaded_bytes: 200,
+        uploaded_bytes: 0,
+        download_rate_bps: 0,
+        upload_rate_bps: 0,
+        progress: 0.2,
+        ratio: 0.0,
+        seed_time_secs: 0,
+        added_at: old,
+        completed_at: None,
+        files: vec![],
+    };
+
+    // 1. HnR-protected malware transfer (even in allowed category) -> MUST refuse removal.
+    let mut hnr_malware = make_tr("h-hnr-mal", "Private.Malware", Some("movies"), true);
+    hnr_malware.files.push(TransferFile {
+        path: PathBuf::from("setup.exe"),
+        size_bytes: 10,
+        progress: 1.0,
+    });
+
+    // 2. Non-HnR malware in allowed category -> BlocklistAndRemove (destructive=true).
+    let mut pub_malware = make_tr("h-pub-mal", "Public.Malware", Some("movies"), false);
+    pub_malware.files.push(TransferFile {
+        path: PathBuf::from("crack.bat"),
+        size_bytes: 10,
+        progress: 1.0,
+    });
+
+    // 3. Non-HnR unregistered in allowed category -> ReannounceOrPrune (destructive=true).
+    let mut pub_unreg = make_tr("h-pub-unreg", "Public.Unreg", Some("tv"), false);
+    pub_unreg.tracker_status = Some("torrent unregistered".into());
+
+    // 4. Non-HnR malware in disallowed category ("music-permaseed") -> MUST refuse removal.
+    let mut disallowed_cat = make_tr(
+        "h-disallowed",
+        "OtherCat.Malware",
+        Some("music-permaseed"),
+        false,
+    );
+    disallowed_cat.files.push(TransferFile {
+        path: PathBuf::from("bad.ps1"),
+        size_bytes: 10,
+        progress: 1.0,
+    });
+
+    let transfers = [hnr_malware, pub_malware, pub_unreg, disallowed_cat];
+    let allowed = vec!["movies".to_string(), "tv".to_string()];
+
+    // Dry-run report refuses ALL destructive actions.
+    let dry_report = engine.evaluate(&transfers, &[], true);
+    let dry_plan = engine.build_execution_plan(&dry_report, &allowed);
+    assert_eq!(dry_plan.destructive_count, 0);
+    assert_eq!(dry_plan.refused_count, 4);
+    assert!(dry_plan.actions.iter().all(|a| !a.destructive));
+
+    // Live report executes only allowed non-HnR entries, refusing HnR and disallowed categories.
+    let live_report = engine.evaluate(&transfers, &[], false);
+    let live_plan = engine.build_execution_plan(&live_report, &allowed);
+    assert_eq!(live_plan.destructive_count, 2);
+    assert_eq!(live_plan.refused_count, 2);
+
+    let act_hnr = live_plan
+        .actions
+        .iter()
+        .find(|a| a.info_hash == "h-hnr-mal")
+        .unwrap();
+    assert!(!act_hnr.destructive);
+    assert_eq!(act_hnr.action, CleanupActionKind::KeepForHnr);
+
+    let act_disallowed = live_plan
+        .actions
+        .iter()
+        .find(|a| a.info_hash == "h-disallowed")
+        .unwrap();
+    assert!(!act_disallowed.destructive);
+    assert_eq!(
+        act_disallowed.action,
+        CleanupActionKind::SkipDisallowedCategory
+    );
+
+    let act_pub_mal = live_plan
+        .actions
+        .iter()
+        .find(|a| a.info_hash == "h-pub-mal")
+        .unwrap();
+    assert!(act_pub_mal.destructive);
+    assert_eq!(act_pub_mal.action, CleanupActionKind::BlocklistAndRemove);
+
+    let act_pub_unreg = live_plan
+        .actions
+        .iter()
+        .find(|a| a.info_hash == "h-pub-unreg")
+        .unwrap();
+    assert!(act_pub_unreg.destructive);
+    assert_eq!(act_pub_unreg.action, CleanupActionKind::ReannounceOrPrune);
 }
