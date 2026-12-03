@@ -2,12 +2,17 @@
 """Multi-backend HTTP bridge for Monarr Assistant (`agy`, `claude`, `codex`, `ollama`) + `gh`."""
 
 from collections import deque
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import pty
 import re
+import select
 import shutil
+import struct
 import subprocess
+import termios
 import threading
 import time
 import urllib.error
@@ -92,6 +97,7 @@ _AUTH_SESSION = {
     "message": "",
     "updated_at": None,
     "proc": None,
+    "master_fd": None,
     "output_lines": deque(maxlen=60),
 }
 
@@ -452,12 +458,17 @@ def health_payload():
         if rc_h == 0:
             repo_head = out_h.strip()
     active_id = cfg.get("backend", "agy")
-    active_ready = bool(backends.get(active_id, {}).get("installed"))
+    active_installed = bool(backends.get(active_id, {}).get("installed"))
+    active_ready = bool(
+        backends.get(active_id, {}).get("installed")
+        and backends.get(active_id, {}).get("authenticated")
+    )
     return {
-        "ok": active_ready or agy["installed"],
+        "ok": active_installed or agy["installed"],
         "service": "monarr-assistant",
         "active_backend": active_id,
         "active_model": cfg.get("model") or BACKEND_DEFAULTS[active_id]["model"],
+        "active_ready": active_ready,
         "agy_installed": agy["installed"],
         "agy_version": agy["version"],
         "agy_authenticated": agy["authenticated"],
@@ -1042,54 +1053,126 @@ def auth_status_payload():
         }
 
 
+def _cleanup_auth_proc_locked():
+    proc = _AUTH_SESSION.get("proc")
+    _AUTH_SESSION["proc"] = None
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    mfd = _AUTH_SESSION.get("master_fd")
+    _AUTH_SESSION["master_fd"] = None
+    if mfd is not None:
+        try:
+            os.close(mfd)
+        except OSError:
+            pass
+
+
+def _strip_ansi(text):
+    if not text:
+        return ""
+    cleaned = re.sub(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)", r" \1 ", text)
+    cleaned = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", cleaned)
+    cleaned = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", cleaned)
+    cleaned = re.sub(r"\x1b[@-Z\\-_]", "", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    return cleaned
+
+
+def _extract_google_auth_url(raw_text):
+    if not raw_text:
+        return None
+    m_osc = re.search(
+        r"\x1b\]8;[^;\x07\x1b]*;(https://accounts\.google\.com/o/oauth2/auth[^\x07\x1b\s]+)",
+        raw_text,
+    )
+    if m_osc:
+        return m_osc.group(1)
+    stripped = _strip_ansi(raw_text)
+    m_plain = re.search(
+        r"https://accounts\.google\.com/o/oauth2/auth[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+",
+        stripped,
+    )
+    if m_plain:
+        return m_plain.group(0)
+    return None
+
+
+def _probe_agy_authenticated(agy_bin, timeout=12):
+    rc, out, err = run_cmd(
+        [
+            agy_bin,
+            "--disable-slash-commands",
+            "--output-format",
+            "text",
+            "-p",
+            "Reply with OK",
+        ],
+        cwd=HOME_DIR,
+        timeout=timeout,
+    )
+    return rc == 0, redact_text(f"{out}\n{err}".strip())
+
+
 def handle_auth_start():
     agy_bin = find_bin("agy", "AGY_BIN")
     if not agy_bin:
         return 400, {"ok": False, "error": "Antigravity CLI (`agy`) is not installed yet."}
 
-    url_re = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\S+")
     url_found = threading.Event()
     finished_evt = threading.Event()
 
     with _AUTH_LOCK:
-        old_proc = _AUTH_SESSION.get("proc")
-        if old_proc and old_proc.poll() is None:
-            try:
-                old_proc.kill()
-            except Exception:
-                pass
+        _cleanup_auth_proc_locked()
         session_id = str(int(time.time() * 1000))
         _AUTH_SESSION.update(
             {
                 "status": "starting",
                 "session_id": session_id,
                 "auth_url": None,
-                "message": "Starting Google OAuth sign-in flow...",
+                "message": "Starting interactive Antigravity CLI (`agy`) Google OAuth flow...",
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "proc": None,
+                "master_fd": None,
             }
         )
         _AUTH_SESSION["output_lines"].clear()
 
     try:
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1000, 0, 0))
         proc = subprocess.Popen(
-            [
-                agy_bin,
-                "--disable-slash-commands",
-                "--output-format",
-                "text",
-                "-p",
-                "Reply with OK",
-            ],
+            [agy_bin],
             cwd=HOME_DIR,
-            env=build_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            env=build_env(
+                {
+                    "TERM": "xterm-256color",
+                    "COLUMNS": "1000",
+                    "NO_BROWSER": "1",
+                    "BROWSER": "echo",
+                }
+            ),
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
         )
+        os.close(slave_fd)
     except Exception as exc:
+        try:
+            os.close(slave_fd)
+        except Exception:
+            pass
+        try:
+            os.close(master_fd)
+        except Exception:
+            pass
         with _AUTH_LOCK:
             _AUTH_SESSION["status"] = "failed"
             _AUTH_SESSION["message"] = str(exc)
@@ -1098,47 +1181,125 @@ def handle_auth_start():
 
     with _AUTH_LOCK:
         _AUTH_SESSION["proc"] = proc
+        _AUTH_SESSION["master_fd"] = master_fd
 
     def reader():
+        raw_buf = ""
+        sent_enter = False
+        probed_signed_in = False
+        started_at = time.time()
         try:
-            for line in iter(proc.stdout.readline, ""):
-                stripped = line.strip()
+            while True:
                 with _AUTH_LOCK:
                     if _AUTH_SESSION["session_id"] != session_id:
                         return
-                    if stripped:
-                        _AUTH_SESSION["output_lines"].append(stripped[:400])
-                    m = url_re.search(stripped)
-                    if m:
-                        _AUTH_SESSION["auth_url"] = m.group(0)
-                        _AUTH_SESSION["status"] = "awaiting_code"
-                        _AUTH_SESSION["message"] = "Open the Google Sign-In link, authorize, and paste the code below."
-                        _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        url_found.set()
-            rc = proc.wait()
+                    cur_fd = _AUTH_SESSION.get("master_fd")
+                if cur_fd is None:
+                    break
+                try:
+                    ready, _, _ = select.select([cur_fd], [], [], 0.25)
+                except (OSError, ValueError):
+                    break
+
+                chunk_text = ""
+                if cur_fd in ready:
+                    try:
+                        data = os.read(cur_fd, 8192)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    chunk_text = data.decode("utf-8", "replace")
+                    raw_buf = (raw_buf + chunk_text)[-32768:]
+                    stripped_chunk = _strip_ansi(chunk_text)
+                    lines = [ln.strip()[:400] for ln in stripped_chunk.splitlines() if ln.strip()]
+                    if lines:
+                        with _AUTH_LOCK:
+                            if _AUTH_SESSION["session_id"] != session_id:
+                                return
+                            for ln in lines[-20:]:
+                                _AUTH_SESSION["output_lines"].append(redact_text(ln))
+
+                stripped_all = _strip_ansi(raw_buf)
+                if not sent_enter and (
+                    "Google OAuth" in stripped_all or "Select login method" in stripped_all
+                ):
+                    time.sleep(0.25)
+                    try:
+                        os.write(cur_fd, b"\r")
+                        sent_enter = True
+                    except OSError:
+                        pass
+
+                found_url = _extract_google_auth_url(raw_buf)
+                if found_url:
+                    with _AUTH_LOCK:
+                        if _AUTH_SESSION["session_id"] != session_id:
+                            return
+                        if _AUTH_SESSION["auth_url"] != found_url or _AUTH_SESSION["status"] != "awaiting_code":
+                            _AUTH_SESSION["auth_url"] = found_url
+                            _AUTH_SESSION["status"] = "awaiting_code"
+                            _AUTH_SESSION["message"] = (
+                                "Open the Google Sign-In link, authorize, and paste the code below."
+                            )
+                            _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    url_found.set()
+
+                if (
+                    not found_url
+                    and not probed_signed_in
+                    and not sent_enter
+                    and (time.time() - started_at) > 3.5
+                    and "Select login method" not in stripped_all
+                    and "not signed in" not in stripped_all.lower()
+                ):
+                    probed_signed_in = True
+                    ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=12)
+                    if ok_probe:
+                        with _AUTH_LOCK:
+                            if _AUTH_SESSION["session_id"] != session_id:
+                                return
+                            _AUTH_SESSION["status"] = "authenticated"
+                            _AUTH_SESSION["auth_url"] = None
+                            _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is already signed in and ready!"
+                            _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            cfg = load_config()
+                            cfg["agy_authenticated"] = True
+                            save_config(cfg)
+                            _cleanup_auth_proc_locked()
+                        finished_evt.set()
+                        return
+
+                if proc.poll() is not None and not ready:
+                    break
+
+            rc = proc.wait(timeout=2) if proc.poll() is None else proc.poll()
             with _AUTH_LOCK:
                 if _AUTH_SESSION["session_id"] != session_id:
                     return
-                _AUTH_SESSION["proc"] = None
-                if rc == 0:
-                    _AUTH_SESSION["status"] = "authenticated"
-                    _AUTH_SESSION["auth_url"] = None
-                    _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
-                    cfg = load_config()
-                    cfg["agy_authenticated"] = True
-                    save_config(cfg)
-                elif _AUTH_SESSION["status"] != "authenticated":
+                if _AUTH_SESSION["status"] != "authenticated":
+                    if rc == 0:
+                        ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=12)
+                        if ok_probe:
+                            _AUTH_SESSION["status"] = "authenticated"
+                            _AUTH_SESSION["auth_url"] = None
+                            _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
+                            cfg = load_config()
+                            cfg["agy_authenticated"] = True
+                            save_config(cfg)
+                            _cleanup_auth_proc_locked()
+                            return
                     _AUTH_SESSION["status"] = "failed"
                     tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
                     _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
                 _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                _cleanup_auth_proc_locked()
         finally:
             finished_evt.set()
 
     threading.Thread(target=reader, daemon=True).start()
 
-    # Wait up to 12 seconds for either OAuth URL or immediate completion.
-    deadline = time.time() + 12.0
+    deadline = time.time() + 15.0
     while time.time() < deadline:
         if url_found.is_set() or finished_evt.is_set():
             break
@@ -1148,14 +1309,20 @@ def handle_auth_start():
 
 
 def handle_auth_submit(req):
+    agy_bin = find_bin("agy", "AGY_BIN")
+    if not agy_bin:
+        return 400, {"ok": False, "error": "Antigravity CLI (`agy`) is not installed yet."}
+
     code = "".join(str(req.get("code") or "").split())
     if not code:
         return 400, {"ok": False, "error": "Authorization code is required."}
 
     with _AUTH_LOCK:
         proc = _AUTH_SESSION.get("proc")
+        mfd = _AUTH_SESSION.get("master_fd")
         session_id = _AUTH_SESSION.get("session_id")
-        if not proc or proc.poll() is not None:
+        baseline_len = len(_AUTH_SESSION["output_lines"])
+        if not proc or proc.poll() is not None or mfd is None:
             return 400, {
                 "ok": False,
                 "error": "No active Google OAuth prompt is waiting. Click Start Google Sign-In again.",
@@ -1166,25 +1333,68 @@ def handle_auth_submit(req):
             }
 
     try:
-        proc.stdin.write(code + "\n")
-        proc.stdin.flush()
-    except Exception as exc:
+        os.write(mfd, (code + "\r").encode("utf-8"))
+    except OSError as exc:
         return 500, {"ok": False, "error": f"Failed delivering code to agy: {exc}"}
 
-    deadline = time.time() + 25.0
+    err_needles = (
+        "invalid_grant",
+        "invalid authorization code",
+        "authentication failed",
+        "code expired",
+        "failed to exchange",
+        "invalid code",
+        "redirect_uri_mismatch",
+    )
+
+    deadline = time.time() + 30.0
+    next_probe_at = time.time() + 2.0
     while time.time() < deadline:
         with _AUTH_LOCK:
             if _AUTH_SESSION.get("session_id") != session_id:
                 break
             st = _AUTH_SESSION.get("status")
-            if st in ("authenticated", "failed"):
+            if st == "authenticated":
                 break
-        time.sleep(0.2)
+            lines = list(_AUTH_SESSION["output_lines"])
+            recent = lines[baseline_len:] if len(lines) > baseline_len else []
+            matched_err = next(
+                (ln for ln in recent if any(n in ln.lower() for n in err_needles)),
+                None,
+            )
+            if matched_err:
+                _AUTH_SESSION["status"] = "failed"
+                _AUTH_SESSION["message"] = matched_err
+                _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                _cleanup_auth_proc_locked()
+                break
+            if st == "failed":
+                break
+
+        now = time.time()
+        if now >= next_probe_at:
+            ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=10)
+            if ok_probe:
+                with _AUTH_LOCK:
+                    if _AUTH_SESSION.get("session_id") == session_id:
+                        _AUTH_SESSION["status"] = "authenticated"
+                        _AUTH_SESSION["auth_url"] = None
+                        _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
+                        _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        cfg = load_config()
+                        cfg["agy_authenticated"] = True
+                        save_config(cfg)
+                        _cleanup_auth_proc_locked()
+                break
+            next_probe_at = time.time() + 2.5
+        time.sleep(0.25)
 
     snap = auth_status_payload()
     snap["ok"] = snap["status"] == "authenticated"
     if not snap["ok"] and not snap.get("error"):
-        snap["error"] = snap.get("message") or "Authentication did not complete."
+        with _AUTH_LOCK:
+            tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
+        snap["error"] = snap.get("message") or tail or "Authentication did not complete within 30s."
     return (200 if snap["ok"] else 400), snap
 
 
