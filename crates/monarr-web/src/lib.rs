@@ -4,7 +4,7 @@ pub mod sonarr_compat;
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -19,12 +19,13 @@ use monarr_core::{
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
 use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -44,6 +45,361 @@ pub struct WebAppState {
     pub control: Arc<dyn ControlPlane>,
     pub mcp: Option<McpServer>,
     pub events: EventBus,
+}
+
+const MAX_TELEMETRY_ROUTES: usize = 256;
+const MAX_TELEMETRY_ERRORS: usize = 200;
+
+#[derive(Debug, Default, Clone, Serialize)]
+struct RouteStats {
+    count: u64,
+    errors_4xx: u64,
+    errors_5xx: u64,
+    total_ms: u64,
+    max_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HttpErrorRecord {
+    at: String,
+    method: String,
+    path: String,
+    status: u16,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ClientErrorRecord {
+    at: String,
+    kind: String,
+    message: String,
+    source: String,
+    line: Option<u32>,
+    col: Option<u32>,
+    tab: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientErrorBody {
+    kind: Option<String>,
+    message: String,
+    source: Option<String>,
+    line: Option<u32>,
+    col: Option<u32>,
+    tab: Option<String>,
+}
+
+#[derive(Default)]
+struct TelemetryBuffers {
+    routes: HashMap<String, RouteStats>,
+    recent_http_errors: VecDeque<HttpErrorRecord>,
+    recent_client_errors: VecDeque<ClientErrorRecord>,
+}
+
+pub(crate) struct WebTelemetryState {
+    started_at: Instant,
+    started_utc: String,
+    total_requests: AtomicU64,
+    in_flight: AtomicU64,
+    max_in_flight: AtomicU64,
+    status_1xx: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    slow_requests_gt_1s: AtomicU64,
+    ws_events_active: AtomicU64,
+    ws_globe_active: AtomicU64,
+    ws_total_connected: AtomicU64,
+    ws_errors: AtomicU64,
+    buffers: Mutex<TelemetryBuffers>,
+}
+
+impl WebTelemetryState {
+    pub(crate) fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            started_utc: chrono::Utc::now().to_rfc3339(),
+            total_requests: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            max_in_flight: AtomicU64::new(0),
+            status_1xx: AtomicU64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_3xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            slow_requests_gt_1s: AtomicU64::new(0),
+            ws_events_active: AtomicU64::new(0),
+            ws_globe_active: AtomicU64::new(0),
+            ws_total_connected: AtomicU64::new(0),
+            ws_errors: AtomicU64::new(0),
+            buffers: Mutex::new(TelemetryBuffers::default()),
+        }
+    }
+
+    fn record_http(&self, method: &str, raw_path: &str, status: u16, duration_ms: u64) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        match status {
+            100..=199 => {
+                self.status_1xx.fetch_add(1, Ordering::Relaxed);
+            }
+            200..=299 => {
+                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        if duration_ms > 1000 {
+            self.slow_requests_gt_1s.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let norm_path = normalize_route_path(raw_path);
+        let route_key = format!("{} {}", method, norm_path);
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let key = if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES
+        {
+            route_key
+        } else {
+            "other".to_string()
+        };
+        let entry = guard.routes.entry(key).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.total_ms = entry.total_ms.saturating_add(duration_ms);
+        entry.max_ms = entry.max_ms.max(duration_ms);
+        if (400..=499).contains(&status) {
+            entry.errors_4xx = entry.errors_4xx.saturating_add(1);
+        } else if status >= 500 {
+            entry.errors_5xx = entry.errors_5xx.saturating_add(1);
+        }
+
+        if status >= 400 {
+            if guard.recent_http_errors.len() >= MAX_TELEMETRY_ERRORS {
+                guard.recent_http_errors.pop_front();
+            }
+            guard.recent_http_errors.push_back(HttpErrorRecord {
+                at: chrono::Utc::now().to_rfc3339(),
+                method: truncate_ascii(method, 16),
+                path: truncate_ascii(&norm_path, 120),
+                status,
+                duration_ms,
+            });
+        }
+    }
+
+    pub(crate) fn record_ws_error(&self) {
+        self.ws_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_client_error(&self, req: ClientErrorBody) {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.recent_client_errors.len() >= MAX_TELEMETRY_ERRORS {
+            guard.recent_client_errors.pop_front();
+        }
+        let rec = ClientErrorRecord {
+            at: chrono::Utc::now().to_rfc3339(),
+            kind: truncate_ascii(req.kind.as_deref().unwrap_or("error"), 32),
+            message: truncate_ascii(req.message.trim(), 500),
+            source: truncate_ascii(req.source.as_deref().unwrap_or(""), 200),
+            line: req.line,
+            col: req.col,
+            tab: truncate_ascii(req.tab.as_deref().unwrap_or(""), 64),
+        };
+        warn!(
+            kind = %rec.kind,
+            tab = %rec.tab,
+            source = %rec.source,
+            line = ?rec.line,
+            msg = %rec.message,
+            "browser client error reported"
+        );
+        guard.recent_client_errors.push_back(rec);
+    }
+
+    fn snapshot(&self) -> Value {
+        let guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut routes: Vec<Value> = guard
+            .routes
+            .iter()
+            .map(|(route, s)| {
+                let avg_ms = if s.count > 0 {
+                    (s.total_ms as f64 / s.count as f64 * 100.0).round() / 100.0
+                } else {
+                    0.0
+                };
+                json!({
+                    "route": route,
+                    "count": s.count,
+                    "errors_4xx": s.errors_4xx,
+                    "errors_5xx": s.errors_5xx,
+                    "avg_ms": avg_ms,
+                    "max_ms": s.max_ms,
+                })
+            })
+            .collect();
+        routes.sort_by(|a, b| {
+            let am = b.get("max_ms").and_then(Value::as_u64).unwrap_or(0);
+            let bm = a.get("max_ms").and_then(Value::as_u64).unwrap_or(0);
+            am.cmp(&bm)
+        });
+        routes.truncate(60);
+
+        let recent_http_errors: Vec<HttpErrorRecord> =
+            guard.recent_http_errors.iter().rev().take(100).cloned().collect();
+        let recent_client_errors: Vec<ClientErrorRecord> = guard
+            .recent_client_errors
+            .iter()
+            .rev()
+            .take(100)
+            .cloned()
+            .collect();
+
+        json!({
+            "uptime_secs": self.started_at.elapsed().as_secs(),
+            "started_utc": self.started_utc,
+            "process_rss_bytes": read_linux_rss_bytes(),
+            "http": {
+                "total_requests": self.total_requests.load(Ordering::Relaxed),
+                "in_flight": self.in_flight.load(Ordering::Relaxed),
+                "max_in_flight": self.max_in_flight.load(Ordering::Relaxed),
+                "status_1xx": self.status_1xx.load(Ordering::Relaxed),
+                "status_2xx": self.status_2xx.load(Ordering::Relaxed),
+                "status_3xx": self.status_3xx.load(Ordering::Relaxed),
+                "status_4xx": self.status_4xx.load(Ordering::Relaxed),
+                "status_5xx": self.status_5xx.load(Ordering::Relaxed),
+                "slow_requests_gt_1s": self.slow_requests_gt_1s.load(Ordering::Relaxed),
+            },
+            "websocket": {
+                "ws_events_active": self.ws_events_active.load(Ordering::Relaxed),
+                "ws_globe_active": self.ws_globe_active.load(Ordering::Relaxed),
+                "ws_total_connected": self.ws_total_connected.load(Ordering::Relaxed),
+                "ws_errors": self.ws_errors.load(Ordering::Relaxed),
+            },
+            "routes": routes,
+            "recent_http_errors": recent_http_errors,
+            "recent_client_errors": recent_client_errors,
+            "client_error_count": guard.recent_client_errors.len(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WsKind {
+    Events,
+    Globe,
+}
+
+pub(crate) struct WsActiveGuard {
+    tel: Arc<WebTelemetryState>,
+    kind: WsKind,
+}
+
+impl WsActiveGuard {
+    pub(crate) fn new(tel: Arc<WebTelemetryState>, kind: WsKind) -> Self {
+        tel.ws_total_connected.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            WsKind::Events => {
+                tel.ws_events_active.fetch_add(1, Ordering::Relaxed);
+            }
+            WsKind::Globe => {
+                tel.ws_globe_active.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Self { tel, kind }
+    }
+}
+
+impl Drop for WsActiveGuard {
+    fn drop(&mut self) {
+        match self.kind {
+            WsKind::Events => {
+                self.tel.ws_events_active.fetch_sub(1, Ordering::Relaxed);
+            }
+            WsKind::Globe => {
+                self.tel.ws_globe_active.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct InFlightGuard {
+    tel: Arc<WebTelemetryState>,
+}
+
+impl InFlightGuard {
+    fn enter(tel: Arc<WebTelemetryState>) -> Self {
+        let cur = tel.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = tel.max_in_flight.fetch_max(cur, Ordering::Relaxed);
+        Self { tel }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.tel.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn truncate_ascii(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+fn normalize_route_path(path: &str) -> String {
+    if path == "/" {
+        return "/".to_string();
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let is_digits = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+        let is_uuid = seg.len() == 36
+            && seg.bytes().filter(|b| *b == b'-').count() == 4
+            && seg.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        let is_hex_id = seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_digits || is_uuid || is_hex_id {
+            parts.push(":id");
+        } else {
+            parts.push(seg);
+        }
+    }
+    truncate_ascii(&format!("/{}", parts.join("/")), 120)
+}
+
+fn read_linux_rss_bytes() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages = raw.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(rss_pages.saturating_mul(4096))
+}
+
+async fn web_telemetry_middleware(
+    State(tel): State<Arc<WebTelemetryState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let started = Instant::now();
+    let _in_flight = InFlightGuard::enter(Arc::clone(&tel));
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    tel.record_http(&method, &path, status, duration_ms);
+    if status >= 500 || duration_ms >= 2000 {
+        warn!(
+            method = %method,
+            path = %normalize_route_path(&path),
+            status,
+            duration_ms,
+            "monarr-web flagged slow or 5xx HTTP response"
+        );
+    }
+    resp
 }
 
 #[derive(Debug, Deserialize)]
@@ -785,6 +1141,11 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         )
         .route("/ws/globe", get(globe::ws_globe))
         .route("/ws/events", get(ws_events))
+        .route("/api/v1/web/telemetry", get(api_web_telemetry))
+        .route(
+            "/api/v1/web/telemetry/client-error",
+            post(api_web_telemetry_client_error),
+        )
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
@@ -800,10 +1161,43 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
         app = app.nest("/media", media_router);
     }
 
-    app.layer(middleware::from_fn_with_state(
-        layer_state,
-        local_lan_auth_middleware,
-    ))
+    let web_tel = Arc::new(WebTelemetryState::new());
+    app.layer(Extension(Arc::clone(&web_tel)))
+        .layer(middleware::from_fn_with_state(
+            layer_state,
+            local_lan_auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            web_tel,
+            web_telemetry_middleware,
+        ))
+}
+
+async fn api_web_telemetry(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    Json(tel.snapshot()).into_response()
+}
+
+async fn api_web_telemetry_client_error(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+    Json(body): Json<ClientErrorBody>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if body.message.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "message is required");
+    }
+    tel.record_client_error(body);
+    Json(json!({ "ok": true })).into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -3789,6 +4183,7 @@ async fn ws_events(
         axum::extract::ws::rejection::WebSocketUpgradeRejection,
     >,
     State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
     headers: HeaderMap,
     Query(params): Query<WsAuthParams>,
 ) -> Response {
@@ -3796,12 +4191,16 @@ async fn ws_events(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| handle_ws(socket, st.events)),
-        Err(rejection) => rejection.into_response(),
+        Ok(ws) => ws.on_upgrade(move |socket| handle_ws(socket, st.events, tel)),
+        Err(rejection) => {
+            tel.record_ws_error();
+            rejection.into_response()
+        }
     }
 }
 
-async fn handle_ws(mut socket: WebSocket, events: EventBus) {
+async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetryState>) {
+    let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events);
     let mut rx = events.subscribe();
     loop {
         match rx.recv().await {
@@ -3813,6 +4212,7 @@ async fn handle_ws(mut socket: WebSocket, events: EventBus) {
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tel.record_ws_error();
                 let notice = json!({
                     "type": "stream_lagged",
                     "skipped": skipped,
@@ -7120,5 +7520,85 @@ mod tests {
         assert!(!extract_tor_body.contains(raw_pk_tor));
         assert!(extract_tor_body.contains("btn.passkey"));
         assert!(extract_tor_body.contains("••••xy12"));
+    }
+
+    #[tokio::test]
+    async fn web_telemetry_enforces_auth_and_records_http_and_client_errors() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("tel-secret")),
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Unauthenticated GET & POST must be rejected (and still counted in HTTP telemetry).
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let report_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/web/telemetry/client-error")
+                    .header(header::AUTHORIZATION, "Bearer tel-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "kind": "error",
+                            "message": "ReferenceError: boom is not defined",
+                            "source": "app.js",
+                            "line": 42,
+                            "col": 7,
+                            "tab": "automation"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report_resp.status(), StatusCode::OK);
+
+        let tel_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/telemetry")
+                    .header(header::AUTHORIZATION, "Bearer tel-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tel_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tel_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["http"]["status_4xx"], 1);
+        assert_eq!(body["http"]["in_flight"], 1);
+        assert_eq!(body["client_error_count"], 1);
+        assert_eq!(
+            body["recent_client_errors"][0]["message"],
+            "ReferenceError: boom is not defined"
+        );
+        assert_eq!(body["recent_client_errors"][0]["tab"], "automation");
     }
 }

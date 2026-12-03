@@ -1,6 +1,9 @@
-use crate::{check_auth, check_ws_query_token, err_status, json_err, WebAppState};
+use crate::{
+    check_auth, check_ws_query_token, err_status, json_err, WebAppState, WebTelemetryState,
+    WsActiveGuard, WsKind,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -8,6 +11,7 @@ use monarr_core::{GlobePeerView, GlobeSnapshot};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const WORLD_LAND_BIN: &[u8] = include_bytes!("ui/world_land.bin");
@@ -161,6 +165,7 @@ pub(crate) async fn ws_globe(
         axum::extract::ws::rejection::WebSocketUpgradeRejection,
     >,
     State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
     headers: HeaderMap,
     Query(params): Query<GlobeSnapshotQuery>,
 ) -> Response {
@@ -172,8 +177,11 @@ pub(crate) async fn ws_globe(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| handle_globe_ws(socket, st, initial_hash)),
-        Err(rejection) => rejection.into_response(),
+        Ok(ws) => ws.on_upgrade(move |socket| handle_globe_ws(socket, st, initial_hash, tel)),
+        Err(rejection) => {
+            tel.record_ws_error();
+            rejection.into_response()
+        }
     }
 }
 
@@ -185,7 +193,9 @@ async fn handle_globe_ws(
     mut socket: WebSocket,
     st: WebAppState,
     mut active_hash: Option<String>,
+    tel: Arc<WebTelemetryState>,
 ) {
+    let _ws_guard = WsActiveGuard::new(tel, WsKind::Globe);
     let mut tick_ms = 500u64;
     if let Ok(status_val) = st.control.globe_status().await {
         if let Some(ms) = status_val.get("tick_ms").and_then(Value::as_u64) {

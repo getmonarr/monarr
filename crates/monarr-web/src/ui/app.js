@@ -464,6 +464,55 @@
   }
   return r;
  }
+ const telemetryReporter = { windowStart: 0, count: 0, lastMsg: '', lastAt: 0 };
+ function reportClientError(kind, errObj, extra) {
+  try {
+   const msg = String(
+    (errObj && (errObj.message || (typeof errObj === 'string' ? errObj : ''))) ||
+    (extra && extra.message) ||
+    errObj ||
+    'Unknown client error'
+   ).trim().slice(0, 500);
+   if (!msg) return;
+   const now = Date.now();
+   if (now - telemetryReporter.windowStart > 60000) {
+    telemetryReporter.windowStart = now;
+    telemetryReporter.count = 0;
+   }
+   if (telemetryReporter.count >= 20) return;
+   if (msg === telemetryReporter.lastMsg && now - telemetryReporter.lastAt < 5000) return;
+   telemetryReporter.count += 1;
+   telemetryReporter.lastMsg = msg;
+   telemetryReporter.lastAt = now;
+   const headers = { 'Content-Type': 'application/json' };
+   const tok = getStoredToken();
+   if (tok) headers['Authorization'] = 'Bearer ' + tok;
+   fetch('/api/v1/web/telemetry/client-error', {
+    method: 'POST',
+    keepalive: true,
+    headers,
+    body: JSON.stringify({
+     kind: String(kind || 'error').slice(0, 32),
+     message: msg,
+     source: String((extra && extra.source) || '').slice(0, 200),
+     line: extra && Number.isFinite(Number(extra.line)) ? Number(extra.line) : null,
+     col: extra && Number.isFinite(Number(extra.col)) ? Number(extra.col) : null,
+     tab: String(state.activeTab || '').slice(0, 64),
+    }),
+   }).catch(() => {});
+  } catch (_) {}
+ }
+ window.addEventListener('error', (ev) => {
+  reportClientError('error', ev.error || ev.message, {
+   message: ev.message,
+   source: ev.filename,
+   line: ev.lineno,
+   col: ev.colno,
+  });
+ });
+ window.addEventListener('unhandledrejection', (ev) => {
+  reportClientError('unhandledrejection', ev.reason, { source: 'promise' });
+ });
  async function apiJson(url, opts = {}) {
   const r = await apiFetch(url, opts);
   let body = null;
