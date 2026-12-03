@@ -436,7 +436,7 @@ impl BtTuningController {
                 current.get("max_in_flight_pieces_cap"),
                 spec_by_key("max_in_flight_pieces_cap"),
             ) {
-                let ceiling = cap_spec.hard_max.min(448);
+                let ceiling = cap_spec.hard_max.min(384);
                 let next = cap_cur.saturating_add(32).min(ceiling);
                 if next != cap_cur {
                     patch.insert("max_in_flight_pieces_cap".to_string(), next);

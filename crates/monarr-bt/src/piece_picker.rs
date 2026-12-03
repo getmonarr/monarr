@@ -639,9 +639,12 @@ impl PiecePicker {
             if wide_tail && peer_rate_bps > 0 && peer_rate_bps < 2 * 1024 * 1024 {
                 return out;
             }
+            let very_wide_tail = self.in_flight.len() > 48;
             let medium_tail = !wide_tail && self.in_flight.len() > 4;
             let min_age = if self.piece_sizes.len() <= 2 {
                 Duration::ZERO
+            } else if very_wide_tail {
+                Duration::from_millis(4000)
             } else if wide_tail {
                 Duration::from_millis(self.dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed))
             } else if self.in_flight.len() <= 4 {
@@ -669,6 +672,8 @@ impl PiecePicker {
                     let piece_idle = now.saturating_duration_since(piece.last_block_at);
                     let required_idle = if self.in_flight.len() <= 4 {
                         Duration::from_millis(300)
+                    } else if very_wide_tail {
+                        Duration::from_millis(4000)
                     } else if wide_tail {
                         Duration::from_millis(1800)
                     } else {
@@ -1381,5 +1386,43 @@ mod tests {
         let _ =
             tight_picker.next_requests_with_rate(2, &tight_bf, 4, now + Duration::from_secs(6), 0);
         assert!(tight_picker.request_timeouts > 0);
+    }
+
+    #[test]
+    fn endgame_above_48_pieces_only_rescues_4s_stalled_pieces() {
+        let now = Instant::now();
+        let map = dummy_map(60, 16_384, 60 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(60), &map);
+        let bf = Bitfield::full(60);
+        picker.on_peer_bitfield(&bf);
+        picker.on_peer_bitfield(&bf);
+
+        assert_eq!(picker.next_requests(1, &bf, 60, now).len(), 60);
+        // At +2500ms, >48 open pieces hold off hedging to avoid duplicating healthy slow streams.
+        assert_eq!(
+            picker
+                .next_requests_with_rate(
+                    2,
+                    &bf,
+                    8,
+                    now + Duration::from_millis(2500),
+                    2 * 1024 * 1024
+                )
+                .len(),
+            0
+        );
+        // Once piece_idle and block age reach >= 4000ms (+4100ms), fast peer rescues 1 stalled block.
+        assert_eq!(
+            picker
+                .next_requests_with_rate(
+                    2,
+                    &bf,
+                    8,
+                    now + Duration::from_millis(4100),
+                    2 * 1024 * 1024
+                )
+                .len(),
+            1
+        );
     }
 }
