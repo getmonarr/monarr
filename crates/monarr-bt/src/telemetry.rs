@@ -56,6 +56,24 @@ pub struct BtTelemetryCounters {
     pub file_pool_hits: AtomicU64,
     pub file_pool_misses: AtomicU64,
     pub snubbed_peers_evicted: AtomicU64,
+
+    // Causal per-dial saturation & mechanism sensors
+    pub in_flight_cap_hits: AtomicU64,
+    pub owner_quota_cap_hits: AtomicU64,
+    pub picker_scan_iters_total: AtomicU64,
+    pub pipeline_empty_stalls: AtomicU64,
+    pub pipeline_reqq_clamped_hits: AtomicU64,
+    pub tx_channel_full_drops: AtomicU64,
+    pub half_open_saturated_count: AtomicU64,
+    pub dial_connect_timeouts: AtomicU64,
+    pub dial_conn_refused: AtomicU64,
+    pub handshake_timeouts: AtomicU64,
+    pub evictions_uninterested: AtomicU64,
+    pub evictions_choked_idle: AtomicU64,
+    pub evictions_unchoked_snub: AtomicU64,
+    pub evictions_slow_turnover: AtomicU64,
+    pub write_budget_wait_count: AtomicU64,
+    pub write_budget_wait_us_total: AtomicU64,
 }
 
 impl BtTelemetryCounters {
@@ -113,6 +131,22 @@ impl BtTelemetryCounters {
             file_pool_hits: self.file_pool_hits.load(Ordering::Relaxed),
             file_pool_misses: self.file_pool_misses.load(Ordering::Relaxed),
             snubbed_peers_evicted: self.snubbed_peers_evicted.load(Ordering::Relaxed),
+            in_flight_cap_hits: self.in_flight_cap_hits.load(Ordering::Relaxed),
+            owner_quota_cap_hits: self.owner_quota_cap_hits.load(Ordering::Relaxed),
+            picker_scan_iters_total: self.picker_scan_iters_total.load(Ordering::Relaxed),
+            pipeline_empty_stalls: self.pipeline_empty_stalls.load(Ordering::Relaxed),
+            pipeline_reqq_clamped_hits: self.pipeline_reqq_clamped_hits.load(Ordering::Relaxed),
+            tx_channel_full_drops: self.tx_channel_full_drops.load(Ordering::Relaxed),
+            half_open_saturated_count: self.half_open_saturated_count.load(Ordering::Relaxed),
+            dial_connect_timeouts: self.dial_connect_timeouts.load(Ordering::Relaxed),
+            dial_conn_refused: self.dial_conn_refused.load(Ordering::Relaxed),
+            handshake_timeouts: self.handshake_timeouts.load(Ordering::Relaxed),
+            evictions_uninterested: self.evictions_uninterested.load(Ordering::Relaxed),
+            evictions_choked_idle: self.evictions_choked_idle.load(Ordering::Relaxed),
+            evictions_unchoked_snub: self.evictions_unchoked_snub.load(Ordering::Relaxed),
+            evictions_slow_turnover: self.evictions_slow_turnover.load(Ordering::Relaxed),
+            write_budget_wait_count: self.write_budget_wait_count.load(Ordering::Relaxed),
+            write_budget_wait_us_total: self.write_budget_wait_us_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -170,6 +204,38 @@ pub struct BtGlobalCountersSnapshot {
     pub file_pool_misses: u64,
     #[serde(default)]
     pub snubbed_peers_evicted: u64,
+    #[serde(default)]
+    pub in_flight_cap_hits: u64,
+    #[serde(default)]
+    pub owner_quota_cap_hits: u64,
+    #[serde(default)]
+    pub picker_scan_iters_total: u64,
+    #[serde(default)]
+    pub pipeline_empty_stalls: u64,
+    #[serde(default)]
+    pub pipeline_reqq_clamped_hits: u64,
+    #[serde(default)]
+    pub tx_channel_full_drops: u64,
+    #[serde(default)]
+    pub half_open_saturated_count: u64,
+    #[serde(default)]
+    pub dial_connect_timeouts: u64,
+    #[serde(default)]
+    pub dial_conn_refused: u64,
+    #[serde(default)]
+    pub handshake_timeouts: u64,
+    #[serde(default)]
+    pub evictions_uninterested: u64,
+    #[serde(default)]
+    pub evictions_choked_idle: u64,
+    #[serde(default)]
+    pub evictions_unchoked_snub: u64,
+    #[serde(default)]
+    pub evictions_slow_turnover: u64,
+    #[serde(default)]
+    pub write_budget_wait_count: u64,
+    #[serde(default)]
+    pub write_budget_wait_us_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

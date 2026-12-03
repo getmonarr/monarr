@@ -512,7 +512,10 @@ pub fn spawn_dht_loop(
                             && !l.is_exhausted(now, &pending)
                     });
 
-                    if routing.len() < 128 && tick_count % 4 == 1 {
+                    if routing.len() < 128
+                        && tick_count % 4 == 1
+                        && (lookups.is_empty() || routing.len() < 16)
+                    {
                         let skip_off = (tick_count as usize * 6) % routing.len().max(1);
                         let mut targets: Vec<SocketAddr> = bootstrap_addrs.iter().copied().take(5).collect();
                         targets.extend(routing.keys().copied().skip(skip_off).take(6));
