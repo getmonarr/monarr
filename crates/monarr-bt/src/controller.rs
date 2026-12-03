@@ -378,7 +378,11 @@ impl BtTuningController {
         let mut patch = BTreeMap::new();
 
         // Priority 1: Guard duplicate wire waste during endgame only (steady-state has unverified in-flight pieces).
-        if sample.regime == "endgame" && sample.wire_overhead_pct > 0.20 {
+        if sample.regime == "endgame"
+            && sample.wire_overhead_pct > 0.50
+            && sample.duplicate_bytes_delta >= 400_000
+            && sample.pipeline_empty_stalls_delta < 100
+        {
             if let (Some(&wide_cur), Some(wide_spec)) = (
                 current.get("endgame_wide_age_gate_ms"),
                 spec_by_key("endgame_wide_age_gate_ms"),
@@ -401,8 +405,8 @@ impl BtTuningController {
                 return Some((
                     patch,
                     format!(
-                        "wire_overhead_pct {:.2}% > 0.20%: widening endgame age gates",
-                        sample.wire_overhead_pct
+                        "wire_overhead_pct {:.2}% > 0.50% (dup={}B): widening endgame age gates",
+                        sample.wire_overhead_pct, sample.duplicate_bytes_delta
                     ),
                 ));
             }
@@ -895,7 +899,7 @@ mod tests {
             .tick(&s1, t0 + Duration::from_secs(5))
             .expect("should widen gates on 0.99% overhead");
         assert_eq!(d1.source, "deterministic");
-        assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 2600);
+        assert_eq!(dials.endgame_wide_age_gate_ms.load(Ordering::Relaxed), 2400);
         assert_eq!(dials.endgame_age_gate_ms.load(Ordering::Relaxed), 1150);
 
         // Cooldown respected, then disk write pressure triggers max_in_flight_pieces_cap backoff.
