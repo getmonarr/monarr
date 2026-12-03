@@ -16,7 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPEN_FILES: usize = 64;
 const WRITE_QUEUE_MAX_BYTES: usize = 48 * 1024 * 1024;
-const WRITE_WORKERS: usize = 6;
+const WRITE_WORKERS: usize = 4;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +328,11 @@ impl BlockCache {
             }
         }
     }
+
+    fn invalidate_info_hash(&mut self, info_hash: &[u8; 20]) {
+        self.entries.retain(|k, _| &k.info_hash != info_hash);
+        self.used_bytes = self.entries.values().map(|e| e.data.len()).sum();
+    }
 }
 
 #[derive(Debug)]
@@ -414,6 +419,17 @@ impl FileHandlePool {
 
         Ok(arc_file)
     }
+
+    fn evict_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            for p in paths {
+                g.handles.remove(p);
+            }
+        }
+    }
 }
 
 fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
@@ -442,6 +458,65 @@ fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
         cloned.write_all(buf)
+    }
+}
+
+/// Reusable bounded pool of full-piece byte buffers to avoid `musl` `>= 128 KiB`
+/// `mmap`/`munmap` page-fault and TLB-shootdown churn on every completed piece.
+#[derive(Debug)]
+pub struct PieceBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_pooled: usize,
+}
+
+impl Default for PieceBufferPool {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl PieceBufferPool {
+    pub fn new(max_pooled: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_pooled.min(64))),
+            max_pooled,
+        }
+    }
+
+    pub fn acquire(&self, len: usize) -> Vec<u8> {
+        if len > 0 {
+            if let Ok(mut g) = self.buffers.lock() {
+                if let Some(pos) = g.iter().rposition(|b| b.len() == len) {
+                    return g.swap_remove(pos);
+                }
+            }
+        }
+        vec![0u8; len]
+    }
+
+    pub fn release(&self, buf: Vec<u8>) {
+        if buf.is_empty() || self.max_pooled == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.buffers.lock() {
+            if g.len() < self.max_pooled {
+                g.push(buf);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.buffers.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffers.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -492,15 +567,12 @@ impl DiskIoEngine {
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let handle = OpenOptions::new()
+                let _handle = OpenOptions::new()
                     .create(true)
                     .read(true)
                     .write(true)
                     .truncate(false)
                     .open(&f.path)?;
-                if handle.metadata()?.len() < f.length {
-                    handle.set_len(f.length)?;
-                }
             }
             Ok(())
         })
@@ -525,6 +597,15 @@ impl DiskIoEngine {
             hits: g.hits,
             misses: g.misses,
         }
+    }
+
+    /// Evict cached blocks and open OS file handles for a deleted or recycled torrent
+    /// so subsequent re-downloads cannot write into unlinked inodes or read stale cache blocks.
+    pub fn invalidate_torrent(&self, info_hash: &[u8; 20], paths: &[PathBuf]) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.invalidate_info_hash(info_hash);
+        }
+        self.pool.evict_paths(paths);
     }
 
     pub async fn read_block(
@@ -626,10 +707,22 @@ impl DiskIoEngine {
 
     pub async fn write_verified_piece(
         &self,
+        info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.write_verified_piece_pooled(info_hash, map, piece, data, None)
+            .await
+    }
+
+    pub async fn write_verified_piece_pooled(
+        &self,
         _info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
+        buf_pool: Option<Arc<PieceBufferPool>>,
     ) -> Result<()> {
         let expected_len = map
             .piece_size(piece)
@@ -657,23 +750,29 @@ impl DiskIoEngine {
         let pool = Arc::clone(&self.pool);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
-            if Sha1::digest(&data).as_slice() != expected_hash {
-                return Err(MonarrError::Transfer {
-                    backend: "native_bt".into(),
-                    message: format!("SHA-1 mismatch on piece {piece}"),
-                });
-            }
+            let res = (|| -> Result<()> {
+                if Sha1::digest(&data).as_slice() != expected_hash {
+                    return Err(MonarrError::Transfer {
+                        backend: "native_bt".into(),
+                        message: format!("SHA-1 mismatch on piece {piece}"),
+                    });
+                }
 
-            let global_offset = (piece as u64) * map.piece_length;
-            let slices = map.map_range(global_offset, data.len())?;
+                let global_offset = (piece as u64) * map.piece_length;
+                let slices = map.map_range(global_offset, data.len())?;
 
-            let mut pos = 0usize;
-            for slice in slices {
-                let file = pool.get_or_open(&slice.path, true)?;
-                write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
-                pos += slice.len;
+                let mut pos = 0usize;
+                for slice in slices {
+                    let file = pool.get_or_open(&slice.path, true)?;
+                    write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                    pos += slice.len;
+                }
+                Ok(())
+            })();
+            if let Some(bp) = buf_pool {
+                bp.release(data);
             }
-            Ok(())
+            res
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("disk write join error: {e}")))?
@@ -899,5 +998,73 @@ mod tests {
             .await
             .unwrap();
         assert!(counters.file_pool_hits.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn piece_buffer_pool_recycles_and_caps_buffers() {
+        let pool = PieceBufferPool::new(2);
+        let b1 = pool.acquire(262_144);
+        let p1 = b1.as_ptr();
+        let b2 = pool.acquire(262_144);
+        let b3 = pool.acquire(262_144);
+        assert_eq!(b1.len(), 262_144);
+
+        pool.release(b1);
+        pool.release(b2);
+        pool.release(b3);
+        assert_eq!(pool.len(), 2, "pool must respect max_pooled cap");
+
+        // Size mismatch skips wrong-size pooled buffers and keeps them intact.
+        let other = pool.acquire(65_536);
+        assert_eq!(other.len(), 65_536);
+        assert_eq!(pool.len(), 2);
+
+        let reused_a = pool.acquire(262_144);
+        let reused_b = pool.acquire(262_144);
+        assert!(reused_a.as_ptr() == p1 || reused_b.as_ptr() == p1);
+        assert!(pool.is_empty());
+
+        pool.release(reused_a);
+        pool.clear();
+        assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidate_torrent_evicts_cached_fd_and_blocks_for_redownload() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..262_144usize).map(|i| (i % 241) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..131_072], &data[131_072..], 262_144);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(1024 * 1024);
+
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data.clone())
+            .await
+            .unwrap();
+        let blk = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(blk.as_ref(), &data[..16_384]);
+        assert!(disk.cache_stats().entry_count > 0);
+
+        let paths: Vec<PathBuf> = map.files.iter().map(|f| f.path.clone()).collect();
+        disk.invalidate_torrent(&meta.info_hash_v1, &paths);
+        assert_eq!(disk.cache_stats().entry_count, 0);
+        for p in &paths {
+            std::fs::remove_file(p).unwrap();
+        }
+
+        // Re-download onto the same path must create new files on disk, not write to unlinked inodes.
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("Test.Release/disc1.mkv")).unwrap(),
+            &data[..131_072]
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("Test.Release/extras/sub.srt")).unwrap(),
+            &data[131_072..]
+        );
     }
 }

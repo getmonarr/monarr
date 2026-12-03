@@ -29,6 +29,8 @@ pub struct LeashEnvelope {
     pub max_dht_upload_rate_limit_bps: Option<u64>,
     pub min_peer_turnover_interval_secs: Option<u64>,
     pub max_peers_per_torrent: Option<usize>,
+    #[serde(default)]
+    pub max_global_peers: Option<usize>,
 }
 
 /// Compile-time metadata registry for all live-tunable `monarr_bt` dials.
@@ -160,6 +162,18 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         description: "Maximum simultaneous peer connections per torrent.",
     },
     DialSpec {
+        key: "max_global_peers",
+        subsystem: "hygiene",
+        unit: "peers",
+        default: 500,
+        hard_min: 50,
+        hard_max: 2000,
+        regime: "all",
+        tier: "macro",
+        paired_sensors: &["snubbed_peers_evicted", "half_open_saturated_count"],
+        description: "Maximum simultaneous peer connections across all torrents.",
+    },
+    DialSpec {
         key: "dead_uninterested_evict_ms",
         subsystem: "hygiene",
         unit: "ms",
@@ -260,7 +274,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "default_peer_reqq",
         subsystem: "pipeline",
         unit: "blocks",
-        default: 320,
+        default: 500,
         hard_min: 128,
         hard_max: 512,
         regime: "steady_state",
@@ -405,9 +419,9 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "owner_quota_fast_8m",
         subsystem: "picker",
         unit: "pieces",
-        default: 36,
+        default: 56,
         hard_min: 12,
-        hard_max: 64,
+        hard_max: 96,
         regime: "steady_state",
         tier: "macro",
         paired_sensors: &["owner_quota_cap_hits"],
@@ -417,9 +431,9 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "owner_quota_med_3m",
         subsystem: "picker",
         unit: "pieces",
-        default: 24,
+        default: 36,
         hard_min: 8,
-        hard_max: 48,
+        hard_max: 64,
         regime: "steady_state",
         tier: "advanced",
         paired_sensors: &["owner_quota_cap_hits"],
@@ -429,7 +443,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "owner_quota_std_1m",
         subsystem: "picker",
         unit: "pieces",
-        default: 16,
+        default: 20,
         hard_min: 6,
         hard_max: 32,
         regime: "steady_state",
@@ -489,9 +503,9 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 550,
+        default: 1500,
         hard_min: 150,
-        hard_max: 1500,
+        hard_max: 3000,
         regime: "endgame",
         tier: "macro",
         paired_sensors: &["total_duplicate_block_bytes"],
@@ -501,9 +515,9 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_tail_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 300,
+        default: 900,
         hard_min: 100,
-        hard_max: 800,
+        hard_max: 2000,
         regime: "endgame",
         tier: "advanced",
         paired_sensors: &["total_duplicate_block_bytes"],
@@ -513,7 +527,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_max_fanout",
         subsystem: "picker",
         unit: "peers",
-        default: 4,
+        default: 3,
         hard_min: 2,
         hard_max: 5,
         regime: "endgame",
@@ -525,7 +539,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_budget_tail",
         subsystem: "picker",
         unit: "blocks",
-        default: 4,
+        default: 2,
         hard_min: 1,
         hard_max: 8,
         regime: "endgame",
@@ -545,6 +559,66 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         paired_sensors: &["total_duplicate_block_bytes"],
         description: "Local peer request map expiry during endgame tail.",
     },
+    DialSpec {
+        key: "endgame_wide_age_gate_ms",
+        subsystem: "picker",
+        unit: "ms",
+        default: 2800,
+        hard_min: 500,
+        hard_max: 6000,
+        regime: "endgame",
+        tier: "advanced",
+        paired_sensors: &["total_duplicate_block_bytes"],
+        description: "Minimum request age before duplicating stragglers when > endgame_piece_threshold remain.",
+    },
+    DialSpec {
+        key: "eft_convergence_margin_ms",
+        subsystem: "picker",
+        unit: "ms",
+        default: 2000,
+        hard_min: 500,
+        hard_max: 8000,
+        regime: "endgame",
+        tier: "macro",
+        paired_sensors: &["eft_slow_peer_gated_hits", "pipeline_empty_stalls"],
+        description: "Rolling makespan finish window margin (T_finish + margin) for peer ETA admission.",
+    },
+    DialSpec {
+        key: "eft_preempt_min_age_ms",
+        subsystem: "picker",
+        unit: "ms",
+        default: 1000,
+        hard_min: 400,
+        hard_max: 4000,
+        regime: "endgame",
+        tier: "advanced",
+        paired_sensors: &["eft_straggler_preemptions", "total_duplicate_block_bytes"],
+        description: "Minimum block in-flight age before EFT preempts a slow straggler with BEP-3 Cancel.",
+    },
+    DialSpec {
+        key: "eft_preempt_speed_ratio",
+        subsystem: "picker",
+        unit: "ratio",
+        default: 3,
+        hard_min: 2,
+        hard_max: 8,
+        regime: "endgame",
+        tier: "advanced",
+        paired_sensors: &["eft_straggler_preemptions", "total_duplicate_block_bytes"],
+        description: "Minimum rescuer/holder speed ratio required for EFT straggler preemption.",
+    },
+    DialSpec {
+        key: "eft_min_swarm_rate_kib",
+        subsystem: "picker",
+        unit: "KiB/s",
+        default: 512,
+        hard_min: 128,
+        hard_max: 4096,
+        regime: "endgame",
+        tier: "advanced",
+        paired_sensors: &["eft_slow_peer_gated_hits", "pipeline_empty_stalls"],
+        description: "Minimum aggregate torrent download rate before EFT peer ETA gating activates.",
+    },
     // --- Storage & Disk I/O ---
     DialSpec {
         key: "write_queue_max_mib",
@@ -562,7 +636,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "write_workers_target",
         subsystem: "storage",
         unit: "workers",
-        default: 6,
+        default: 4,
         hard_min: 2,
         hard_max: 12,
         regime: "storage",
@@ -603,6 +677,7 @@ pub struct BtTuningDials {
 
     // Hygiene
     pub max_peers_per_torrent: AtomicU64,
+    pub max_global_peers: AtomicU64,
     pub dead_uninterested_evict_ms: AtomicU64,
     pub dead_choked_idle_evict_ms: AtomicU64,
     pub dead_unchoked_snub_evict_ms: AtomicU64,
@@ -639,6 +714,11 @@ pub struct BtTuningDials {
     pub endgame_max_fanout: AtomicU64,
     pub endgame_budget_tail: AtomicU64,
     pub endgame_in_flight_expiry_ms: AtomicU64,
+    pub endgame_wide_age_gate_ms: AtomicU64,
+    pub eft_convergence_margin_ms: AtomicU64,
+    pub eft_preempt_min_age_ms: AtomicU64,
+    pub eft_preempt_speed_ratio: AtomicU64,
+    pub eft_min_swarm_rate_kib: AtomicU64,
 
     // Storage
     pub write_queue_max_mib: AtomicU64,
@@ -654,7 +734,7 @@ impl Default for BtTuningDials {
 
 impl BtTuningDials {
     pub fn from_config(cfg: &BtNativeConfig) -> Self {
-        let mut dials = Self {
+        let dials = Self {
             tuning_epoch: AtomicU64::new(1),
             leash: Mutex::new(LeashEnvelope::default()),
             connection_speed_per_sec: AtomicU64::new(u64::from(cfg.connection_speed_per_sec)),
@@ -667,6 +747,7 @@ impl BtTuningDials {
             dht_interleave_front_k: AtomicU64::new(4),
             start_swarm_init_wait_ms: AtomicU64::new(100),
             max_peers_per_torrent: AtomicU64::new(cfg.max_peers_per_torrent.clamp(1, 500) as u64),
+            max_global_peers: AtomicU64::new(500),
             dead_uninterested_evict_ms: AtomicU64::new(8000),
             dead_choked_idle_evict_ms: AtomicU64::new(10_000),
             dead_unchoked_snub_evict_ms: AtomicU64::new(12_000),
@@ -677,7 +758,7 @@ impl BtTuningDials {
             ),
             peer_turnover_pct: AtomicU64::new(4),
             min_pipeline_depth: AtomicU64::new(48),
-            default_peer_reqq: AtomicU64::new(320),
+            default_peer_reqq: AtomicU64::new(500),
             max_pipeline_depth: AtomicU64::new(1024),
             bdp_rtt_multiplier: AtomicU64::new(8),
             bdp_window_min_ms: AtomicU64::new(1500),
@@ -689,20 +770,25 @@ impl BtTuningDials {
             rate_meter_mid_window_ms: AtomicU64::new(500),
             max_in_flight_pieces_cap: AtomicU64::new(384),
             in_flight_mem_budget_mib: AtomicU64::new(128),
-            owner_quota_fast_8m: AtomicU64::new(36),
-            owner_quota_med_3m: AtomicU64::new(24),
-            owner_quota_std_1m: AtomicU64::new(16),
+            owner_quota_fast_8m: AtomicU64::new(56),
+            owner_quota_med_3m: AtomicU64::new(36),
+            owner_quota_std_1m: AtomicU64::new(20),
             owner_quota_slow: AtomicU64::new(8),
             ttfb_rescue_age_ms: AtomicU64::new(150),
             ttfb_rescue_max_blocks: AtomicU64::new(16),
             endgame_piece_threshold: AtomicU64::new(12),
-            endgame_age_gate_ms: AtomicU64::new(550),
-            endgame_tail_age_gate_ms: AtomicU64::new(300),
-            endgame_max_fanout: AtomicU64::new(4),
-            endgame_budget_tail: AtomicU64::new(4),
+            endgame_age_gate_ms: AtomicU64::new(1500),
+            endgame_tail_age_gate_ms: AtomicU64::new(900),
+            endgame_max_fanout: AtomicU64::new(3),
+            endgame_budget_tail: AtomicU64::new(2),
             endgame_in_flight_expiry_ms: AtomicU64::new(5000),
+            endgame_wide_age_gate_ms: AtomicU64::new(2800),
+            eft_convergence_margin_ms: AtomicU64::new(2000),
+            eft_preempt_min_age_ms: AtomicU64::new(1000),
+            eft_preempt_speed_ratio: AtomicU64::new(3),
+            eft_min_swarm_rate_kib: AtomicU64::new(512),
             write_queue_max_mib: AtomicU64::new(48),
-            write_workers_target: AtomicU64::new(6),
+            write_workers_target: AtomicU64::new(4),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
         };
         dials.clamp_all_to_specs();
@@ -722,6 +808,10 @@ impl BtTuningDials {
         Ok(())
     }
 
+    pub fn leash_snapshot(&self) -> LeashEnvelope {
+        self.leash.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     fn slot_by_key(&self, key: &str) -> Option<&AtomicU64> {
         Some(match key {
             "connection_speed_per_sec" => &self.connection_speed_per_sec,
@@ -734,6 +824,7 @@ impl BtTuningDials {
             "dht_interleave_front_k" => &self.dht_interleave_front_k,
             "start_swarm_init_wait_ms" => &self.start_swarm_init_wait_ms,
             "max_peers_per_torrent" => &self.max_peers_per_torrent,
+            "max_global_peers" => &self.max_global_peers,
             "dead_uninterested_evict_ms" => &self.dead_uninterested_evict_ms,
             "dead_choked_idle_evict_ms" => &self.dead_choked_idle_evict_ms,
             "dead_unchoked_snub_evict_ms" => &self.dead_unchoked_snub_evict_ms,
@@ -766,6 +857,11 @@ impl BtTuningDials {
             "endgame_max_fanout" => &self.endgame_max_fanout,
             "endgame_budget_tail" => &self.endgame_budget_tail,
             "endgame_in_flight_expiry_ms" => &self.endgame_in_flight_expiry_ms,
+            "endgame_wide_age_gate_ms" => &self.endgame_wide_age_gate_ms,
+            "eft_convergence_margin_ms" => &self.eft_convergence_margin_ms,
+            "eft_preempt_min_age_ms" => &self.eft_preempt_min_age_ms,
+            "eft_preempt_speed_ratio" => &self.eft_preempt_speed_ratio,
+            "eft_min_swarm_rate_kib" => &self.eft_min_swarm_rate_kib,
             "write_queue_max_mib" => &self.write_queue_max_mib,
             "write_workers_target" => &self.write_workers_target,
             "disk_backpressure_threshold_mib" => &self.disk_backpressure_threshold_mib,
@@ -910,6 +1006,15 @@ impl BtTuningDials {
                     }
                 }
             }
+            "max_global_peers" => {
+                if let Some(cap) = leash.max_global_peers {
+                    if val > cap as u64 {
+                        return Err(MonarrError::Policy(format!(
+                            "dial '{key}'={val} violates active leash cap <= {cap}"
+                        )));
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -938,8 +1043,10 @@ mod tests {
         assert_eq!(snap.get("dht_upload_rate_limit_bps"), Some(&8000));
         assert_eq!(snap.get("peer_turnover_interval_secs"), Some(&300));
         assert_eq!(snap.get("max_peers_per_torrent"), Some(&50));
+        assert_eq!(snap.get("max_global_peers"), Some(&500));
         assert_eq!(snap.get("max_in_flight_pieces_cap"), Some(&384));
-        assert_eq!(snap.get("default_peer_reqq"), Some(&320));
+        assert_eq!(snap.get("endgame_wide_age_gate_ms"), Some(&2800));
+        assert_eq!(snap.get("default_peer_reqq"), Some(&500));
         assert_eq!(snap.get("max_pipeline_depth"), Some(&1024));
     }
 
@@ -980,6 +1087,7 @@ mod tests {
                 max_dht_upload_rate_limit_bps: Some(8000),
                 min_peer_turnover_interval_secs: Some(300),
                 max_peers_per_torrent: Some(50),
+                max_global_peers: Some(500),
             })
             .unwrap();
 
@@ -990,6 +1098,7 @@ mod tests {
             ("dht_upload_rate_limit_bps", 9000),
             ("peer_turnover_interval_secs", 60),
             ("max_peers_per_torrent", 80),
+            ("max_global_peers", 600),
         ] {
             let mut p = BTreeMap::new();
             p.insert(k.to_string(), v);

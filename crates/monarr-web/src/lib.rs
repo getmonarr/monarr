@@ -1860,6 +1860,22 @@ fn build_router_with_telemetry(
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
         .route("/api/v1/transfers/bt-telemetry", get(api_bt_telemetry))
         .route(
+            "/api/v1/transfers/bt-telemetry/windows",
+            get(api_bt_telemetry_windows),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials",
+            get(api_bt_dials_get).post(api_bt_dials_patch),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/commit",
+            post(api_bt_dials_commit),
+        )
+        .route(
+            "/api/v1/transfers/bt-dials/rollback",
+            post(api_bt_dials_rollback),
+        )
+        .route(
             "/api/v1/transfers/bt-strict-mode",
             post(api_bt_strict_mode_set),
         )
@@ -2901,6 +2917,60 @@ async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> 
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bt_native_telemetry().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_telemetry_windows().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_get().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_patch(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_patch(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_commit(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_commit().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_dials_rollback().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

@@ -403,6 +403,21 @@ pub trait ControlPlane: Send + Sync {
     async fn bt_native_set_strict_mode(&self, _enabled: bool) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
+    async fn bt_native_dials_get(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_native_dials_patch(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_native_dials_commit(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_native_dials_rollback(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_native_telemetry_windows(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
 
     // -------------------------------------------------------------------------
     // Native TV Automation & Temporary Sonarr v3 Compatibility Surface

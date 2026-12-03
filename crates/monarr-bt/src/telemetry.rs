@@ -3,12 +3,26 @@ use crate::tracker::AnnounceTelemetryRecord;
 use chrono::{DateTime, Utc};
 use monarr_core::{Result, TransferState};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const TELEMETRY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_SECURITY_EVENTS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtSecurityEvent {
+    pub ts_utc: DateTime<Utc>,
+    pub event: String,
+    pub severity: String,
+    pub peer_ip: Option<String>,
+    pub info_hash: Option<String>,
+    pub reason: String,
+}
 
 #[derive(Debug, Default)]
 pub struct BtTelemetryCounters {
@@ -27,6 +41,8 @@ pub struct BtTelemetryCounters {
     pub inbound_connections_accepted: AtomicU64,
     pub inbound_connections_rejected_banned: AtomicU64,
     pub inbound_connections_rejected_unknown: AtomicU64,
+    pub inbound_connections_rejected_cap: AtomicU64,
+    pub inbound_connections_rejected_ip_limit: AtomicU64,
     pub outbound_dials_attempted: AtomicU64,
     pub outbound_dials_succeeded: AtomicU64,
     pub outbound_dials_failed: AtomicU64,
@@ -74,9 +90,56 @@ pub struct BtTelemetryCounters {
     pub evictions_slow_turnover: AtomicU64,
     pub write_budget_wait_count: AtomicU64,
     pub write_budget_wait_us_total: AtomicU64,
+    pub eft_slow_peer_gated_hits: AtomicU64,
+    pub eft_straggler_preemptions: AtomicU64,
+
+    recent_security_events: Mutex<VecDeque<BtSecurityEvent>>,
+    security_log_tx: Mutex<Option<tokio::sync::mpsc::Sender<BtSecurityEvent>>>,
 }
 
 impl BtTelemetryCounters {
+    pub fn set_security_log_sender(&self, tx: tokio::sync::mpsc::Sender<BtSecurityEvent>) {
+        if let Ok(mut g) = self.security_log_tx.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    pub fn record_security_event(
+        &self,
+        event: &str,
+        severity: &str,
+        peer_ip: Option<IpAddr>,
+        info_hash: Option<&str>,
+        reason: impl Into<String>,
+    ) {
+        let ev = BtSecurityEvent {
+            ts_utc: Utc::now(),
+            event: event.to_string(),
+            severity: severity.to_string(),
+            peer_ip: peer_ip.map(|ip| ip.to_string()),
+            info_hash: info_hash.map(str::to_string),
+            reason: reason.into(),
+        };
+        if let Ok(mut q) = self.recent_security_events.lock() {
+            if q.len() >= MAX_SECURITY_EVENTS {
+                q.pop_front();
+            }
+            q.push_back(ev.clone());
+        }
+        if let Ok(tx_guard) = self.security_log_tx.lock() {
+            if let Some(ref tx) = *tx_guard {
+                let _ = tx.try_send(ev);
+            }
+        }
+    }
+
+    pub fn recent_security_events_snapshot(&self) -> Vec<BtSecurityEvent> {
+        self.recent_security_events
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> BtGlobalCountersSnapshot {
         BtGlobalCountersSnapshot {
             total_verified_downloaded_bytes: self
@@ -98,6 +161,12 @@ impl BtTelemetryCounters {
                 .load(Ordering::Relaxed),
             inbound_connections_rejected_unknown: self
                 .inbound_connections_rejected_unknown
+                .load(Ordering::Relaxed),
+            inbound_connections_rejected_cap: self
+                .inbound_connections_rejected_cap
+                .load(Ordering::Relaxed),
+            inbound_connections_rejected_ip_limit: self
+                .inbound_connections_rejected_ip_limit
                 .load(Ordering::Relaxed),
             outbound_dials_attempted: self.outbound_dials_attempted.load(Ordering::Relaxed),
             outbound_dials_succeeded: self.outbound_dials_succeeded.load(Ordering::Relaxed),
@@ -147,6 +216,8 @@ impl BtTelemetryCounters {
             evictions_slow_turnover: self.evictions_slow_turnover.load(Ordering::Relaxed),
             write_budget_wait_count: self.write_budget_wait_count.load(Ordering::Relaxed),
             write_budget_wait_us_total: self.write_budget_wait_us_total.load(Ordering::Relaxed),
+            eft_slow_peer_gated_hits: self.eft_slow_peer_gated_hits.load(Ordering::Relaxed),
+            eft_straggler_preemptions: self.eft_straggler_preemptions.load(Ordering::Relaxed),
         }
     }
 }
@@ -167,6 +238,10 @@ pub struct BtGlobalCountersSnapshot {
     pub inbound_connections_accepted: u64,
     pub inbound_connections_rejected_banned: u64,
     pub inbound_connections_rejected_unknown: u64,
+    #[serde(default)]
+    pub inbound_connections_rejected_cap: u64,
+    #[serde(default)]
+    pub inbound_connections_rejected_ip_limit: u64,
     pub outbound_dials_attempted: u64,
     pub outbound_dials_succeeded: u64,
     pub outbound_dials_failed: u64,
@@ -236,6 +311,10 @@ pub struct BtGlobalCountersSnapshot {
     pub write_budget_wait_count: u64,
     #[serde(default)]
     pub write_budget_wait_us_total: u64,
+    #[serde(default)]
+    pub eft_slow_peer_gated_hits: u64,
+    #[serde(default)]
+    pub eft_straggler_preemptions: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +376,8 @@ pub struct BtTorrentTelemetry {
 pub struct BtEngineTelemetry {
     pub captured_at: DateTime<Utc>,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub tuning_epoch: u64,
     pub peer_id_prefix: String,
     pub user_agent: String,
     pub listen_port: u16,
@@ -308,12 +389,20 @@ pub struct BtEngineTelemetry {
     #[serde(default)]
     pub dht_socket_running: bool,
     pub active_torrents: usize,
+    #[serde(default)]
+    pub downloading_torrents: usize,
+    #[serde(default)]
+    pub seeding_torrents: usize,
     pub connected_peers_total: usize,
+    #[serde(default)]
+    pub global_active_peers: usize,
     pub banned_ips_count: usize,
     pub process_rss_bytes: Option<u64>,
     pub disk_cache: DiskCacheStats,
     pub counters: BtGlobalCountersSnapshot,
     pub compliance_audit: BtComplianceAuditReport,
+    #[serde(default)]
+    pub recent_security_events: Vec<BtSecurityEvent>,
     pub torrents: Vec<BtTorrentTelemetry>,
 }
 
@@ -373,7 +462,7 @@ pub fn check_resume_file_permissions(resume_dir: &Path) -> bool {
     }
 }
 
-pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -> Result<()> {
+fn append_secure_jsonl<T: Serialize>(resume_dir: &Path, filename: &str, value: &T) -> Result<()> {
     std::fs::create_dir_all(resume_dir)?;
     #[cfg(unix)]
     {
@@ -381,15 +470,15 @@ pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -
         let _ = std::fs::set_permissions(resume_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let path = resume_dir.join("telemetry.jsonl");
+    let path = resume_dir.join(filename);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() >= TELEMETRY_MAX_BYTES {
-            let rotated = resume_dir.join("telemetry.jsonl.1");
+            let rotated = resume_dir.join(format!("{filename}.1"));
             let _ = std::fs::rename(&path, rotated);
         }
     }
 
-    let line = serde_json::to_string(snapshot)
+    let line = serde_json::to_string(value)
         .map_err(|e| monarr_core::MonarrError::Internal(e.to_string()))?;
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(f, "{line}")?;
@@ -399,4 +488,47 @@ pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -> Result<()> {
+    append_secure_jsonl(resume_dir, "telemetry.jsonl", snapshot)
+}
+
+pub fn append_security_event_jsonl(resume_dir: &Path, ev: &BtSecurityEvent) -> Result<()> {
+    append_secure_jsonl(resume_dir, "security_events.jsonl", ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn security_event_ring_buffer_caps_and_appends_jsonl_0600() {
+        let counters = BtTelemetryCounters::default();
+        for i in 0..250usize {
+            counters.record_security_event(
+                "protocol_error",
+                "info",
+                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, (i % 250) as u8))),
+                Some("deadbeef"),
+                format!("bad frame #{i}"),
+            );
+        }
+        let recent = counters.recent_security_events_snapshot();
+        assert_eq!(recent.len(), MAX_SECURITY_EVENTS);
+        assert!(recent.last().unwrap().reason.contains("#249"));
+
+        let dir = tempfile::tempdir().unwrap();
+        append_security_event_jsonl(dir.path(), recent.last().unwrap()).unwrap();
+        let path = dir.path().join("security_events.jsonl");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("protocol_error"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 }
