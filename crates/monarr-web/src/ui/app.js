@@ -628,7 +628,155 @@
   sb.classList.toggle('open', next);
   bd.classList.toggle('hidden', !next);
  };
+ const modPopState = { filter: '', lastStatus: null };
+
+ function extractModuleList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.modules)) return payload.modules;
+  return [];
+ }
+
+ function syncStatusPillTooltip(modules) {
+  const pillBtn = document.getElementById('status-pill');
+  if (!pillBtn) return;
+  const list = Array.isArray(modules) ? modules : [];
+  const running = list.filter(m => m.state === 'running' || m.enabled);
+  if (running.length) {
+   const names = running.map(m => m.display_name || m.id).join(', ');
+   pillBtn.title = `Running (${running.length}): ${names} — Click to inspect all ${list.length || 34} modules`;
+  }
+ }
+
+ function renderModulesPopover() {
+  const pop = document.getElementById('modules-popover');
+  if (!pop) return;
+  const list = state.modules.list.length ? state.modules.list : (state.overview.modules || []);
+  const q = (modPopState.filter || '').trim().toLowerCase();
+  const runningCount = modPopState.lastStatus?.running_modules ?? list.filter(m => m.state === 'running' || m.enabled).length;
+  const compiledCount = modPopState.lastStatus?.compiled_modules ?? list.length;
+
+  const filtered = list.filter(m => !q || (`${m.display_name || ''} ${m.id || ''} ${m.description || ''}`).toLowerCase().includes(q));
+  const running = filtered.filter(m => m.state === 'running' || m.enabled);
+  const disabled = filtered.filter(m => !(m.state === 'running' || m.enabled));
+
+  const searchInp = el('input', {
+   type: 'text',
+   value: modPopState.filter || '',
+   placeholder: 'Filter modules (e.g. hunter, subtitles, rss, youtube)...',
+   style: 'width:100%;',
+   oninput: (e) => {
+    modPopState.filter = e.target.value;
+    renderModulesPopover();
+   },
+  });
+
+  const renderModRow = (m, isRunning) => {
+   const tabTarget = MODULE_TAB_MAP[m.id];
+   const hasErr = Boolean(m.last_error);
+   const badge = hasErr ? pill('Error', 'bad') : pill(isRunning ? (m.enabled ? 'Running' : 'Active') : (m.compiled ? 'Off' : 'Uncompiled'), isRunning ? 'ok' : 'muted');
+   return el('div', { class: 'mod-pop-item' },
+    el('div', { style: 'min-width:0;flex:1;' },
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;align-items:center;' },
+      el('strong', { class: 'small', text: m.display_name || m.id }),
+      el('span', { class: 'small mono muted', text: m.id }),
+      badge
+     ),
+     m.description ? el('div', { class: 'small muted', style: 'margin-top:2px;', text: m.description }) : null,
+     hasErr ? el('div', { class: 'small bad', style: 'margin-top:2px;', text: m.last_error }) : null
+    ),
+    tabTarget ? el('button', {
+     class: 'btn sm',
+     type: 'button',
+     text: 'Open',
+     onclick: () => { window.closeModulesPopover(); window.showTab(tabTarget); },
+    }) : null
+   );
+  };
+
+  const bodyChildren = [];
+  if (!list.length) {
+   bodyChildren.push(el('div', { class: 'small muted', text: 'Loading module inventory...' }));
+  } else {
+   bodyChildren.push(
+    el('div', { class: 'view-stack', style: 'gap:6px;' },
+     el('div', { class: 'row' },
+      el('strong', { class: 'small', text: `Running (${running.length})` }),
+      el('span', { class: 'small muted', text: `${runningCount} daemon workers · ${compiledCount} compiled` })
+     ),
+     ...(running.length ? running.map(m => renderModRow(m, true)) : [el('div', { class: 'small muted', text: 'No running modules match filter.' })])
+    )
+   );
+   if (disabled.length) {
+    bodyChildren.push(
+     el('details', { open: Boolean(q) },
+      el('summary', { class: 'small soft', style: 'cursor:pointer;font-weight:700;', text: `Compiled & Disabled (${disabled.length})` }),
+      el('div', { class: 'view-stack', style: 'gap:6px;margin-top:8px;' }, ...disabled.map(m => renderModRow(m, false)))
+     )
+    );
+   }
+  }
+
+  pop.replaceChildren(
+   el('div', { class: 'mod-pop-head' },
+    el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+     el('strong', { text: 'Modules Overview' }),
+     pill(`${runningCount}/${compiledCount}`, 'info')
+    ),
+    el('button', { class: 'btn sm', type: 'button', text: 'Close', onclick: () => window.closeModulesPopover() })
+   ),
+   el('div', { class: 'mod-pop-search' }, searchInp),
+   el('div', { class: 'mod-pop-body' }, ...bodyChildren),
+   el('div', { class: 'mod-pop-foot' },
+    el('span', { class: 'small muted', text: 'Enable/toggle modules in monarr.toml or Ecosystem tab' }),
+    el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: 'Manage Modules ->',
+     onclick: () => { window.closeModulesPopover(); window.showTab('modules'); },
+    })
+   )
+  );
+  if (modPopState.filter) {
+   setTimeout(() => {
+    try { searchInp.focus(); searchInp.setSelectionRange(searchInp.value.length, searchInp.value.length); } catch (_) {}
+   }, 0);
+  }
+ }
+
+ window.closeModulesPopover = () => {
+  const pop = document.getElementById('modules-popover');
+  const btn = document.getElementById('status-pill');
+  if (pop) pop.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+ };
+
+ window.toggleModulesPopover = async (ev) => {
+  if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  const pop = document.getElementById('modules-popover');
+  const btn = document.getElementById('status-pill');
+  if (!pop || !btn) return;
+  const opening = pop.classList.contains('hidden');
+  if (!opening) {
+   window.closeModulesPopover();
+   return;
+  }
+  pop.classList.remove('hidden');
+  btn.setAttribute('aria-expanded', 'true');
+  renderModulesPopover();
+  if (!state.modules.list.length && !(state.overview.modules && state.overview.modules.length)) {
+   try {
+    const mods = await apiJson('/api/v1/modules');
+    const list = extractModuleList(mods);
+    state.modules.list = list;
+    state.overview.modules = list;
+    syncStatusPillTooltip(list);
+    renderModulesPopover();
+   } catch (_) {}
+  }
+ };
+
  function applyStatusHeader(s) {
+  modPopState.lastStatus = s;
   state.mutationsLocked = Boolean(s.runtime_mutations_locked);
   state.lastClients = s.clients || [];
   document.getElementById('sb-instance').textContent = s.instance_name || 'monarr';
@@ -636,6 +784,15 @@
   document.getElementById('shadow-pill').classList.toggle('hidden', !state.mutationsLocked);
   renderTopbarBadges(state.lastClients);
   if (state.activeTab === 'plex') updatePlexOAuthUi();
+  if (!state.modules.list.length && !state.overview.modules.length) {
+   apiJson('/api/v1/modules').then((mods) => {
+    const list = extractModuleList(mods);
+    if (list.length) {
+     state.overview.modules = list;
+     syncStatusPillTooltip(list);
+    }
+   }).catch(() => {});
+  }
  }
  function renderTopbarBadges(clients) {
   const cb = document.getElementById('client-badges');
@@ -1055,8 +1212,10 @@
     shouldHydrate ? apiJson('/api/v1/events/recent?limit=50').catch(() => null) : Promise.resolve(null),
    ]);
    applyStatusHeader(status);
-   if (mods && Array.isArray(mods.modules)) {
-    state.overview.modules = mods.modules;
+   const modsList = extractModuleList(mods);
+   if (modsList.length) {
+    state.overview.modules = modsList;
+    syncStatusPillTooltip(modsList);
    }
    if (errStack && Array.isArray(errStack.items)) {
     state.overview.activeErrors = errStack.items;
@@ -1123,6 +1282,9 @@
   'media-movies': 'movies',
   'media-feeds': 'youtube',
   guardian: 'guardian',
+  horizon: 'calendar',
+  'cross-seed': 'guardian',
+  'policy-sync': 'rules',
   plex: 'plex',
   web: 'config',
   mcp: 'config',
@@ -6709,7 +6871,8 @@
   window.discoverLocalArr();
   try {
    const [mods, eco] = await Promise.all([apiJson('/api/v1/modules'), apiJson('/api/v1/ecosystem')]);
-   state.modules.list = mods.modules || [];
+   state.modules.list = extractModuleList(mods);
+   syncStatusPillTooltip(state.modules.list);
    state.modules.eco = eco;
    const archs = eco.archetypes || [];
    document.getElementById('ecosystem-summary').textContent =
@@ -6805,70 +6968,1179 @@
  };
  // ---- CONFIG & SECRETS VAULT ----
  let activeVaultKey = null;
+ let activeVaultBundle = null;
+ let vaultPlexPinTimer = null;
+ const vaultEntryByKey = new Map();
+ const vaultHiddenSlots = new Set();
+ const vaultTestResults = new Map();
+ const vaultHiddenTrayGroups = new Set();
+
+ const VAULT_SECRET_BUNDLES = [
+  {
+   id: 'btn',
+   group: 'Trackers',
+   title: 'BTN (BroadcasTheNet)',
+   description: 'Native JSON-RPC v1 search (`150/hr`), Guardian H&R sync, and isolated tracker passkey.',
+   verifyKey: 'btn.api_key',
+   where: 'BTN -> User Settings -> API & Announce',
+   links: [
+    { label: 'Open BTN User Settings', url: 'https://broadcasthe.net/user.php?action=edit', primary: true },
+   ],
+   steps: [
+    'Sign in to BroadcastheNet from your static home IP and open User Settings -> API.',
+    'Copy your JSON-RPC v1 API Key (never paste your announce passkey into the API Key field).',
+    'Optionally add your Tracker Passkey via the Zero-Exposure Passkey Extractor or paste the 32-char passkey below.',
+   ],
+   action: { label: 'Open Zero-Exposure Passkey Extractor', run: () => { window.closeVaultModal(); window.openSecretsVault(true); } },
+   warning: 'Always keep VPN/proxy OFF for BTN API traffic (Monarr automatically enforces .no_proxy() and the strict 150 queries/hour limit).',
+   wires: 'Hot-wires native BroadcastheNet JSON-RPC search, H&R Guardian snatch sync, Horizon Radar, and CrossSeed pre-2023 lookup.',
+   fields: [
+    { key: 'btn.api_key', shortLabel: 'JSON-RPC API Key', required: true, inputType: 'password', placeholder: '32-char BTN JSON-RPC API Key' },
+    { key: 'btn.passkey', shortLabel: 'Tracker Passkey (Optional)', required: false, inputType: 'password', placeholder: '32-char announce passkey (isolated from API key)' },
+   ],
+  },
+  {
+   id: 'ptp',
+   group: 'Trackers',
+   title: 'PassThePopcorn (PTP)',
+   description: 'Native PTP JSON search (Golden Popcorn, Checked, Freeleech) via paired ApiUser + ApiKey headers.',
+   verifyKey: 'ptp.api_key',
+   where: 'PassThePopcorn -> Edit Profile -> Security -> API Keys',
+   links: [
+    { label: 'Open PTP Site', url: 'https://passthepopcorn.me', primary: true },
+   ],
+   steps: [
+    'Sign in to PassThePopcorn and open User Profile -> Edit Profile -> Security.',
+    'Generate API credentials if not already active and copy both `ApiUser` and `ApiKey` (distinct from your torrent announce passkey).',
+    'Paste both values below and click "Save & Test Live" to verify against PTP in one step.',
+   ],
+   wires: 'Immediately hot-wires `ptp-native` in Indexer Hub, suppresses duplicate Prowlarr/Radarr PTP cards, and verifies live IMDb searches.',
+   fields: [
+    { key: 'ptp.api_user', shortLabel: 'ApiUser', required: true, inputType: 'password', placeholder: 'PTP ApiUser header token' },
+    { key: 'ptp.api_key', shortLabel: 'ApiKey', required: true, inputType: 'password', placeholder: 'PTP ApiKey secret' },
+   ],
+  },
+  {
+   id: 'hdbits',
+   group: 'Trackers',
+   title: 'HDBits',
+   description: 'Native HDBits `/api/torrents` JSON API search with Internal and Freeleech tags.',
+   verifyKey: 'hdbits.passkey',
+   where: 'HDBits -> Account Username & Profile -> Security -> Passkey',
+   steps: [
+    'Enter your exact HDBits login username (case-sensitive).',
+    'Sign in to HDBits and open Profile -> Security to copy your Passkey.',
+    'Paste both below and click "Save & Test Live" to verify against `/api/torrents`.',
+   ],
+   warning: 'Static home IP required on HDBits API; Monarr enforces `.no_proxy()` on private trackers automatically.',
+   wires: 'Hot-wires native HDBits JSON API search (internal & freeleech tags) and verifies live.',
+   fields: [
+    { key: 'hdbits.username', shortLabel: 'Username', required: true, inputType: 'text', placeholder: 'Exact HDBits username' },
+    { key: 'hdbits.passkey', shortLabel: 'Passkey', required: true, inputType: 'password', placeholder: 'HDBits passkey (32-40 hex chars)' },
+   ],
+  },
+  {
+   id: 'bhd',
+   group: 'Trackers',
+   title: 'BeyondHD (BHD)',
+   description: 'Native BeyondHD `/api/torrents/{api_key}` JSON API search and optional direct RSS download key.',
+   verifyKey: 'bhd.api_key',
+   where: 'BeyondHD -> My Security -> API Key & RSS Key',
+   steps: [
+    'Sign in to BeyondHD and navigate to User Menu -> My Security.',
+    'Copy your API Key (required for JSON search) and optionally your RSS Key (for authenticated `.torrent` downloads).',
+    'Click "Save & Test Live" to verify your API Key immediately.',
+   ],
+   wires: 'Hot-wires native BeyondHD JSON API search (Freeleech, Limited, Refund, Internal flags) and authenticated `.torrent` grabs.',
+   fields: [
+    { key: 'bhd.api_key', shortLabel: 'API Key', required: true, inputType: 'password', placeholder: 'BeyondHD API Key' },
+    { key: 'bhd.rss_key', shortLabel: 'RSS Key (Optional)', required: false, inputType: 'password', placeholder: 'BeyondHD RSS Key (optional)' },
+   ],
+  },
+  {
+   id: 'filelist',
+   group: 'Trackers',
+   title: 'FileList.io',
+   description: 'Native FileList `api.php` IMDb & title search with FreeLeech, DoubleUp, and Internal metadata.',
+   verifyKey: 'filelist.passkey',
+   where: 'FileList.io -> Account Username & Profile -> Passkey',
+   steps: [
+    'Enter your exact FileList.io login username.',
+    'Sign in to FileList.io and open User Profile -> Passkey.',
+    'Paste both below and click "Save & Test Live" to verify against `api.php`.',
+   ],
+   wires: 'Hot-wires native FileList `api.php` JSON search and verifies live.',
+   fields: [
+    { key: 'filelist.username', shortLabel: 'Username', required: true, inputType: 'text', placeholder: 'FileList.io username' },
+    { key: 'filelist.passkey', shortLabel: 'Passkey', required: true, inputType: 'password', placeholder: 'FileList.io passkey' },
+   ],
+  },
+ ];
+
+ function getVaultBundleById(id) {
+  return VAULT_SECRET_BUNDLES.find(b => b.id === id) || null;
+ }
+
+ function getVaultBundleForKey(key) {
+  return VAULT_SECRET_BUNDLES.find(b => b.fields.some(f => f.key === key)) || null;
+ }
+
+ function syncHiddenSlotsFromResponse(data) {
+  if (!data || !Array.isArray(data.hidden_slots)) return;
+  vaultHiddenSlots.clear();
+  for (const s of data.hidden_slots) {
+   if (typeof s === 'string' && s.trim()) vaultHiddenSlots.add(s.trim());
+  }
+ }
+
+ const SECRET_WALKTHROUGHS = {
+  'media.tmdb_api_key': {
+   where: 'TMDB Account -> Settings -> API',
+   links: [
+    { label: 'Open TMDB API Settings', url: 'https://www.themoviedb.org/settings/api', primary: true },
+    { label: 'Create Free TMDB Account', url: 'https://www.themoviedb.org/signup' },
+   ],
+   steps: [
+    'Sign in to The Movie Database (free for personal use, instant approval, no card).',
+    'Click Create -> Developer -> Accept Terms and select Personal / Non-commercial use.',
+    'Fill the form using the 1-click Copy values below, then copy either your v3 API Key (32 hex chars) or v4 Read Access Token (eyJ...).',
+   ],
+   copyValues: [
+    { label: 'Application Name', value: 'Monarr' },
+    { label: 'Application URL', value: 'http://localhost' },
+    { label: 'Application Summary', value: 'Personal self-hosted home media library metadata and artwork catalog.' },
+   ],
+   formatHelp: 'Accepts either TMDB 32-char v3 API Key or v4 Read Access Token (eyJ...).',
+   wires: 'Hot-wires native TMDB metadata lookup, release dates, collections, and missing poster/fanart backfill without touching existing disk sidecars.',
+  },
+  'media.tvdb_api_key': {
+   where: 'TheTVDB Account -> Dashboard -> API Keys',
+   links: [
+    { label: 'Open TVDB API Keys', url: 'https://thetvdb.com/dashboard/account/apikeys', primary: true },
+   ],
+   steps: [
+    'Sign in at thetvdb.com and open Account -> API Keys -> Generate New Project Key.',
+    'Enter "Monarr" as the project name and select personal non-commercial usage.',
+    'Copy the Project API Key (optional: TVMaze + TMDB already work out of the box without TVDB).',
+   ],
+   copyValues: [
+    { label: 'Project Name', value: 'Monarr' },
+   ],
+   formatHelp: 'Project UUID / API key string (minimum 16 characters).',
+   wires: 'Hot-wires optional TVDB verification inside Horizon Radar and episode schedule disambiguation.',
+  },
+  'btn.api_key': {
+   where: 'BTN -> User Settings -> API',
+   links: [
+    { label: 'Open BTN User Settings', url: 'https://broadcasthe.net/user.php?action=edit', primary: true },
+   ],
+   steps: [
+    'Sign in to BroadcastheNet from your static home IP and open User Settings -> API.',
+    'Generate (or view) your JSON-RPC v1 API Key and ensure your current WAN IP is approved.',
+    'Do NOT paste your announce passkey here — JSON-RPC search uses this API Key exclusively.',
+   ],
+   warning: 'Always keep VPN/proxy OFF for BTN API traffic (Monarr automatically ignores HTTP_PROXY via .no_proxy() and enforces the strict 150 queries/hour limit).',
+   formatHelp: 'BTN JSON-RPC v1 key (typically 32 hexadecimal characters).',
+   wires: 'Hot-wires direct native BroadcastheNet (JSON-RPC) search (replaces Prowlarr BTN), H&R Guardian live snatch sync, Horizon Radar, and CrossSeed pre-2023 lookup.',
+   pairedWith: 'btn.passkey',
+  },
+  'btn.passkey': {
+   where: 'BTN Announce URL or Any BTN .torrent File (Local Extraction Recommended)',
+   steps: [
+    'Recommended: Use Monarr Zero-Exposure Passkey Extractor below on any existing BTN .torrent file — the passkey never touches clipboard or chat.',
+    'Alternatively, copy ONLY the 32-char passkey segment from BTN User Settings (never paste an entire announce URL into chat).',
+   ],
+   action: { label: 'Open Zero-Exposure Passkey Extractor', run: () => { window.closeVaultModal(); window.openSecretsVault(true); } },
+   formatHelp: '32-character hexadecimal tracker passkey (must not start with http://).',
+   wires: 'Seals your BTN tracker announce/download passkey in SQLite strictly isolated from `btn.api_key` and logs.',
+   pairedWith: 'btn.api_key',
+  },
+  'ptp.api_user': {
+   where: 'PassThePopcorn -> Edit Profile -> Security -> ApiUser',
+   links: [
+    { label: 'Open PTP Site', url: 'https://passthepopcorn.me', primary: true },
+   ],
+   steps: [
+    'Sign in to PassThePopcorn and go to User Profile -> Edit Profile -> Security.',
+    'Generate API credentials if not already active and copy the `ApiUser` header value.',
+    'After saving `ptp.api_user`, click "Next: Configure ptp.api_key" to save the paired `ApiKey` and verify live.',
+   ],
+   formatHelp: 'Non-empty PTP ApiUser token/identifier (no whitespace or masked asterisks).',
+   wires: 'Pairs with `ptp.api_key` to activate native PassThePopcorn JSON search (with Golden Popcorn, Checked, and Freeleech) and hide duplicate Prowlarr PTP cards.',
+   pairedWith: 'ptp.api_key',
+  },
+  'ptp.api_key': {
+   where: 'PassThePopcorn -> Edit Profile -> Security -> ApiKey',
+   links: [
+    { label: 'Open PTP Site', url: 'https://passthepopcorn.me', primary: true },
+   ],
+   steps: [
+    'Open User Profile -> Edit Profile -> Security on PassThePopcorn.',
+    'Copy the `ApiKey` secret (this is distinct from your torrent announce passkey).',
+    'Make sure `ptp.api_user` is also set so "Save & Test Live" can run a real JSON API check against PTP.',
+   ],
+   formatHelp: 'PTP ApiKey secret string (non-empty, >= 16 characters, no whitespace).',
+   wires: 'Immediately hot-wires `ptp-native` in Indexer Hub, suppresses duplicate Prowlarr/Radarr PTP cards, and runs live IMDb movie searches natively.',
+   pairedWith: 'ptp.api_user',
+  },
+  'hdbits.username': {
+   where: 'HDBits Account Username',
+   steps: [
+    'Enter your exact HDBits login username (case-sensitive).',
+    'Pair with `hdbits.passkey` on the next step to enable live `/api/torrents` verification.',
+   ],
+   formatHelp: 'HDBits account username (no spaces).',
+   wires: 'Pairs with `hdbits.passkey` for native HDBits JSON API queries.',
+   pairedWith: 'hdbits.passkey',
+  },
+  'hdbits.passkey': {
+   where: 'HDBits -> Profile / Security -> Passkey',
+   steps: [
+    'Sign in to HDBits and open Profile -> Security (or copy your passkey segment).',
+    'Ensure `hdbits.username` is also saved in the Vault, then click "Save & Test Live".',
+   ],
+   warning: 'Static home IP required on HDBits API; Monarr enforces `.no_proxy()` on private trackers automatically.',
+   formatHelp: 'HDBits passkey (typically 32–40 hexadecimal characters).',
+   wires: 'Hot-wires native HDBits JSON API search (internal & freeleech tags) and verifies live against `/api/torrents`.',
+   pairedWith: 'hdbits.username',
+  },
+  'bhd.api_key': {
+   where: 'BeyondHD -> My Security -> API Key',
+   steps: [
+    'Sign in to BeyondHD and navigate to User Menu -> My Security -> API Key.',
+    'Generate or copy your API key (32+ chars) and click "Save & Test Live".',
+    'Optionally pair `bhd.rss_key` afterwards for direct `.torrent` RSS/download fetches.',
+   ],
+   formatHelp: 'BeyondHD API Key string (>= 20 chars, no whitespace).',
+   wires: 'Hot-wires native BeyondHD JSON API search (Freeleech, Limited, Refund, Internal flags) and verifies live.',
+   pairedWith: 'bhd.rss_key',
+  },
+  'bhd.rss_key': {
+   where: 'BeyondHD -> My Security -> RSS Key',
+   steps: [
+    'Sign in to BeyondHD and navigate to User Menu -> My Security -> RSS Key.',
+    'Copy your RSS key so BeyondHD API search results include working authenticated download links.',
+   ],
+   formatHelp: 'BeyondHD RSS Key string (>= 20 chars, no whitespace).',
+   wires: 'Enables direct `.torrent` fetches on native BeyondHD search & RSS grabs.',
+   pairedWith: 'bhd.api_key',
+  },
+  'filelist.username': {
+   where: 'FileList.io Account Username',
+   steps: [
+    'Enter your exact FileList.io login username.',
+    'Pair with `filelist.passkey` on the next step for live `api.php` verification.',
+   ],
+   formatHelp: 'FileList account username (no spaces).',
+   wires: 'Pairs with `filelist.passkey` to enable native FileList IMDb & title searches.',
+   pairedWith: 'filelist.passkey',
+  },
+  'filelist.passkey': {
+   where: 'FileList.io -> Profile -> Passkey',
+   steps: [
+    'Sign in to FileList.io and open your User Profile -> Passkey.',
+    'Ensure `filelist.username` is also configured in the Vault, then click "Save & Test Live".',
+   ],
+   formatHelp: 'FileList passkey string (minimum 16 characters, no URLs).',
+   wires: 'Hot-wires native FileList `api.php` JSON search (FreeLeech, DoubleUp, Internal metadata) and verifies live.',
+   pairedWith: 'filelist.username',
+  },
+  'plex.token': {
+   where: 'Recommended: Inline Plex.tv PIN OAuth (No Manual XML Hunting)',
+   steps: [
+    'Easiest path: Click "Sign in with Plex (PIN OAuth)" below to open plex.tv, approve the 4-character PIN, pick your server, and seal the token automatically.',
+    'Manual fallback: Open any library item in Plex Web -> Get Info -> View XML, and paste ONLY the token after `X-Plex-Token=` below.',
+   ],
+   action: { label: 'Sign in with Plex (PIN OAuth)', run: () => window.startVaultPlexPinOAuth(false) },
+   warning: 'Do not paste the entire XML URL — paste only the token string after `X-Plex-Token=`.',
+   formatHelp: 'Alphanumeric Plex token (~20 chars); must not include `http://` or `X-Plex-Token=`.',
+   wires: 'Hot-wires Plex Media Server health monitoring, drift detection, signed artwork proxy, and active-stream maintenance deferral.',
+  },
+  'qbit.password': {
+   where: 'qBittorrent WebUI -> Tools -> Options -> Web UI -> Authentication',
+   steps: [
+    'Open your whitelisted external qBittorrent WebUI settings (`Options -> Web UI`).',
+    'Enter the WebUI password stored in `monarr.toml` (via `${secret:qbit.password}` or matching `clients.qbittorrent`).',
+   ],
+   formatHelp: 'Non-empty password for the external qBittorrent WebUI user.',
+   wires: 'Secures qBittorrent authentication inside Monarr SQLite Vault instead of keeping plaintext passwords in `monarr.toml`.',
+  },
+  'prowlarr.api_key': {
+   where: 'Optional Legacy: Prowlarr -> Settings -> General -> Security -> API Key',
+   steps: [
+    'Note: Prowlarr is OPTIONAL once native trackers (BTN, PTP, HDBits, BeyondHD, FileList, UNIT3D, Newznab) are configured directly in Monarr.',
+    'If keeping Prowlarr for Cardigann-only sites, copy Settings -> General -> Security -> API Key from Prowlarr.',
+   ],
+   formatHelp: '32-char hexadecimal Prowlarr API Key.',
+   wires: 'Authenticates legacy Prowlarr Torznab indexer sync (can be deleted once all needed trackers are native in Indexer Hub).',
+  },
+  'irc.nickserv_password': {
+   where: 'BTN IRC NickServ Registration (`/msg NickServ SET PASSWORD`)',
+   steps: [
+    'Enter ONLY your IRC NickServ password used by Monarr\'s listen-only `#BTN-Announce` observer nick.',
+    'Leave blank/unchanged unless rotating your NickServ registration.',
+   ],
+   warning: 'CRITICAL: NEVER paste `CableGuy IDENTIFY <user> <key>` or your BTN `IRCKey` here! Use Setup Guide -> Step 5 (Alerts & IRC -> Tracker IRC) if setting up CableGuy.',
+   formatHelp: 'NickServ password only (actively blocks accidental `CableGuy` / `IDENTIFY` pastes).',
+   wires: 'Identifies your read-only IRC observer nick on `irc.broadcasthe.net` automatically.',
+  },
+  'web.auth_token': {
+   where: 'Self-Generated High-Entropy Bearer Token (Required for Non-LAN Bindings)',
+   steps: [
+    'Click "Generate 256-Bit Token" below (or paste your own high-entropy secret >= 24 chars).',
+    'Save your generated token to a password manager right away — Monarr will never display it again.',
+   ],
+   generatable: true,
+   formatHelp: 'High-entropy secret string (recommended >= 24 characters, e.g. 64 hex chars).',
+   wires: 'Protects non-loopback Web UI, REST API, and compatibility endpoints (`Authorization: Bearer <token>`).',
+  },
+  'mcp.auth_token': {
+   where: 'Self-Generated Dedicated Bearer Token for `/mcp` Endpoint',
+   steps: [
+    'Click "Generate 256-Bit Token" below to mint a dedicated `/mcp` token isolated from `web.auth_token`.',
+    'Copy the token into your MCP client config (`Authorization: Bearer <token>`) before saving.',
+   ],
+   copyValues: [
+    { label: 'MCP Endpoint Path', value: '/mcp' },
+    { label: 'Header Format', value: 'Authorization: Bearer <your-token>' },
+   ],
+   generatable: true,
+   formatHelp: 'Dedicated high-entropy bearer token (>= 24 chars), kept separate from `web.auth_token`.',
+   wires: 'Locks down the HTTP `/mcp` JSON-RPC endpoint for external AI/agent clients.',
+  },
+ };
+
+ function getSecretWalkthrough(key, entry) {
+  if (SECRET_WALKTHROUGHS[key]) return SECRET_WALKTHROUGHS[key];
+  if (String(key || '').startsWith('indexer.')) {
+   const parts = String(key).split('.');
+   const idxId = parts[1] || 'custom';
+   const slotType = parts.slice(2).join('.') || 'credential';
+   return {
+    where: `Native Indexer \`${idxId}\` (${slotType})`,
+    steps: [
+     `Open your tracker or Usenet indexer account settings for \`${idxId}\` and generate/copy the \`${slotType}\` credential.`,
+     'Paste the credential below to seal it in SQLite AES-256-GCM without touching `monarr.toml`.',
+    ],
+    formatHelp: 'Non-empty credential (do not include surrounding quotes or URLs unless configuring a custom URL).',
+    wires: `Hot-reloads native indexer \`${idxId}\` cleanly in Indexer Hub with zero daemon restart.`,
+   };
+  }
+  return {
+   where: (entry && entry.setup_hint) || 'Provider or Service Account Settings',
+   steps: [
+    `Obtain the credential required for \`${key}\` from the target service.`,
+    'Paste below to encrypt it at rest with AES-256-GCM.',
+   ],
+   formatHelp: 'Non-empty credential string without masked placeholder asterisks.',
+   wires: `Referenced via \`\${secret:${key}}\` or direct Monarr runtime lookup.`,
+  };
+ }
+
+ function classifySecretCredential(key, raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\*{3,}|redacted|\[redacted\]$/i.test(s)) {
+   return { ok: false, tone: 'bad', label: 'Looks like a masked placeholder (`***` / REDACTED) — paste the real secret' };
+  }
+  if (key === 'media.tmdb_api_key') {
+   if (/^https?:\/\//i.test(s)) {
+    return { ok: false, tone: 'warn', label: 'Looks like a URL — paste the API Key or Read Access Token instead' };
+   }
+   if (/^[a-f0-9]{32}$/i.test(s)) {
+    return { ok: true, tone: 'ok', label: 'Detected TMDB v3 API Key (32-char hex)' };
+   }
+   if (s.startsWith('eyJ') && s.split('.').length === 3 && s.length > 40) {
+    return { ok: true, tone: 'ok', label: 'Detected TMDB v4 Read Access Token (JWT) — supported!' };
+   }
+   return { ok: false, tone: 'warn', label: 'Expected 32-char v3 API Key or v4 Read Access Token (JWT)' };
+  }
+  if (key === 'irc.nickserv_password') {
+   if (/cableguy|irckey|\bidentify\b/i.test(s)) {
+    return { ok: false, tone: 'bad', label: 'STOP: Looks like a CableGuy / IRCKey string — NEVER store IRCKey here!' };
+   }
+   return s.length >= 6
+    ? { ok: true, tone: 'ok', label: `NickServ password format OK (${s.length} chars)` }
+    : { ok: false, tone: 'warn', label: 'NickServ password looks unusually short' };
+  }
+  if (key === 'plex.token') {
+   if (/https?:\/\/|x-plex-token=/i.test(s)) {
+    return { ok: false, tone: 'warn', label: 'Paste ONLY the token string after `X-Plex-Token=`, not the full URL' };
+   }
+   return s.length >= 12
+    ? { ok: true, tone: 'ok', label: `Plex token format OK (${s.length} chars)` }
+    : { ok: false, tone: 'warn', label: 'Plex token is usually ~20 characters' };
+  }
+  if (key === 'btn.api_key' || key === 'btn.passkey' || key === 'prowlarr.api_key') {
+   if (/^https?:\/\//i.test(s) || /\s/.test(s)) {
+    return { ok: false, tone: 'warn', label: 'Paste ONLY the key token (no URLs or whitespace)' };
+   }
+   return /^[a-f0-9]{32}$/i.test(s)
+    ? { ok: true, tone: 'ok', label: '32-char hex format OK' }
+    : (s.length >= 24 ? { ok: true, tone: 'info', label: `Key format accepted (${s.length} chars)` } : { ok: false, tone: 'warn', label: 'Expected 32-char hex key (verify no truncation)' });
+  }
+  if (key === 'web.auth_token' || key === 'mcp.auth_token') {
+   return s.length >= 24
+    ? { ok: true, tone: 'ok', label: `Strong bearer token (${s.length} chars)` }
+    : { ok: false, tone: 'warn', label: `Recommended >= 24 chars (${s.length} entered)` };
+  }
+  if (key === 'hdbits.username' || key === 'filelist.username') {
+   if (/^https?:\/\//i.test(s) || /\s/.test(s)) {
+    return { ok: false, tone: 'warn', label: 'Username should not contain URLs or whitespace' };
+   }
+   return s.length >= 2
+    ? { ok: true, tone: 'ok', label: `Username format OK (${s.length} chars)` }
+    : { ok: false, tone: 'warn', label: 'Username looks too short' };
+  }
+  if (['ptp.api_key', 'ptp.api_user', 'hdbits.passkey', 'bhd.api_key', 'bhd.rss_key', 'filelist.passkey'].includes(key)) {
+   if (/^https?:\/\//i.test(s) || /\s/.test(s)) {
+    return { ok: false, tone: 'warn', label: 'Credential should not contain URLs or whitespace' };
+   }
+   return s.length >= 8
+    ? { ok: true, tone: 'ok', label: `Credential format OK (${s.length} chars)` }
+    : { ok: false, tone: 'warn', label: 'Credential looks shorter than usual' };
+  }
+  return s.length >= 4
+   ? { ok: true, tone: 'info', label: `Ready to encrypt (${s.length} chars)` }
+   : { ok: false, tone: 'warn', label: 'Value looks very short' };
+ }
+
+ function generateSecureVaultToken() {
+  const bytes = new Uint8Array(32);
+  if (window.crypto && window.crypto.getRandomValues) {
+   window.crypto.getRandomValues(bytes);
+  } else {
+   for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+ }
+
+ function isVaultKeyTestable(entry) {
+  if (!entry) return false;
+  return Boolean(entry.verifies_live || entry.key === 'qbit.password' || entry.key === 'plex.token' || entry.key === 'prowlarr.api_key');
+ }
+
+ function buildWalkthroughStage1And2(guide, statusBadgeNode) {
+  const stage1 = el('div', { class: 'tmdb-stage' + (guide.done ? ' done' : '') },
+   el('div', { class: 'tmdb-stage-head' },
+    el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+     el('span', { class: 'tmdb-stage-badge', text: guide.done ? '✓' : '1' }),
+     el('strong', { class: 'small', text: `Where to Get It: ${guide.where}` })
+    ),
+    statusBadgeNode
+   ),
+   el('ol', { class: 'tmdb-steps-list' }, ...(guide.steps || []).map(st => el('li', { text: st }))),
+   (guide.links && guide.links.length) || guide.action
+    ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+       ...(guide.links || []).map(lnk => el('a', {
+        class: 'btn sm' + (lnk.primary ? ' primary' : ''),
+        href: lnk.url,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: lnk.label,
+       })),
+       guide.action ? el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        text: guide.action.label,
+        onclick: () => guide.action.run(),
+       }) : null
+      )
+    : null,
+   guide.warning ? el('div', { class: 'tmdb-warn-box', text: guide.warning }) : null
+  );
+
+  const stage2 = (guide.copyValues && guide.copyValues.length)
+   ? el('div', { class: 'tmdb-stage' + (guide.done ? ' done' : '') },
+      el('div', { class: 'tmdb-stage-head' },
+       el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+        el('span', { class: 'tmdb-stage-badge', text: guide.done ? '✓' : '2' }),
+        el('strong', { class: 'small', text: '1-Click Copy Setup Values' })
+       ),
+       pill('Copy-Ready', 'info')
+      ),
+      el('div', { class: 'tmdb-copy-grid' }, ...guide.copyValues.map(item =>
+       el('div', { class: 'tmdb-copy-row' },
+        el('div', { style: 'min-width:0;flex:1;' },
+         el('span', { class: 'small soft', style: 'font-weight:700;margin-right:8px;', text: `${item.label}:` }),
+         el('span', { class: 'small mono', text: item.value })
+        ),
+        el('button', {
+         class: 'btn sm',
+         type: 'button',
+         text: 'Copy',
+         onclick: () => copyWalkthroughText(item.value, item.label),
+        })
+       )
+      ))
+     )
+   : null;
+
+  return stage2 ? [stage1, stage2] : [stage1];
+ }
+
+ function renderVaultModalWalkthrough(entry) {
+  const guide = getSecretWalkthrough(entry.key, entry);
+  const wtBox = document.getElementById('vault-modal-walkthrough');
+  const nextBox = document.getElementById('vault-modal-next');
+  const genBtn = document.getElementById('vault-generate-btn');
+  const fmtEl = document.getElementById('vault-modal-format');
+  const configured = Boolean(entry.configured);
+
+  if (genBtn) {
+   if (guide.generatable) genBtn.classList.remove('hidden');
+   else genBtn.classList.add('hidden');
+  }
+  if (fmtEl) {
+   fmtEl.className = 'small muted';
+   fmtEl.textContent = guide.formatHelp || '';
+  }
+
+  if (wtBox) {
+   const statusBadge = configured ? pill(`Currently Set ${entry.hint || ''}`, 'ok') : pill('Not Set', 'warn');
+   wtBox.replaceChildren(...buildWalkthroughStage1And2({ ...guide, done: configured }, statusBadge));
+  }
+
+  if (nextBox) {
+   const companionKey = guide.pairedWith;
+   const companionEntry = companionKey ? (vaultEntryByKey.get(companionKey) || { key: companionKey, label: companionKey, configured: false, verifies_live: companionKey.endsWith('api_key') || companionKey.endsWith('passkey') }) : null;
+   nextBox.replaceChildren(
+    el('div', { class: 'tmdb-stage' },
+     el('div', { class: 'tmdb-stage-head' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+       el('span', { class: 'tmdb-stage-badge', text: '4' }),
+       el('strong', { class: 'small', text: 'What Hot-Wires Automatically After Saving' })
+      ),
+      companionEntry
+       ? pill(`Companion ${companionKey}: ${companionEntry.configured ? 'Configured' : 'Needed'}`, companionEntry.configured ? 'ok' : 'warn')
+       : pill('Zero-Restart Hot-Wire', 'ok')
+     ),
+     el('div', { class: 'small muted', text: guide.wires || '' }),
+     companionEntry
+      ? el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+         el('button', {
+          class: 'btn sm' + (companionEntry.configured ? '' : ' primary'),
+          type: 'button',
+          text: `${companionEntry.configured ? 'Rotate Companion' : 'Switch to Companion'}: ${companionKey}`,
+          onclick: () => window.openVaultModal(companionEntry),
+         })
+        )
+      : null
+    )
+   );
+  }
+ }
+
+ function renderVaultBundleModalWalkthrough(bundle) {
+  const wtBox = document.getElementById('vault-modal-walkthrough');
+  const nextBox = document.getElementById('vault-modal-next');
+  const genBtn = document.getElementById('vault-generate-btn');
+  if (genBtn) genBtn.classList.add('hidden');
+
+  const fieldEntries = bundle.fields.map(f => ({
+   field: f,
+   entry: vaultEntryByKey.get(f.key) || { key: f.key, label: f.shortLabel, configured: false, verifies_live: f.key === bundle.verifyKey },
+  }));
+  const reqFields = fieldEntries.filter(x => x.field.required);
+  const reqDone = reqFields.filter(x => x.entry.configured).length;
+  const anyDone = fieldEntries.some(x => x.entry.configured);
+  const allReqDone = reqDone === reqFields.length;
+
+  if (wtBox) {
+   const badge = allReqDone
+    ? pill('All Required Credentials Set', 'ok')
+    : (anyDone ? pill(`${reqDone}/${reqFields.length} Required Set`, 'warn') : pill('Not Set', 'warn'));
+   wtBox.replaceChildren(...buildWalkthroughStage1And2({ ...bundle, done: allReqDone }, badge));
+  }
+  if (nextBox) {
+   nextBox.replaceChildren(
+    el('div', { class: 'tmdb-stage' },
+     el('div', { class: 'tmdb-stage-head' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+       el('span', { class: 'tmdb-stage-badge', text: '4' }),
+       el('strong', { class: 'small', text: 'What Hot-Wires Automatically After Saving' })
+      ),
+      pill('Zero-Restart Hot-Wire', 'ok')
+     ),
+     el('div', { class: 'small muted', text: bundle.wires || '' })
+    )
+   );
+  }
+ }
+
+ function clearVaultPlexPinTimer() {
+  if (vaultPlexPinTimer) {
+   clearInterval(vaultPlexPinTimer);
+   vaultPlexPinTimer = null;
+  }
+ }
+
+ window.generateSecretIntoModal = async () => {
+  const valEl = document.getElementById('vault-modal-value');
+  if (!valEl) return;
+  const tok = generateSecureVaultToken();
+  valEl.value = tok;
+  if (typeof valEl.oninput === 'function') valEl.oninput();
+  await copyWalkthroughText(tok, activeVaultKey || 'Generated Token');
+  toast('Generated 256-bit token (copied to clipboard — store safely before saving!)', 'info');
+ };
+
+ window.openVaultBundleModal = (bundle, focusKey = null) => {
+  if (!bundle) return;
+  clearVaultPlexPinTimer();
+  activeVaultBundle = bundle;
+  activeVaultKey = bundle.verifyKey || bundle.fields[0]?.key || null;
+
+  const fieldEntries = bundle.fields.map(f => ({
+   field: f,
+   entry: vaultEntryByKey.get(f.key) || { key: f.key, label: f.shortLabel, configured: false, verifies_live: f.key === bundle.verifyKey },
+  }));
+  const reqFields = fieldEntries.filter(x => x.field.required);
+  const allReqDone = reqFields.every(x => x.entry.configured);
+
+  document.getElementById('vault-modal-title').textContent = (allReqDone ? 'Rotate: ' : 'Guided Setup: ') + bundle.title;
+  document.getElementById('vault-modal-key').textContent = bundle.fields.map(f => f.key).join(' + ');
+  document.getElementById('vault-modal-hint').textContent = bundle.description || '';
+  document.getElementById('vault-modal-result').textContent = '';
+
+  const oauthBox = document.getElementById('vault-modal-oauth-box');
+  if (oauthBox) { oauthBox.classList.add('hidden'); oauthBox.replaceChildren(); }
+  const singleWrap = document.getElementById('vault-modal-single-wrap');
+  if (singleWrap) singleWrap.classList.add('hidden');
+  const bundleBox = document.getElementById('vault-modal-bundle-fields');
+  if (bundleBox) {
+   bundleBox.classList.remove('hidden');
+   bundleBox.replaceChildren(...fieldEntries.map(({ field, entry }) => {
+    const inp = el('input', {
+     id: `vault-bundle-input-${field.key}`,
+     type: field.inputType || 'password',
+     autocomplete: 'new-password',
+     placeholder: entry.configured
+      ? `Set (${entry.hint || '••••'}) — leave blank to keep current value`
+      : (field.placeholder || `Enter ${field.shortLabel}`),
+    });
+    const fmt = el('div', {
+     id: `vault-bundle-fmt-${field.key}`,
+     class: 'small muted',
+     text: entry.configured ? `Currently stored (${entry.hint || '••••'}). Enter a new value only to rotate.` : (field.required ? 'Required credential' : 'Optional credential'),
+    });
+    inp.addEventListener('input', () => {
+     const cls = classifySecretCredential(field.key, inp.value);
+     if (!cls) {
+      fmt.className = 'small muted';
+      fmt.textContent = entry.configured ? `Currently stored (${entry.hint || '••••'}). Enter a new value only to rotate.` : (field.required ? 'Required credential' : 'Optional credential');
+     } else {
+      fmt.className = `pill ${cls.tone}`;
+      fmt.textContent = cls.label;
+     }
+    });
+    return el('div', { class: 'vault-bundle-field' },
+     el('div', { class: 'flex', style: 'justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+       el('label', { for: `vault-bundle-input-${field.key}`, class: 'small', style: 'font-weight:700;margin:0;', text: field.shortLabel }),
+       el('span', { class: 'small mono muted', text: field.key })
+      ),
+      entry.configured
+       ? pill(`Set ${entry.hint || ''}`, 'ok')
+       : pill(field.required ? 'Required' : 'Optional', field.required ? 'warn' : 'muted')
+     ),
+     inp,
+     fmt
+    );
+   }));
+  }
+
+  renderVaultBundleModalWalkthrough(bundle);
+
+  const testBtn = document.getElementById('vault-save-test-btn');
+  if (testBtn) testBtn.classList.remove('hidden');
+  const testStoredBtn = document.getElementById('vault-test-stored-btn');
+  const anySet = fieldEntries.some(x => x.entry.configured);
+  if (testStoredBtn) {
+   if (anySet) testStoredBtn.classList.remove('hidden');
+   else testStoredBtn.classList.add('hidden');
+  }
+
+  document.getElementById('vault-secret-modal').classList.remove('hidden');
+  const targetField = (focusKey && bundle.fields.find(f => f.key === focusKey))
+   || (fieldEntries.find(x => x.field.required && !x.entry.configured)?.field)
+   || bundle.fields[0];
+  if (targetField) {
+   document.getElementById(`vault-bundle-input-${targetField.key}`)?.focus();
+  }
+ };
+
  window.openVaultModal = (entry) => {
+  if (!entry || !entry.key) return;
+  vaultEntryByKey.set(entry.key, entry);
+  const bundle = getVaultBundleForKey(entry.key);
+  if (bundle) {
+   window.openVaultBundleModal(bundle, entry.key);
+   return;
+  }
+  clearVaultPlexPinTimer();
+  activeVaultBundle = null;
   activeVaultKey = entry.key;
-  document.getElementById('vault-modal-title').textContent = (entry.configured ? 'Rotate: ' : 'Set: ') + (entry.label || entry.key);
+
+  const oauthBox = document.getElementById('vault-modal-oauth-box');
+  if (oauthBox) { oauthBox.classList.add('hidden'); oauthBox.replaceChildren(); }
+  const bundleBox = document.getElementById('vault-modal-bundle-fields');
+  if (bundleBox) { bundleBox.classList.add('hidden'); bundleBox.replaceChildren(); }
+  const singleWrap = document.getElementById('vault-modal-single-wrap');
+  if (singleWrap) singleWrap.classList.remove('hidden');
+
+  document.getElementById('vault-modal-title').textContent = (entry.configured ? 'Rotate: ' : 'Guided Setup: ') + (entry.label || entry.key);
   document.getElementById('vault-modal-key').textContent = entry.key;
   document.getElementById('vault-modal-hint').textContent = entry.setup_hint || '';
-  document.getElementById('vault-modal-value').value = '';
+  const valEl = document.getElementById('vault-modal-value');
+  valEl.value = '';
   document.getElementById('vault-modal-label').value = entry.label || '';
   document.getElementById('vault-modal-result').textContent = '';
+  renderVaultModalWalkthrough(entry);
+
+  valEl.oninput = () => {
+   const fmtEl = document.getElementById('vault-modal-format');
+   if (!fmtEl) return;
+   const guide = getSecretWalkthrough(activeVaultKey, entry);
+   const cls = classifySecretCredential(activeVaultKey, valEl.value);
+   if (!cls) {
+    fmtEl.className = 'small muted';
+    fmtEl.textContent = guide.formatHelp || '';
+   } else {
+    fmtEl.className = `pill ${cls.tone}`;
+    fmtEl.textContent = cls.label;
+   }
+  };
+
+  const testable = isVaultKeyTestable(entry);
   const testBtn = document.getElementById('vault-save-test-btn');
-  if (entry.verifies_live) testBtn.classList.remove('hidden');
-  else testBtn.classList.add('hidden');
+  if (testBtn) {
+   if (testable) testBtn.classList.remove('hidden');
+   else testBtn.classList.add('hidden');
+  }
+  const testStoredBtn = document.getElementById('vault-test-stored-btn');
+  if (testStoredBtn) {
+   if (testable && (entry.configured || entry.key === 'qbit.password')) testStoredBtn.classList.remove('hidden');
+   else testStoredBtn.classList.add('hidden');
+  }
   document.getElementById('vault-secret-modal').classList.remove('hidden');
-  document.getElementById('vault-modal-value').focus();
+  valEl.focus();
  };
+
  window.closeVaultModal = () => {
+  clearVaultPlexPinTimer();
   activeVaultKey = null;
-  document.getElementById('vault-modal-value').value = '';
+  activeVaultBundle = null;
+  const valEl = document.getElementById('vault-modal-value');
+  if (valEl) valEl.value = '';
+  const bundleBox = document.getElementById('vault-modal-bundle-fields');
+  if (bundleBox) bundleBox.replaceChildren();
+  const oauthBox = document.getElementById('vault-modal-oauth-box');
+  if (oauthBox) { oauthBox.classList.add('hidden'); oauthBox.replaceChildren(); }
   document.getElementById('vault-secret-modal').classList.add('hidden');
  };
+
+ async function refreshVaultViews() {
+  await loadConfig();
+  if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+   await fetchOnboardingStatus().catch(() => {});
+   renderOnboardingWizard();
+  }
+ }
+
+ window.testVaultCard = async (cardId, verifyKey) => {
+  if (!verifyKey) return;
+  vaultTestResults.set(cardId, { pending: true, text: 'Testing live connection...' });
+  renderVaultSecretsFromCache();
+  if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+   renderOnboardingWizard();
+  }
+  try {
+   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(verifyKey)}/test`, { method: 'POST' });
+   const ok = Boolean(res && res.ok);
+   const text = ok
+    ? (res.message || 'Verified live')
+    : (res?.error || res?.verify_result?.error || 'Live verification failed');
+   vaultTestResults.set(cardId, { pending: false, ok, text });
+   toast(ok ? `${verifyKey}: ${text}` : `${verifyKey}: ${text}`, ok ? 'ok' : 'warn');
+  } catch (e) {
+   const msg = (e && e.message) ? e.message : 'Test request failed';
+   vaultTestResults.set(cardId, { pending: false, ok: false, text: msg });
+   toast(`Test failed: ${msg}`, 'warn');
+  }
+  renderVaultSecretsFromCache();
+  if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+   renderOnboardingWizard();
+  }
+ };
+
+ window.testStoredVaultSecret = async () => {
+  const key = activeVaultBundle ? activeVaultBundle.verifyKey : activeVaultKey;
+  const cardId = activeVaultBundle ? activeVaultBundle.id : activeVaultKey;
+  if (!key) return;
+  const out = document.getElementById('vault-modal-result');
+  if (out) {
+   out.replaceChildren(el('div', { class: 'vault-card-test-result info', text: `Testing stored \`${key}\` live...` }));
+  }
+  try {
+   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(key)}/test`, { method: 'POST' });
+   const ok = Boolean(res && res.ok);
+   const text = ok
+    ? (res.message || 'Verified live')
+    : (res?.error || res?.verify_result?.error || 'Live verification failed');
+   if (cardId) vaultTestResults.set(cardId, { pending: false, ok, text });
+   if (out) {
+    out.replaceChildren(el('div', { class: `vault-card-test-result ${ok ? 'ok' : 'bad'}`, text }));
+   }
+   toast(ok ? `Verified: ${text}` : `Verify failed: ${text}`, ok ? 'ok' : 'warn');
+   renderVaultSecretsFromCache();
+   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
+    renderOnboardingWizard();
+   }
+  } catch (e) {
+   const msg = (e && e.message) ? e.message : 'Test failed';
+   if (cardId) vaultTestResults.set(cardId, { pending: false, ok: false, text: msg });
+   if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: msg }));
+   toast(`Verify failed: ${msg}`, 'warn');
+  }
+ };
+
  window.submitVaultSecret = async (verify) => {
+  if (activeVaultBundle) {
+   const bundle = activeVaultBundle;
+   const out = document.getElementById('vault-modal-result');
+   const entered = [];
+   for (const f of bundle.fields) {
+    const inp = document.getElementById(`vault-bundle-input-${f.key}`);
+    const val = inp ? inp.value.trim() : '';
+    if (val) entered.push({ field: f, value: val, inp });
+   }
+   const anyStored = bundle.fields.some(f => Boolean(vaultEntryByKey.get(f.key)?.configured));
+   if (!entered.length) {
+    if (verify && anyStored) {
+     await window.testStoredVaultSecret();
+     return;
+    }
+    toast('Enter at least one credential value first', 'warn');
+    return;
+   }
+
+   // Save non-verify fields first, and save verifyKey last if entered.
+   const ordered = [
+    ...entered.filter(x => x.field.key !== bundle.verifyKey),
+    ...entered.filter(x => x.field.key === bundle.verifyKey),
+   ];
+   const verifyOnLastSave = Boolean(verify && ordered[ordered.length - 1].field.key === bundle.verifyKey);
+
+   try {
+    let lastVerifyResult = null;
+    const savedHints = [];
+    for (let i = 0; i < ordered.length; i++) {
+     const item = ordered[i];
+     const isLast = i === ordered.length - 1;
+     const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(item.field.key)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+       value: item.value,
+       label: null,
+       verify: Boolean(verifyOnLastSave && isLast),
+      }),
+     });
+     if (item.inp) {
+      item.inp.value = '';
+      item.inp.dispatchEvent(new Event('input'));
+     }
+     const prev = vaultEntryByKey.get(item.field.key) || { key: item.field.key, label: item.field.shortLabel };
+     vaultEntryByKey.set(item.field.key, { ...prev, configured: true, hint: res.hint || prev.hint });
+     savedHints.push(`${item.field.shortLabel}: ${res.hint}`);
+     if (res.verify_result) lastVerifyResult = res.verify_result;
+    }
+
+    if (verify && !verifyOnLastSave && bundle.verifyKey) {
+     const testRes = await apiJson(`/api/v1/secrets/${encodeURIComponent(bundle.verifyKey)}/test`, { method: 'POST' });
+     lastVerifyResult = testRes.verify_result || { ok: testRes.ok, message: testRes.message, error: testRes.error };
+    }
+
+    await refreshVaultViews();
+    const testStoredBtn = document.getElementById('vault-test-stored-btn');
+    if (testStoredBtn) testStoredBtn.classList.remove('hidden');
+    renderVaultBundleModalWalkthrough(bundle);
+
+    if (lastVerifyResult && !lastVerifyResult.ok) {
+     const errMsg = lastVerifyResult.error || 'unknown error';
+     vaultTestResults.set(bundle.id, { pending: false, ok: false, text: errMsg });
+     if (out) {
+      out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Saved (${savedHints.join(', ')}). Verify failed: ${errMsg}` }));
+     }
+     toast('Credentials saved; live verify failed (see note)', 'warn');
+     renderVaultSecretsFromCache();
+     if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
+    } else if (lastVerifyResult && lastVerifyResult.ok) {
+     const okMsg = lastVerifyResult.message || 'Verified live';
+     vaultTestResults.set(bundle.id, { pending: false, ok: true, text: okMsg });
+     if (out) {
+      out.replaceChildren(el('div', { class: 'vault-card-test-result ok', text: `Saved (${savedHints.join(', ')}) & verified: ${okMsg}` }));
+     }
+     toast(`${bundle.title} saved and verified live`, 'ok');
+     window.closeVaultModal();
+     renderVaultSecretsFromCache();
+     if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
+    } else {
+     const missingReq = bundle.fields.filter(f => f.required && !vaultEntryByKey.get(f.key)?.configured);
+     if (missingReq.length) {
+      if (out) {
+       out.replaceChildren(el('div', {
+        class: 'vault-card-test-result info',
+        text: `Saved (${savedHints.join(', ')}). Still needed: ${missingReq.map(f => f.shortLabel).join(', ')}.`,
+       }));
+      }
+      toast(`Saved ${savedHints.join(', ')} — enter ${missingReq.map(f => f.shortLabel).join(', ')} to complete`, 'ok');
+     } else {
+      toast(`Stored ${bundle.title} credentials (${savedHints.join(', ')})`, 'ok');
+      window.closeVaultModal();
+     }
+    }
+   } catch (_) {}
+   return;
+  }
+
   if (!activeVaultKey) return;
+  const savedKey = activeVaultKey;
   const valEl = document.getElementById('vault-modal-value');
   const raw = valEl.value.trim();
   const label = document.getElementById('vault-modal-label').value.trim();
   if (!raw) {
+   const prev = vaultEntryByKey.get(savedKey);
+   if (verify && prev && (prev.configured || savedKey === 'qbit.password')) {
+    await window.testStoredVaultSecret();
+    return;
+   }
    toast('Enter a secret value first', 'warn');
    return;
   }
   valEl.value = '';
+  if (typeof valEl.oninput === 'function') valEl.oninput();
   try {
-   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(activeVaultKey)}`, {
+   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(savedKey)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ value: raw, label: label || null, verify: !!verify }),
    });
+   const prev = vaultEntryByKey.get(savedKey) || { key: savedKey, label: label || savedKey };
+   vaultEntryByKey.set(savedKey, { ...prev, configured: true, hint: res.hint || prev.hint });
+   await refreshVaultViews();
    const out = document.getElementById('vault-modal-result');
+   const guide = getSecretWalkthrough(savedKey, prev);
+   const companionKey = guide.pairedWith;
+   const companion = companionKey ? vaultEntryByKey.get(companionKey) : null;
+   const needsCompanion = Boolean(companionKey && (!companion || !companion.configured));
+
    if (res.verify_result && !res.verify_result.ok) {
-    out.textContent = `Saved (${res.hint}). Verify failed: ${res.verify_result.error || 'unknown error'}`;
+    const errMsg = res.verify_result.error || 'unknown error';
+    vaultTestResults.set(savedKey, { pending: false, ok: false, text: errMsg });
+    if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Saved (${res.hint}). Verify failed: ${errMsg}` }));
     toast('Secret saved; live verify failed (see note)', 'warn');
+    renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
+    renderVaultSecretsFromCache();
+    if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
+   } else if (needsCompanion) {
+    const companionObj = companion || {
+     key: companionKey,
+     label: companionKey,
+     configured: false,
+     verifies_live: companionKey.endsWith('api_key') || companionKey.endsWith('passkey'),
+    };
+    if (out) {
+     out.replaceChildren(
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+       pill(`Saved (${res.hint})`, 'ok'),
+       el('span', { class: 'small', text: `Paired key \`${companionKey}\` is not set yet.` }),
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        text: `Next: Configure ${companionKey} ->`,
+        onclick: () => window.openVaultModal(companionObj),
+       })
+      )
+     );
+    }
+    toast(`Stored ${savedKey} — continue with ${companionKey}`, 'ok');
+    renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
    } else if (res.verify_result && res.verify_result.ok) {
-    out.textContent = `Saved (${res.hint}) & verified: ${res.verify_result.message}`;
+    const okMsg = res.verify_result.message || 'Verified live';
+    vaultTestResults.set(savedKey, { pending: false, ok: true, text: okMsg });
+    if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result ok', text: `Saved (${res.hint}) & verified: ${okMsg}` }));
     toast('Secret saved and verified live', 'ok');
     window.closeVaultModal();
+    renderVaultSecretsFromCache();
+    if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
    } else {
     toast(`Stored encrypted secret (${res.hint})`, 'ok');
     window.closeVaultModal();
    }
-   await loadConfig();
-   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
-    await fetchOnboardingStatus().catch(() => {});
-    renderOnboardingWizard();
-   }
   } catch (_) {}
  };
+
+ window.startVaultPlexPinOAuth = async (openModalFirst = true) => {
+  const modalEl = document.getElementById('vault-secret-modal');
+  if (openModalFirst || (modalEl && modalEl.classList.contains('hidden'))) {
+   const plexEntry = vaultEntryByKey.get('plex.token') || {
+    key: 'plex.token',
+    label: 'Plex X-Plex-Token',
+    setup_hint: 'Sign in with Plex.tv PIN OAuth or paste your X-Plex-Token.',
+    verifies_live: true,
+    configured: false,
+   };
+   window.openVaultModal(plexEntry);
+  }
+  clearVaultPlexPinTimer();
+  const box = document.getElementById('vault-modal-oauth-box');
+  if (!box) return;
+  box.classList.remove('hidden');
+  box.replaceChildren(
+   el('div', { class: 'tmdb-stage' },
+    el('div', { class: 'small muted', text: 'Requesting Plex.tv PIN...' })
+   )
+  );
+  try {
+   const pin = await apiJson('/api/v1/plex/auth/pin', { method: 'POST' });
+   const safeAuth = safeHttpsUrl(pin.auth_url);
+   box.replaceChildren(
+    el('div', { class: 'tmdb-stage' },
+     el('div', { class: 'tmdb-stage-head' },
+      el('strong', { class: 'small', text: `Plex PIN Code: ${pin.code}` }),
+      pill('Waiting for Plex.tv sign-in...', 'info')
+     ),
+     el('div', { class: 'small muted', text: 'Approve access in the Plex.tv window that opens, then pick your Plex Media Server below.' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      safeAuth ? el('a', { class: 'btn sm primary', href: safeAuth, target: '_blank', rel: 'noopener noreferrer', text: 'Open Plex Sign-In Page' }) : null,
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Cancel OAuth',
+       onclick: () => { clearVaultPlexPinTimer(); box.classList.add('hidden'); box.replaceChildren(); },
+      })
+     )
+    )
+   );
+   if (safeAuth) window.open(safeAuth, '_blank', 'noopener,noreferrer');
+
+   vaultPlexPinTimer = setInterval(async () => {
+    try {
+     const res = await apiJson(`/api/v1/plex/auth/pin/${encodeURIComponent(pin.id)}`);
+     if (!res || !res.authenticated) return;
+     clearVaultPlexPinTimer();
+     const servers = res.servers || [];
+     const sel = servers.length > 0
+      ? el('select', { id: 'vault-plex-server-sel', style: 'flex:1;min-width:200px;' },
+         ...servers.map(srv => el('option', {
+          value: srv.recommended_url || '',
+          text: `${srv.name} (${srv.recommended_url || 'no URL'})`,
+         }))
+        )
+      : null;
+     box.replaceChildren(
+      el('div', { class: 'tmdb-stage done' },
+       el('div', { class: 'tmdb-stage-head' },
+        el('strong', { class: 'small', text: servers.length > 0 ? `Authenticated! Select Plex Server (${servers.length} found)` : 'Authenticated with Plex.tv' }),
+        pill('Token Ready', 'ok')
+       ),
+       el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+        sel,
+        el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: 'Connect & Seal Token',
+         onclick: async () => {
+          const url = sel ? sel.value : '';
+          try {
+           const q = new URLSearchParams({ apply: 'true', server_url: url || '' });
+           const applied = await apiJson(`/api/v1/plex/auth/pin/${encodeURIComponent(pin.id)}?${q.toString()}`);
+           if (applied && applied.applied) {
+            vaultTestResults.set('plex.token', {
+             pending: false,
+             ok: true,
+             text: `Connected via Plex PIN OAuth${applied.applied_url ? ` (${applied.applied_url})` : ''}`,
+            });
+            toast('Plex connected & token sealed in Vault', 'ok');
+            window.closeVaultModal();
+            await refreshVaultViews();
+           } else {
+            toast('Plex authentication succeeded, but token could not be applied', 'warn');
+           }
+          } catch (e) {
+           toast(`Plex connect failed: ${(e && e.message) || 'error'}`, 'warn');
+          }
+         },
+        }),
+        el('button', {
+         class: 'btn sm',
+         type: 'button',
+         text: 'Cancel',
+         onclick: () => { box.classList.add('hidden'); box.replaceChildren(); },
+        })
+       )
+      )
+     );
+    } catch (_) {}
+   }, 2500);
+  } catch (e) {
+   box.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Plex PIN OAuth error: ${(e && e.message) || 'failed'}` }));
+  }
+ };
+
+ window.hideVaultCard = async (cardId, title) => {
+  if (!cardId) return;
+  try {
+   const res = await apiJson('/api/v1/secrets/visibility', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'hide', id: cardId }),
+   });
+   syncHiddenSlotsFromResponse(res);
+   toast(`Hid ${title || cardId} — restore anytime via "+ Add / Hidden"`, 'info');
+   await refreshVaultViews();
+  } catch (_) {}
+ };
+
+ window.restoreVaultCard = async (cardId, title) => {
+  if (!cardId) return;
+  try {
+   const res = await apiJson('/api/v1/secrets/visibility', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'show', id: cardId }),
+   });
+   syncHiddenSlotsFromResponse(res);
+   toast(`Restored ${title || cardId}`, 'ok');
+   await refreshVaultViews();
+  } catch (_) {}
+ };
+
+ window.restoreGroupVaultCards = async (cardIds) => {
+  if (!Array.isArray(cardIds) || !cardIds.length) return;
+  const next = Array.from(vaultHiddenSlots).filter(id => !cardIds.includes(id));
+  try {
+   const res = await apiJson('/api/v1/secrets/visibility', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hidden: next }),
+   });
+   syncHiddenSlotsFromResponse(res);
+   toast(`Restored ${cardIds.length} hidden item(s)`, 'ok');
+   await refreshVaultViews();
+  } catch (_) {}
+ };
+
  window.deleteVaultSecret = async (key) => {
   if (!key) return;
   try {
    await apiJson(`/api/v1/secrets/${encodeURIComponent(key)}`, { method: 'DELETE' });
+   const bundle = getVaultBundleForKey(key);
+   vaultTestResults.delete(bundle ? bundle.id : key);
    toast(`Removed secret ${key}`, 'ok');
-   await loadConfig();
-   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
-    await fetchOnboardingStatus().catch(() => {});
-    renderOnboardingWizard();
-   }
+   await refreshVaultViews();
   } catch (_) {}
  };
  window.openSecretsVault = (scrollToPasskey = false) => {
@@ -7110,41 +8382,312 @@
   }
   if (btn) { btn.disabled = false; btn.textContent = 'Scan Transfers'; }
  };
+ let lastVaultSecretsData = null;
+
+ function renderVaultSecretsFromCache() {
+  if (lastVaultSecretsData) renderVaultSecrets(lastVaultSecretsData);
+ }
+
+ function groupVaultEntriesIntoCards(entries) {
+  const entryMap = new Map();
+  for (const e of (entries || [])) {
+   if (e && e.key) entryMap.set(e.key, e);
+  }
+  const consumed = new Set();
+  const cards = [];
+  for (const entry of (entries || [])) {
+   if (!entry || !entry.key || consumed.has(entry.key)) continue;
+   const bundle = getVaultBundleForKey(entry.key);
+   if (bundle) {
+    bundle.fields.forEach(f => consumed.add(f.key));
+    const fieldEntries = bundle.fields.map(f => ({
+     field: f,
+     entry: entryMap.get(f.key) || vaultEntryByKey.get(f.key) || {
+      key: f.key,
+      label: f.shortLabel,
+      configured: false,
+      verifies_live: f.key === bundle.verifyKey,
+     },
+    }));
+    const reqFields = fieldEntries.filter(x => x.field.required);
+    const reqDone = reqFields.filter(x => x.entry.configured).length;
+    const anyDone = fieldEntries.some(x => x.entry.configured);
+    const ready = reqDone === reqFields.length;
+    let statusTone = 'warn';
+    let statusText = 'Not set';
+    if (ready) {
+     statusTone = 'ok';
+     const doneCnt = fieldEntries.filter(x => x.entry.configured).length;
+     statusText = fieldEntries.length > reqFields.length ? `${doneCnt}/${fieldEntries.length} Set · Ready` : 'Ready';
+    } else if (anyDone) {
+     statusTone = 'warn';
+     statusText = `${reqDone}/${reqFields.length} Required Set`;
+    }
+    cards.push({
+     kind: 'bundle',
+     id: bundle.id,
+     group: bundle.group,
+     title: bundle.title,
+     description: bundle.description,
+     bundle,
+     fieldEntries,
+     configuredAny: anyDone,
+     ready,
+     verifyKey: bundle.verifyKey,
+     testable: Boolean(bundle.verifyKey),
+     statusTone,
+     statusText,
+    });
+   } else {
+    consumed.add(entry.key);
+    const testable = isVaultKeyTestable(entry);
+    cards.push({
+     kind: 'single',
+     id: entry.key,
+     group: vaultGroupForKey(entry.key),
+     title: entry.label || entry.key,
+     description: entry.description || '',
+     entry,
+     configuredAny: Boolean(entry.configured),
+     ready: Boolean(entry.configured),
+     verifyKey: testable ? entry.key : null,
+     testable,
+     statusTone: entry.configured ? 'ok' : 'warn',
+     statusText: entry.configured ? (`Set ${entry.hint || ''}`).trim() : 'Not set',
+    });
+   }
+  }
+  return cards;
+ }
+
+ function renderVaultCard(card) {
+  const testRes = vaultTestResults.get(card.id) || null;
+  const topChildren = [
+   el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;align-items:center;' },
+    el('strong', { class: 'small', text: card.title }),
+    pill(card.statusText, card.statusTone)
+   ),
+  ];
+
+  if (card.kind === 'bundle') {
+   topChildren.push(
+    el('div', { class: 'vault-pair-list' }, ...card.fieldEntries.map(({ field, entry }) =>
+     el('div', { class: 'vault-pair-row' },
+      el('div', { class: 'flex', style: 'gap:6px;align-items:center;min-width:0;flex-wrap:wrap;' },
+       el('span', { class: 'small', style: 'font-weight:600;', text: field.shortLabel }),
+       el('span', { class: 'small mono muted', text: entry.key })
+      ),
+      el('div', { class: 'flex', style: 'gap:5px;align-items:center;' },
+       entry.configured
+        ? pill(`Set ${entry.hint || ''}`.trim(), 'ok')
+        : pill(field.required ? 'Required' : 'Optional', field.required ? 'warn' : 'muted'),
+       entry.configured
+        ? el('button', {
+           class: 'vault-pair-clear',
+           type: 'button',
+           title: `Delete ${entry.key}`,
+           text: '×',
+           onclick: () => window.deleteVaultSecret(entry.key),
+          })
+        : null
+      )
+     )
+    ))
+   );
+  } else {
+   topChildren.push(el('div', { class: 'small mono muted', text: card.entry.key }));
+  }
+
+  if (card.description) {
+   topChildren.push(el('div', { class: 'small muted', text: card.description }));
+  }
+
+  if (testRes) {
+   topChildren.push(el('div', {
+    class: `vault-card-test-result ${testRes.pending ? 'info' : (testRes.ok ? 'ok' : 'bad')}`,
+    text: testRes.text,
+   }));
+  }
+
+  const actions = [];
+  if (card.id === 'plex.token') {
+   actions.push(
+    el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: 'Sign in with Plex',
+     onclick: () => window.startVaultPlexPinOAuth(true),
+    }),
+    el('button', {
+     class: 'btn sm',
+     type: 'button',
+     text: card.entry.configured ? 'Manual / Rotate' : 'Manual Token',
+     onclick: () => window.openVaultModal(card.entry),
+    })
+   );
+  } else if (card.kind === 'bundle') {
+   actions.push(
+    el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: card.ready ? 'Rotate / Guide' : (card.configuredAny ? 'Complete Setup' : 'Guided Setup'),
+     onclick: () => window.openVaultBundleModal(card.bundle),
+    })
+   );
+   if (card.bundle.id === 'btn' && !card.fieldEntries.find(x => x.field.key === 'btn.passkey')?.entry?.configured) {
+    actions.push(
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Extract Passkey',
+      onclick: () => window.openSecretsVault(true),
+     })
+    );
+   }
+  } else {
+   actions.push(
+    el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: card.entry.configured ? 'Rotate / Guide' : 'Guided Setup',
+     onclick: () => window.openVaultModal(card.entry),
+    })
+   );
+  }
+
+  if (card.testable && (card.configuredAny || card.id === 'qbit.password')) {
+   actions.push(
+    el('button', {
+     class: 'btn sm',
+     type: 'button',
+     disabled: Boolean(testRes && testRes.pending),
+     text: (testRes && testRes.pending) ? 'Testing...' : 'Test',
+     onclick: () => window.testVaultCard(card.id, card.verifyKey),
+    })
+   );
+  }
+
+  if (card.kind === 'single' && card.entry.configured) {
+   actions.push(
+    el('button', {
+     class: 'btn sm',
+     type: 'button',
+     text: 'Delete',
+     onclick: () => window.deleteVaultSecret(card.entry.key),
+    })
+   );
+  }
+
+  actions.push(
+   el('button', {
+    class: 'btn sm',
+    type: 'button',
+    style: 'margin-left:auto;',
+    title: 'Hide from Vault view (persisted in SQLite; restore anytime)',
+    text: 'Hide',
+    onclick: () => window.hideVaultCard(card.id, card.title),
+   })
+  );
+
+  return el('div', { class: 'subbox view-stack', style: 'gap:8px;justify-content:space-between;' },
+   el('div', { class: 'view-stack', style: 'gap:6px;' }, ...topChildren),
+   el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;align-items:center;' }, ...actions)
+  );
+ }
+
+ function renderVaultGroupSection(groupName, allCards, onRefreshUI) {
+  const visibleCards = allCards.filter(c => !vaultHiddenSlots.has(c.id));
+  const hiddenCards = allCards.filter(c => vaultHiddenSlots.has(c.id));
+  const trayOpen = vaultHiddenTrayGroups.has(groupName);
+  const readyCnt = visibleCards.filter(c => c.ready).length;
+
+  const headerRight = [
+   pill(`${readyCnt}/${visibleCards.length} Ready`, readyCnt > 0 ? 'ok' : 'muted'),
+  ];
+  if (hiddenCards.length > 0) {
+   headerRight.push(
+    el('button', {
+     class: 'btn sm',
+     type: 'button',
+     text: trayOpen ? `Close Hidden (${hiddenCards.length})` : `+ Add / Hidden (${hiddenCards.length})`,
+     onclick: () => {
+      if (vaultHiddenTrayGroups.has(groupName)) vaultHiddenTrayGroups.delete(groupName);
+      else vaultHiddenTrayGroups.add(groupName);
+      if (typeof onRefreshUI === 'function') onRefreshUI();
+     },
+    })
+   );
+  }
+
+  const children = [
+   el('div', { class: 'flex', style: 'justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' },
+    el('strong', { class: 'small', style: 'text-transform:uppercase;letter-spacing:0.04em;', text: groupName }),
+    el('div', { class: 'flex', style: 'gap:6px;align-items:center;flex-wrap:wrap;' }, ...headerRight)
+   ),
+  ];
+
+  if (trayOpen && hiddenCards.length > 0) {
+   children.push(
+    el('div', { class: 'vault-hidden-tray' },
+     el('span', { class: 'small muted', text: 'Hidden:' }),
+     ...hiddenCards.map(hc =>
+      el('span', { class: 'vault-hidden-chip' },
+       el('span', { text: hc.title }),
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: '+ Restore',
+        onclick: () => window.restoreVaultCard(hc.id, hc.title),
+       })
+      )
+     ),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      style: 'margin-left:auto;',
+      text: 'Show All',
+      onclick: () => window.restoreGroupVaultCards(hiddenCards.map(c => c.id)),
+     })
+    )
+   );
+  }
+
+  if (visibleCards.length > 0) {
+   children.push(el('div', { class: 'onb-vault-grid' }, ...visibleCards.map(renderVaultCard)));
+  } else {
+   children.push(el('div', { class: 'small muted', text: `All ${groupName} items are hidden. Click "+ Add / Hidden (${hiddenCards.length})" above to restore.` }));
+  }
+
+  return el('div', { class: 'onb-card' }, ...children);
+ }
+
  function renderVaultSecrets(data) {
+  lastVaultSecretsData = data;
+  syncHiddenSlotsFromResponse(data);
   const box = document.getElementById('vault-secrets-list');
-  if (!box) return;
   const rows = (data && data.secrets) || [];
+  for (const entry of rows) {
+   if (entry && entry.key) vaultEntryByKey.set(entry.key, entry);
+  }
+  if (!box) return;
   if (!rows.length) {
    box.replaceChildren(el('div', { class: 'small muted', text: 'No vault slots registered.' }));
    return;
   }
-  box.replaceChildren(...rows.map((entry) => {
-   const left = el('div', { style: 'min-width:0;flex:1;' },
-    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-     el('strong', { text: entry.label || entry.key }),
-     el('span', { class: 'small mono muted', text: entry.key }),
-     entry.configured ? pill(`Configured ${entry.hint || ''}`, 'ok') : pill('Not set', 'warn')
-    ),
-    el('div', { class: 'small muted', style: 'margin-top:2px;', text: entry.description || '' })
-   );
-   const actions = el('div', { class: 'flex', style: 'gap:6px;flex-shrink:0;' },
-    el('button', {
-     class: 'btn sm primary',
-     type: 'button',
-     text: entry.configured ? 'Rotate / Update' : 'Set Secret',
-     onclick: () => window.openVaultModal(entry),
-    }),
-    entry.configured
-     ? el('button', {
-        class: 'btn sm',
-        type: 'button',
-        text: 'Delete',
-        onclick: () => window.deleteVaultSecret(entry.key),
-       })
-     : null
-   );
-   return el('div', { class: 'subbox flex', style: 'justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;' }, left, actions);
-  }));
+  const cards = groupVaultEntriesIntoCards(rows);
+  const groupsOrder = ['Metadata', 'Trackers', 'Media Server', 'Security'];
+  const grouped = new Map(groupsOrder.map(g => [g, []]));
+  for (const c of cards) {
+   if (!grouped.has(c.group)) grouped.set(c.group, []);
+   grouped.get(c.group).push(c);
+  }
+  const sections = [];
+  for (const gName of grouped.keys()) {
+   const groupCards = grouped.get(gName) || [];
+   if (!groupCards.length) continue;
+   sections.push(renderVaultGroupSection(gName, groupCards, renderVaultSecretsFromCache));
+  }
+  box.replaceChildren(...sections);
  }
  function renderBtnAccount(data, isLiveReport = false) {
   const box = document.getElementById('btn-account-summary');
@@ -7586,7 +9129,7 @@
    { badge: 'View', label: 'Horizon Radar Ops', run: () => { window.showTab('calendar'); window.openHorizonDrawer('recent'); } },
    { badge: 'Wizard', label: 'Setup Guide / Onboarding Wizard', run: () => window.openOnboardingWizard() },
    { badge: 'Vault', label: 'Secrets & Credentials Vault (AES-256-GCM)', run: () => window.openSecretsVault() },
-   { badge: 'Metadata', label: 'Set TMDB API Key (Metadata & Artwork)', run: () => window.openOnboardingWizard(1) },
+   { badge: 'Metadata', label: 'TMDB API Setup Walkthrough (Metadata & Artwork)', run: () => window.openOnboardingWizard(1) },
    { badge: 'Indexer', label: 'Add Native Indexer (PTP, BTN, HDBits, BeyondHD, UNIT3D, Newznab...)', run: () => { window.showTab('indexers'); window.openAddIndexerModal(); } },
   ];
   const viewHits = [...baseViews, ...wantedSubViews, ...extraViews]
@@ -7979,6 +9522,25 @@
   oauthCodeDraft: '',
   installPollTimer: null,
   backfillingMeta: false,
+  tmdbSaving: false,
+  tmdbShowRotate: false,
+  tmdbVerifyStatus: null,
+  refreshing: false,
+  backfill: {
+   running: false,
+   stopRequested: false,
+   forceMode: false,
+   batchesRun: 0,
+   totalUpdated: 0,
+   totalProcessed: 0,
+   lastError: null,
+   needsForceRetry: false,
+  },
+  indexerTests: {},
+  testingAllIndexers: false,
+  confirmDeleteIndexerId: null,
+  plexSyncing: false,
+  busyAction: null,
  };
 
  function stopInstallPoll() {
@@ -8056,6 +9618,7 @@
  async function fetchOnboardingStatus() {
   const st = await apiJson('/api/v1/onboarding/status');
   onbState.status = st;
+  if (st && st.vault) syncHiddenSlotsFromResponse(st.vault);
   const needVault = !(st && st.vault && Array.isArray(st.vault.secrets));
   const needMeta = !(st && st.metadata);
   const needIdx = !(st && st.indexers);
@@ -8067,7 +9630,10 @@
     needIdx ? apiJson('/api/v1/indexers') : Promise.resolve(null),
     needPlex ? apiJson('/api/v1/plex/status') : Promise.resolve(null),
    ]);
-   if (vRes.status === 'fulfilled' && vRes.value) onbState.vaultSecrets = vRes.value.secrets || [];
+   if (vRes.status === 'fulfilled' && vRes.value) {
+    onbState.vaultSecrets = vRes.value.secrets || [];
+    syncHiddenSlotsFromResponse(vRes.value);
+   }
    if (mRes.status === 'fulfilled' && mRes.value) onbState.metaStatus = mRes.value;
    if (iRes.status === 'fulfilled' && iRes.value) onbState.indexersList = iRes.value.indexers || [];
    if (pRes.status === 'fulfilled' && pRes.value) onbState.plexStatus = pRes.value;
@@ -8205,11 +9771,207 @@
   return { username: m[1], keyMasked: `${m[2].slice(0, 4)}...${m[2].slice(-4)}` };
  }
 
+ function classifyTmdbCredential(raw) {
+  return classifySecretCredential('media.tmdb_api_key', raw);
+ }
+
+ async function copyWalkthroughText(text, label) {
+  try {
+   if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    toast(`Copied ${label}`, 'ok');
+    return;
+   }
+  } catch (_) {}
+  try {
+   const ta = document.createElement('textarea');
+   ta.value = text;
+   ta.setAttribute('readonly', '');
+   ta.style.position = 'fixed';
+   ta.style.opacity = '0';
+   document.body.appendChild(ta);
+   ta.select();
+   document.execCommand('copy');
+   ta.remove();
+   toast(`Copied ${label}`, 'ok');
+  } catch (_) {
+   toast(`Copy ${label}: ${text}`, 'info');
+  }
+ }
+
+ function scrollOnbBodyTop() {
+  const b = document.getElementById('onb-body');
+  if (b) b.scrollTop = 0;
+ }
+
+ function goToOnbStep(idx) {
+  onbState.inlineNotice = null;
+  onbState.confirmDeleteIndexerId = null;
+  onbState.step = Math.max(0, Math.min(6, idx));
+  renderOnboardingWizard();
+  scrollOnbBodyTop();
+ }
+
+ window.refreshOnboardingStatus = async () => {
+  if (onbState.refreshing) return;
+  onbState.refreshing = true;
+  const btn = document.getElementById('onb-refresh-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
+  try {
+   await Promise.all([fetchOnboardingStatus(), fetchAssistantConfig(false)]);
+   onbState.inlineNotice = null;
+  } catch (e) {
+   onbState.inlineNotice = { kind: 'err', text: `Refresh failed: ${e.message}` };
+  } finally {
+   onbState.refreshing = false;
+   if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
+  }
+  renderOnboardingWizard();
+ };
+
+ function formatIndexerProtocol(kind) {
+  const k = String(kind || '').toLowerCase();
+  const map = {
+   btn_json_rpc: 'BTN JSON-RPC',
+   ptp: 'PTP Native API',
+   hdbits: 'HDBits JSON API',
+   beyondhd: 'BeyondHD API',
+   bhd: 'BeyondHD API',
+   filelist: 'FileList API',
+   unit3d: 'UNIT3D API',
+   avistaz: 'AvistaZ API',
+   torznab: 'Torznab',
+   newznab: 'Newznab',
+   rss: 'RSS Feed',
+  };
+  return map[k] || (kind ? String(kind).toUpperCase() : 'Indexer');
+ }
+
+ function formatIndexerSource(src) {
+  const s = String(src || '').toLowerCase();
+  if (s === 'vault') return 'Vault Sealed';
+  if (s === 'native') return 'Native';
+  if (s === 'config') return 'Config';
+  if (s === 'prowlarr') return 'Prowlarr';
+  return src || 'Manual';
+ }
+
+ function isNativeIndexerSource(src) {
+  return ['native', 'vault', 'config'].includes(String(src || '').toLowerCase());
+ }
+
+ async function testSingleOnboardingIndexer(ix) {
+  if (!ix || !ix.id) return;
+  const started = performance.now();
+  onbState.indexerTests[ix.id] = { status: 'testing', message: 'Testing…', ms: null };
+  renderOnboardingWizard();
+  try {
+   const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+   const ms = Math.round(performance.now() - started);
+   onbState.indexerTests[ix.id] = {
+    status: rep.ok === false ? 'err' : 'ok',
+    message: rep.ok === false ? (rep.error || rep.message || 'Test failed') : (rep.message || 'Healthy'),
+    ms,
+   };
+  } catch (e) {
+   const ms = Math.round(performance.now() - started);
+   onbState.indexerTests[ix.id] = {
+    status: 'err',
+    message: e.message || 'Connection failed',
+    ms,
+   };
+  }
+  renderOnboardingWizard();
+ }
+
+ async function testAllOnboardingIndexers(items) {
+  if (onbState.testingAllIndexers || !Array.isArray(items) || !items.length) return;
+  onbState.testingAllIndexers = true;
+  for (const ix of items) {
+   if (ix && ix.id) {
+    onbState.indexerTests[ix.id] = { status: 'testing', message: 'Queued…', ms: null };
+   }
+  }
+  renderOnboardingWizard();
+  try {
+   for (const ix of items) {
+    if (!ix || !ix.id) continue;
+    await testSingleOnboardingIndexer(ix);
+   }
+  } finally {
+   onbState.testingAllIndexers = false;
+   renderOnboardingWizard();
+  }
+ }
+
+ async function runAutoArtworkBackfill(forceMode = false) {
+  if (onbState.backfill.running) return;
+  onbState.backfillingMeta = true;
+  onbState.inlineNotice = null;
+  onbState.backfill = {
+   running: true,
+   stopRequested: false,
+   forceMode: Boolean(forceMode),
+   batchesRun: 0,
+   totalUpdated: 0,
+   totalProcessed: 0,
+   lastError: null,
+   needsForceRetry: false,
+  };
+  renderOnboardingWizard();
+
+  try {
+   for (let iter = 0; iter < 20; iter += 1) {
+    if (onbState.backfill.stopRequested) break;
+    const rep = await apiJson('/api/v1/metadata/refresh', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ missing_only: true, force: Boolean(forceMode), limit: 200 }),
+    });
+    onbState.backfill.batchesRun += 1;
+    onbState.backfill.totalUpdated += Number(rep.updated ?? 0);
+    onbState.backfill.totalProcessed += Number(rep.processed ?? 0);
+
+    const [updatedSt, metaSt] = await Promise.all([
+     fetchOnboardingStatus().catch(() => null),
+     apiJson('/api/v1/metadata/status').catch(() => null),
+    ]);
+    if (metaSt) onbState.metaStatus = metaSt;
+
+    const cov = updatedSt?.metadata || metaSt?.coverage || {};
+    const remPosters = Number(cov.missing_poster ?? cov.missing_posters ?? 0);
+    const remFanart = Number(cov.missing_fanart ?? 0);
+    renderOnboardingWizard();
+
+    if (remPosters === 0 && remFanart === 0) break;
+    if (Number(rep.processed ?? 0) === 0) {
+     if ((remPosters > 0 || remFanart > 0) && !forceMode) {
+      onbState.backfill.needsForceRetry = true;
+     }
+     break;
+    }
+   }
+   await loadConfig().catch(() => {});
+  } catch (e) {
+   const msg = String(e?.message || e || 'Backfill failed');
+   onbState.backfill.lastError = msg.includes('runtime mutations are locked')
+    ? `${msg}. Your running server has lock_runtime_mutations enabled for metadata_refresh (cache-only backfill requires an updated server build or temporarily unlocking runtime mutations in monarr.toml).`
+    : msg;
+  } finally {
+   onbState.backfill.running = false;
+   onbState.backfillingMeta = false;
+   renderOnboardingWizard();
+  }
+ }
+
  function renderOnboardingWizard() {
   const st = onbState.status || {};
   const readiness = st.readiness || {};
   const r = computeOnbReadiness(st);
   const vaultSecrets = (st.vault && st.vault.secrets) || onbState.vaultSecrets || [];
+  for (const entry of vaultSecrets) {
+   if (entry && entry.key) vaultEntryByKey.set(entry.key, entry);
+  }
   const meta = st.metadata || onbState.metaStatus || {};
   const idxInfo = st.indexers || {};
   const idxItems = idxInfo.items || idxInfo.indexers || onbState.indexersList || [];
@@ -8224,41 +9986,128 @@
   const aHealth = assistant.health || {};
   const safety = st.safety || {};
 
+  // Compute shared metrics for truthful rail & header status
+  if (st && st.vault) syncHiddenSlotsFromResponse(st.vault);
+  const vaultCards = groupVaultEntriesIntoCards(vaultSecrets);
+  const visibleVaultCards = vaultCards.filter(c => !vaultHiddenSlots.has(c.id));
+  const readyVaultCards = visibleVaultCards.filter(c => c.ready).length;
+
+  const cov = meta.coverage || {};
+  const totalItems = Number(cov.total_items ?? meta.total_items ?? 0);
+  const missingPosters = Number(cov.missing_posters ?? cov.missing_poster ?? meta.missing_poster ?? 0);
+  const missingFanart = Number(cov.missing_fanart ?? meta.missing_fanart ?? 0);
+  const missingExtIds = Number(cov.missing_external_ids ?? meta.missing_external_ids ?? 0);
+  const postersDone = Math.max(0, totalItems - missingPosters);
+  const fanartDone = Math.max(0, totalItems - missingFanart);
+  const posterPct = totalItems > 0 ? Math.round((postersDone / totalItems) * 100) : 0;
+  const fanartPct = totalItems > 0 ? Math.round((fanartDone / totalItems) * 100) : 0;
+  const tmdbSet = Boolean(meta.tmdb_configured);
+  const coverageComplete = totalItems > 0 && missingPosters === 0 && missingFanart === 0;
+  const artworkIncomplete = totalItems > 0 && (missingPosters > 0 || missingFanart > 0);
+  const missingMax = Math.max(missingPosters, missingFanart);
+
+  const nativeCount = idxInfo.native_count ?? idxItems.filter(ix => isNativeIndexerSource(ix.source_app)).length;
+  const enabledCount = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
+
+  const plexConnected = Boolean(plex.connected);
+  const plexName = plex.server_name || plex.friendly_name || (plexConnected ? 'Connected Server' : 'Not connected');
+  const sectionsCnt = plex.sections_count ?? (Array.isArray(plex.sections) ? plex.sections.length : 0);
+  const syncedItems = plex.items_synced ?? plex.synced_items ?? plex.matched_items ?? plex.indexed_items ?? 0;
+
+  const aiCfgSnap = onbState.aiCfg || {};
+  const activeAiId = aiCfgSnap.active_backend || aHealth.active_backend || 'agy';
+  const attentionCount = artworkIncomplete ? 1 : 0;
+
   const overallPill = document.getElementById('onb-overall-pill');
   if (overallPill) {
-   overallPill.className = `pill ${r.allReady ? 'ok' : 'info'}`;
-   overallPill.textContent = r.allReady
-    ? `All Core Systems Ready (${r.coreTotalCount}/${r.coreTotalCount})`
-    : `${r.coreDoneCount}/${r.coreTotalCount} Core Ready`;
+   if (r.allReady && attentionCount > 0) {
+    overallPill.className = 'pill warn';
+    overallPill.textContent = `${r.coreTotalCount}/${r.coreTotalCount} Core · ${attentionCount} Attention`;
+   } else if (r.allReady) {
+    overallPill.className = 'pill ok';
+    overallPill.textContent = 'All Systems Ready';
+   } else {
+    overallPill.className = 'pill info';
+    overallPill.textContent = `${r.coreDoneCount}/${r.coreTotalCount} Core Ready`;
+   }
   }
 
   const stepsMeta = [
-   { title: 'Secrets Vault', done: r.vaultReady },
-   { title: 'Metadata & Artwork', done: r.metaReady },
-   { title: 'Native Indexers', done: r.idxReady },
-   { title: 'Plex Server', done: r.plexReady },
-   { title: 'Alerts & IRC', done: r.emailReady },
-   { title: 'AI Assistant', done: r.aiReady },
-   { title: 'Safety & Review', done: r.allReady },
+   {
+    title: 'Secrets Vault',
+    group: 'CORE SETUP',
+    state: r.vaultReady ? 'done' : 'todo',
+    metric: visibleVaultCards.length ? `${readyVaultCards}/${visibleVaultCards.length} ready` : 'Write-only store',
+   },
+   {
+    title: 'Metadata & Artwork',
+    group: 'CORE SETUP',
+    state: !tmdbSet ? 'todo' : (artworkIncomplete ? 'warn' : 'done'),
+    metric: !tmdbSet
+     ? 'TMDB key needed'
+     : (artworkIncomplete ? `${posterPct}% art · ${missingMax} left` : `${postersDone.toLocaleString()} items hydrated`),
+   },
+   {
+    title: 'Native Indexers',
+    group: 'CORE SETUP',
+    state: r.idxReady ? 'done' : 'todo',
+    metric: enabledCount > 0 ? `${enabledCount} active · ${nativeCount} native` : 'None configured',
+   },
+   {
+    title: 'Plex Server',
+    group: 'CORE SETUP',
+    state: r.plexReady ? 'done' : 'todo',
+    metric: plexConnected ? `${plexName} · ${sectionsCnt} libs` : 'Not connected',
+   },
+   {
+    title: 'Alerts & IRC',
+    group: 'CORE SETUP',
+    state: r.emailReady ? 'done' : 'todo',
+    metric: r.emailReady
+     ? `Email ready${r.ircReady ? ' · IRC live' : ''}${r.bridgeReady ? ' · Bridge' : ''}`
+     : 'Email alerts needed',
+   },
+   {
+    title: 'AI Assistant',
+    group: 'AUTOMATION & SAFETY',
+    state: r.aiReady ? 'done' : 'opt',
+    metric: `${activeAiId} · ${r.aiReady ? 'ready' : 'optional'}`,
+   },
+   {
+    title: 'Safety & Review',
+    group: 'AUTOMATION & SAFETY',
+    state: r.allReady && attentionCount === 0 ? 'done' : (r.allReady ? 'warn' : 'todo'),
+    metric: `${r.coreDoneCount}/${r.coreTotalCount} core ready`,
+   },
   ];
 
   const stepper = document.getElementById('onb-stepper');
   if (stepper) {
-   stepper.replaceChildren(...stepsMeta.map((s, idx) =>
-    el('button', {
-     class: 'onb-step-btn' + (onbState.step === idx ? ' active' : ''),
-     type: 'button',
-     role: 'tab',
-     'aria-selected': String(onbState.step === idx),
-     onclick: () => { onbState.inlineNotice = null; onbState.step = idx; renderOnboardingWizard(); },
-    },
-     el('div', { class: 'onb-step-num' },
-      el('span', { text: `STEP ${idx + 1}` }),
-      pill(s.done ? 'Done' : 'Setup', s.done ? 'ok' : 'muted')
-     ),
-     el('div', { class: 'onb-step-title', text: s.title })
-    )
-   ));
+   const railNodes = [];
+   let lastGroup = '';
+   stepsMeta.forEach((s, idx) => {
+    if (s.group !== lastGroup) {
+     lastGroup = s.group;
+     railNodes.push(el('div', { class: 'onb-rail-group', text: s.group }));
+    }
+    const dotChar = s.state === 'done' ? '✓' : (s.state === 'warn' ? '!' : String(idx + 1));
+    railNodes.push(
+     el('button', {
+      class: 'onb-step-btn' + (onbState.step === idx ? ' active' : ''),
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(onbState.step === idx),
+      onclick: () => goToOnbStep(idx),
+     },
+      el('span', { class: `onb-step-dot ${s.state}`, text: dotChar }),
+      el('span', { class: 'onb-step-copy' },
+       el('span', { class: 'onb-step-title', text: s.title }),
+       el('span', { class: 'onb-step-meta', text: s.metric })
+      )
+     )
+    );
+   });
+   stepper.replaceChildren(...railNodes);
   }
 
   const body = document.getElementById('onb-body');
@@ -8271,78 +10120,39 @@
    // STEP 1: SECRETS VAULT
    const groupsOrder = ['Metadata', 'Trackers', 'Media Server', 'Security'];
    const grouped = new Map(groupsOrder.map(g => [g, []]));
-   for (const entry of vaultSecrets) {
-    const g = vaultGroupForKey(entry.key);
-    if (!grouped.has(g)) grouped.set(g, []);
-    grouped.get(g).push(entry);
+   for (const card of vaultCards) {
+    if (!grouped.has(card.group)) grouped.set(card.group, []);
+    grouped.get(card.group).push(card);
    }
-   const configuredCnt = st?.vault?.configured_count ?? vaultSecrets.filter(s => s.configured).length;
+   const hiddenCount = vaultCards.length - visibleVaultCards.length;
    children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '1. AES-256-GCM Secrets Vault (Write-Only)' }),
-       el('div', { class: 'small muted', text: 'Seal API keys, passkeys, and tokens directly in SQLite — never echoed back to browser, logs, or MCP.' })
-      ),
-      el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
-       pill(`${configuredCnt}/${vaultSecrets.length} Configured`, configuredCnt > 0 ? 'ok' : 'warn'),
-       el('button', {
-        class: 'btn sm',
-        type: 'button',
-        text: 'Zero-Exposure Passkey Extractor',
-        onclick: () => window.openSecretsVault(true),
-       })
-      )
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Secrets Vault' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'AES-256-GCM write-only credential store sealed in SQLite — never echoed back to browser, logs, or MCP.' })
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+      pill(`${readyVaultCards}/${visibleVaultCards.length} Ready`, readyVaultCards > 0 ? 'ok' : 'warn'),
+      hiddenCount > 0 ? pill(`${hiddenCount} hidden`, 'muted') : null,
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Passkey Extractor',
+       onclick: () => window.openSecretsVault(true),
+      })
      )
     )
    );
    for (const gName of grouped.keys()) {
-    const entries = grouped.get(gName) || [];
-    if (!entries.length) continue;
-    children.push(
-     el('div', { class: 'onb-card' },
-      el('strong', { class: 'small', style: 'text-transform:uppercase;letter-spacing:0.04em;', text: gName }),
-      el('div', { class: 'onb-vault-grid' }, ...entries.map((entry) =>
-       el('div', { class: 'subbox view-stack', style: 'gap:8px;justify-content:space-between;' },
-        el('div', { class: 'view-stack', style: 'gap:4px;' },
-         el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;' },
-          el('strong', { class: 'small', text: entry.label || entry.key }),
-          entry.configured ? pill(`Set ${entry.hint || ''}`, 'ok') : pill('Not set', 'warn')
-         ),
-         el('div', { class: 'small mono muted', text: entry.key }),
-         entry.description ? el('div', { class: 'small muted', text: entry.description }) : null
-        ),
-        el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
-         el('button', {
-          class: 'btn sm primary',
-          type: 'button',
-          text: entry.configured ? 'Rotate' : 'Set Secret',
-          onclick: () => window.openVaultModal(entry),
-         }),
-         entry.configured ? el('button', {
-          class: 'btn sm',
-          type: 'button',
-          text: 'Delete',
-          onclick: () => window.deleteVaultSecret(entry.key),
-         }) : null
-        )
-       )
-      ))
-     )
-    );
+    const groupCards = grouped.get(gName) || [];
+    if (!groupCards.length) continue;
+    children.push(renderVaultGroupSection(gName, groupCards, renderOnboardingWizard));
    }
   } else if (onbState.step === 1) {
-   // STEP 2: METADATA & ARTWORK
-   const cov = meta.coverage || {};
-   const totalItems = Number(cov.total_items ?? meta.total_items ?? 0);
-   const missingPosters = Number(cov.missing_posters ?? cov.missing_poster ?? meta.missing_poster ?? 0);
-   const missingFanart = Number(cov.missing_fanart ?? meta.missing_fanart ?? 0);
-   const postersDone = Math.max(0, totalItems - missingPosters);
-   const fanartDone = Math.max(0, totalItems - missingFanart);
-   const posterPct = totalItems > 0 ? Math.round((postersDone / totalItems) * 100) : 0;
-   const fanartPct = totalItems > 0 ? Math.round((fanartDone / totalItems) * 100) : 0;
-   const tmdbSet = Boolean(meta.tmdb_configured);
-   const sidecarPolicy = meta.sidecar_policy || 'preserve_only';
+   // STEP 2: METADATA & ARTWORK (Progressive Disclosure + Multi-Batch Auto Backfill)
+   const sidecarPolicy = meta.sidecar_policy || 'read_only';
+   const sidecarWrite = Boolean(meta.sidecar_write);
+   const lockBlocked = Boolean(safety.lock_runtime_mutations && sidecarWrite);
    const tmdbEntry = vaultSecrets.find(s => s.key === 'media.tmdb_api_key') || {
     key: 'media.tmdb_api_key',
     label: 'TMDB v3 API Key',
@@ -8351,163 +10161,517 @@
     configured: tmdbSet,
    };
 
-   children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '2. Native Metadata & Artwork Engine' }),
-       el('div', { class: 'small muted', text: 'Fetches TMDB metadata, release dates, posters, and fanart without touching existing NFO or artwork sidecars.' })
+   const copyTemplates = [
+    { label: 'Application Name', value: 'Monarr' },
+    { label: 'Application URL', value: 'http://localhost' },
+    { label: 'Application Summary', value: 'Personal self-hosted home media library metadata and artwork catalog.' },
+   ];
+   const stageBadge = (num, done) => el('span', { class: 'tmdb-stage-badge', text: done ? '✓' : num });
+
+   const pasteInput = el('input', {
+    id: 'onb-tmdb-key-input',
+    type: 'password',
+    autocomplete: 'new-password',
+    placeholder: 'Paste 32-char API Key (v3 auth) or Read Access Token (eyJ...)',
+   });
+   const formatHintBadge = el('span', { class: 'small muted', text: 'Accepts either v3 API Key or v4 Read Access Token (auto-detected).' });
+   pasteInput.addEventListener('input', () => {
+    const cls = classifyTmdbCredential(pasteInput.value);
+    if (!cls) {
+     formatHintBadge.className = 'small muted';
+     formatHintBadge.textContent = 'Accepts either v3 API Key or v4 Read Access Token (auto-detected).';
+    } else {
+     formatHintBadge.className = cls.ok ? 'pill ok' : 'pill warn';
+     formatHintBadge.textContent = cls.label;
+    }
+   });
+
+   const submitInlineTmdb = async () => {
+    const raw = (pasteInput.value || '').trim();
+    pasteInput.value = '';
+    if (!raw) {
+     onbState.inlineNotice = { kind: 'err', text: 'Paste your TMDB API Key or Read Access Token first.' };
+     renderOnboardingWizard();
+     return;
+    }
+    onbState.tmdbSaving = true;
+    renderOnboardingWizard();
+    try {
+     const res = await apiJson('/api/v1/secrets/media.tmdb_api_key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: raw, label: 'TMDB v3 API Key', verify: true }),
+     });
+     onbState.tmdbVerifyStatus = res.verify_result || null;
+     await fetchOnboardingStatus().catch(() => {});
+     await loadConfig().catch(() => {});
+     if (res.verify_result && res.verify_result.ok) {
+      onbState.tmdbShowRotate = false;
+      onbState.inlineNotice = { kind: 'ok', text: `TMDB key encrypted in Vault (${res.hint || 'set'}) and verified live: ${res.verify_result.message || 'OK'}` };
+     } else if (res.verify_result && !res.verify_result.ok) {
+      onbState.inlineNotice = { kind: 'err', text: `Saved to Vault (${res.hint || 'set'}), but TMDB rejected live check: ${res.verify_result.error || 'unknown error'}` };
+     } else {
+      onbState.tmdbShowRotate = false;
+      onbState.inlineNotice = { kind: 'ok', text: `TMDB key saved to encrypted Vault (${res.hint || 'set'}).` };
+     }
+    } catch (e) {
+     onbState.inlineNotice = { kind: 'err', text: `Failed to save TMDB key: ${e.message}` };
+    } finally {
+     onbState.tmdbSaving = false;
+    }
+    renderOnboardingWizard();
+   };
+
+   const stageBContent = el('div', { class: 'view-stack', style: 'gap:8px;' },
+    el('div', { class: 'small muted', text: 'On the TMDB API page click Create -> Developer -> Accept Terms, select Personal/Non-commercial use, and copy these answers:' }),
+    el('div', { class: 'tmdb-copy-grid' }, ...copyTemplates.map(item =>
+     el('div', { class: 'tmdb-copy-row' },
+      el('div', { style: 'min-width:0;flex:1;' },
+       el('span', { class: 'small soft', style: 'font-weight:700;margin-right:8px;', text: `${item.label}:` }),
+       el('span', { class: 'small mono', text: item.value })
       ),
-      el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
-       pill(tmdbSet ? 'TMDB Ready' : 'TMDB Key Missing', tmdbSet ? 'ok' : 'warn'),
-       pill(`Sidecars: ${sidecarPolicy}`, 'info')
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       text: 'Copy',
+       onclick: () => copyWalkthroughText(item.value, item.label),
+      })
+     )
+    ))
+   );
+
+   const tmdbCompactSummary = el('div', { class: 'onb-compact-ok' },
+    el('div', { class: 'flex', style: 'gap:10px;align-items:center;flex-wrap:wrap;' },
+     pill('✓ TMDB Connected', 'ok'),
+     el('span', { class: 'small', text: `Sealed in Vault${tmdbEntry.hint ? ` (${tmdbEntry.hint})` : ''} · plaintext never echoed.` })
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      disabled: onbState.busyAction === 'tmdb-verify',
+      text: onbState.busyAction === 'tmdb-verify' ? 'Verifying…' : 'Verify Live',
+      onclick: async () => {
+       onbState.busyAction = 'tmdb-verify';
+       renderOnboardingWizard();
+       try {
+        const res = await apiJson('/api/v1/secrets/media.tmdb_api_key/test', { method: 'POST' });
+        onbState.inlineNotice = {
+         kind: res.ok ? 'ok' : 'err',
+         text: res.ok ? `TMDB key verified live: ${res.message || 'OK'}` : `TMDB verification failed: ${res.error || 'unknown error'}`,
+        };
+       } catch (e) {
+        onbState.inlineNotice = { kind: 'err', text: `TMDB verification failed: ${e.message}` };
+       } finally {
+        onbState.busyAction = null;
+       }
+       renderOnboardingWizard();
+      },
+     }),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      text: 'Rotate Key',
+      onclick: () => { onbState.tmdbShowRotate = true; renderOnboardingWizard(); },
+     })
+    )
+   );
+
+   const tmdbWalkthroughStages = el('div', { class: 'tmdb-walkthrough' },
+    el('div', { class: 'tmdb-stage' + (tmdbSet ? ' done' : '') },
+     el('div', { class: 'tmdb-stage-head' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+       stageBadge('1', tmdbSet),
+       el('strong', { class: 'small', text: 'Sign in or create a free TMDB account' })
+      ),
+      pill(tmdbSet ? 'Done' : 'Step 1', tmdbSet ? 'ok' : 'info')
+     ),
+     el('div', { class: 'small muted', text: 'Free for personal home media servers with instant key issuance (no credit card or billing required).' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      el('a', {
+       class: 'btn sm primary',
+       href: 'https://www.themoviedb.org/settings/api',
+       target: '_blank',
+       rel: 'noopener noreferrer',
+       text: 'Open TMDB API Settings',
+      }),
+      el('a', {
+       class: 'btn sm',
+       href: 'https://www.themoviedb.org/signup',
+       target: '_blank',
+       rel: 'noopener noreferrer',
+       text: 'Create Free TMDB Account',
+      })
+     )
+    ),
+    el('div', { class: 'tmdb-stage' + (tmdbSet ? ' done' : '') },
+     el('div', { class: 'tmdb-stage-head' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+       stageBadge('2', tmdbSet),
+       el('strong', { class: 'small', text: 'Request a Developer key (1-click copy answers)' })
+      ),
+      pill(tmdbSet ? 'Done' : 'Step 2', tmdbSet ? 'ok' : 'info')
+     ),
+     stageBContent
+    ),
+    el('div', { class: 'tmdb-stage' + (tmdbSet ? ' done' : '') },
+     el('div', { class: 'tmdb-stage-head' },
+      el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+       stageBadge('3', tmdbSet),
+       el('strong', { class: 'small', text: 'Paste API Key (v3) or Read Access Token (v4) & Verify Live' })
+      ),
+      tmdbSet ? pill(`Configured ${tmdbEntry.hint || ''}`, 'ok') : pill('Write-Only AES-256-GCM', 'violet')
+     ),
+     el('div', { class: 'view-stack', style: 'gap:8px;' },
+      el('div', { class: 'tmdb-inline-paste' },
+       pasteInput,
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        disabled: Boolean(onbState.tmdbSaving),
+        text: onbState.tmdbSaving ? 'Verifying…' : 'Save to Vault & Verify Live',
+        onclick: () => submitInlineTmdb(),
+       }),
+       tmdbSet ? el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Cancel',
+        onclick: () => { onbState.tmdbShowRotate = false; renderOnboardingWizard(); },
+       }) : null
+      ),
+      el('div', { class: 'flex', style: 'justify-content:space-between;gap:8px;flex-wrap:wrap;' },
+       formatHintBadge,
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        text: 'Open Vault Modal',
+        onclick: () => window.openVaultModal(tmdbEntry),
+       })
+      )
+     )
+    )
+   );
+
+   const bf = onbState.backfill;
+   const backfillLiveStrip = (bf.running || bf.batchesRun > 0 || bf.lastError)
+    ? el('div', {
+       class: 'onb-backfill-live' + (bf.lastError ? ' warn' : (!bf.running && coverageComplete ? ' done' : '')),
+      },
+       el('div', { class: 'small', text: bf.lastError
+        ? bf.lastError
+        : (bf.running
+          ? `Running batch ${bf.batchesRun + 1}… ${bf.totalUpdated} updated across ${bf.totalProcessed} checked so far (${missingMax} remaining).`
+          : (coverageComplete
+            ? `✓ Backfill complete: ${bf.totalUpdated} updated across ${bf.batchesRun} batch(es). All library posters and fanart are hydrated.`
+            : `Finished ${bf.batchesRun} batch(es): ${bf.totalUpdated} updated out of ${bf.totalProcessed} checked (${missingMax} still missing).`))
+       }),
+       bf.needsForceRetry && missingMax > 0 && !bf.running
+        ? el('button', {
+           class: 'btn sm primary',
+           type: 'button',
+           text: `Force Retry Skipped (${missingMax})`,
+           onclick: () => runAutoArtworkBackfill(true),
+          })
+        : null
+      )
+    : null;
+
+   const coverageCard = el('div', { class: 'onb-card' },
+    el('div', { class: 'flex', style: 'justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' },
+     el('div', {},
+      el('strong', { text: 'Library Artwork Coverage' }),
+      el('div', { class: 'small muted', text: 'Hydrates posters and fanart into Monarr’s internal artwork cache without modifying files on disk.' })
+     ),
+     coverageComplete
+      ? pill('✓ 100% Hydrated', 'ok')
+      : pill(`${missingMax.toLocaleString()} missing`, tmdbSet ? 'warn' : 'muted')
+    ),
+    el('div', { class: 'view-stack', style: 'gap:8px;' },
+     el('div', { class: 'view-stack', style: 'gap:4px;' },
+      el('div', { class: 'row' },
+       el('span', { class: 'small soft', text: `Posters (${postersDone.toLocaleString()} / ${totalItems.toLocaleString()} · ${missingPosters.toLocaleString()} missing)` }),
+       el('span', { class: 'small mono muted', text: `${posterPct}%` })
+      ),
+      el('div', { class: 'coverage-track' },
+       el('div', { class: `coverage-fill ${posterPct >= 95 ? 'ok' : (posterPct >= 50 ? '' : 'warn')}`, style: `width:${posterPct}%;` })
       )
      ),
-     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+     el('div', { class: 'view-stack', style: 'gap:4px;' },
+      el('div', { class: 'row' },
+       el('span', { class: 'small soft', text: `Fanart / Backdrops (${fanartDone.toLocaleString()} / ${totalItems.toLocaleString()} · ${missingFanart.toLocaleString()} missing)` }),
+       el('span', { class: 'small mono muted', text: `${fanartPct}%` })
+      ),
+      el('div', { class: 'coverage-track' },
+       el('div', { class: `coverage-fill ${fanartPct >= 95 ? 'ok' : (fanartPct >= 50 ? '' : 'warn')}`, style: `width:${fanartPct}%;` })
+      )
+     ),
+     missingExtIds > 0
+      ? el('div', { class: 'small muted', text: `${missingExtIds.toLocaleString()} item(s) have unlinked external IDs — backfill will attempt title/year matching.` })
+      : null,
+     lockBlocked
+      ? el('div', { class: 'tmdb-warn-box', text: 'Runtime mutations are locked while sidecar writes are enabled (media.artwork_sidecar_write = true). Set artwork_sidecar_write = false or unlock runtime mutations in monarr.toml to run backfill.' })
+      : null,
+     backfillLiveStrip,
+     bf.needsForceRetry && missingMax > 0 && !bf.running
+      ? el('div', { class: 'small muted', text: 'Items not updated by a normal pass may be waiting on the 24-hour retry cooldown from an earlier attempt before TMDB was ready. Use Force Retry Skipped to re-check them immediately.' })
+      : null,
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+      bf.running
+       ? el('button', {
+          class: 'btn sm',
+          type: 'button',
+          disabled: bf.stopRequested,
+          text: bf.stopRequested ? 'Stopping…' : 'Stop Backfill',
+          onclick: () => { onbState.backfill.stopRequested = true; renderOnboardingWizard(); },
+         })
+       : el('button', {
+          class: coverageComplete ? 'btn sm' : 'btn sm primary',
+          type: 'button',
+          disabled: !tmdbSet || lockBlocked,
+          text: !tmdbSet
+           ? 'Verify TMDB Key First'
+           : (coverageComplete ? 'Re-check Missing' : `Backfill All Missing (${missingMax.toLocaleString()})`),
+          onclick: () => runAutoArtworkBackfill(false),
+         }),
       el('button', {
-       class: 'btn sm primary',
+       class: 'btn sm',
        type: 'button',
-       text: tmdbSet ? 'Rotate / Verify TMDB Key' : 'Set / Verify TMDB Key',
-       onclick: () => window.openVaultModal(tmdbEntry),
+       text: 'Browse Movies',
+       onclick: () => { window.closeOnboardingWizard(); window.showTab('movies'); },
       }),
       el('button', {
        class: 'btn sm',
        type: 'button',
-       disabled: Boolean(onbState.backfillingMeta),
-       text: onbState.backfillingMeta ? 'Backfilling...' : 'Run Missing Backfill',
-       onclick: async () => {
-        onbState.backfillingMeta = true;
-        renderOnboardingWizard();
-        try {
-         const rep = await apiJson('/api/v1/metadata/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ missing_only: true, force: false }),
-         });
-         await fetchOnboardingStatus().catch(() => {});
-         onbState.metaStatus = await apiJson('/api/v1/metadata/status').catch(() => onbState.metaStatus);
-         onbState.inlineNotice = { kind: 'ok', text: `Metadata backfill complete: ${rep.updated ?? 0} updated (${rep.processed ?? 0} checked).` };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: `Backfill failed: ${e.message}` };
-        } finally {
-         onbState.backfillingMeta = false;
-        }
-        renderOnboardingWizard();
-       },
+       text: 'Browse Series',
+       onclick: () => { window.closeOnboardingWizard(); window.showTab('series'); },
+      })
+     )
+    )
+   );
+
+   children.push(
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Metadata & Artwork' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'Native TMDB metadata, release dates, posters, and fanart with zero Sonarr/Radarr dependency.' })
+     ),
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      pill(sidecarWrite ? 'Sidecars: Write Enabled' : 'Sidecars: Read-Only (Disk Untouched)', sidecarWrite ? 'warn' : 'info')
+     )
+    )
+   );
+
+   if (tmdbSet && !onbState.tmdbShowRotate) {
+    children.push(tmdbCompactSummary, coverageCard);
+   } else {
+    children.push(tmdbWalkthroughStages, coverageCard);
+   }
+  } else if (onbState.step === 2) {
+   // STEP 3: NATIVE INDEXERS
+   const hasPreset = (id) => {
+    if (id === 'ptp' && idxInfo.ptp_native) return true;
+    if (id === 'btn' && idxInfo.btn_native) return true;
+    return idxItems.some(ix => {
+     const k = String(ix.kind || '').toLowerCase();
+     const xid = String(ix.id || '').toLowerCase();
+     const nm = String(ix.name || '').toLowerCase();
+     if (id === 'btn') return k === 'btn_json_rpc' || xid.includes('btn') || nm.includes('broadcasthenet');
+     if (id === 'ptp') return k === 'ptp' || xid.includes('ptp') || nm.includes('passthepopcorn');
+     if (id === 'hdbits') return k === 'hdbits' || xid.includes('hdbits') || nm.includes('hdbits');
+     if (id === 'bhd') return k === 'beyondhd' || k === 'bhd' || xid.includes('bhd') || nm.includes('beyondhd');
+     return false;
+    });
+   };
+   const quickPresets = [
+    { id: 'ptp', label: 'PassThePopcorn (PTP)' },
+    { id: 'btn', label: 'BroadcasTheNet (BTN)' },
+    { id: 'hdbits', label: 'HDBits' },
+    { id: 'bhd', label: 'BeyondHD' },
+   ];
+
+   children.push(
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Native Indexers' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'Direct tracker APIs and Torznab/Newznab feeds sealed with Vault credentials.' })
+     ),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+      pill(`${enabledCount} Enabled`, enabledCount > 0 ? 'ok' : 'warn'),
+      el('button', {
+       class: 'btn sm',
+       type: 'button',
+       disabled: !idxItems.length || onbState.testingAllIndexers,
+       text: onbState.testingAllIndexers ? 'Testing All…' : 'Test All',
+       onclick: () => testAllOnboardingIndexers(idxItems),
+      }),
+      el('button', {
+       class: 'btn sm primary',
+       type: 'button',
+       text: '+ Add Indexer',
+       onclick: () => window.openAddIndexerModal(),
       })
      )
     ),
     el('div', { class: 'onb-card' },
-     el('strong', { text: 'Live Artwork Coverage' }),
-     el('div', { class: 'view-stack', style: 'gap:10px;' },
-      el('div', { class: 'view-stack', style: 'gap:4px;' },
-       el('div', { class: 'row' },
-        el('span', { class: 'small soft', text: `Posters (${postersDone}/${totalItems} · ${missingPosters} missing)` }),
-        el('span', { class: 'small mono muted', text: `${posterPct}%` })
-       ),
-       el('div', { class: 'coverage-track' },
-        el('div', { class: `coverage-fill ${posterPct >= 95 ? 'ok' : (posterPct >= 50 ? '' : 'warn')}`, style: `width:${posterPct}%;` })
-       )
-      ),
-      el('div', { class: 'view-stack', style: 'gap:4px;' },
-       el('div', { class: 'row' },
-        el('span', { class: 'small soft', text: `Fanart / Backdrops (${fanartDone}/${totalItems} · ${missingFanart} missing)` }),
-        el('span', { class: 'small mono muted', text: `${fanartPct}%` })
-       ),
-       el('div', { class: 'coverage-track' },
-        el('div', { class: `coverage-fill ${fanartPct >= 95 ? 'ok' : (fanartPct >= 50 ? '' : 'warn')}`, style: `width:${fanartPct}%;` })
-       )
-      )
-     )
-    )
-   );
-  } else if (onbState.step === 2) {
-   // STEP 3: NATIVE INDEXERS
-   const nativeCount = idxInfo.native_count ?? idxItems.filter(ix => ix.source_app === 'native').length;
-   const enabledCount = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
-   children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '3. Native Tracker APIs & Indexers' }),
-       el('div', { class: 'small muted', text: 'Direct PTP, BTN, HDBits, BeyondHD, FileList, UNIT3D, Newznab, AvistaZ & RSS indexers with Vault credentials.' })
-      ),
-      pill(`${enabledCount} Enabled (${nativeCount} Native)`, enabledCount > 0 ? 'ok' : 'warn')
+     el('div', { class: 'flex', style: 'justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' },
+      el('strong', { class: 'small', text: 'Popular Tracker Presets' }),
+      el('span', { class: 'small muted', text: 'Configured trackers are marked ready; click any preset to add or update.' })
      ),
-     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      el('button', { class: 'btn sm primary', type: 'button', text: 'Configure PTP', onclick: () => window.openAddIndexerModal('ptp') }),
-      el('button', { class: 'btn sm primary', type: 'button', text: 'Configure BTN', onclick: () => window.openAddIndexerModal('btn') }),
-      el('button', { class: 'btn sm', type: 'button', text: '+ Add Any Indexer Preset', onclick: () => window.openAddIndexerModal() })
-     )
+     el('div', { class: 'onb-quick-strip' }, ...quickPresets.map(p => {
+      const done = hasPreset(p.id);
+      return el('button', {
+       type: 'button',
+       class: 'onb-quick-chip' + (done ? ' configured' : ''),
+       text: done ? `✓ ${p.label}` : `+ Add ${p.label}`,
+       onclick: () => window.openAddIndexerModal(p.id),
+      });
+     }))
     ),
     el('div', { class: 'onb-card' },
-     el('strong', { text: 'Configured Indexers' }),
+     el('div', { class: 'flex', style: 'justify-content:space-between;align-items:center;gap:8px;' },
+      el('strong', { text: `Configured Indexers (${idxItems.length})` }),
+      nativeCount > 0 ? el('span', { class: 'small muted', text: `${nativeCount} native` }) : null
+     ),
      idxItems.length
-      ? el('div', { class: 'view-stack', style: 'gap:8px;' }, ...idxItems.map((ix) =>
-         el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);gap:8px;flex-wrap:wrap;' },
-          el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;min-width:0;' },
-           el('strong', { class: 'small', text: ix.name || ix.id }),
-           ix.kind ? pill(ix.kind, 'accent') : null,
-           pill(ix.source_app || 'manual', ix.source_app === 'native' ? 'ok' : 'info'),
-           pill(ix.enabled === false ? 'Disabled' : 'Enabled', ix.enabled === false ? 'muted' : 'ok')
+      ? el('div', { class: 'onb-idx-list' }, ...idxItems.map((ix) => {
+         const testSt = onbState.indexerTests[ix.id];
+         const enabled = ix.enabled !== false;
+         const dotCls = testSt?.status === 'err' ? 'bad' : (!enabled ? 'warn' : 'ok');
+         const isConfirming = onbState.confirmDeleteIndexerId === ix.id;
+         const removable = isNativeIndexerSource(ix.source_app);
+
+         let statusNode;
+         if (testSt?.status === 'testing') {
+          statusNode = pill('Testing…', 'info');
+         } else if (testSt?.status === 'ok') {
+          statusNode = pill(`✓ ${testSt.message}${testSt.ms != null ? ` · ${testSt.ms}ms` : ''}`, 'ok');
+         } else if (testSt?.status === 'err') {
+          statusNode = pill(`✗ ${testSt.message}`, 'bad');
+         } else {
+          statusNode = pill(enabled ? 'Enabled' : 'Disabled', enabled ? 'ok' : 'muted');
+         }
+
+         return el('div', { class: 'onb-idx-row' },
+          el('div', { class: 'onb-idx-main' },
+           el('span', { class: `onb-status-dot ${dotCls}` }),
+           el('div', { style: 'min-width:0;' },
+            el('div', { class: 'small', style: 'font-weight:700;', text: ix.name || ix.id }),
+            el('div', { class: 'small muted', text: `${formatIndexerProtocol(ix.kind)} · ${formatIndexerSource(ix.source_app)}` })
+           )
           ),
-          el('div', { class: 'flex', style: 'gap:6px;' },
-           el('button', {
-            class: 'btn sm',
-            type: 'button',
-            text: 'Test',
-            onclick: async () => {
-             try {
-              const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
-              onbState.inlineNotice = { kind: rep.ok ? 'ok' : 'err', text: `${ix.name || ix.id}: ${rep.ok ? (rep.message || 'OK') : (rep.error || 'Failed')}` };
-             } catch (e) {
-              onbState.inlineNotice = { kind: 'err', text: `${ix.name || ix.id} test failed: ${e.message}` };
-             }
-             renderOnboardingWizard();
-            },
-           }),
-           ix.source_app === 'native' ? el('button', {
-            class: 'btn sm',
-            type: 'button',
-            text: 'Delete',
-            onclick: () => window.deleteNativeIndexer(ix.id),
-           }) : null
+          el('div', { class: 'onb-idx-status' }, statusNode),
+          el('div', { class: 'onb-idx-actions' },
+           isConfirming
+            ? el('div', { class: 'flex', style: 'gap:6px;' },
+               el('button', {
+                class: 'btn sm danger',
+                type: 'button',
+                text: 'Confirm Remove',
+                onclick: async () => {
+                 onbState.confirmDeleteIndexerId = null;
+                 await window.deleteNativeIndexer(ix.id);
+                },
+               }),
+               el('button', {
+                class: 'btn sm',
+                type: 'button',
+                text: 'Cancel',
+                onclick: () => { onbState.confirmDeleteIndexerId = null; renderOnboardingWizard(); },
+               })
+              )
+            : el('div', { class: 'flex', style: 'gap:6px;' },
+               el('button', {
+                class: 'btn sm',
+                type: 'button',
+                disabled: testSt?.status === 'testing' || onbState.testingAllIndexers,
+                text: testSt?.status === 'testing' ? 'Testing…' : 'Test',
+                onclick: () => testSingleOnboardingIndexer(ix),
+               }),
+               removable
+                ? el('button', {
+                   class: 'btn sm',
+                   type: 'button',
+                   text: 'Remove',
+                   onclick: () => { onbState.confirmDeleteIndexerId = ix.id; renderOnboardingWizard(); },
+                  })
+                : null
+              )
           )
-         )
-        ))
-      : el('div', { class: 'small muted', text: 'No indexers configured yet. Click Configure PTP, Configure BTN, or + Add Any Indexer Preset above.' })
+         );
+        }))
+      : el('div', { class: 'small muted', text: 'No indexers configured yet. Click + Add Indexer or choose a tracker preset above.' })
     )
    );
   } else if (onbState.step === 3) {
    // STEP 4: PLEX SERVER
-   const plexConnected = Boolean(plex.connected);
-   const plexName = plex.server_name || plex.friendly_name || (plexConnected ? 'Connected Server' : 'Not connected');
-   const sectionsCnt = plex.sections_count ?? (Array.isArray(plex.sections) ? plex.sections.length : 0);
-   const syncedItems = plex.items_synced ?? plex.synced_items ?? plex.matched_items ?? plex.indexed_items ?? 0;
    children.push(
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Plex Media Server' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'Sign in with Plex PIN OAuth, sync library drift, proxy posters securely, and pause maintenance during streams.' })
+     ),
+     pill(plexConnected ? `Connected` : 'Not Connected', plexConnected ? 'ok' : 'warn')
+    ),
     el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '4. Plex Media Server Integration' }),
-       el('div', { class: 'small muted', text: 'Sign in with Plex PIN OAuth, sync library drift, proxy posters securely, and defer maintenance during active streams.' })
+     el('div', { class: 'onb-kpi-grid' },
+      el('div', { class: 'onb-kpi-tile' },
+       el('span', { class: 'onb-kpi-label', text: 'Server' }),
+       el('span', { class: 'onb-kpi-val', text: plexName })
       ),
-      pill(plexConnected ? `Connected: ${plexName}` : 'Not Connected', plexConnected ? 'ok' : 'warn')
+      el('div', { class: 'onb-kpi-tile' },
+       el('span', { class: 'onb-kpi-label', text: 'Library Sections' }),
+       el('span', { class: 'onb-kpi-val', text: String(sectionsCnt) })
+      ),
+      el('div', { class: 'onb-kpi-tile' },
+       el('span', { class: 'onb-kpi-label', text: 'Synced Items' }),
+       el('span', { class: 'onb-kpi-val', text: Number(syncedItems).toLocaleString() })
+      )
      ),
      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      pill(`Server: ${plexName}`, plexConnected ? 'info' : 'muted'),
-      pill(`Sections: ${sectionsCnt}`, 'muted'),
-      pill(`Synced Items: ${Number(syncedItems).toLocaleString()}`, 'muted')
-     ),
-     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      el('button', {
-       class: 'btn sm primary',
-       type: 'button',
-       text: 'Open Plex Setup (PIN OAuth)',
-       onclick: () => {
-        window.closeOnboardingWizard();
-        window.showTab('plex');
-       },
-      })
+      plexConnected
+       ? el('button', {
+          class: 'btn sm primary',
+          type: 'button',
+          disabled: Boolean(onbState.plexSyncing),
+          text: onbState.plexSyncing ? 'Syncing Plex Library…' : 'Sync Library Now',
+          onclick: async () => {
+           onbState.plexSyncing = true;
+           renderOnboardingWizard();
+           try {
+            const rep = await apiJson('/api/v1/plex/sync', { method: 'POST' });
+            await fetchOnboardingStatus().catch(() => {});
+            onbState.inlineNotice = {
+             kind: 'ok',
+             text: `Plex sync complete: ${rep.items_synced ?? rep.synced ?? rep.matched ?? 'library'} synced.`,
+            };
+           } catch (e) {
+            onbState.inlineNotice = { kind: 'err', text: `Plex sync failed: ${e.message}` };
+           } finally {
+            onbState.plexSyncing = false;
+           }
+           renderOnboardingWizard();
+          },
+         })
+       : el('button', {
+          class: 'btn sm primary',
+          type: 'button',
+          text: 'Connect Plex (PIN OAuth)',
+          onclick: () => {
+           window.closeOnboardingWizard();
+           window.showTab('plex');
+          },
+         }),
+      plexConnected
+       ? el('button', {
+          class: 'btn sm',
+          type: 'button',
+          text: 'Open Plex Settings',
+          onclick: () => {
+           window.closeOnboardingWizard();
+           window.showTab('plex');
+          },
+         })
+       : null
      )
     )
    );
@@ -8515,407 +10679,436 @@
    // STEP 5: ALERTS & IRC (3 SUBTABS: EMAIL / LISTEN-ONLY IRC / TWO-WAY IRC@)
    const sub = ['email', 'irc', 'bridge'].includes(onbState.alertSubtab) ? onbState.alertSubtab : 'email';
    children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '5. Alerts & Private Tracker IRC' }),
-       el('div', { class: 'small muted', text: 'Configure system Email Alerts (monarr@), Listen-Only IRC Radar, and Two-Way IRC Email Bridge (irc@).' })
-      )
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Alerts & Tracker IRC' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'Configure system Email Alerts (monarr@), Listen-Only IRC Radar, and Two-Way IRC Email Bridge (irc@).' })
      ),
-     el('div', { class: 'onb-subtabs', role: 'tablist' },
-      el('button', {
-       type: 'button',
-       class: 'onb-subtab' + (sub === 'email' ? ' active' : ''),
-       onclick: () => { onbState.alertSubtab = 'email'; renderOnboardingWizard(); },
-      }, el('span', { text: 'Email Alerts (monarr@)' }), pill(r.emailReady ? 'Ready' : 'Setup', r.emailReady ? 'ok' : 'muted')),
-      el('button', {
-       type: 'button',
-       class: 'onb-subtab' + (sub === 'irc' ? ' active' : ''),
-       onclick: () => { onbState.alertSubtab = 'irc'; renderOnboardingWizard(); },
-      }, el('span', { text: 'Listen-Only IRC' }), pill(r.ircReady ? 'Live' : 'Optional', r.ircReady ? 'ok' : 'muted')),
-      el('button', {
-       type: 'button',
-       class: 'onb-subtab' + (sub === 'bridge' ? ' active' : ''),
-       onclick: () => { onbState.alertSubtab = 'bridge'; renderOnboardingWizard(); },
-      }, el('span', { text: 'Two-Way irc@ Bridge' }), pill(r.bridgeReady ? 'Active' : 'Optional', r.bridgeReady ? 'ok' : 'muted'))
-     )
+     pill(r.emailReady ? 'Email Ready' : 'Setup Needed', r.emailReady ? 'ok' : 'warn')
+    ),
+    el('div', { class: 'onb-subtabs', role: 'tablist' },
+     el('button', {
+      type: 'button',
+      class: 'onb-subtab' + (sub === 'email' ? ' active' : ''),
+      onclick: () => { onbState.alertSubtab = 'email'; renderOnboardingWizard(); },
+     }, el('span', { text: 'Email Alerts (monarr@)' }), pill(r.emailReady ? 'Ready' : 'Setup', r.emailReady ? 'ok' : 'muted')),
+     el('button', {
+      type: 'button',
+      class: 'onb-subtab' + (sub === 'irc' ? ' active' : ''),
+      onclick: () => { onbState.alertSubtab = 'irc'; renderOnboardingWizard(); },
+     }, el('span', { text: 'Listen-Only IRC' }), pill(r.ircReady ? 'Live' : 'Optional', r.ircReady ? 'ok' : 'muted')),
+     el('button', {
+      type: 'button',
+      class: 'onb-subtab' + (sub === 'bridge' ? ' active' : ''),
+      onclick: () => { onbState.alertSubtab = 'bridge'; renderOnboardingWizard(); },
+     }, el('span', { text: 'Two-Way irc@ Bridge' }), pill(r.bridgeReady ? 'Active' : 'Optional', r.bridgeReady ? 'ok' : 'muted'))
     )
    );
    if (sub === 'email') {
     // EMAIL ALERTS SUBTAB
-   const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
-   const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@getmonarr.com').split('@')[0], placeholder: 'monarr' });
-   const notifyInp = el('input', { id: 'onb-em-notify', type: 'email', value: (emailCfg.notify_to || [])[0] || '', placeholder: 'you@gmail.com' });
-   const tokenInp = el('input', { id: 'onb-em-token', type: 'password', value: emailCfg.has_muddlemail_provision_token ? '[REDACTED]' : '', placeholder: 'Optional if already configured' });
-   const imapHostInp = el('input', { id: 'onb-em-imaphost', type: 'text', value: emailCfg.imap_host || 'mail.muddlemail.com' });
-   const smtpHostInp = el('input', { id: 'onb-em-smtphost', type: 'text', value: emailCfg.smtp_host || 'mail.muddlemail.com' });
-   const addrInp = el('input', { id: 'onb-em-addr', type: 'email', value: emailCfg.address || '' });
-   const passInp = el('input', { id: 'onb-em-pass', type: 'password', value: emailCfg.has_password ? '[REDACTED]' : '' });
-   const evtNotifyChk = el('input', {
-    id: 'onb-em-notify-events',
-    type: 'checkbox',
-    checked: emailCfg.notify_on_events !== false,
-    onchange: async () => {
-     const enabled = Boolean(evtNotifyChk.checked);
-     evtNotifyChk.disabled = true;
-     try {
-      await apiJson('/api/v1/email/config', {
-       method: 'PUT',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ notify_on_events: enabled }),
-      });
-      await fetchOnboardingStatus();
-      onbState.inlineNotice = {
-       kind: 'ok',
-       text: enabled
-        ? 'Automatic event alert emails enabled (imports, degraded indexers, blocklists, Guardian).'
-        : 'Automatic event alert emails paused. Two-way IRC bridge (irc@) remains controlled separately.',
-      };
-     } catch (e) {
-      evtNotifyChk.checked = !enabled;
-      onbState.inlineNotice = { kind: 'err', text: `Failed updating event alert toggle: ${e.message}` };
-     } finally {
-      evtNotifyChk.disabled = false;
-     }
-     renderOnboardingWizard();
-    },
-   });
+    const domainInp = el('input', { id: 'onb-em-domain', type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
+    const localInp = el('input', { id: 'onb-em-local', type: 'text', value: (emailCfg.address || 'monarr@getmonarr.com').split('@')[0], placeholder: 'monarr' });
+    const notifyInp = el('input', { id: 'onb-em-notify', type: 'email', value: (emailCfg.notify_to || [])[0] || '', placeholder: 'you@gmail.com' });
+    const tokenInp = el('input', { id: 'onb-em-token', type: 'password', value: emailCfg.has_muddlemail_provision_token ? '[REDACTED]' : '', placeholder: 'Optional if already configured' });
+    const imapHostInp = el('input', { id: 'onb-em-imaphost', type: 'text', value: emailCfg.imap_host || 'mail.muddlemail.com' });
+    const smtpHostInp = el('input', { id: 'onb-em-smtphost', type: 'text', value: emailCfg.smtp_host || 'mail.muddlemail.com' });
+    const addrInp = el('input', { id: 'onb-em-addr', type: 'email', value: emailCfg.address || '' });
+    const passInp = el('input', { id: 'onb-em-pass', type: 'password', value: emailCfg.has_password ? '[REDACTED]' : '' });
+    const evtNotifyChk = el('input', {
+     id: 'onb-em-notify-events',
+     type: 'checkbox',
+     checked: emailCfg.notify_on_events !== false,
+     onchange: async () => {
+      const enabled = Boolean(evtNotifyChk.checked);
+      evtNotifyChk.disabled = true;
+      try {
+       await apiJson('/api/v1/email/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notify_on_events: enabled }),
+       });
+       await fetchOnboardingStatus();
+       onbState.inlineNotice = {
+        kind: 'ok',
+        text: enabled
+         ? 'Automatic event alert emails enabled (imports, degraded indexers, blocklists, Guardian).'
+         : 'Automatic event alert emails paused. Two-way IRC bridge (irc@) remains controlled separately.',
+       };
+      } catch (e) {
+       evtNotifyChk.checked = !enabled;
+       onbState.inlineNotice = { kind: 'err', text: `Failed updating event alert toggle: ${e.message}` };
+      } finally {
+       evtNotifyChk.disabled = false;
+      }
+      renderOnboardingWizard();
+     },
+    });
 
-   children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '1. System Alert Mailbox (monarr@)' }),
-       el('div', { class: 'small muted', text: 'Sends episode imports, degraded indexers, and blocklist alerts straight to your inbox.' })
+    children.push(
+     el('div', { class: 'onb-card' },
+      el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+       el('div', {},
+        el('strong', { text: 'System Alert Mailbox (monarr@)' }),
+        el('div', { class: 'small muted', text: 'Sends episode imports, degraded indexers, and blocklist alerts straight to your inbox.' })
+       ),
+       pill(readiness.email_ready ? `Active: ${emailCfg.address}` : 'Not Configured', readiness.email_ready ? 'ok' : 'warn')
       ),
-      pill(readiness.email_ready ? `Active: ${emailCfg.address}` : 'Not Configured', readiness.email_ready ? 'ok' : 'warn')
-     ),
-     el('div', { class: 'view-stack', style: 'gap:3px;margin:8px 0 4px;' },
-      el('label', { class: 'check-label' },
-       evtNotifyChk,
-       el('span', { text: 'Send automatic event alert emails (imports, degraded indexers, blocklists, Guardian)' })
+      el('div', { class: 'view-stack', style: 'gap:3px;margin:4px 0;' },
+       el('label', { class: 'check-label' },
+        evtNotifyChk,
+        el('span', { text: 'Send automatic event alert emails (imports, degraded indexers, blocklists, Guardian)' })
+       ),
+       el('div', { class: 'small muted', text: 'Turning this off stops media import & alert emails from monarr@ without affecting the two-way IRC email bridge (irc@).' })
       ),
-      el('div', { class: 'small muted', text: 'Turning this off stops media import & alert emails from monarr@ without affecting the two-way IRC email bridge (irc@).' })
-     ),
-     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      el('button', {
-       class: 'btn sm',
-       type: 'button',
-       text: 'Test IMAP/SMTP Login',
-       onclick: async () => {
-        try {
-         const r = await apiJson('/api/v1/email/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-         onbState.inlineNotice = { kind: 'ok', text: `Mailbox verified (${r.protocol || 'imap'} · ${r.inbox_messages ?? 0} messages in inbox).` };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: `Test failed: ${e.message}` };
-        }
-        renderOnboardingWizard();
-       },
-      }),
-      el('button', {
-       class: 'btn sm primary',
-       type: 'button',
-       text: 'Send Test Email',
-       onclick: async () => {
-        try {
-         const to = notifyInp.value.trim();
-         const payload = {
-          to: to ? [to] : undefined,
-          subject: '[Monarr] Onboarding Test Email',
-          body: 'Your Monarr notification email is working cleanly.',
-         };
-         await apiJson('/api/v1/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-         onbState.inlineNotice = { kind: 'ok', text: `Test email sent cleanly to ${to || 'configured recipient'}.` };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: `Send failed: ${e.message}` };
-        }
-        renderOnboardingWizard();
-       },
-      })
-     )
-    ),
-    el('div', { class: 'onb-card' },
-     el('strong', { text: 'Quick Setup via MuddleMail (Recommended)' }),
-     el('div', { class: 'yt-oauth-grid' },
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Your Email Domain' }), domainInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Deliver Alerts To (Gmail/etc.)' }), notifyInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'MuddleMail Provision Token' }), tokenInp)
-     ),
-     el('div', { class: 'flex', style: 'gap:8px;' },
-      el('button', {
-       class: 'btn sm primary',
-       type: 'button',
-       text: 'Provision Mailbox with MuddleMail',
-       onclick: async () => {
-        try {
-         await apiJson('/api/v1/email/provision', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-           domain: domainInp.value.trim(),
-           address: `${localInp.value.trim() || 'monarr'}@${domainInp.value.trim()}`,
-           notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
-           muddlemail_provision_token: tokenInp.value.trim() || undefined,
-          }),
-         });
-         await fetchOnboardingStatus();
-         onbState.inlineNotice = { kind: 'ok', text: 'Provisioned MuddleMail mailbox and saved encrypted settings.' };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: e.message };
-        }
-        renderOnboardingWizard();
-       },
-      })
-     ),
-     el('details', {},
-      el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual IMAP & SMTP Settings' }),
-      el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Sender Address' }), addrInp),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), passInp),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), imapHostInp),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), smtpHostInp)
-      ),
-      el('div', { class: 'flex', style: 'margin-top:10px;' },
+      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
        el('button', {
         class: 'btn sm',
         type: 'button',
-        text: 'Save Manual Email Config',
+        disabled: onbState.busyAction === 'email-test',
+        text: onbState.busyAction === 'email-test' ? 'Testing Login…' : 'Test IMAP/SMTP Login',
         onclick: async () => {
+         onbState.busyAction = 'email-test';
+         renderOnboardingWizard();
          try {
-          await apiJson('/api/v1/email/config', {
-           method: 'PUT',
-           headers: { 'Content-Type': 'application/json' },
-           body: JSON.stringify({
-            enabled: true,
-            mode: 'imap_pop',
-            address: addrInp.value.trim(),
-            username: addrInp.value.trim(),
-            password: passInp.value.trim(),
-            imap_host: imapHostInp.value.trim(),
-            smtp_host: smtpHostInp.value.trim(),
-            notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
-           }),
-          });
-          await fetchOnboardingStatus();
-          onbState.inlineNotice = { kind: 'ok', text: 'Saved manual email configuration.' };
+          const res = await apiJson('/api/v1/email/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          onbState.inlineNotice = { kind: 'ok', text: `Mailbox verified (${res.protocol || 'imap'} · ${res.inbox_messages ?? 0} messages in inbox).` };
          } catch (e) {
-          onbState.inlineNotice = { kind: 'err', text: e.message };
+          onbState.inlineNotice = { kind: 'err', text: `Test failed: ${e.message}` };
+         } finally {
+          onbState.busyAction = null;
+         }
+         renderOnboardingWizard();
+        },
+       }),
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        disabled: onbState.busyAction === 'email-send',
+        text: onbState.busyAction === 'email-send' ? 'Sending…' : 'Send Test Email',
+        onclick: async () => {
+         onbState.busyAction = 'email-send';
+         renderOnboardingWizard();
+         try {
+          const to = notifyInp.value.trim();
+          const payload = {
+           to: to ? [to] : undefined,
+           subject: '[Monarr] Onboarding Test Email',
+           body: 'Your Monarr notification email is working cleanly.',
+          };
+          await apiJson('/api/v1/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          onbState.inlineNotice = { kind: 'ok', text: `Test email sent cleanly to ${to || 'configured recipient'}.` };
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: `Send failed: ${e.message}` };
+         } finally {
+          onbState.busyAction = null;
          }
          renderOnboardingWizard();
         },
        })
       )
-     )
-    )
-   );
-  } else if (sub === 'irc') {
-   // STEP 2: TRACKER IRC (LISTEN-ONLY)
-   const presets = [
-    { id: 'btn', title: 'BTN (BroadcasTheNet)', desc: 'irc.broadcasthe.net:6697 TLS · Barney 4-line parser · #BTN-Announce & #BTN', ch: '#BTN-Announce, #BTN', bot: 'Barney' },
-    { id: 'ptp', title: 'PTP (PassThePopcorn)', desc: 'irc.passthepopcorn.me:7000 TLS · #ptp-announce', ch: '#ptp-announce', bot: 'Hummingbird' },
-    { id: 'custom', title: 'Custom Tracker', desc: 'Any private tracker IRC announce channel with TLS + NickServ', ch: '#announce', bot: 'AnnounceBot' },
-   ];
-   const activePreset = presets.find(p => p.id === onbState.trackerPreset) || presets[0];
-   const firstNet = ircNets[0] || {};
-   if (!onbState.ircNick && firstNet.nick) onbState.ircNick = firstNet.nick;
-   const cgParsed = parseCableGuyPaste(onbState.cableGuyRaw);
-   const effectiveNick = (cgParsed && cgParsed.username) || onbState.ircNick || firstNet.nick || 'your_nick';
-   const chansList = onbState.trackerPreset === 'btn'
-    ? (onbState.ircIdleBtn ? ['#BTN-Announce', '#BTN'] : ['#BTN-Announce'])
-    : activePreset.ch.split(',').map(s => s.trim()).filter(Boolean);
-
-   const tomlSnippet = [
-    '[modules]',
-    'racer = true',
-    '',
-    '[racer]',
-    'listen_only = true',
-    '',
-    '[[racer.irc_networks]]',
-    `name = "${onbState.trackerPreset}"`,
-    `tracker_preset = "${onbState.trackerPreset}"`,
-    `server = "${onbState.trackerPreset === 'ptp' ? 'irc.passthepopcorn.me' : (onbState.trackerPreset === 'btn' ? 'irc.broadcasthe.net' : 'irc.example.net')}"`,
-    `port = ${onbState.trackerPreset === 'ptp' ? 7000 : 6697}`,
-    'use_tls = true',
-    `nick = "${effectiveNick}"`,
-    'nickserv_password = "YOUR_NICKSERV_PASSWORD"',
-    `channels = [${chansList.map(c => `"${c}"`).join(', ')}]`,
-    `announce_bot = "${activePreset.bot}"`,
-    'reconnect_delay_secs = 60',
-    'max_reconnect_delay_secs = 600',
-   ].join('\n');
-
-   children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '2. Private Tracker IRC (Listen-Only Release Radar)' }),
-       el('div', { class: 'small muted', text: 'Measures exact release timing for adaptive RSS windows while sending zero spam or unsolicited grabs.' })
-      ),
-      pill(readiness.irc_ready ? `Connected (${ircNets.filter(n => n.connected).length} net)` : 'Not Connected', readiness.irc_ready ? 'ok' : 'warn')
      ),
-     ircNets.length > 0
-      ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, ...ircNets.map(n =>
-         pill(`${n.name}: ${n.connected ? 'LIVE' : 'offline'} · channels: ${(n.joined_channels || []).join(', ') || 'none'} · seen: ${n.announces_seen || 0}`, n.connected ? 'ok' : 'warn')
-        ))
-      : el('div', { class: 'small muted', text: 'No IRC networks active in monarr.toml yet.' })
-    ),
-    el('div', { class: 'onb-card' },
-     el('strong', { text: 'Choose Tracker Preset' }),
-     el('div', { class: 'onb-preset-grid' }, ...presets.map(p =>
-      el('button', {
-       class: 'onb-preset-btn' + (onbState.trackerPreset === p.id ? ' active' : ''),
-       type: 'button',
-       onclick: () => { onbState.trackerPreset = p.id; renderOnboardingWizard(); },
-      },
-       el('div', { class: 'small', style: 'font-weight:700;', text: p.title }),
-       el('div', { class: 'small muted', style: 'margin-top:3px;', text: p.desc })
+     el('div', { class: 'onb-card' },
+      el('strong', { text: 'Quick Setup via MuddleMail (Recommended)' }),
+      el('div', { class: 'yt-oauth-grid' },
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Your Email Domain' }), domainInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Deliver Alerts To (Gmail/etc.)' }), notifyInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'MuddleMail Provision Token' }), tokenInp)
+      ),
+      el('div', { class: 'flex', style: 'gap:8px;' },
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        disabled: onbState.busyAction === 'email-provision',
+        text: onbState.busyAction === 'email-provision' ? 'Provisioning…' : 'Provision Mailbox with MuddleMail',
+        onclick: async () => {
+         onbState.busyAction = 'email-provision';
+         renderOnboardingWizard();
+         try {
+          await apiJson('/api/v1/email/provision', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+            domain: domainInp.value.trim(),
+            address: `${localInp.value.trim() || 'monarr'}@${domainInp.value.trim()}`,
+            notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
+            muddlemail_provision_token: tokenInp.value.trim() || undefined,
+           }),
+          });
+          await fetchOnboardingStatus();
+          onbState.inlineNotice = { kind: 'ok', text: 'Provisioned MuddleMail mailbox and saved encrypted settings.' };
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: e.message };
+         } finally {
+          onbState.busyAction = null;
+         }
+         renderOnboardingWizard();
+        },
+       })
+      ),
+      el('details', {},
+       el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual IMAP & SMTP Settings' }),
+       el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Sender Address' }), addrInp),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), passInp),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), imapHostInp),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), smtpHostInp)
+       ),
+       el('div', { class: 'flex', style: 'margin-top:10px;' },
+        el('button', {
+         class: 'btn sm',
+         type: 'button',
+         disabled: onbState.busyAction === 'email-manual',
+         text: onbState.busyAction === 'email-manual' ? 'Saving…' : 'Save Manual Email Config',
+         onclick: async () => {
+          onbState.busyAction = 'email-manual';
+          renderOnboardingWizard();
+          try {
+           await apiJson('/api/v1/email/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+             enabled: true,
+             mode: 'imap_pop',
+             address: addrInp.value.trim(),
+             username: addrInp.value.trim(),
+             password: passInp.value.trim(),
+             imap_host: imapHostInp.value.trim(),
+             smtp_host: smtpHostInp.value.trim(),
+             notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
+            }),
+           });
+           await fetchOnboardingStatus();
+           onbState.inlineNotice = { kind: 'ok', text: 'Saved manual email configuration.' };
+          } catch (e) {
+           onbState.inlineNotice = { kind: 'err', text: e.message };
+          } finally {
+           onbState.busyAction = null;
+          }
+          renderOnboardingWizard();
+         },
+        })
+       )
       )
-     )),
-     onbState.trackerPreset === 'btn' ? el('div', { class: 'view-stack', style: 'gap:8px;margin-top:4px;' },
-      el('label', { class: 'small soft', text: 'Optional: Paste your BTN Profile CableGuy line to auto-fill nick (never stored/re-sent on reconnects):' }),
-      el('input', {
-       type: 'password',
-       value: onbState.cableGuyRaw,
-       placeholder: '/msg CableGuy IDENTIFY your_username your_irc_key',
-       oninput: (e) => { onbState.cableGuyRaw = e.target.value; },
-       onblur: () => renderOnboardingWizard(),
-      }),
-      cgParsed ? el('div', { class: 'hint-box', text: `Detected BTN user '${cgParsed.username}' (key ${cgParsed.keyMasked} masked). BTN rule: run CableGuy IDENTIFY once during onboarding, then use NickServ IDENTIFY only.` }) : null,
-      el('label', { class: 'check-label' },
+     )
+    );
+   } else if (sub === 'irc') {
+    // TRACKER IRC (LISTEN-ONLY)
+    const presets = [
+     { id: 'btn', title: 'BTN (BroadcasTheNet)', desc: 'irc.broadcasthe.net:6697 TLS · Barney 4-line parser · #BTN-Announce & #BTN', ch: '#BTN-Announce, #BTN', bot: 'Barney' },
+     { id: 'ptp', title: 'PTP (PassThePopcorn)', desc: 'irc.passthepopcorn.me:7000 TLS · #ptp-announce', ch: '#ptp-announce', bot: 'Hummingbird' },
+     { id: 'custom', title: 'Custom Tracker', desc: 'Any private tracker IRC announce channel with TLS + NickServ', ch: '#announce', bot: 'AnnounceBot' },
+    ];
+    const activePreset = presets.find(p => p.id === onbState.trackerPreset) || presets[0];
+    const firstNet = ircNets[0] || {};
+    if (!onbState.ircNick && firstNet.nick) onbState.ircNick = firstNet.nick;
+    const cgParsed = parseCableGuyPaste(onbState.cableGuyRaw);
+    const effectiveNick = (cgParsed && cgParsed.username) || onbState.ircNick || firstNet.nick || 'your_nick';
+    const chansList = onbState.trackerPreset === 'btn'
+     ? (onbState.ircIdleBtn ? ['#BTN-Announce', '#BTN'] : ['#BTN-Announce'])
+     : activePreset.ch.split(',').map(s => s.trim()).filter(Boolean);
+
+    const tomlSnippet = [
+     '[modules]',
+     'racer = true',
+     '',
+     '[racer]',
+     'listen_only = true',
+     '',
+     '[[racer.irc_networks]]',
+     `name = "${onbState.trackerPreset}"`,
+     `tracker_preset = "${onbState.trackerPreset}"`,
+     `server = "${onbState.trackerPreset === 'ptp' ? 'irc.passthepopcorn.me' : (onbState.trackerPreset === 'btn' ? 'irc.broadcasthe.net' : 'irc.example.net')}"`,
+     `port = ${onbState.trackerPreset === 'ptp' ? 7000 : 6697}`,
+     'use_tls = true',
+     `nick = "${effectiveNick}"`,
+     'nickserv_password = "YOUR_NICKSERV_PASSWORD"',
+     `channels = [${chansList.map(c => `"${c}"`).join(', ')}]`,
+     `announce_bot = "${activePreset.bot}"`,
+     'reconnect_delay_secs = 60',
+     'max_reconnect_delay_secs = 600',
+    ].join('\n');
+
+    children.push(
+     el('div', { class: 'onb-card' },
+      el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+       el('div', {},
+        el('strong', { text: 'Private Tracker IRC (Listen-Only Release Radar)' }),
+        el('div', { class: 'small muted', text: 'Measures exact release timing for adaptive RSS windows while sending zero spam or unsolicited grabs.' })
+       ),
+       pill(readiness.irc_ready ? `Connected (${ircNets.filter(n => n.connected).length} net)` : 'Not Connected', readiness.irc_ready ? 'ok' : 'warn')
+      ),
+      ircNets.length > 0
+       ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, ...ircNets.map(n =>
+          pill(`${n.name}: ${n.connected ? 'LIVE' : 'offline'} · channels: ${(n.joined_channels || []).join(', ') || 'none'} · seen: ${n.announces_seen || 0}`, n.connected ? 'ok' : 'warn')
+         ))
+       : el('div', { class: 'small muted', text: 'No IRC networks active in monarr.toml yet.' })
+     ),
+     el('div', { class: 'onb-card' },
+      el('strong', { text: 'Choose Tracker Preset' }),
+      el('div', { class: 'onb-preset-grid' }, ...presets.map(p =>
+       el('button', {
+        class: 'onb-preset-btn' + (onbState.trackerPreset === p.id ? ' active' : ''),
+        type: 'button',
+        onclick: () => { onbState.trackerPreset = p.id; renderOnboardingWizard(); },
+       },
+        el('div', { class: 'small', style: 'font-weight:700;', text: p.title }),
+        el('div', { class: 'small muted', style: 'margin-top:3px;', text: p.desc })
+       )
+      )),
+      onbState.trackerPreset === 'btn' ? el('div', { class: 'view-stack', style: 'gap:8px;margin-top:4px;' },
+       el('label', { class: 'small soft', text: 'Optional: Paste your BTN Profile CableGuy line to auto-fill nick (never stored/re-sent on reconnects):' }),
        el('input', {
-        type: 'checkbox',
-        checked: onbState.ircIdleBtn,
-        onchange: (e) => { onbState.ircIdleBtn = e.target.checked; renderOnboardingWizard(); },
+        type: 'password',
+        value: onbState.cableGuyRaw,
+        placeholder: '/msg CableGuy IDENTIFY your_username your_irc_key',
+        oninput: (e) => { onbState.cableGuyRaw = e.target.value; },
+        onblur: () => renderOnboardingWizard(),
        }),
-       el('span', { text: 'Silently idle in #BTN for passive IRC bonus (zero channel messages sent unless you reply via email)' })
-      )
-     ) : el('div', { class: 'view-stack', style: 'gap:4px;' },
-      el('label', { class: 'small soft', text: 'IRC Nick' }),
-      el('input', { type: 'text', value: effectiveNick, oninput: (e) => { onbState.ircNick = e.target.value; } })
-     ),
-     el('div', { class: 'hint-box', text: 'Checklist: In BTN Edit Profile -> IRC, make sure #BTN and #BTN-Announce are checked so NickServ auto-permits entry.' }),
-     el('div', { class: 'onb-code-copy' },
-      el('pre', { style: 'margin:0;white-space:pre-wrap;flex:1;', text: tomlSnippet }),
-      el('button', { class: 'btn sm', type: 'button', text: 'Copy TOML', onclick: () => copyTextWithToast(tomlSnippet, 'monarr.toml IRC block') })
-     )
-    )
-   );
-  } else {
-   // STEP 3: TWO-WAY IRC EMAIL BRIDGE (irc@)
-   const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
-   const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@getmonarr.com').split('@')[0], placeholder: 'irc' });
-   const replySendersInp = el('input', { type: 'text', value: (bridgeCfg.allowed_reply_senders || emailCfg.notify_to || []).join(', '), placeholder: 'you@gmail.com' });
-   const blockedInp = el('input', { type: 'text', value: (bridgeCfg.blocked_outbound_channels || ['#BTN-Announce']).join(', '), placeholder: '#BTN-Announce' });
-   const dkimChk = el('input', { type: 'checkbox', checked: bridgeCfg.require_dkim_or_spf_pass !== false });
-   const agyChk = el('input', { type: 'checkbox', checked: bridgeCfg.summarize_with_assistant !== false });
-   const advAddr = el('input', { type: 'email', value: bridgeCfg.bridge_address || '' });
-   const advPass = el('input', { type: 'password', value: bridgeCfg.has_password ? '[REDACTED]' : '' });
-   const advImap = el('input', { type: 'text', value: bridgeCfg.imap_host || 'mail.muddlemail.com' });
-   const advSmtp = el('input', { type: 'text', value: bridgeCfg.smtp_host || 'mail.muddlemail.com' });
-
-   children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '3. Two-Way IRC Email Bridge (irc@)' }),
-       el('div', { class: 'small muted', text: 'Never open an IRC client: get alerted with 50-line AI context and just hit Reply in Gmail.' })
+       cgParsed ? el('div', { class: 'hint-box', text: `Detected BTN user '${cgParsed.username}' (key ${cgParsed.keyMasked} masked). BTN rule: run CableGuy IDENTIFY once during onboarding, then use NickServ IDENTIFY only.` }) : null,
+       el('label', { class: 'check-label' },
+        el('input', {
+         type: 'checkbox',
+         checked: onbState.ircIdleBtn,
+         onchange: (e) => { onbState.ircIdleBtn = e.target.checked; renderOnboardingWizard(); },
+        }),
+        el('span', { text: 'Silently idle in #BTN for passive IRC bonus (zero channel messages sent unless you reply via email)' })
+       )
+      ) : el('div', { class: 'view-stack', style: 'gap:4px;' },
+       el('label', { class: 'small soft', text: 'IRC Nick' }),
+       el('input', { type: 'text', value: effectiveNick, oninput: (e) => { onbState.ircNick = e.target.value; } })
       ),
-      pill(readiness.irc_bridge_ready ? `Active: ${bridgeCfg.bridge_address}` : 'Not Configured', readiness.irc_bridge_ready ? 'ok' : 'warn')
-     ),
-     el('div', { class: 'onb-flow' },
-      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '1. Mention / DM arrives' }), el('div', { class: 'small muted', text: 'Captures triggering line + previous 50 chat lines.' })),
-      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '2. Briefing emailed' }), el('div', { class: 'small muted', text: 'AGY writes a 2–4 sentence summary from irc@.' })),
-      el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '3. Hit Reply in Gmail' }), el('div', { class: 'small muted', text: 'Monarr verifies DKIM, strips quotes, and posts back.' }))
-     ),
-     bridgeTel.last_poll_at ? el('div', { class: 'small muted', text: `Last IMAP poll: ${bridgeTel.last_poll_at} · Relayed: ${bridgeTel.replies_relayed || 0} · Rejected: ${bridgeTel.replies_rejected || 0}${bridgeTel.last_error ? ' · Error: ' + bridgeTel.last_error : ''}` }) : null
-    ),
-    el('div', { class: 'onb-card' },
-     el('strong', { text: 'Configure & Provision Bridge Mailbox' }),
-     el('div', { class: 'yt-oauth-grid' },
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Domain' }), domainInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Authorized Reply Senders (comma-sep)' }), replySendersInp),
-      el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Write-Blocked Channels' }), blockedInp)
-     ),
-     el('div', { class: 'flex', style: 'gap:16px;flex-wrap:wrap;' },
-      el('label', { class: 'check-label' }, dkimChk, el('span', { text: 'Require DKIM/SPF pass on inbound email replies (anti-spoof lock)' })),
-      el('label', { class: 'check-label' }, agyChk, el('span', { text: 'Summarize previous 50 lines with AGY before sending' }))
-     ),
-     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      el('button', {
-       class: 'btn sm primary',
-       type: 'button',
-       text: '1-Click Provision irc@ via MuddleMail',
-       onclick: async () => {
-        try {
-         const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
-         const res = await apiJson('/api/v1/onboarding/irc-bridge/provision', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-           domain: domainInp.value.trim(),
-           localpart: localInp.value.trim() || 'irc',
-           notify_to: senders,
-           allowed_reply_senders: senders,
-          }),
-         });
-         await fetchOnboardingStatus();
-         const okTest = res.test && res.test.ok;
-         onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? `Provisioned ${res.config?.bridge_address} and verified IMAPS login.` : `Provisioned mailbox, IMAP check note: ${res.test?.error || 'pending'}` };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: e.message };
-        }
-        renderOnboardingWizard();
-       },
-      }),
-      el('button', {
-       class: 'btn sm',
-       type: 'button',
-       text: 'Save & Test Bridge Settings',
-       onclick: async () => {
-        try {
-         const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
-         const blocked = blockedInp.value.split(',').map(s => s.trim()).filter(Boolean);
-         const res = await apiJson('/api/v1/onboarding/irc-bridge', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-           enabled: true,
-           bridge_address: advAddr.value.trim() || undefined,
-           username: advAddr.value.trim() || undefined,
-           password: advPass.value.trim() || undefined,
-           imap_host: advImap.value.trim() || undefined,
-           smtp_host: advSmtp.value.trim() || undefined,
-           notify_to: senders,
-           allowed_reply_senders: senders,
-           blocked_outbound_channels: blocked,
-           require_dkim_or_spf_pass: dkimChk.checked,
-           summarize_with_assistant: agyChk.checked,
-          }),
-         });
-         await fetchOnboardingStatus();
-         const okTest = res.test && res.test.ok;
-         onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? 'Saved bridge config and verified IMAPS connection.' : `Saved config, but IMAPS test failed: ${res.test?.error || 'unknown error'}` };
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: e.message };
-        }
-        renderOnboardingWizard();
-       },
-      })
-     ),
-     el('details', {},
-      el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual Bridge IMAP/SMTP Credentials' }),
-      el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Email Address' }), advAddr),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), advPass),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), advImap),
-       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), advSmtp)
+      el('div', { class: 'hint-box', text: 'Checklist: In BTN Edit Profile -> IRC, make sure #BTN and #BTN-Announce are checked so NickServ auto-permits entry.' }),
+      el('div', { class: 'onb-code-copy' },
+       el('pre', { style: 'margin:0;white-space:pre-wrap;flex:1;', text: tomlSnippet }),
+       el('button', { class: 'btn sm', type: 'button', text: 'Copy TOML', onclick: () => copyTextWithToast(tomlSnippet, 'monarr.toml IRC block') })
       )
      )
-    )
-   );
+    );
+   } else {
+    // TWO-WAY IRC EMAIL BRIDGE (irc@)
+    const domainInp = el('input', { type: 'text', value: emailCfg.muddlemail_domain || 'getmonarr.com', placeholder: 'getmonarr.com' });
+    const localInp = el('input', { type: 'text', value: (bridgeCfg.bridge_address || 'irc@getmonarr.com').split('@')[0], placeholder: 'irc' });
+    const replySendersInp = el('input', { type: 'text', value: (bridgeCfg.allowed_reply_senders || emailCfg.notify_to || []).join(', '), placeholder: 'you@gmail.com' });
+    const blockedInp = el('input', { type: 'text', value: (bridgeCfg.blocked_outbound_channels || ['#BTN-Announce']).join(', '), placeholder: '#BTN-Announce' });
+    const dkimChk = el('input', { type: 'checkbox', checked: bridgeCfg.require_dkim_or_spf_pass !== false });
+    const agyChk = el('input', { type: 'checkbox', checked: bridgeCfg.summarize_with_assistant !== false });
+    const advAddr = el('input', { type: 'email', value: bridgeCfg.bridge_address || '' });
+    const advPass = el('input', { type: 'password', value: bridgeCfg.has_password ? '[REDACTED]' : '' });
+    const advImap = el('input', { type: 'text', value: bridgeCfg.imap_host || 'mail.muddlemail.com' });
+    const advSmtp = el('input', { type: 'text', value: bridgeCfg.smtp_host || 'mail.muddlemail.com' });
+
+    children.push(
+     el('div', { class: 'onb-card' },
+      el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+       el('div', {},
+        el('strong', { text: 'Two-Way IRC Email Bridge (irc@)' }),
+        el('div', { class: 'small muted', text: 'Never open an IRC client: get alerted with 50-line AI context and just hit Reply in Gmail.' })
+       ),
+       pill(readiness.irc_bridge_ready ? `Active: ${bridgeCfg.bridge_address}` : 'Not Configured', readiness.irc_bridge_ready ? 'ok' : 'warn')
+      ),
+      el('div', { class: 'onb-flow' },
+       el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '1. Mention / DM arrives' }), el('div', { class: 'small muted', text: 'Captures triggering line + previous 50 chat lines.' })),
+       el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '2. Briefing emailed' }), el('div', { class: 'small muted', text: 'AI writes a 2–4 sentence summary from irc@.' })),
+       el('div', { class: 'onb-flow-step' }, el('strong', { class: 'small', text: '3. Hit Reply in Gmail' }), el('div', { class: 'small muted', text: 'Monarr verifies DKIM, strips quotes, and posts back.' }))
+      ),
+      bridgeTel.last_poll_at ? el('div', { class: 'small muted', text: `Last IMAP poll: ${bridgeTel.last_poll_at} · Relayed: ${bridgeTel.replies_relayed || 0} · Rejected: ${bridgeTel.replies_rejected || 0}${bridgeTel.last_error ? ' · Error: ' + bridgeTel.last_error : ''}` }) : null
+     ),
+     el('div', { class: 'onb-card' },
+      el('strong', { text: 'Configure & Provision Bridge Mailbox' }),
+      el('div', { class: 'yt-oauth-grid' },
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Domain' }), domainInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Localpart' }), localInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Authorized Reply Senders (comma-sep)' }), replySendersInp),
+       el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Write-Blocked Channels' }), blockedInp)
+      ),
+      el('div', { class: 'flex', style: 'gap:16px;flex-wrap:wrap;' },
+       el('label', { class: 'check-label' }, dkimChk, el('span', { text: 'Require DKIM/SPF pass on inbound email replies (anti-spoof lock)' })),
+       el('label', { class: 'check-label' }, agyChk, el('span', { text: 'Summarize previous 50 lines with AI before sending' }))
+      ),
+      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+       el('button', {
+        class: 'btn sm primary',
+        type: 'button',
+        disabled: onbState.busyAction === 'bridge-provision',
+        text: onbState.busyAction === 'bridge-provision' ? 'Provisioning…' : '1-Click Provision irc@ via MuddleMail',
+        onclick: async () => {
+         onbState.busyAction = 'bridge-provision';
+         renderOnboardingWizard();
+         try {
+          const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
+          const res = await apiJson('/api/v1/onboarding/irc-bridge/provision', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+            domain: domainInp.value.trim(),
+            localpart: localInp.value.trim() || 'irc',
+            notify_to: senders,
+            allowed_reply_senders: senders,
+           }),
+          });
+          await fetchOnboardingStatus();
+          const okTest = res.test && res.test.ok;
+          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? `Provisioned ${res.config?.bridge_address} and verified IMAPS login.` : `Provisioned mailbox, IMAP check note: ${res.test?.error || 'pending'}` };
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: e.message };
+         } finally {
+          onbState.busyAction = null;
+         }
+         renderOnboardingWizard();
+        },
+       }),
+       el('button', {
+        class: 'btn sm',
+        type: 'button',
+        disabled: onbState.busyAction === 'bridge-save',
+        text: onbState.busyAction === 'bridge-save' ? 'Saving & Testing…' : 'Save & Test Bridge Settings',
+        onclick: async () => {
+         onbState.busyAction = 'bridge-save';
+         renderOnboardingWizard();
+         try {
+          const senders = replySendersInp.value.split(',').map(s => s.trim()).filter(Boolean);
+          const blocked = blockedInp.value.split(',').map(s => s.trim()).filter(Boolean);
+          const res = await apiJson('/api/v1/onboarding/irc-bridge', {
+           method: 'PUT',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+            enabled: true,
+            bridge_address: advAddr.value.trim() || undefined,
+            username: advAddr.value.trim() || undefined,
+            password: advPass.value.trim() || undefined,
+            imap_host: advImap.value.trim() || undefined,
+            smtp_host: advSmtp.value.trim() || undefined,
+            notify_to: senders,
+            allowed_reply_senders: senders,
+            blocked_outbound_channels: blocked,
+            require_dkim_or_spf_pass: dkimChk.checked,
+            summarize_with_assistant: agyChk.checked,
+           }),
+          });
+          await fetchOnboardingStatus();
+          const okTest = res.test && res.test.ok;
+          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? 'Saved bridge config and verified IMAPS connection.' : `Saved config, but IMAPS test failed: ${res.test?.error || 'unknown error'}` };
+         } catch (e) {
+          onbState.inlineNotice = { kind: 'err', text: e.message };
+         } finally {
+          onbState.busyAction = null;
+         }
+         renderOnboardingWizard();
+        },
+       })
+      ),
+      el('details', {},
+       el('summary', { class: 'small soft', style: 'cursor:pointer;', text: 'Advanced: Manual Bridge IMAP/SMTP Credentials' }),
+       el('div', { class: 'yt-oauth-grid', style: 'margin-top:10px;' },
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Bridge Email Address' }), advAddr),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Mailbox Password' }), advPass),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'IMAP Host' }), advImap),
+        el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'SMTP Host' }), advSmtp)
+       )
+      )
+     )
+    );
    }
   } else if (onbState.step === 5) {
    // STEP 6: MULTI-BACKEND AI ASSISTANT SETUP (agy / claude / codex / ollama)
@@ -8940,7 +11133,7 @@
 
    const providerCards = order.map(id => {
     const info = backends[id] || {};
-    const meta = defaultCardsMeta[id];
+    const pMeta = defaultCardsMeta[id];
     const isSel = selId === id;
     const isAct = activeId === id;
     const isReady = Boolean(info.installed && info.authenticated);
@@ -8960,18 +11153,17 @@
      },
     },
      el('div', { class: 'onb-ai-head' },
-      el('strong', { text: info.label || meta.title }),
+      el('strong', { text: info.label || pMeta.title }),
       el('div', { class: 'flex', style: 'gap:4px;' },
        isAct ? pill('Active', 'info') : null,
        stPill
       )
      ),
-     el('div', { class: 'small muted', text: info.summary || meta.sub }),
+     el('div', { class: 'small muted', text: info.summary || pMeta.sub }),
      info.version ? el('div', { class: 'small mono muted', text: info.version }) : null
     );
    });
 
-   // Step 4.1: Install / Connect block
    const ollamaUrlInp = selId === 'ollama'
     ? el('input', {
        type: 'url',
@@ -8991,14 +11183,7 @@
       })
     : null;
 
-   const installBlock = el('div', { class: 'onb-ai-step' },
-    el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-     el('div', { class: 'flex', style: 'gap:8px;' },
-      el('span', { class: 'onb-ai-step-num', text: '1' }),
-      el('strong', { text: selId === 'ollama' ? 'Connect Local Ollama Endpoint' : `Install ${sel.label || selId}` })
-     ),
-     pill(sel.installed ? (sel.version || 'Installed') : 'Not Installed', sel.installed ? 'ok' : 'warn')
-    ),
+   const installInner = [
     selId === 'ollama'
      ? el('div', { class: 'view-stack', style: 'gap:8px;' },
         el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
@@ -9032,7 +11217,7 @@
           class: 'btn sm',
           type: 'button',
           disabled: jobRunning,
-          text: jobRunning ? 'Pulling...' : 'Pull Model',
+          text: jobRunning ? 'Pulling…' : 'Pull Model',
           onclick: async () => {
            try {
             await apiJson('/api/v1/assistant/ollama/pull', {
@@ -9056,7 +11241,7 @@
          class: sel.installed ? 'btn sm' : 'btn sm primary',
          type: 'button',
          disabled: jobRunning,
-         text: jobRunning ? `Installing ${installJob.backend}...` : (sel.installed ? `Reinstall / Update ${selId}` : `Install ${sel.label || selId}`),
+         text: jobRunning ? `Installing ${installJob.backend}…` : (sel.installed ? `Reinstall / Update ${selId}` : `Install ${sel.label || selId}`),
          onclick: async () => {
           try {
            await apiJson('/api/v1/assistant/install', {
@@ -9077,10 +11262,9 @@
        ),
     (jobRunning || (installJob.logs && installJob.logs.length))
      ? el('pre', { id: 'onb-ai-install-log', class: 'onb-log-box', text: (installJob.logs || []).join('\n') })
-     : null
-   );
+     : null,
+   ].filter(Boolean);
 
-   // Step 4.2: Authenticate (Zero-SSH!)
    let authBody;
    if (selId === 'agy') {
     const codeInp = el('input', {
@@ -9218,18 +11402,51 @@
     authBody = el('div', { class: 'small muted', text: 'No API key or cloud login required — Ollama runs 100% locally over HTTP.' });
    }
 
-   const authBlock = el('div', { class: 'onb-ai-step' },
-    el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-     el('div', { class: 'flex', style: 'gap:8px;' },
-      el('span', { class: 'onb-ai-step-num', text: '2' }),
-      el('strong', { text: selId === 'ollama' ? 'Local Privacy Check' : 'Authenticate (No SSH Required)' })
-     ),
-     pill(sel.authenticated ? 'Authenticated' : 'Action Needed', sel.authenticated ? 'ok' : 'warn')
-    ),
-    authBody
-   );
+   const selReady = Boolean(sel.installed && sel.authenticated);
+   const installBlock = selReady && !jobRunning
+    ? el('details', { class: 'onb-ai-step' },
+       el('summary', { class: 'flex', style: 'justify-content:space-between;cursor:pointer;gap:8px;' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         el('span', { class: 'onb-ai-step-num', text: '✓' }),
+         el('strong', { class: 'small', text: selId === 'ollama' ? `Local Ollama Connected` : `${sel.label || selId} Installed (${sel.version || 'ready'})` })
+        ),
+        pill('Manage', 'ok')
+       ),
+       el('div', { style: 'margin-top:8px;' }, ...installInner)
+      )
+    : el('div', { class: 'onb-ai-step' },
+       el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         el('span', { class: 'onb-ai-step-num', text: '1' }),
+         el('strong', { text: selId === 'ollama' ? 'Connect Local Ollama Endpoint' : `Install ${sel.label || selId}` })
+        ),
+        pill(sel.installed ? (sel.version || 'Installed') : 'Not Installed', sel.installed ? 'ok' : 'warn')
+       ),
+       ...installInner
+      );
 
-   // Step 4.3: Select Model, Activate & Test Live Summary
+   const authBlock = selReady
+    ? el('details', { class: 'onb-ai-step' },
+       el('summary', { class: 'flex', style: 'justify-content:space-between;cursor:pointer;gap:8px;' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         el('span', { class: 'onb-ai-step-num', text: '✓' }),
+         el('strong', { class: 'small', text: selId === 'ollama' ? 'Local Privacy Verified' : 'Authenticated' })
+        ),
+        pill('Ready', 'ok')
+       ),
+       el('div', { style: 'margin-top:8px;' }, authBody)
+      )
+    : el('div', { class: 'onb-ai-step' },
+       el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
+        el('div', { class: 'flex', style: 'gap:8px;' },
+         el('span', { class: 'onb-ai-step-num', text: '2' }),
+         el('strong', { text: selId === 'ollama' ? 'Local Privacy Check' : 'Authenticate (No SSH Required)' })
+        ),
+        pill(sel.authenticated ? 'Authenticated' : 'Action Needed', sel.authenticated ? 'ok' : 'warn')
+       ),
+       authBody
+      );
+
    const suggestedModels = Array.isArray(sel.models) ? sel.models : [];
    const modelOptions = [...new Set([onbState.aiModel, ...suggestedModels].filter(Boolean))];
    const modelSelect = el('select', {
@@ -9247,7 +11464,7 @@
    const activateBlock = el('div', { class: 'onb-ai-step' },
     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
      el('div', { class: 'flex', style: 'gap:8px;' },
-      el('span', { class: 'onb-ai-step-num', text: '3' }),
+      el('span', { class: 'onb-ai-step-num', text: selReady ? '★' : '3' }),
       el('strong', { text: 'Choose Model, Activate & Verify Live' })
      ),
      activeId === selId ? pill(`Active: ${aiCfg.active_model || onbState.aiModel}`, 'info') : pill('Click Activate to switch', 'muted')
@@ -9257,24 +11474,29 @@
      el('button', {
       class: 'btn sm primary',
       type: 'button',
-      text: `Use ${sel.label || selId}`,
+      disabled: onbState.busyAction === 'ai-activate',
+      text: onbState.busyAction === 'ai-activate' ? 'Activating…' : `Use ${sel.label || selId}`,
       onclick: async () => {
+       onbState.busyAction = 'ai-activate';
+       renderOnboardingWizard();
        try {
-        const body = {
+        const bodyPayload = {
          backend: selId,
          model: onbState.aiModel || undefined,
          repair_model: onbState.aiRepairModel || undefined,
         };
-        if (selId === 'ollama' && onbState.ollamaUrl) body.ollama_url = onbState.ollamaUrl;
+        if (selId === 'ollama' && onbState.ollamaUrl) bodyPayload.ollama_url = onbState.ollamaUrl;
         onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
          method: 'POST',
          headers: { 'Content-Type': 'application/json' },
-         body: JSON.stringify(body),
+         body: JSON.stringify(bodyPayload),
         });
         await fetchOnboardingStatus().catch(() => {});
         onbState.inlineNotice = { kind: 'ok', text: `Switched AI Assistant to ${sel.label || selId} (${onbState.aiCfg.active_model}).` };
        } catch (e) {
         onbState.inlineNotice = { kind: 'err', text: e.message };
+       } finally {
+        onbState.busyAction = null;
        }
        renderOnboardingWizard();
       },
@@ -9282,8 +11504,11 @@
      el('button', {
       class: 'btn sm',
       type: 'button',
-      text: 'Test 50-Line IRC Summary',
+      disabled: onbState.busyAction === 'ai-test-summary',
+      text: onbState.busyAction === 'ai-test-summary' ? 'Running Live Check…' : 'Test 50-Line IRC Summary',
       onclick: async () => {
+       onbState.busyAction = 'ai-test-summary';
+       renderOnboardingWizard();
        try {
         onbState.summaryTestResult = await apiJson('/api/v1/onboarding/test-summary', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         if (onbState.summaryTestResult.ok) {
@@ -9294,6 +11519,8 @@
         }
        } catch (e) {
         onbState.inlineNotice = { kind: 'err', text: e.message };
+       } finally {
+        onbState.busyAction = null;
        }
        renderOnboardingWizard();
       },
@@ -9306,15 +11533,15 @@
    );
 
    children.push(
-    el('div', { class: 'onb-card' },
-     el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;' },
-      el('div', {},
-       el('strong', { text: '4. AI Assistant Setup (50-Line IRC Summaries & Diagnostics)' }),
-       el('div', { class: 'small muted', text: `Sidecar: ${assistant.url || 'http://127.0.0.1:8788'} · Active: ${activeId} (${aiCfg.active_model || aHealth.active_model || 'default'})` })
-      ),
-      pill(readiness.assistant_ready ? 'Sidecar Online' : 'Sidecar Offline', readiness.assistant_ready ? 'ok' : 'bad')
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'AI Assistant' }),
+      el('div', { class: 'onb-step-hero-sub', text: `Sidecar: ${assistant.url || 'http://127.0.0.1:8788'} · Active: ${activeId} (${aiCfg.active_model || aHealth.active_model || 'default'})` })
      ),
-     el('div', { class: 'small muted', text: 'Pick any AI engine for 50-line IRC context summaries & ? diagnostics. Install, sign in, and test right here — even if offline, Monarr still emails raw IRC context safely.' }),
+     pill(readiness.assistant_ready ? 'Sidecar Online' : 'Sidecar Offline', readiness.assistant_ready ? 'ok' : 'bad')
+    ),
+    el('div', { class: 'onb-card' },
+     el('div', { class: 'small muted', text: 'Pick any AI engine for 50-line IRC context summaries and diagnostics. Even if offline, Monarr still emails raw IRC context safely.' }),
      el('div', { class: 'onb-ai-grid' }, ...providerCards),
      installBlock,
      authBlock,
@@ -9323,40 +11550,103 @@
    );
   } else {
    // STEP 7: SAFETY & REVIEW CHECKLIST
-   const aiCfg5 = onbState.aiCfg || {};
-   const activeAiId = aiCfg5.active_backend || aHealth.active_backend || 'agy';
-   const activeAiModel = aiCfg5.active_model || aHealth.active_model || aHealth.diagnose_model || 'default';
-   const configuredVaultCnt = st?.vault?.configured_count ?? vaultSecrets.filter(s => s.configured).length;
-   const enabledIdxCnt = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
+   const activeAiModel = aiCfgSnap.active_model || aHealth.active_model || aHealth.diagnose_model || 'default';
    const coreChecklist = [
-    { label: 'Secrets Vault (AES-256-GCM)', ok: r.vaultReady, detail: `${configuredVaultCnt}/${vaultSecrets.length} vault slots sealed` },
-    { label: 'Metadata & Artwork (TMDB)', ok: r.metaReady, detail: meta.tmdb_configured ? `TMDB ready · sidecars: ${meta.sidecar_policy || 'preserve_only'}` : 'TMDB API key not configured' },
-    { label: 'Native Indexers', ok: r.idxReady, detail: `${enabledIdxCnt} enabled indexer(s)` },
-    { label: 'Plex Media Server', ok: r.plexReady, detail: plex.connected ? `${plex.server_name || plex.friendly_name || 'Connected'} (${plex.sections_count ?? 0} sections)` : 'Not connected' },
-    { label: 'Primary Email Alerts (monarr@)', ok: r.emailReady, detail: emailCfg.address || 'Not configured' },
+    {
+     stepIdx: 0,
+     label: 'Secrets Vault (AES-256-GCM)',
+     ok: r.vaultReady,
+     detail: `${readyVaultCards}/${visibleVaultCards.length} vault slots ready`,
+    },
+    {
+     stepIdx: 1,
+     label: 'Metadata & Artwork (TMDB)',
+     ok: r.metaReady && !artworkIncomplete,
+     warn: r.metaReady && artworkIncomplete,
+     detail: tmdbSet
+      ? (artworkIncomplete
+        ? `TMDB ready · ${postersDone}/${totalItems} posters (${missingPosters} missing) · sidecars: ${meta.sidecar_policy || 'read_only'}`
+        : `TMDB ready · ${postersDone}/${totalItems} posters hydrated · sidecars: ${meta.sidecar_policy || 'read_only'}`)
+      : 'TMDB API key not configured',
+    },
+    {
+     stepIdx: 2,
+     label: 'Native Indexers',
+     ok: r.idxReady,
+     detail: `${enabledCount} enabled indexer(s) (${nativeCount} native)`,
+    },
+    {
+     stepIdx: 3,
+     label: 'Plex Media Server',
+     ok: r.plexReady,
+     detail: plexConnected ? `${plexName} (${sectionsCnt} sections · ${Number(syncedItems).toLocaleString()} synced)` : 'Not connected',
+    },
+    {
+     stepIdx: 4,
+     label: 'Primary Email Alerts (monarr@)',
+     ok: r.emailReady,
+     detail: emailCfg.address || 'Not configured',
+    },
    ];
    const optionalChecklist = [
-    { label: 'Private Tracker IRC Listener', ok: r.ircReady, detail: ircNets.map(n => `${n.name} (${(n.joined_channels || []).join(', ') || 'connecting'})`).join(' | ') || 'Not connected' },
-    { label: 'Two-Way IRC Email Bridge (irc@)', ok: r.bridgeReady, detail: bridgeCfg.bridge_address ? `${bridgeCfg.bridge_address} -> ${(bridgeCfg.allowed_reply_senders || []).join(', ')}` : 'Not configured' },
-    { label: `AI Assistant (${activeAiId})`, ok: Boolean(aiCfg5.active_ready || r.aiReady), detail: `${activeAiId} · ${activeAiModel} (${assistant.url || '127.0.0.1:8788'})` },
+    {
+     stepIdx: 4,
+     label: 'Private Tracker IRC Listener',
+     ok: r.ircReady,
+     optional: true,
+     detail: ircNets.map(n => `${n.name} (${(n.joined_channels || []).join(', ') || 'connecting'})`).join(' | ') || 'Not connected',
+    },
+    {
+     stepIdx: 4,
+     label: 'Two-Way IRC Email Bridge (irc@)',
+     ok: r.bridgeReady,
+     optional: true,
+     detail: bridgeCfg.bridge_address ? `${bridgeCfg.bridge_address} -> ${(bridgeCfg.allowed_reply_senders || []).join(', ')}` : 'Not configured',
+    },
+    {
+     stepIdx: 5,
+     label: `AI Assistant (${activeAiId})`,
+     ok: Boolean(aiCfgSnap.active_ready || r.aiReady),
+     optional: true,
+     detail: `${activeAiId} · ${activeAiModel} (${assistant.url || '127.0.0.1:8788'})`,
+    },
    ];
    const locks = [
+    { name: 'Runtime Mutation Lock', ok: Boolean(safety.lock_runtime_mutations), tone: safety.lock_runtime_mutations ? 'info' : 'muted', badge: safety.lock_runtime_mutations ? 'Locked ON' : 'Unlocked', desc: 'Blocks config patches, download grabs, and disk sidecar writes while allowing read-only inspection and cache-only metadata refresh.' },
     { name: 'Listen-Only IRC Racing', ok: safety.racer_listen_only !== false, desc: 'Zero automatic torrent grabs or unsolicited IRC chatter.' },
     { name: 'Announce-Channel Write Lock', ok: (safety.blocked_outbound_channels || []).length > 0, desc: `Blocked outbound reply targets: ${(safety.blocked_outbound_channels || ['#BTN-Announce']).join(', ')}` },
     { name: 'DKIM/SPF Anti-Spoof Gate', ok: safety.require_dkim_or_spf_pass !== false, desc: 'Only cryptographically verified emails from allowlisted senders can relay to IRC.' },
     { name: 'qBit & Guardian Shadow Locks', ok: Boolean(safety.qbit_read_only && safety.guardian_dry_run), desc: `qBit write categories: ${(safety.qbit_allowed_write_categories || ['tv-sonarr']).join(', ') || 'none'} · Guardian dry-run: ${Boolean(safety.guardian_dry_run)}` },
    ];
 
-   const renderChecklistRow = (item) =>
-    el('div', { class: 'row', style: 'justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);' },
-     el('div', {},
+   const renderChecklistRow = (item) => {
+    const statusPill = item.ok
+     ? pill('Ready', 'ok')
+     : (item.warn ? pill('Attention', 'warn') : pill(item.optional ? 'Optional' : 'Action Needed', item.optional ? 'muted' : 'warn'));
+    return el('button', {
+     type: 'button',
+     class: 'onb-check-row',
+     onclick: () => goToOnbStep(item.stepIdx),
+    },
+     el('div', { style: 'min-width:0;' },
       el('div', { class: 'small', style: 'font-weight:700;', text: item.label }),
       el('div', { class: 'small muted', text: item.detail })
      ),
-     pill(item.ok ? 'Ready' : 'Action Needed', item.ok ? 'ok' : 'warn')
+     el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-shrink:0;' },
+      statusPill,
+      el('span', { class: 'small muted', text: item.ok ? 'Review →' : 'Open →' })
+     )
     );
+   };
 
    children.push(
+    el('div', { class: 'onb-step-hero' },
+     el('div', {},
+      el('h3', { class: 'onb-step-hero-title', text: 'Safety & Review' }),
+      el('div', { class: 'onb-step-hero-sub', text: 'Click any item below to jump straight to that step and resolve or verify settings.' })
+     ),
+     pill(r.allReady && attentionCount === 0 ? 'All Ready' : `${r.coreDoneCount}/${r.coreTotalCount} Core`, r.allReady && attentionCount === 0 ? 'ok' : 'warn')
+    ),
     el('div', { class: 'onb-card' },
      el('strong', { text: 'Core Setup Checklist' }),
      el('div', { class: 'view-stack', style: 'gap:8px;' }, ...coreChecklist.map(renderChecklistRow))
@@ -9371,7 +11661,7 @@
       el('div', { class: 'subbox' },
        el('div', { class: 'flex', style: 'justify-content:space-between;gap:6px;margin-bottom:4px;' },
         el('span', { class: 'small', style: 'font-weight:700;', text: l.name }),
-        pill(l.ok ? 'Locked ON' : 'Check', l.ok ? 'ok' : 'warn')
+        pill(l.badge || (l.ok ? 'Locked ON' : 'Check'), l.tone || (l.ok ? 'ok' : 'warn'))
        ),
        el('div', { class: 'small muted', text: l.desc })
       )
@@ -9384,27 +11674,31 @@
 
   const footer = document.getElementById('onb-footer');
   if (footer) {
+   const nextStep = onbState.step < 6 ? stepsMeta[onbState.step + 1] : null;
    footer.replaceChildren(
     el('button', {
      class: 'btn sm',
      type: 'button',
      disabled: onbState.step === 0,
-     text: 'Back',
-     onclick: () => { if (onbState.step > 0) { onbState.inlineNotice = null; onbState.step -= 1; renderOnboardingWizard(); } },
+     text: '← Back',
+     onclick: () => { if (onbState.step > 0) goToOnbStep(onbState.step - 1); },
     }),
-    el('span', { class: 'small muted', text: `Step ${onbState.step + 1} of 7` }),
+    el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+     el('span', { class: 'small muted', text: `Step ${onbState.step + 1} of 7` }),
+     el('span', { class: 'small muted', style: 'opacity:0.7;', text: '· Alt+←/→' })
+    ),
     el('div', { class: 'flex', style: 'gap:8px;' },
-     onbState.step < 6
+     nextStep
       ? el('button', {
          class: 'btn sm primary',
          type: 'button',
-         text: 'Next Step',
-         onclick: () => { onbState.inlineNotice = null; onbState.step += 1; renderOnboardingWizard(); },
+         text: `Next: ${nextStep.title} →`,
+         onclick: () => goToOnbStep(onbState.step + 1),
         })
       : el('button', {
          class: 'btn sm primary',
          type: 'button',
-         text: 'Done',
+         text: 'Finish Setup',
          onclick: () => window.closeOnboardingWizard(),
         })
     )
@@ -9415,8 +11709,10 @@
  window.openOnboardingWizard = async (startStep) => {
   if (typeof startStep === 'number') onbState.step = Math.max(0, Math.min(6, startStep));
   onbState.inlineNotice = null;
+  onbState.confirmDeleteIndexerId = null;
   document.getElementById('onboarding-modal').classList.remove('hidden');
   renderOnboardingWizard();
+  scrollOnbBodyTop();
   try {
    await Promise.all([fetchOnboardingStatus(), fetchAssistantConfig(true)]);
    renderOnboardingWizard();
@@ -9427,6 +11723,7 @@
  };
  window.closeOnboardingWizard = () => {
   stopInstallPoll();
+  onbState.confirmDeleteIndexerId = null;
   const m = document.getElementById('onboarding-modal');
   if (m) m.classList.add('hidden');
  };
@@ -9473,6 +11770,13 @@
    state._inPopstate = false;
   }
  });
+ document.addEventListener('click', (e) => {
+  const wrap = document.querySelector('.modules-pill-wrap');
+  const pop = document.getElementById('modules-popover');
+  if (pop && !pop.classList.contains('hidden') && wrap && !wrap.contains(e.target)) {
+   window.closeModulesPopover();
+  }
+ });
  document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
    e.preventDefault();
@@ -9504,7 +11808,25 @@
    window.closeHelpAssistant();
    window.closeAddModal();
    window.closeOnboardingWizard();
+   window.closeModulesPopover();
    return;
+  }
+  const onbModal = document.getElementById('onboarding-modal');
+  if (onbModal && !onbModal.classList.contains('hidden') && e.altKey && !e.ctrlKey && !e.metaKey) {
+   const tag = (e.target && e.target.tagName) || '';
+   const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+   if (!isTyping) {
+    if (e.key === 'ArrowLeft' && onbState.step > 0) {
+     e.preventDefault();
+     goToOnbStep(onbState.step - 1);
+     return;
+    }
+    if (e.key === 'ArrowRight' && onbState.step < 6) {
+     e.preventDefault();
+     goToOnbStep(onbState.step + 1);
+     return;
+    }
+   }
   }
   if (state.activeTab === 'calendar' && !e.metaKey && !e.ctrlKey && !e.altKey) {
    const tag = (e.target && e.target.tagName) || '';

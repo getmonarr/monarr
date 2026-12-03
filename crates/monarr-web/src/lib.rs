@@ -2017,6 +2017,10 @@ fn build_router_with_telemetry(
         )
         .route("/api/v1/secrets", get(api_secrets_list))
         .route(
+            "/api/v1/secrets/visibility",
+            post(api_secrets_visibility_set),
+        )
+        .route(
             "/api/v1/secrets/extract-passkey",
             post(api_secrets_extract_passkey)
                 .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
@@ -2025,6 +2029,7 @@ fn build_router_with_telemetry(
             "/api/v1/secrets/{key}",
             post(api_secrets_set).delete(api_secrets_delete),
         )
+        .route("/api/v1/secrets/{key}/test", post(api_secrets_test))
         .route("/api/v1/mediaserver/status", get(api_mediaserver_status))
         .route("/api/v1/plex/status", get(api_plex_status))
         .route("/api/v1/plex/sessions", get(api_plex_sessions))
@@ -3925,6 +3930,28 @@ async fn api_secrets_delete(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.secrets_delete(&key).await)
+}
+
+async fn api_secrets_test(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_test(&key).await)
+}
+
+async fn api_secrets_visibility_set(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.secrets_visibility_set(payload).await)
 }
 
 async fn api_secrets_extract_passkey(
@@ -5972,6 +5999,7 @@ mod tests {
         transfers: RwLock<Vec<TransferInfo>>,
         library: RwLock<Vec<monarr_core::CatalogItem>>,
         vault_hints: RwLock<HashMap<String, String>>,
+        hidden_slots: RwLock<Vec<String>>,
         native_indexers: RwLock<Vec<Value>>,
         arr_commands: RwLock<Vec<Value>>,
         arr_cmd_seq: AtomicU64,
@@ -5984,6 +6012,7 @@ mod tests {
                 transfers: RwLock::new(Vec::new()),
                 library: RwLock::new(Vec::new()),
                 vault_hints: RwLock::new(HashMap::new()),
+                hidden_slots: RwLock::new(Vec::new()),
                 native_indexers: RwLock::new(Vec::new()),
                 arr_commands: RwLock::new(Vec::new()),
                 arr_cmd_seq: AtomicU64::new(1),
@@ -6296,6 +6325,7 @@ mod tests {
         }
         async fn secrets_list(&self) -> Result<Value> {
             let hints = self.vault_hints.read().await;
+            let hidden = self.hidden_slots.read().await.clone();
             let entries: Vec<Value> = monarr_core::KNOWN_SECRETS
                 .iter()
                 .map(|s| {
@@ -6309,7 +6339,7 @@ mod tests {
                     })
                 })
                 .collect();
-            Ok(json!({ "secrets": entries, "write_only": true }))
+            Ok(json!({ "secrets": entries, "hidden_slots": hidden, "write_only": true }))
         }
         async fn guardian_btn_intel(&self) -> Result<Value> {
             Ok(json!({
@@ -6353,6 +6383,55 @@ mod tests {
             let k = monarr_core::validate_secret_key(key)?;
             let deleted = self.vault_hints.write().await.remove(&k).is_some();
             Ok(json!({ "status": "deleted", "key": k, "deleted": deleted }))
+        }
+        async fn secrets_test(&self, key: &str) -> Result<Value> {
+            let k = monarr_core::validate_secret_key(key)?;
+            let configured = self.vault_hints.read().await.contains_key(&k);
+            if !configured {
+                return Ok(json!({
+                    "key": k,
+                    "ok": false,
+                    "error": format!("Secret `{k}` not configured yet"),
+                }));
+            }
+            Ok(json!({
+                "key": k,
+                "ok": true,
+                "message": format!("Verified `{k}` live"),
+            }))
+        }
+        async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
+            let mut guard = self.hidden_slots.write().await;
+            if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
+                let mut next = Vec::new();
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        next.push(monarr_core::validate_secret_key(s)?);
+                    }
+                }
+                *guard = next;
+            } else if let Some(action) = req.get("action").and_then(Value::as_str) {
+                match action {
+                    "hide" => {
+                        if let Some(id) = req.get("id").and_then(Value::as_str) {
+                            guard.push(monarr_core::validate_secret_key(id)?);
+                        }
+                    }
+                    "show" => {
+                        if let Some(id) = req.get("id").and_then(Value::as_str) {
+                            let target = monarr_core::validate_secret_key(id)?;
+                            guard.retain(|x| x != &target);
+                        }
+                    }
+                    "reset" => guard.clear(),
+                    other => {
+                        return Err(MonarrError::Parse(format!("unknown action {other}")));
+                    }
+                }
+            }
+            guard.sort();
+            guard.dedup();
+            Ok(json!({ "ok": true, "hidden_slots": guard.clone() }))
         }
         async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
             let extracted = if let Some(b64) = req.get("torrent_base64").and_then(|v| v.as_str()) {
@@ -6688,6 +6767,7 @@ mod tests {
             Ok(json!({
                 "vault": {
                     "secrets": secrets_arr,
+                    "hidden_slots": secrets_val.get("hidden_slots").cloned().unwrap_or_else(|| json!([])),
                     "configured_count": configured_count,
                     "write_only": true,
                 },
@@ -9701,6 +9781,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_resp.status(), StatusCode::OK);
+
+        let test_secret = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/btn.api_key/test")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_secret.status(), StatusCode::OK);
+        let test_bytes = axum::body::to_bytes(test_secret.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let test_json: Value = serde_json::from_slice(&test_bytes).unwrap();
+        assert_eq!(test_json["ok"], true);
+        assert_eq!(test_json["key"], "btn.api_key");
+
+        let hide_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/visibility")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"hide","id":"hdbits"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hide_resp.status(), StatusCode::OK);
+        let hide_bytes = axum::body::to_bytes(hide_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let hide_json: Value = serde_json::from_slice(&hide_bytes).unwrap();
+        assert_eq!(hide_json["hidden_slots"], json!(["hdbits"]));
 
         let btn_acct = app
             .clone()

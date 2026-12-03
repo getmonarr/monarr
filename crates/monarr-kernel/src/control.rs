@@ -700,6 +700,12 @@ pub trait ControlPlane: Send + Sync {
     async fn secrets_delete(&self, _key: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("secrets".into()))
     }
+    async fn secrets_test(&self, _key: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("secrets".into()))
+    }
+    async fn secrets_visibility_set(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("secrets".into()))
+    }
     async fn secrets_extract_passkey(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("secrets".into()))
     }

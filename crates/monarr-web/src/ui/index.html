@@ -56,9 +56,12 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 <div class="topbar-right">
 <div id="client-badges" class="flex"></div>
-<span id="shadow-pill" class="pill warn hidden" title="Runtime mutations, grabs, renames, and prunes fail closed on server">Shadow Read-Only</span>
-<span id="status-pill" class="pill info">checking...</span>
-<button id="onboarding-open-btn" class="header-icon-btn" type="button" onclick="openOnboardingWizard()" title="Open 5-Step Setup Guide &amp; IRC Bridge Wizard">Setup Guide</button>
+<button id="shadow-pill" class="pill warn hidden" type="button" style="cursor:pointer;" onclick="openOnboardingWizard(6)" title="Shadow Read-Only active — click to inspect Safety Locks">Shadow Read-Only</button>
+<div class="modules-pill-wrap">
+<button id="status-pill" class="pill info" type="button" style="cursor:pointer;" aria-haspopup="true" aria-expanded="false" onclick="toggleModulesPopover(event)" title="Click to inspect running and disabled modules">checking...</button>
+<div id="modules-popover" class="modules-popover hidden" role="dialog" aria-label="Module Status"></div>
+</div>
+<button id="onboarding-open-btn" class="header-icon-btn" type="button" onclick="openOnboardingWizard()" title="Open 7-Step Full-Stack Setup Guide &amp; Secrets Vault">Setup Guide</button>
 <div class="ui-scale-ctrl" role="group" aria-label="UI Scale">
 <button id="scale-dec-btn" class="header-icon-btn" type="button" onclick="stepUiScale(-1)" title="Decrease UI scale">A-</button>
 <button id="scale-reset-btn" class="header-icon-btn" type="button" onclick="resetUiScale()" title="Reset UI scale to 100%"><span id="ui-scale-label">100%</span></button>
@@ -1399,19 +1402,23 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <!-- 7-STEP FULL-STACK ONBOARDING WIZARD -->
 <div id="onboarding-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeOnboardingWizard()">
 <div class="modal-card onb-modal-card" role="dialog" aria-modal="true" aria-labelledby="onb-modal-title">
-<div class="modal-head">
-<div style="min-width:0;">
-<div class="flex" style="gap:8px;flex-wrap:wrap;">
-<h2 id="onb-modal-title" style="margin:0;font-size:16px;">Monarr Setup Guide</h2>
+<div class="modal-head onb-modal-head">
+<div class="flex" style="gap:10px;align-items:center;min-width:0;flex-wrap:wrap;">
+<h2 id="onb-modal-title" style="margin:0;font-size:16px;">Monarr Setup</h2>
 <span id="onb-overall-pill" class="pill info">Checking...</span>
 </div>
-<div class="small muted" style="margin-top:2px;">Full-stack 7-step walkthrough for Secrets Vault, TMDB Metadata &amp; Artwork, Native Indexers, Plex Server, Alerts &amp; IRC, AI Provider &amp; Safety Locks</div>
-</div>
+<div class="flex" style="gap:8px;align-items:center;flex-shrink:0;">
+<button id="onb-refresh-btn" class="btn sm" type="button" onclick="refreshOnboardingStatus()" title="Re-check all setup statuses">Refresh</button>
 <button class="btn sm" type="button" onclick="closeOnboardingWizard()">Close</button>
 </div>
-<div id="onb-stepper" class="onb-stepper" role="tablist" aria-label="Setup Steps"></div>
+</div>
+<div class="onb-shell">
+<nav id="onb-stepper" class="onb-stepper" role="tablist" aria-label="Setup Steps"></nav>
+<div class="onb-main">
 <div id="onb-body" class="modal-body onb-body"></div>
 <div id="onb-footer" class="onb-footer"></div>
+</div>
+</div>
 </div>
 </div>
 <!-- NATIVE INDEXER PRESET PICKER & CONFIG MODAL -->
@@ -1471,31 +1478,51 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 </div>
-<!-- VAULT WRITE-ONLY SECRET ENTRY MODAL -->
+<!-- VAULT WRITE-ONLY SECRET WALKTHROUGH MODAL -->
 <div id="vault-secret-modal" class="modal-backdrop top-layer hidden" onclick="if(event.target===this)closeVaultModal()">
-<div class="modal-card narrow" style="width:min(520px,100%);" role="dialog" aria-modal="true">
+<div class="modal-card narrow" style="width:min(680px,100%);max-height:90vh;display:flex;flex-direction:column;" role="dialog" aria-modal="true">
 <div class="modal-head">
 <div style="min-width:0;">
-<h3 id="vault-modal-title" style="margin:0;font-size:15.5px;">Set Secret</h3>
+<h3 id="vault-modal-title" style="margin:0;font-size:15.5px;">Guided Secret Setup</h3>
 <div id="vault-modal-key" class="small mono muted" style="margin-top:2px;"></div>
 </div>
 <button class="btn sm" type="button" onclick="closeVaultModal()">Close</button>
 </div>
-<div class="modal-body" style="gap:10px;">
+<div class="modal-body" style="gap:10px;overflow-y:auto;max-height:78vh;">
 <div id="vault-modal-hint" class="small muted"></div>
-<div class="view-stack" style="gap:4px;">
-<label for="vault-modal-value" class="small soft">Secret Value (write-only)</label>
-<input id="vault-modal-value" type="password" autocomplete="new-password" placeholder="Paste API key or password (never displayed again)" />
+<div id="vault-modal-walkthrough" class="tmdb-walkthrough"></div>
+<div class="tmdb-stage">
+<div class="tmdb-stage-head">
+<div class="flex" style="gap:8px;align-items:center;">
+<span class="tmdb-stage-badge">3</span>
+<label for="vault-modal-value" class="small" style="font-weight:700;margin:0;">Paste Credential (Write-Only AES-256-GCM)</label>
 </div>
-<div class="view-stack" style="gap:4px;">
+<span class="pill violet">Never Echoed</span>
+</div>
+<div id="vault-modal-oauth-box" class="view-stack hidden" style="gap:8px;"></div>
+<div id="vault-modal-single-wrap" class="view-stack" style="gap:8px;">
+<div class="tmdb-inline-paste">
+<input id="vault-modal-value" type="password" autocomplete="new-password" placeholder="Paste API key, token, or password (never displayed again)" />
+<button id="vault-generate-btn" class="btn sm hidden" type="button" onclick="generateSecretIntoModal()">Generate 256-Bit Token</button>
+</div>
+<div id="vault-modal-format" class="small muted"></div>
+<details style="margin-top:2px;">
+<summary class="small muted" style="cursor:pointer;">Advanced: Custom Display Label</summary>
+<div class="view-stack" style="gap:4px;margin-top:6px;">
 <label for="vault-modal-label" class="small soft">Optional Label</label>
 <input id="vault-modal-label" type="text" placeholder="Human-friendly label" />
 </div>
+</details>
+</div>
+<div id="vault-modal-bundle-fields" class="view-stack hidden" style="gap:10px;"></div>
 <div id="vault-modal-result" class="small"></div>
 <div class="flex" style="gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+<button id="vault-test-stored-btn" class="btn sm hidden" type="button" onclick="testStoredVaultSecret()">Test Stored</button>
 <button class="btn" type="button" onclick="submitVaultSecret(false)">Save</button>
-<button id="vault-save-test-btn" class="btn primary" type="button" onclick="submitVaultSecret(true)">Save &amp; Test</button>
+<button id="vault-save-test-btn" class="btn primary" type="button" onclick="submitVaultSecret(true)">Save &amp; Test Live</button>
 </div>
+</div>
+<div id="vault-modal-next" class="tmdb-walkthrough"></div>
 </div>
 </div>
 </div>

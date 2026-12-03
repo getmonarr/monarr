@@ -5433,7 +5433,49 @@ impl ControlPlane for MonarrRuntime {
             .map(|q| q.allowed_write_categories.clone())
             .unwrap_or_default();
 
-        // 1. Vault readiness
+        // 1. Plex readiness (computed before missing_core so monarr.toml Plex tokens count)
+        let (
+            plex_configured,
+            plex_enabled,
+            plex_connected,
+            plex_server_name,
+            plex_sections_count,
+            plex_items_synced,
+        ) = {
+            #[cfg(feature = "plex")]
+            {
+                let snap = self.plex.status_snapshot().await;
+                let (connected, server_name) = match &snap.health {
+                    monarr_plex::PlexHealth::Connected {
+                        friendly_name,
+                        machine_id,
+                        ..
+                    } => (
+                        true,
+                        friendly_name
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some(machine_id.clone())),
+                    ),
+                    _ => (false, None),
+                };
+                (
+                    snap.configured,
+                    snap.enabled,
+                    connected,
+                    server_name,
+                    snap.sections.len(),
+                    snap.last_sync.as_ref().map(|s| s.items_synced).unwrap_or(0),
+                )
+            }
+            #[cfg(not(feature = "plex"))]
+            {
+                (false, false, false, None::<String>, 0usize, 0usize)
+            }
+        };
+        let plex_ready = plex_connected;
+
+        // 2. Vault readiness
         let secrets_val = self.secrets_list().await?;
         let secrets_arr = secrets_val
             .get("secrets")
@@ -5447,6 +5489,10 @@ impl ControlPlane for MonarrRuntime {
                     && s.get("configured").and_then(Value::as_bool) == Some(true)
             })
             .count();
+        let hidden_slots = secrets_val
+            .get("hidden_slots")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         let total_known = KNOWN_SECRETS.len();
         let core_secret_keys = [
             "btn.api_key",
@@ -5458,6 +5504,9 @@ impl ControlPlane for MonarrRuntime {
         let missing_core: Vec<&'static str> = core_secret_keys
             .into_iter()
             .filter(|k| {
+                if *k == "plex.token" && plex_configured {
+                    return false;
+                }
                 !secrets_arr.iter().any(|s| {
                     s.get("key").and_then(Value::as_str) == Some(*k)
                         && s.get("configured").and_then(Value::as_bool) == Some(true)
@@ -5560,48 +5609,6 @@ impl ControlPlane for MonarrRuntime {
         };
         let indexers_ready = native_count > 0 || total_count > 0;
 
-        // 4. Plex readiness
-        let (
-            plex_configured,
-            plex_enabled,
-            plex_connected,
-            plex_server_name,
-            plex_sections_count,
-            plex_items_synced,
-        ) = {
-            #[cfg(feature = "plex")]
-            {
-                let snap = self.plex.status_snapshot().await;
-                let (connected, server_name) = match &snap.health {
-                    monarr_plex::PlexHealth::Connected {
-                        friendly_name,
-                        machine_id,
-                        ..
-                    } => (
-                        true,
-                        friendly_name
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| Some(machine_id.clone())),
-                    ),
-                    _ => (false, None),
-                };
-                (
-                    snap.configured,
-                    snap.enabled,
-                    connected,
-                    server_name,
-                    snap.sections.len(),
-                    snap.last_sync.as_ref().map(|s| s.items_synced).unwrap_or(0),
-                )
-            }
-            #[cfg(not(feature = "plex"))]
-            {
-                (false, false, false, None::<String>, 0usize, 0usize)
-            }
-        };
-        let plex_ready = plex_connected;
-
         let core_done_count = [
             vault_ready,
             metadata_ready,
@@ -5628,6 +5635,7 @@ impl ControlPlane for MonarrRuntime {
                 "total_known": total_known,
                 "missing_core": missing_core,
                 "secrets": secrets_arr,
+                "hidden_slots": hidden_slots,
             },
             "metadata": {
                 "ready": metadata_ready,
@@ -6120,8 +6128,10 @@ impl ControlPlane for MonarrRuntime {
                 false
             }
         };
+        let hidden_slots = self.load_hidden_vault_slots().await;
         Ok(json!({
             "secrets": entries,
+            "hidden_slots": hidden_slots,
             "encryption": "aes-256-gcm",
             "write_only": true,
             "btn_rpc_wired": btn_wired,
@@ -6201,38 +6211,22 @@ impl ControlPlane for MonarrRuntime {
             let mut cfg = self.config.write().await;
             cfg.media.tvdb_api_key = Some(secret);
             true
+        } else if key == "qbit.password" {
+            let mut cfg = self.config.write().await;
+            if let Some(ref mut qb) = cfg.clients.qbittorrent {
+                qb.password = monarr_core::SecretString::new(raw_value.to_string());
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
 
         let verify_result = if !verify {
             None
-        } else if key == "media.tmdb_api_key" {
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
-            {
-                match self.media.verify_tmdb_api_key().await {
-                    Ok(msg) => Some(json!({ "ok": true, "message": msg })),
-                    Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
-                }
-            }
-            #[cfg(not(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            )))]
-            {
-                Some(json!({ "ok": false, "error": "media features disabled in build" }))
-            }
         } else {
-            self.verify_indexer_secret_live(&key).await?
+            Some(self.verify_vault_secret_live(&key).await?)
         };
 
         Ok(json!({
@@ -6289,6 +6283,75 @@ impl ControlPlane for MonarrRuntime {
             "status": if deleted { "deleted" } else { "not_found" },
             "key": key,
             "deleted": deleted,
+        }))
+    }
+
+    async fn secrets_test(&self, key: &str) -> Result<Value> {
+        let key = validate_secret_key(key)?;
+        let verify_result = self.verify_vault_secret_live(&key).await?;
+        let ok = verify_result
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(json!({
+            "key": key,
+            "ok": ok,
+            "message": verify_result.get("message").cloned().unwrap_or(Value::Null),
+            "error": verify_result.get("error").cloned().unwrap_or(Value::Null),
+            "verify_result": verify_result,
+        }))
+    }
+
+    async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
+        let mut hidden: Vec<String> = if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw = item.as_str().ok_or_else(|| {
+                    MonarrError::Parse("hidden entries must be strings".into())
+                })?;
+                out.push(validate_secret_key(raw)?);
+            }
+            out
+        } else if let Some(action) = req.get("action").and_then(Value::as_str) {
+            let mut current = self.load_hidden_vault_slots().await;
+            match action {
+                "hide" => {
+                    let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MonarrError::Parse("missing `id` for action=hide".into())
+                    })?;
+                    current.push(validate_secret_key(raw)?);
+                }
+                "show" => {
+                    let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MonarrError::Parse("missing `id` for action=show".into())
+                    })?;
+                    let target = validate_secret_key(raw)?;
+                    current.retain(|item| item != &target);
+                }
+                "reset" => {
+                    current.clear();
+                }
+                other => {
+                    return Err(MonarrError::Parse(format!(
+                        "unsupported visibility action '{other}': expected hide, show, or reset"
+                    )));
+                }
+            }
+            current
+        } else {
+            return Err(MonarrError::Parse(
+                "expected `hidden` array or `action` in visibility request".into(),
+            ));
+        };
+
+        hidden.sort();
+        hidden.dedup();
+        self.db
+            .set_kv(VAULT_HIDDEN_SLOTS_KV_KEY, &json!(hidden))
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "hidden_slots": hidden,
         }))
     }
 
@@ -6902,7 +6965,13 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn metadata_refresh(&self, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("metadata_refresh").await?;
+        let sidecar_write = {
+            let guard = self.config.read().await;
+            guard.media.artwork_sidecar_write
+        };
+        if sidecar_write {
+            self.ensure_mutations_allowed("metadata_refresh").await?;
+        }
         if let Some(item_id) = req
             .get("item_id")
             .and_then(Value::as_str)
@@ -7181,7 +7250,322 @@ fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: &Value) {
     }
 }
 
+const VAULT_HIDDEN_SLOTS_KV_KEY: &str = "vault:hidden_slots";
+
 impl MonarrRuntime {
+    async fn load_hidden_vault_slots(&self) -> Vec<String> {
+        let Ok(Some(Value::Array(items))) = self.db.get_kv(VAULT_HIDDEN_SLOTS_KV_KEY).await else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+            .filter(|s| !s.is_empty() && validate_secret_key(s).is_ok())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    async fn verify_vault_secret_live(&self, key: &str) -> Result<Value> {
+        match key {
+            "media.tmdb_api_key" => {
+                #[cfg(any(
+                    feature = "media-tv",
+                    feature = "media-movies",
+                    feature = "media-music",
+                    feature = "media-books",
+                    feature = "media-subtitles"
+                ))]
+                {
+                    match self.media.verify_tmdb_api_key().await {
+                        Ok(msg) => Ok(json!({ "ok": true, "message": msg })),
+                        Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
+                    }
+                }
+                #[cfg(not(any(
+                    feature = "media-tv",
+                    feature = "media-movies",
+                    feature = "media-music",
+                    feature = "media-books",
+                    feature = "media-subtitles"
+                )))]
+                {
+                    Ok(json!({ "ok": false, "error": "media features disabled in build" }))
+                }
+            }
+            "plex.token" => {
+                #[cfg(feature = "plex")]
+                {
+                    let vault_tok = self.open_vault_secret_opt("plex.token").await?;
+                    let (plex_url, cfg_tok) = {
+                        let cfg = self.config.read().await;
+                        (cfg.plex.url.clone(), cfg.plex.token.clone())
+                    };
+                    if plex_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                    {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "Plex server URL not configured yet — use Sign in with Plex to auto-discover & connect."
+                        }));
+                    }
+                    let tok = vault_tok.or(cfg_tok);
+                    if tok
+                        .as_ref()
+                        .map(|s| s.expose_secret().trim())
+                        .filter(|s| !s.is_empty() && *s != "[REDACTED]")
+                        .is_none()
+                    {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "Plex token not set — sign in with Plex or save `plex.token` first."
+                        }));
+                    }
+                    match self
+                        .plex
+                        .test_connection_and_mappings(
+                            None,
+                            tok.as_ref().map(|s| s.expose_secret()),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(rep) => {
+                            let server_name = rep
+                                .pointer("/identity/friendly_name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Plex Media Server");
+                            let sections_count = rep
+                                .get("sections")
+                                .and_then(Value::as_array)
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            Ok(json!({
+                                "ok": true,
+                                "message": format!("Connected to Plex ({server_name}, {sections_count} sections)"),
+                                "details": rep,
+                            }))
+                        }
+                        Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
+                    }
+                }
+                #[cfg(not(feature = "plex"))]
+                {
+                    Ok(json!({ "ok": false, "error": "plex feature disabled in build" }))
+                }
+            }
+            "qbit.password" => {
+                let qb_opt = {
+                    let cfg = self.config.read().await;
+                    cfg.clients
+                        .qbittorrent
+                        .clone()
+                        .or_else(|| cfg.clients.qbittorrent_instances.first().cloned())
+                };
+                let Some(qb) = qb_opt else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "No qBittorrent URL configured in monarr.toml (hide this card if using native monarr-bt)."
+                    }));
+                };
+                let base = qb.url.trim().trim_end_matches('/');
+                if base.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "No qBittorrent URL configured in monarr.toml (hide this card if using native monarr-bt)."
+                    }));
+                }
+                let http = reqwest::Client::builder()
+                    .cookie_store(true)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+
+                let ver_url = format!("{base}/api/v2/app/version");
+                match http.get(&ver_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let ver = resp.text().await.unwrap_or_default();
+                        let trimmed = ver.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with('<') {
+                            return Ok(json!({
+                                "ok": true,
+                                "message": format!("qBittorrent {trimmed} reachable (LAN auth bypass active — password optional)"),
+                            }));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("Failed to reach qBittorrent at {base}: {e}"),
+                        }));
+                    }
+                }
+
+                let vault_pass = self.open_vault_secret_opt("qbit.password").await?;
+                let cfg_pass = {
+                    let raw = qb.password.expose_secret().trim();
+                    if raw.is_empty() || raw.starts_with("${secret:") || raw == "[REDACTED]" {
+                        None
+                    } else {
+                        Some(qb.password.clone())
+                    }
+                };
+                let Some(pass) = vault_pass.or(cfg_pass) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "qBittorrent requires WebUI login — save qbit.password first."
+                    }));
+                };
+
+                let login_url = format!("{base}/api/v2/auth/login");
+                let login_resp = http
+                    .post(&login_url)
+                    .form(&[
+                        ("username", qb.username.as_str()),
+                        ("password", pass.expose_secret()),
+                    ])
+                    .send()
+                    .await;
+                match login_resp {
+                    Ok(resp) if resp.status().is_success() => {
+                        let body = resp.text().await.unwrap_or_default();
+                        if body.trim() == "Ok." {
+                            let ver = match http.get(&ver_url).send().await {
+                                Ok(vresp) if vresp.status().is_success() => {
+                                    vresp.text().await.unwrap_or_default()
+                                }
+                                _ => String::new(),
+                            };
+                            let ver_label = ver.trim();
+                            let msg = if ver_label.is_empty() {
+                                "qBittorrent login verified".to_string()
+                            } else {
+                                format!("qBittorrent {ver_label} login verified")
+                            };
+                            Ok(json!({ "ok": true, "message": msg }))
+                        } else {
+                            Ok(json!({
+                                "ok": false,
+                                "error": "qBittorrent WebUI login rejected (check username/password)"
+                            }))
+                        }
+                    }
+                    Ok(resp) => Ok(json!({
+                        "ok": false,
+                        "error": format!("qBittorrent WebUI login rejected (HTTP {})", resp.status())
+                    })),
+                    Err(e) => Ok(json!({
+                        "ok": false,
+                        "error": format!("qBittorrent WebUI login error: {e}")
+                    })),
+                }
+            }
+            "prowlarr.api_key" => {
+                let prowlarr_src = {
+                    let cfg = self.config.read().await;
+                    cfg.arr_sync
+                        .iter()
+                        .find(|s| {
+                            s.kind == monarr_core::config::ArrAppKind::Prowlarr
+                                || s.name.to_ascii_lowercase().contains("prowlarr")
+                        })
+                        .cloned()
+                };
+                let Some(src) = prowlarr_src else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "No Prowlarr URL configured in arr_sync (optional when using native indexers)."
+                    }));
+                };
+                let base = src.url.trim().trim_end_matches('/');
+                if base.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "No Prowlarr URL configured in arr_sync (optional when using native indexers)."
+                    }));
+                }
+                let vault_key = self.open_vault_secret_opt("prowlarr.api_key").await?;
+                let cfg_key = {
+                    let raw = src.api_key.expose_secret().trim();
+                    if raw.is_empty() || raw.starts_with("${secret:") || raw == "[REDACTED]" {
+                        None
+                    } else {
+                        Some(src.api_key.clone())
+                    }
+                };
+                let Some(api_key) = vault_key.or(cfg_key) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "Save `prowlarr.api_key` first to verify live."
+                    }));
+                };
+                let http = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                let status_url = format!("{base}/api/v1/system/status");
+                match http
+                    .get(&status_url)
+                    .header("X-Api-Key", api_key.expose_secret())
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        let ver = body
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ok");
+                        Ok(json!({
+                            "ok": true,
+                            "message": format!("Prowlarr {ver} verified"),
+                        }))
+                    }
+                    Ok(resp) => Ok(json!({
+                        "ok": false,
+                        "error": format!("Prowlarr verification failed (HTTP {})", resp.status())
+                    })),
+                    Err(e) => Ok(json!({
+                        "ok": false,
+                        "error": format!("Prowlarr request failed: {e}")
+                    })),
+                }
+            }
+            "btn.api_key"
+            | "ptp.api_user"
+            | "ptp.api_key"
+            | "hdbits.username"
+            | "hdbits.passkey"
+            | "bhd.api_key"
+            | "bhd.rss_key"
+            | "filelist.username"
+            | "filelist.passkey" => Ok(self
+                .verify_indexer_secret_live(key)
+                .await?
+                .unwrap_or_else(|| {
+                    json!({
+                        "ok": false,
+                        "supported": false,
+                        "error": format!("Live verification is not supported for `{key}`.")
+                    })
+                })),
+            _ => Ok(json!({
+                "ok": false,
+                "supported": false,
+                "error": format!("Live verification is not supported for `{key}`.")
+            })),
+        }
+    }
+
     async fn verify_indexer_secret_live(&self, key: &str) -> Result<Option<Value>> {
         let is_verifiable_indexer_key = matches!(
             key,
@@ -8000,5 +8384,81 @@ mod tests {
         assert_eq!(updated["readiness"]["metadata_ready"], true);
         assert_eq!(updated["readiness"]["indexers_ready"], true);
         assert_eq!(updated["readiness"]["core_done_count"], 3);
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_allows_cache_only_under_lock_and_blocks_sidecar_write() {
+        let tmp = TempDirGuard::new("monarr-meta-lock");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.general.lock_runtime_mutations = true;
+            cfg.media.artwork_sidecar_write = false;
+        }
+        let cache_only = rt
+            .metadata_refresh(json!({ "missing_only": true, "force": false, "limit": 5 }))
+            .await
+            .expect("cache-only backfill succeeds while lock_runtime_mutations = true");
+        assert_eq!(cache_only["processed"], 0);
+
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.media.artwork_sidecar_write = true;
+        }
+        let err = rt
+            .metadata_refresh(json!({ "missing_only": true, "force": false, "limit": 5 }))
+            .await
+            .expect_err("sidecar write must enforce lock_runtime_mutations");
+        assert!(matches!(err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn secrets_visibility_persists_and_secrets_test_validates() {
+        let tmp = TempDirGuard::new("monarr-secrets-vis-test");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let initial = rt.secrets_list().await.expect("initial secrets_list");
+        assert_eq!(initial["hidden_slots"], json!([]));
+
+        let h1 = rt
+            .secrets_visibility_set(json!({ "action": "hide", "id": "hdbits" }))
+            .await
+            .expect("hide hdbits");
+        assert_eq!(h1["ok"], true);
+        assert_eq!(h1["hidden_slots"], json!(["hdbits"]));
+
+        let h2 = rt
+            .secrets_visibility_set(json!({ "action": "hide", "id": "bhd" }))
+            .await
+            .expect("hide bhd");
+        assert_eq!(h2["hidden_slots"], json!(["bhd", "hdbits"]));
+
+        let listed = rt.secrets_list().await.expect("listed after hide");
+        assert_eq!(listed["hidden_slots"], json!(["bhd", "hdbits"]));
+        let onb = rt.onboarding_status().await.expect("onboarding_status");
+        assert_eq!(onb["vault"]["hidden_slots"], json!(["bhd", "hdbits"]));
+
+        let s1 = rt
+            .secrets_visibility_set(json!({ "action": "show", "id": "hdbits" }))
+            .await
+            .expect("show hdbits");
+        assert_eq!(s1["hidden_slots"], json!(["bhd"]));
+
+        let reset = rt
+            .secrets_visibility_set(json!({ "action": "reset" }))
+            .await
+            .expect("reset visibility");
+        assert_eq!(reset["hidden_slots"], json!([]));
+
+        let invalid = rt.secrets_test("bad key!").await;
+        assert!(invalid.is_err());
+
+        let missing_ptp = rt.secrets_test("ptp.api_key").await.expect("secrets_test ptp");
+        assert_eq!(missing_ptp["ok"], false);
+        assert!(missing_ptp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Save both `ptp.api_user` and `ptp.api_key` to verify live."));
     }
 }
