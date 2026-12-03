@@ -1367,6 +1367,16 @@ impl MonarrRuntime {
             });
         }
 
+        match runtime.load_native_indexers_from_db().await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "vault/db: loaded native indexers from database");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "failed loading native indexers from database at startup");
+            }
+        }
+
         match runtime.wire_btn_secret().await {
             Ok(true) => {
                 tracing::info!(
@@ -1376,6 +1386,18 @@ impl MonarrRuntime {
             Ok(false) => {}
             Err(err) => {
                 warn!(error = %err, "failed wiring btn.api_key from vault at startup");
+            }
+        }
+
+        match runtime.wire_ptp_secret().await {
+            Ok(true) => {
+                tracing::info!(
+                    "vault: wired ptp.api_user + ptp.api_key -> ptp-native indexer"
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(error = %err, "failed wiring ptp secrets from vault at startup");
             }
         }
 
@@ -1478,6 +1500,7 @@ impl MonarrRuntime {
                 proxy_url: None,
                 ignore_env_proxy: Some(true),
                 egress_group: None,
+                ..Default::default()
             };
             self.indexers.upsert_runtime_indexer(btn_cfg.clone()).await;
             let client = Arc::new(monarr_indexers::btn_rpc::BtnJsonRpcClient::from_config(
@@ -1496,6 +1519,173 @@ impl MonarrRuntime {
             self.crossseed.set_btn_rpc_client(Some(client)).await;
         }
         Ok(true)
+    }
+
+    async fn open_vault_secret_opt(&self, key: &str) -> Result<Option<SecretString>> {
+        let Some(blob) = self.db.get_vault_secret_blob(key).await? else {
+            return Ok(None);
+        };
+        let secret = self.vault.open(key, &blob.ciphertext, &blob.nonce)?;
+        if secret.expose_secret().trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(secret))
+    }
+
+    async fn slot_key_referenced_by_native_indexer(&self, key: &str) -> Result<bool> {
+        let rows = self.db.list_native_indexers().await?;
+        Ok(rows.iter().any(|r| {
+            r.api_key_slot.as_deref() == Some(key)
+                || r.api_user_slot.as_deref() == Some(key)
+                || r.passkey_slot.as_deref() == Some(key)
+                || r.cookie_slot.as_deref() == Some(key)
+        }))
+    }
+
+    /// Reads `ptp.api_user` and `ptp.api_key` from the encrypted vault (if present) and
+    /// hot-wires `ptp-native` into `IndexerHub` when no explicit DB `native_indexers`
+    /// override exists for PassThePopcorn.
+    pub async fn wire_ptp_secret(&self) -> Result<bool> {
+        #[cfg(not(feature = "indexers"))]
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "indexers")]
+        {
+            let native_rows = self.db.list_native_indexers().await?;
+            if let Some(explicit) = native_rows
+                .iter()
+                .find(|r| r.id == "ptp-native" || r.preset_id.as_deref() == Some("ptp"))
+            {
+                if explicit.id != "ptp-native" {
+                    let _ = self.indexers.remove_runtime_indexer("ptp-native").await;
+                }
+                return Ok(false);
+            }
+
+            let api_user = self.open_vault_secret_opt("ptp.api_user").await?;
+            let api_key = self.open_vault_secret_opt("ptp.api_key").await?;
+            let (Some(api_user), Some(api_key)) = (api_user, api_key) else {
+                let _ = self.indexers.remove_runtime_indexer("ptp-native").await;
+                return Ok(false);
+            };
+
+            let cfg = monarr_core::config::IndexerConfig {
+                id: "ptp-native".into(),
+                name: "PassThePopcorn".into(),
+                kind: monarr_core::config::IndexerKind::Ptp,
+                url: "https://passthepopcorn.me".into(),
+                api_user: Some(api_user),
+                api_key: Some(api_key),
+                priority: 10,
+                categories: vec![2000],
+                requests_per_minute: 6,
+                burst: 2,
+                max_queries_per_hour: Some(150),
+                interactive_reserve: Some(30),
+                ignore_env_proxy: Some(true),
+                ..Default::default()
+            };
+            self.indexers
+                .upsert_runtime_indexer_with_meta(
+                    cfg,
+                    "vault",
+                    Some("private".into()),
+                    Some("PassThePopcorn".into()),
+                )
+                .await;
+            Ok(true)
+        }
+    }
+
+    /// Loads persisted `native_indexers` rows from SQLite, opens any referenced vault
+    /// credential slots strictly in memory, and upserts them into `IndexerHub`.
+    pub async fn load_native_indexers_from_db(&self) -> Result<usize> {
+        #[cfg(not(feature = "indexers"))]
+        {
+            return Ok(0);
+        }
+        #[cfg(feature = "indexers")]
+        {
+            let rows = self.db.list_native_indexers().await?;
+            let mut loaded = 0usize;
+            for row in rows {
+                let kind = match parse_indexer_kind(&row.kind) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        warn!(
+                            id = %row.id,
+                            kind = %row.kind,
+                            error = %err,
+                            "skipping native indexer with unsupported kind"
+                        );
+                        continue;
+                    }
+                };
+                let api_key = self.open_slot_for_native(&row.id, row.api_key_slot.as_deref()).await;
+                let api_user = self
+                    .open_slot_for_native(&row.id, row.api_user_slot.as_deref())
+                    .await;
+                let passkey = self.open_slot_for_native(&row.id, row.passkey_slot.as_deref()).await;
+                let cookie = self.open_slot_for_native(&row.id, row.cookie_slot.as_deref()).await;
+
+                let cfg = monarr_core::config::IndexerConfig {
+                    id: row.id.clone(),
+                    name: row.name.clone(),
+                    kind,
+                    url: row.url.clone(),
+                    api_key,
+                    api_user,
+                    passkey,
+                    cookie,
+                    extra_params: row.extra_params.clone(),
+                    enabled: row.enabled,
+                    requests_per_minute: row.requests_per_minute,
+                    burst: row.burst,
+                    priority: row.priority,
+                    categories: row.categories.clone(),
+                    max_queries_per_hour: row.max_queries_per_hour,
+                    interactive_reserve: row.interactive_reserve,
+                    hunt_enabled: row.hunt_enabled,
+                    ignore_env_proxy: Some(row.privacy.eq_ignore_ascii_case("private")),
+                    ..Default::default()
+                };
+                self.indexers
+                    .upsert_runtime_indexer_with_meta(
+                        cfg,
+                        "native",
+                        Some(row.privacy.clone()),
+                        row.preset_id.clone(),
+                    )
+                    .await;
+                loaded += 1;
+            }
+            Ok(loaded)
+        }
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn open_slot_for_native(
+        &self,
+        indexer_id: &str,
+        slot: Option<&str>,
+    ) -> Option<SecretString> {
+        let slot = slot?.trim();
+        if slot.is_empty() {
+            return None;
+        }
+        match self.open_vault_secret_opt(slot).await {
+            Ok(val) => val,
+            Err(err) => {
+                warn!(
+                    indexer_id = %indexer_id,
+                    slot = %slot,
+                    error = %err,
+                    "failed opening vault secret slot for native indexer"
+                );
+                None
+            }
+        }
     }
 
     pub async fn configured_scan_roots(&self) -> Vec<std::path::PathBuf> {
@@ -1936,6 +2126,368 @@ impl ControlPlane for MonarrRuntime {
     async fn search_indexers(&self, query: SearchQuery) -> Result<Value> {
         let rep = self.indexers.search(&query).await;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn indexer_presets(&self) -> Result<Value> {
+        let presets = monarr_indexers::presets::all_presets();
+        let mut seen_groups = std::collections::HashSet::new();
+        let mut groups: Vec<Value> = Vec::new();
+        for p in &presets {
+            if seen_groups.insert(p.group) {
+                groups.push(json!({
+                    "id": p.group,
+                    "label": p.group_label,
+                }));
+            }
+        }
+        Ok(json!({
+            "presets": presets,
+            "groups": groups,
+        }))
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("upsert_native_indexer").await?;
+
+        let preset_id = req
+            .get("preset_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let preset_spec = preset_id
+            .as_deref()
+            .and_then(monarr_indexers::presets::find_preset);
+
+        let name = req
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| preset_spec.as_ref().map(|p| p.name))
+            .ok_or_else(|| MonarrError::Parse("indexer `name` is required".into()))?
+            .to_string();
+
+        let kind = match req.get("kind").filter(|v| !v.is_null()) {
+            Some(Value::String(s)) => parse_indexer_kind(s)?,
+            Some(other) => serde_json::from_value::<monarr_core::config::IndexerKind>(other.clone())
+                .map_err(|e| MonarrError::Parse(format!("invalid indexer `kind`: {e}")))?,
+            None => preset_spec
+                .as_ref()
+                .map(|p| p.kind)
+                .ok_or_else(|| MonarrError::Parse("indexer `kind` is required".into()))?,
+        };
+
+        let url = req
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                preset_spec
+                    .as_ref()
+                    .map(|p| p.default_url)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| MonarrError::Parse("indexer `url` is required".into()))?
+            .to_string();
+        let lower_url = url.to_ascii_lowercase();
+        if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
+            return Err(MonarrError::Parse(
+                "indexer `url` must start with `http://` or `https://`".into(),
+            ));
+        }
+
+        let raw_id = req
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let source = preset_id.as_deref().unwrap_or(name.as_str());
+                normalize_indexer_slug(source)
+            });
+        let id = validate_secret_key(&raw_id)?;
+
+        let existing = self.db.get_native_indexer(&id).await?;
+
+        let enabled = req
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| existing.as_ref().map(|r| r.enabled).unwrap_or(true));
+        let priority = req
+            .get("priority")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or_else(|| existing.as_ref().map(|r| r.priority).unwrap_or(25));
+
+        let categories: Vec<u32> = if let Some(arr) = req.get("categories").and_then(Value::as_array)
+        {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect()
+        } else if let Some(ref ex) = existing {
+            ex.categories.clone()
+        } else if let Some(ref p) = preset_spec {
+            p.default_categories.clone()
+        } else {
+            Vec::new()
+        };
+
+        let requests_per_minute = req
+            .get("requests_per_minute")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|r| r.requests_per_minute)
+                    .or_else(|| preset_spec.as_ref().map(|p| p.default_rpm).filter(|&v| v > 0))
+                    .unwrap_or(10)
+            });
+        let burst = req
+            .get("burst")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|r| r.burst)
+                    .or_else(|| preset_spec.as_ref().map(|p| p.default_burst).filter(|&v| v > 0))
+                    .unwrap_or(3)
+            });
+        let max_queries_per_hour = match req.get("max_queries_per_hour") {
+            Some(Value::Null) => None,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
+            None => existing
+                .as_ref()
+                .and_then(|r| r.max_queries_per_hour)
+                .or_else(|| preset_spec.as_ref().and_then(|p| p.default_max_qph)),
+        };
+        let interactive_reserve = match req.get("interactive_reserve") {
+            Some(Value::Null) => None,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
+            None => existing.as_ref().and_then(|r| r.interactive_reserve),
+        };
+        let hunt_enabled = req
+            .get("hunt_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| existing.as_ref().map(|r| r.hunt_enabled).unwrap_or(true));
+        let privacy = req
+            .get("privacy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| existing.as_ref().map(|r| r.privacy.clone()))
+            .or_else(|| preset_spec.as_ref().map(|p| p.privacy.to_ascii_lowercase()))
+            .unwrap_or_else(|| {
+                if kind == monarr_core::config::IndexerKind::Nyaa {
+                    "public".to_string()
+                } else {
+                    "private".to_string()
+                }
+            });
+
+        let extra_params: std::collections::BTreeMap<String, String> =
+            if let Some(obj) = req.get("extra_params").and_then(Value::as_object) {
+                let mut map = std::collections::BTreeMap::new();
+                for (k, v) in obj {
+                    let k = k.trim();
+                    if k.is_empty() {
+                        continue;
+                    }
+                    match v {
+                        Value::String(s) => {
+                            map.insert(k.to_string(), s.clone());
+                        }
+                        Value::Number(n) => {
+                            map.insert(k.to_string(), n.to_string());
+                        }
+                        Value::Bool(b) => {
+                            map.insert(k.to_string(), b.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                map
+            } else {
+                existing
+                    .as_ref()
+                    .map(|r| r.extra_params.clone())
+                    .unwrap_or_default()
+            };
+
+        let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
+        let creds = req.get("credentials").and_then(Value::as_object);
+        let extract_cred = |keys: &[&str]| -> Option<String> {
+            let obj = creds?;
+            for k in keys {
+                if let Some(val) = obj
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(val.to_string());
+                }
+            }
+            None
+        };
+
+        let slots = canonical_slots_for_indexer(&id, preset_id.as_deref(), kind);
+        let api_key_slot = self
+            .seal_or_preserve_slot(
+                &name,
+                "api_key",
+                &slots.api_key,
+                extract_cred(&["api_key"]),
+                existing.as_ref().and_then(|r| r.api_key_slot.as_deref()),
+            )
+            .await?;
+        let api_user_slot = self
+            .seal_or_preserve_slot(
+                &name,
+                "api_user",
+                &slots.api_user,
+                extract_cred(&["api_user", "username"]),
+                existing.as_ref().and_then(|r| r.api_user_slot.as_deref()),
+            )
+            .await?;
+        let passkey_slot = self
+            .seal_or_preserve_slot(
+                &name,
+                "passkey",
+                &slots.passkey,
+                extract_cred(&["passkey", "rss_key"]),
+                existing.as_ref().and_then(|r| r.passkey_slot.as_deref()),
+            )
+            .await?;
+        let cookie_slot = self
+            .seal_or_preserve_slot(
+                &name,
+                "cookie",
+                &slots.cookie,
+                extract_cred(&["cookie"]),
+                existing.as_ref().and_then(|r| r.cookie_slot.as_deref()),
+            )
+            .await?;
+
+        let now = chrono::Utc::now();
+        let row = monarr_db::NativeIndexerRow {
+            id: id.clone(),
+            name: name.clone(),
+            preset_id: preset_id.clone(),
+            kind: indexer_kind_str(kind).to_string(),
+            url,
+            enabled,
+            priority,
+            categories,
+            requests_per_minute,
+            burst,
+            max_queries_per_hour,
+            interactive_reserve,
+            hunt_enabled,
+            privacy,
+            api_key_slot,
+            api_user_slot,
+            passkey_slot,
+            cookie_slot,
+            extra_params,
+            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        self.db.upsert_native_indexer(&row).await?;
+
+        let _ = self.load_native_indexers_from_db().await?;
+        if preset_id
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("btn"))
+            || kind == monarr_core::config::IndexerKind::BtnJsonRpc
+        {
+            let _ = self.wire_btn_secret().await?;
+        }
+        if preset_id
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("ptp"))
+            || kind == monarr_core::config::IndexerKind::Ptp
+        {
+            let _ = self.wire_ptp_secret().await?;
+        }
+
+        let verify_result = if verify {
+            match self.indexers.test_indexer(&id).await {
+                Ok(msg) => Some(json!({ "ok": true, "message": msg })),
+                Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
+            }
+        } else {
+            None
+        };
+
+        let status_view = self
+            .indexers
+            .list_status()
+            .await
+            .into_iter()
+            .find(|s| s.id == id);
+
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "indexer": status_view,
+            "verify_result": verify_result,
+        }))
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn delete_native_indexer(&self, id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("delete_native_indexer").await?;
+        let id = validate_secret_key(id)?;
+        let existing = self.db.get_native_indexer(&id).await?;
+        let deleted = self.db.delete_native_indexer(&id).await?;
+        let removed_runtime = self.indexers.remove_runtime_indexer(&id).await;
+
+        let per_indexer_prefix = format!("indexer.{id}.");
+        let mut candidate_slots = std::collections::BTreeSet::new();
+        for suffix in ["api_key", "api_user", "passkey", "cookie"] {
+            candidate_slots.insert(format!("{per_indexer_prefix}{suffix}"));
+        }
+        if let Some(row) = existing {
+            for slot in [
+                row.api_key_slot,
+                row.api_user_slot,
+                row.passkey_slot,
+                row.cookie_slot,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if slot.starts_with(&per_indexer_prefix) {
+                    candidate_slots.insert(slot);
+                }
+            }
+        }
+        for slot in candidate_slots {
+            let _ = self.db.delete_vault_secret(&slot).await;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "deleted": deleted,
+            "removed_runtime": removed_runtime,
+        }))
     }
 
     #[cfg(any(
@@ -4881,7 +5433,238 @@ impl ControlPlane for MonarrRuntime {
             .map(|q| q.allowed_write_categories.clone())
             .unwrap_or_default();
 
+        // 1. Vault readiness
+        let secrets_val = self.secrets_list().await?;
+        let secrets_arr = secrets_val
+            .get("secrets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let configured_count = secrets_arr
+            .iter()
+            .filter(|s| {
+                s.get("known").and_then(Value::as_bool) == Some(true)
+                    && s.get("configured").and_then(Value::as_bool) == Some(true)
+            })
+            .count();
+        let total_known = KNOWN_SECRETS.len();
+        let core_secret_keys = [
+            "btn.api_key",
+            "ptp.api_user",
+            "ptp.api_key",
+            "media.tmdb_api_key",
+            "plex.token",
+        ];
+        let missing_core: Vec<&'static str> = core_secret_keys
+            .into_iter()
+            .filter(|k| {
+                !secrets_arr.iter().any(|s| {
+                    s.get("key").and_then(Value::as_str) == Some(*k)
+                        && s.get("configured").and_then(Value::as_bool) == Some(true)
+                })
+            })
+            .collect();
+        let vault_ready = secrets_arr
+            .iter()
+            .any(|s| s.get("configured").and_then(Value::as_bool) == Some(true));
+
+        // 2. Metadata readiness
+        let cov = self.db.metadata_coverage_stats().await.unwrap_or_default();
+        let tmdb_configured = cfg
+            .media
+            .tmdb_api_key
+            .as_ref()
+            .is_some_and(|s| !s.expose_secret().trim().is_empty());
+        let tvdb_configured = cfg
+            .media
+            .tvdb_api_key
+            .as_ref()
+            .is_some_and(|s| !s.expose_secret().trim().is_empty());
+        let sidecar_policy = match (cfg.media.artwork_sidecar_read, cfg.media.artwork_sidecar_write) {
+            (true, true) => "read_write",
+            (true, false) => "read_only",
+            (false, true) => "write_only",
+            (false, false) => "disabled",
+        };
+        let (poster_coverage_pct, fanart_coverage_pct) = if cov.total_items == 0 {
+            (0.0_f64, 0.0_f64)
+        } else {
+            let total = cov.total_items as f64;
+            let have_poster = cov.total_items.saturating_sub(cov.missing_poster) as f64;
+            let have_fanart = cov.total_items.saturating_sub(cov.missing_fanart) as f64;
+            (
+                ((have_poster / total) * 1000.0).round() / 10.0,
+                ((have_fanart / total) * 1000.0).round() / 10.0,
+            )
+        };
+        let metadata_ready = tmdb_configured;
+
+        // 3. Indexers readiness
+        let (
+            total_count,
+            native_count,
+            prowlarr_count,
+            btn_native,
+            ptp_native,
+            duplicate_prowlarr_detected,
+            indexer_items,
+        ) = {
+            #[cfg(feature = "indexers")]
+            {
+                let statuses = self.indexers.list_status().await;
+                let total_count = statuses.len();
+                let is_native_source = |src: &str| matches!(src, "native" | "vault" | "config");
+                let native_count = statuses
+                    .iter()
+                    .filter(|s| is_native_source(s.source_app.as_str()))
+                    .count();
+                let prowlarr_count = statuses
+                    .iter()
+                    .filter(|s| s.source_app == "prowlarr")
+                    .count();
+                let btn_native = statuses.iter().any(|s| {
+                    s.enabled
+                        && is_native_source(s.source_app.as_str())
+                        && (s.id == "btn-rpc"
+                            || s.kind.eq_ignore_ascii_case("btn_json_rpc")
+                            || s.implementation
+                                .as_deref()
+                                .is_some_and(|i| i.eq_ignore_ascii_case("BroadcastheNet")))
+                });
+                let ptp_native = statuses.iter().any(|s| {
+                    s.enabled
+                        && is_native_source(s.source_app.as_str())
+                        && (s.id == "ptp-native"
+                            || s.id == "ptp"
+                            || s.kind.eq_ignore_ascii_case("ptp")
+                            || s.implementation
+                                .as_deref()
+                                .is_some_and(|i| i.eq_ignore_ascii_case("PassThePopcorn")))
+                });
+                let duplicate_prowlarr_detected = prowlarr_count > 0;
+                let items = serde_json::to_value(&statuses).unwrap_or_else(|_| json!([]));
+                (
+                    total_count,
+                    native_count,
+                    prowlarr_count,
+                    btn_native,
+                    ptp_native,
+                    duplicate_prowlarr_detected,
+                    items,
+                )
+            }
+            #[cfg(not(feature = "indexers"))]
+            {
+                (0usize, 0usize, 0usize, false, false, false, json!([]))
+            }
+        };
+        let indexers_ready = native_count > 0 || total_count > 0;
+
+        // 4. Plex readiness
+        let (
+            plex_configured,
+            plex_enabled,
+            plex_connected,
+            plex_server_name,
+            plex_sections_count,
+            plex_items_synced,
+        ) = {
+            #[cfg(feature = "plex")]
+            {
+                let snap = self.plex.status_snapshot().await;
+                let (connected, server_name) = match &snap.health {
+                    monarr_plex::PlexHealth::Connected {
+                        friendly_name,
+                        machine_id,
+                        ..
+                    } => (
+                        true,
+                        friendly_name
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some(machine_id.clone())),
+                    ),
+                    _ => (false, None),
+                };
+                (
+                    snap.configured,
+                    snap.enabled,
+                    connected,
+                    server_name,
+                    snap.sections.len(),
+                    snap.last_sync.as_ref().map(|s| s.items_synced).unwrap_or(0),
+                )
+            }
+            #[cfg(not(feature = "plex"))]
+            {
+                (false, false, false, None::<String>, 0usize, 0usize)
+            }
+        };
+        let plex_ready = plex_connected;
+
+        let core_done_count = [
+            vault_ready,
+            metadata_ready,
+            indexers_ready,
+            plex_ready,
+            email_ready,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        let core_total_count = 5usize;
+        let core_ready = core_done_count == core_total_count;
+
+        let optional_done_count = [irc_ready, bridge_ready, assistant_ready]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+        let optional_total_count = 3usize;
+
         Ok(json!({
+            "vault": {
+                "ready": vault_ready,
+                "configured_count": configured_count,
+                "total_known": total_known,
+                "missing_core": missing_core,
+                "secrets": secrets_arr,
+            },
+            "metadata": {
+                "ready": metadata_ready,
+                "tmdb_configured": tmdb_configured,
+                "tvdb_configured": tvdb_configured,
+                "backfill_enabled": cfg.media.metadata_backfill_enabled,
+                "sidecar_policy": sidecar_policy,
+                "sidecar_read": cfg.media.artwork_sidecar_read,
+                "sidecar_write": cfg.media.artwork_sidecar_write,
+                "total_items": cov.total_items,
+                "missing_poster": cov.missing_poster,
+                "missing_fanart": cov.missing_fanart,
+                "missing_overview": cov.missing_overview,
+                "missing_external_ids": cov.missing_external_ids,
+                "poster_coverage_pct": poster_coverage_pct,
+                "fanart_coverage_pct": fanart_coverage_pct,
+                "coverage": cov,
+            },
+            "indexers": {
+                "ready": indexers_ready,
+                "total_count": total_count,
+                "native_count": native_count,
+                "prowlarr_count": prowlarr_count,
+                "btn_native": btn_native,
+                "ptp_native": ptp_native,
+                "duplicate_prowlarr_detected": duplicate_prowlarr_detected,
+                "items": indexer_items,
+            },
+            "plex": {
+                "ready": plex_ready,
+                "configured": plex_configured,
+                "enabled": plex_enabled,
+                "connected": plex_connected,
+                "server_name": plex_server_name,
+                "sections_count": plex_sections_count,
+                "items_synced": plex_items_synced,
+            },
             "email": {
                 "ready": email_ready,
                 "config": email_val,
@@ -4911,11 +5694,20 @@ impl ControlPlane for MonarrRuntime {
                 "require_dkim_or_spf_pass": bridge.require_dkim_or_spf_pass,
             },
             "readiness": {
+                "vault_ready": vault_ready,
+                "metadata_ready": metadata_ready,
+                "indexers_ready": indexers_ready,
+                "plex_ready": plex_ready,
                 "email_ready": email_ready,
                 "irc_ready": irc_ready,
                 "irc_bridge_ready": bridge_ready,
                 "assistant_ready": assistant_ready,
-                "all_ready": email_ready && irc_ready && bridge_ready && assistant_ready,
+                "core_done_count": core_done_count,
+                "core_total_count": core_total_count,
+                "core_ready": core_ready,
+                "optional_done_count": optional_done_count,
+                "optional_total_count": optional_total_count,
+                "all_ready": core_ready && optional_done_count == optional_total_count,
             }
         }))
     }
@@ -5366,7 +6158,25 @@ impl ControlPlane for MonarrRuntime {
             .await?;
 
         let wired = if key == "btn.api_key" {
-            self.wire_btn_secret().await?
+            let btn_wired = self.wire_btn_secret().await?;
+            let _ = self.load_native_indexers_from_db().await?;
+            btn_wired
+        } else if matches!(key.as_str(), "ptp.api_user" | "ptp.api_key") {
+            let ptp_wired = self.wire_ptp_secret().await?;
+            let _ = self.load_native_indexers_from_db().await?;
+            ptp_wired || self.slot_key_referenced_by_native_indexer(&key).await?
+        } else if matches!(
+            key.as_str(),
+            "hdbits.username"
+                | "hdbits.passkey"
+                | "bhd.api_key"
+                | "bhd.rss_key"
+                | "filelist.username"
+                | "filelist.passkey"
+        ) || key.starts_with("indexer.")
+        {
+            let _ = self.load_native_indexers_from_db().await?;
+            self.slot_key_referenced_by_native_indexer(&key).await?
         } else if key == "plex.token" {
             let mut cfg = self.config.write().await;
             cfg.plex.token = Some(monarr_core::SecretString::new(raw_value.to_string()));
@@ -5395,19 +6205,9 @@ impl ControlPlane for MonarrRuntime {
             false
         };
 
-        let verify_result = if verify && key == "btn.api_key" {
-            #[cfg(feature = "indexers")]
-            {
-                match self.indexers.test_indexer("btn-rpc").await {
-                    Ok(msg) => Some(json!({ "ok": true, "message": msg })),
-                    Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
-                }
-            }
-            #[cfg(not(feature = "indexers"))]
-            {
-                Some(json!({ "ok": false, "error": "indexers feature disabled in build" }))
-            }
-        } else if verify && key == "media.tmdb_api_key" {
+        let verify_result = if !verify {
+            None
+        } else if key == "media.tmdb_api_key" {
             #[cfg(any(
                 feature = "media-tv",
                 feature = "media-movies",
@@ -5432,7 +6232,7 @@ impl ControlPlane for MonarrRuntime {
                 Some(json!({ "ok": false, "error": "media features disabled in build" }))
             }
         } else {
-            None
+            self.verify_indexer_secret_live(&key).await?
         };
 
         Ok(json!({
@@ -5450,6 +6250,21 @@ impl ControlPlane for MonarrRuntime {
         let deleted = self.db.delete_vault_secret(&key).await?;
         if key == "btn.api_key" {
             let _ = self.wire_btn_secret().await;
+            let _ = self.load_native_indexers_from_db().await;
+        } else if matches!(key.as_str(), "ptp.api_user" | "ptp.api_key") {
+            let _ = self.wire_ptp_secret().await;
+            let _ = self.load_native_indexers_from_db().await;
+        } else if matches!(
+            key.as_str(),
+            "hdbits.username"
+                | "hdbits.passkey"
+                | "bhd.api_key"
+                | "bhd.rss_key"
+                | "filelist.username"
+                | "filelist.passkey"
+        ) || key.starts_with("indexer.")
+        {
+            let _ = self.load_native_indexers_from_db().await;
         } else if key == "plex.token" {
             let mut cfg = self.config.write().await;
             cfg.plex.token = None;
@@ -6367,6 +7182,179 @@ fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: &Value) {
 }
 
 impl MonarrRuntime {
+    async fn verify_indexer_secret_live(&self, key: &str) -> Result<Option<Value>> {
+        let is_verifiable_indexer_key = matches!(
+            key,
+            "btn.api_key"
+                | "ptp.api_user"
+                | "ptp.api_key"
+                | "hdbits.username"
+                | "hdbits.passkey"
+                | "bhd.api_key"
+                | "bhd.rss_key"
+                | "filelist.username"
+                | "filelist.passkey"
+        );
+        if !is_verifiable_indexer_key {
+            return Ok(None);
+        }
+
+        #[cfg(not(feature = "indexers"))]
+        {
+            Ok(Some(json!({
+                "ok": false,
+                "error": "indexers feature disabled in build"
+            })))
+        }
+        #[cfg(feature = "indexers")]
+        {
+            match key {
+                "btn.api_key" => match self.indexers.test_indexer("btn-rpc").await {
+                    Ok(msg) => Ok(Some(json!({ "ok": true, "message": msg }))),
+                    Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                },
+                "ptp.api_user" | "ptp.api_key" => {
+                    let user = self.open_vault_secret_opt("ptp.api_user").await?;
+                    let api_key = self.open_vault_secret_opt("ptp.api_key").await?;
+                    match (user, api_key) {
+                        (Some(u), Some(k)) => {
+                            let http = build_verify_http_client()?;
+                            match monarr_indexers::ptp::PtpAdapter::verify_credentials(
+                                &http,
+                                u.expose_secret(),
+                                k.expose_secret(),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(info) => Ok(Some(format_verify_ok(
+                                    "PassThePopcorn credentials verified",
+                                    info,
+                                ))),
+                                Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                            }
+                        }
+                        _ => Ok(Some(json!({
+                            "ok": false,
+                            "error": "Save both `ptp.api_user` and `ptp.api_key` to verify live."
+                        }))),
+                    }
+                }
+                "hdbits.username" | "hdbits.passkey" => {
+                    let user = self.open_vault_secret_opt("hdbits.username").await?;
+                    let passkey = self.open_vault_secret_opt("hdbits.passkey").await?;
+                    match (user, passkey) {
+                        (Some(u), Some(p)) => {
+                            let http = build_verify_http_client()?;
+                            match monarr_indexers::hdbits::HdbitsAdapter::verify_credentials(
+                                &http,
+                                u.expose_secret(),
+                                p.expose_secret(),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(info) => Ok(Some(format_verify_ok(
+                                    "HDBits credentials verified",
+                                    info,
+                                ))),
+                                Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                            }
+                        }
+                        _ => Ok(Some(json!({
+                            "ok": false,
+                            "error": "Save both `hdbits.username` and `hdbits.passkey` to verify live."
+                        }))),
+                    }
+                }
+                "bhd.api_key" | "bhd.rss_key" => {
+                    let api_key = self.open_vault_secret_opt("bhd.api_key").await?;
+                    let rss_key = self.open_vault_secret_opt("bhd.rss_key").await?;
+                    match api_key {
+                        Some(k) => {
+                            let http = build_verify_http_client()?;
+                            match monarr_indexers::bhd::BeyondHdAdapter::verify_credentials(
+                                &http,
+                                k.expose_secret(),
+                                rss_key.as_ref().map(|s| s.expose_secret()),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(info) => Ok(Some(format_verify_ok(
+                                    "BeyondHD credentials verified",
+                                    info,
+                                ))),
+                                Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                            }
+                        }
+                        None => Ok(Some(json!({
+                            "ok": false,
+                            "error": "Save `bhd.api_key` to verify live."
+                        }))),
+                    }
+                }
+                "filelist.username" | "filelist.passkey" => {
+                    let user = self.open_vault_secret_opt("filelist.username").await?;
+                    let passkey = self.open_vault_secret_opt("filelist.passkey").await?;
+                    match (user, passkey) {
+                        (Some(u), Some(p)) => {
+                            let http = build_verify_http_client()?;
+                            match monarr_indexers::filelist::FileListAdapter::verify_credentials(
+                                &http,
+                                u.expose_secret(),
+                                p.expose_secret(),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(info) => Ok(Some(format_verify_ok(
+                                    "FileList credentials verified",
+                                    info,
+                                ))),
+                                Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                            }
+                        }
+                        _ => Ok(Some(json!({
+                            "ok": false,
+                            "error": "Save both `filelist.username` and `filelist.passkey` to verify live."
+                        }))),
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn seal_or_preserve_slot(
+        &self,
+        indexer_name: &str,
+        field_name: &str,
+        canonical_slot: &str,
+        provided_value: Option<String>,
+        existing_slot: Option<&str>,
+    ) -> Result<Option<String>> {
+        if let Some(val) = provided_value {
+            let hint = mask_secret_hint(&val);
+            let label = lookup_known_secret(canonical_slot)
+                .map(|s| s.label.to_string())
+                .unwrap_or_else(|| format!("{indexer_name} ({field_name})"));
+            let (ciphertext, nonce) = self.vault.seal(canonical_slot, &val)?;
+            self.db
+                .upsert_vault_secret(canonical_slot, &ciphertext, &nonce, &label, &hint)
+                .await?;
+            return Ok(Some(canonical_slot.to_string()));
+        }
+        if let Some(prev) = existing_slot.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(prev.to_string()));
+        }
+        if self.db.get_vault_secret_blob(canonical_slot).await?.is_some() {
+            return Ok(Some(canonical_slot.to_string()));
+        }
+        Ok(None)
+    }
+
     #[cfg(any(
         feature = "bt-native",
         feature = "bt-external",
@@ -6526,6 +7514,8 @@ async fn resolve_config_vault_placeholders(
     }
     for idx in &mut cfg.indexers {
         resolve_opt_secret_placeholder(db, vault, &mut idx.api_key).await;
+        resolve_opt_secret_placeholder(db, vault, &mut idx.api_user).await;
+        resolve_opt_secret_placeholder(db, vault, &mut idx.passkey).await;
         resolve_opt_secret_placeholder(db, vault, &mut idx.cookie).await;
     }
     if let Some(ref mut qb) = cfg.clients.qbittorrent {
@@ -6616,4 +7606,399 @@ async fn load_email_event_context(
     }
 
     Some(ctx)
+}
+
+#[cfg(feature = "indexers")]
+fn parse_indexer_kind(raw: &str) -> Result<monarr_core::config::IndexerKind> {
+    use monarr_core::config::IndexerKind;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "torznab" => Ok(IndexerKind::Torznab),
+        "newznab" => Ok(IndexerKind::Newznab),
+        "gazelle" => Ok(IndexerKind::Gazelle),
+        "unit3d" => Ok(IndexerKind::Unit3d),
+        "btn_json_rpc" => Ok(IndexerKind::BtnJsonRpc),
+        "ptp" => Ok(IndexerKind::Ptp),
+        "hdbits" => Ok(IndexerKind::Hdbits),
+        "beyond_hd" => Ok(IndexerKind::BeyondHd),
+        "filelist" | "file_list" => Ok(IndexerKind::FileList),
+        "avistaz" => Ok(IndexerKind::Avistaz),
+        "torrent_rss" => Ok(IndexerKind::TorrentRss),
+        "nyaa" => Ok(IndexerKind::Nyaa),
+        other => Err(MonarrError::Parse(format!(
+            "unsupported indexer kind '{other}'"
+        ))),
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn indexer_kind_str(kind: monarr_core::config::IndexerKind) -> &'static str {
+    use monarr_core::config::IndexerKind;
+    match kind {
+        IndexerKind::Torznab => "torznab",
+        IndexerKind::Newznab => "newznab",
+        IndexerKind::Gazelle => "gazelle",
+        IndexerKind::Unit3d => "unit3d",
+        IndexerKind::BtnJsonRpc => "btn_json_rpc",
+        IndexerKind::Ptp => "ptp",
+        IndexerKind::Hdbits => "hdbits",
+        IndexerKind::BeyondHd => "beyond_hd",
+        IndexerKind::FileList => "file_list",
+        IndexerKind::Avistaz => "avistaz",
+        IndexerKind::TorrentRss => "torrent_rss",
+        IndexerKind::Nyaa => "nyaa",
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn normalize_indexer_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "custom-indexer".to_string()
+    } else {
+        slug
+    }
+}
+
+#[cfg(feature = "indexers")]
+struct CanonicalIndexerSlots {
+    api_key: String,
+    api_user: String,
+    passkey: String,
+    cookie: String,
+}
+
+#[cfg(feature = "indexers")]
+fn canonical_slots_for_indexer(
+    id: &str,
+    preset_id: Option<&str>,
+    kind: monarr_core::config::IndexerKind,
+) -> CanonicalIndexerSlots {
+    use monarr_core::config::IndexerKind;
+    let mut slots = CanonicalIndexerSlots {
+        api_key: format!("indexer.{id}.api_key"),
+        api_user: format!("indexer.{id}.api_user"),
+        passkey: format!("indexer.{id}.passkey"),
+        cookie: format!("indexer.{id}.cookie"),
+    };
+    let preset_lower = preset_id.map(|s| s.trim().to_ascii_lowercase());
+    let id_lower = id.trim().to_ascii_lowercase();
+    match preset_lower.as_deref() {
+        Some("ptp") => {
+            slots.api_user = "ptp.api_user".to_string();
+            slots.api_key = "ptp.api_key".to_string();
+        }
+        Some("btn") => {
+            slots.api_key = "btn.api_key".to_string();
+        }
+        Some("hdbits") => {
+            slots.api_user = "hdbits.username".to_string();
+            slots.passkey = "hdbits.passkey".to_string();
+        }
+        Some("bhd" | "beyondhd" | "beyond_hd" | "beyond-hd") => {
+            slots.api_key = "bhd.api_key".to_string();
+            slots.passkey = "bhd.rss_key".to_string();
+        }
+        Some("filelist") => {
+            slots.api_user = "filelist.username".to_string();
+            slots.passkey = "filelist.passkey".to_string();
+        }
+        None => match kind {
+            IndexerKind::Ptp if matches!(id_lower.as_str(), "ptp" | "ptp-native") => {
+                slots.api_user = "ptp.api_user".to_string();
+                slots.api_key = "ptp.api_key".to_string();
+            }
+            IndexerKind::BtnJsonRpc if matches!(id_lower.as_str(), "btn" | "btn-rpc") => {
+                slots.api_key = "btn.api_key".to_string();
+            }
+            IndexerKind::Hdbits if id_lower == "hdbits" => {
+                slots.api_user = "hdbits.username".to_string();
+                slots.passkey = "hdbits.passkey".to_string();
+            }
+            IndexerKind::BeyondHd
+                if matches!(id_lower.as_str(), "bhd" | "beyondhd" | "beyond_hd" | "beyond-hd") =>
+            {
+                slots.api_key = "bhd.api_key".to_string();
+                slots.passkey = "bhd.rss_key".to_string();
+            }
+            IndexerKind::FileList if matches!(id_lower.as_str(), "filelist" | "file_list") => {
+                slots.api_user = "filelist.username".to_string();
+                slots.passkey = "filelist.passkey".to_string();
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    slots
+}
+
+#[cfg(feature = "indexers")]
+fn build_verify_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| MonarrError::Internal(e.to_string()))
+}
+
+#[cfg(feature = "indexers")]
+fn format_verify_ok(default_msg: &str, details: Value) -> Value {
+    let msg = details
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| default_msg.to_string());
+    json!({
+        "ok": true,
+        "message": msg,
+        "details": details,
+    })
+}
+
+#[cfg(all(test, feature = "indexers"))]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn build_test_runtime(dir: &std::path::Path) -> Arc<MonarrRuntime> {
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.to_path_buf();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        MonarrRuntime::build(cfg).await.expect("build runtime")
+    }
+
+    #[tokio::test]
+    async fn ptp_secret_hot_wires_and_deletes_cleanly() {
+        let tmp = TempDirGuard::new("monarr-ptp-wire");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let res1 = rt
+            .secrets_set(
+                "ptp.api_user",
+                json!({ "value": "secret-user-1234", "verify": true }),
+            )
+            .await
+            .expect("set ptp.api_user");
+        assert_eq!(res1["verify_result"]["ok"], false);
+        assert!(
+            res1["verify_result"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Save both `ptp.api_user` and `ptp.api_key` to verify live.")
+        );
+        assert!(
+            !rt.indexers
+                .list_status()
+                .await
+                .iter()
+                .any(|s| s.id == "ptp-native")
+        );
+
+        let res2 = rt
+            .secrets_set(
+                "ptp.api_key",
+                json!({ "value": "secret-key-567890", "verify": false }),
+            )
+            .await
+            .expect("set ptp.api_key");
+        assert_eq!(res2["wired"], true);
+        let ptp = rt
+            .indexers
+            .list_status()
+            .await
+            .into_iter()
+            .find(|s| s.id == "ptp-native")
+            .expect("ptp-native wired");
+        assert_eq!(ptp.source_app, "vault");
+        assert_eq!(ptp.privacy.as_deref(), Some("private"));
+
+        rt.secrets_delete("ptp.api_key")
+            .await
+            .expect("delete ptp.api_key");
+        assert!(
+            !rt.indexers
+                .list_status()
+                .await
+                .iter()
+                .any(|s| s.id == "ptp-native")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_indexer_crud_preserves_slots_and_never_leaks_secrets() {
+        let tmp = TempDirGuard::new("monarr-native-crud");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let presets = rt.indexer_presets().await.expect("presets");
+        assert!(!presets["presets"].as_array().unwrap().is_empty());
+        assert!(!presets["groups"].as_array().unwrap().is_empty());
+
+        let bad = rt
+            .upsert_native_indexer(json!({
+                "name": "Bad URL",
+                "kind": "torznab",
+                "url": "ftp://tracker.example"
+            }))
+            .await;
+        assert!(bad.is_err());
+
+        let secret_val = "super-secret-torznab-key-9999";
+        let created = rt
+            .upsert_native_indexer(json!({
+                "name": "My Tracker",
+                "kind": "torznab",
+                "url": "https://tracker.example/api",
+                "priority": 15,
+                "categories": [2000, 5000],
+                "credentials": {
+                    "api_key": secret_val
+                }
+            }))
+            .await
+            .expect("create custom torznab");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["id"], "my-tracker");
+        assert!(!created.to_string().contains(secret_val));
+
+        let row = rt
+            .db
+            .get_native_indexer("my-tracker")
+            .await
+            .unwrap()
+            .expect("db row");
+        assert_eq!(row.api_key_slot.as_deref(), Some("indexer.my-tracker.api_key"));
+
+        // Edit without credentials must preserve slot ref
+        let updated = rt
+            .upsert_native_indexer(json!({
+                "id": "my-tracker",
+                "name": "My Tracker Renamed",
+                "kind": "torznab",
+                "url": "https://tracker.example/api",
+                "priority": 5
+            }))
+            .await
+            .expect("update without creds");
+        assert_eq!(updated["indexer"]["priority"], 5);
+        let row2 = rt
+            .db
+            .get_native_indexer("my-tracker")
+            .await
+            .unwrap()
+            .expect("db row after edit");
+        assert_eq!(
+            row2.api_key_slot.as_deref(),
+            Some("indexer.my-tracker.api_key")
+        );
+
+        // Reload from DB works after fresh rebuild
+        let loaded = rt.load_native_indexers_from_db().await.expect("reload");
+        assert_eq!(loaded, 1);
+
+        // Delete removes DB row, runtime entry, and per-indexer secret
+        let del = rt
+            .delete_native_indexer("my-tracker")
+            .await
+            .expect("delete custom");
+        assert_eq!(del["deleted"], true);
+        assert!(rt.db.get_native_indexer("my-tracker").await.unwrap().is_none());
+        assert!(
+            rt.db
+                .get_vault_secret_blob("indexer.my-tracker.api_key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Preset PTP uses canonical ptp.* slots and delete preserves canonical vault secrets
+        let ptp_res = rt
+            .upsert_native_indexer(json!({
+                "preset_id": "ptp",
+                "credentials": {
+                    "api_user": "ptp-user-1234",
+                    "api_key": "ptp-key-123456"
+                }
+            }))
+            .await
+            .expect("create ptp preset");
+        assert_eq!(ptp_res["id"], "ptp");
+        let ptp_row = rt.db.get_native_indexer("ptp").await.unwrap().unwrap();
+        assert_eq!(ptp_row.api_user_slot.as_deref(), Some("ptp.api_user"));
+        assert_eq!(ptp_row.api_key_slot.as_deref(), Some("ptp.api_key"));
+
+        rt.delete_native_indexer("ptp").await.expect("delete ptp");
+        assert!(rt.db.get_vault_secret_blob("ptp.api_key").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn onboarding_status_reports_full_stack_readiness() {
+        let tmp = TempDirGuard::new("monarr-onboard");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let initial = rt.onboarding_status().await.expect("onboarding_status");
+        assert_eq!(initial["vault"]["ready"], false);
+        assert_eq!(initial["metadata"]["ready"], false);
+        assert_eq!(initial["indexers"]["ready"], false);
+        assert_eq!(initial["plex"]["ready"], false);
+        assert_eq!(initial["readiness"]["core_total_count"], 5);
+        assert_eq!(initial["readiness"]["optional_total_count"], 3);
+        assert_eq!(initial["readiness"]["core_done_count"], 0);
+        assert_eq!(initial["readiness"]["core_ready"], false);
+        assert!(initial.get("email").is_some());
+        assert!(initial.get("irc").is_some());
+        assert!(initial.get("irc_bridge").is_some());
+        assert!(initial.get("assistant").is_some());
+        assert!(initial.get("safety").is_some());
+
+        rt.secrets_set(
+            "media.tmdb_api_key",
+            json!({ "value": "tmdb-test-key-123456" }),
+        )
+        .await
+        .unwrap();
+        rt.secrets_set("ptp.api_user", json!({ "value": "user-123456" }))
+            .await
+            .unwrap();
+        rt.secrets_set("ptp.api_key", json!({ "value": "key-123456789" }))
+            .await
+            .unwrap();
+
+        let updated = rt.onboarding_status().await.expect("onboarding_status");
+        assert_eq!(updated["vault"]["ready"], true);
+        assert_eq!(updated["metadata"]["ready"], true);
+        assert_eq!(updated["indexers"]["ready"], true);
+        assert_eq!(updated["indexers"]["ptp_native"], true);
+        assert_eq!(updated["readiness"]["vault_ready"], true);
+        assert_eq!(updated["readiness"]["metadata_ready"], true);
+        assert_eq!(updated["readiness"]["indexers_ready"], true);
+        assert_eq!(updated["readiness"]["core_done_count"], 3);
+    }
 }

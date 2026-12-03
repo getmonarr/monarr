@@ -768,14 +768,22 @@ pub struct TransmissionConfig {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexerKind {
+    #[default]
     Torznab,
     Newznab,
     Gazelle,
     Unit3d,
     BtnJsonRpc,
+    Ptp,
+    Hdbits,
+    BeyondHd,
+    FileList,
+    Avistaz,
+    TorrentRss,
+    Nyaa,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -787,7 +795,13 @@ pub struct IndexerConfig {
     #[serde(default)]
     pub api_key: Option<SecretString>,
     #[serde(default)]
+    pub api_user: Option<SecretString>,
+    #[serde(default)]
+    pub passkey: Option<SecretString>,
+    #[serde(default)]
     pub cookie: Option<SecretString>,
+    #[serde(default)]
+    pub extra_params: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_rpm")]
@@ -818,6 +832,34 @@ pub struct IndexerConfig {
     /// Optional egress group tag for static-IP accountability.
     #[serde(default)]
     pub egress_group: Option<String>,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: IndexerKind::Torznab,
+            url: String::new(),
+            api_key: None,
+            api_user: None,
+            passkey: None,
+            cookie: None,
+            extra_params: BTreeMap::new(),
+            enabled: default_true(),
+            requests_per_minute: default_rpm(),
+            burst: default_burst(),
+            priority: default_priority(),
+            categories: Vec::new(),
+            rss_interval_secs: None,
+            max_queries_per_hour: None,
+            interactive_reserve: None,
+            hunt_enabled: default_true(),
+            proxy_url: None,
+            ignore_env_proxy: None,
+            egress_group: None,
+        }
+    }
 }
 
 fn default_true() -> bool {

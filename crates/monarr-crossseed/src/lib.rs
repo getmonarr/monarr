@@ -1523,6 +1523,7 @@ mod tests {
             proxy_url: None,
             ignore_env_proxy: Some(true),
             egress_group: None,
+            ..Default::default()
         };
         let client = Arc::new(BtnJsonRpcClient::from_config(&btn_cfg).unwrap());
         xseed.set_btn_rpc_client(Some(client)).await;

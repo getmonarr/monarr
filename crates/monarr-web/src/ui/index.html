@@ -158,6 +158,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="nav-children">
 <button class="nav-subitem active" data-tab="overview" onclick="showTab('overview', this)"><span>Status &amp; Overview</span></button>
 <button class="nav-subitem" data-tab="modules" onclick="showTab('modules', this)"><span>Modules &amp; *arr Port</span></button>
+<button class="nav-subitem" data-tab="vault" onclick="openSecretsVault()"><span>Secrets Vault</span></button>
 <button class="nav-subitem" data-tab="config" onclick="showTab('config', this)"><span>Config &amp; MCP</span></button>
 </div>
 </div>
@@ -873,16 +874,18 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <section id="tab-indexers" class="view-stack hidden" style="gap:0;">
 <div class="arr-toolbar">
 <div class="tb-group">
+<button class="tb-btn primary" type="button" onclick="openAddIndexerModal()"><span data-ico="plus"></span><span>Add Indexer</span></button>
 <button class="tb-btn" type="button" onclick="syncIndexers()"><span data-ico="sync"></span><span>Sync *arr</span></button>
 <button class="tb-btn" type="button" onclick="loadIndexers()"><span data-ico="refresh"></span><span>Refresh</span></button>
 </div>
 <div class="tb-group">
-<span class="small muted" id="idx-summary">Unified Prowlarr + Sonarr + Radarr indexers with central rate budgets</span>
+<span class="small muted" id="idx-summary">Native tracker APIs (PTP, BTN, HDBits, BeyondHD, FileList, UNIT3D, Newznab, AvistaZ, RSS) with Vault credentials</span>
 </div>
 </div>
 <div class="arr-page-body">
 <div class="card">
 <div class="card-head"><h2>Indexer Hub (Torznab / Newznab / Tracker APIs)</h2></div>
+<div id="idx-legacy-banner" class="hint-box hidden" style="margin-bottom:10px;"></div>
 <div id="indexers-cards" class="cards-grid"></div>
 </div>
 <div class="card">
@@ -1393,7 +1396,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 </div>
-<!-- 5-STEP HUMAN-FACTORS ONBOARDING WIZARD -->
+<!-- 7-STEP FULL-STACK ONBOARDING WIZARD -->
 <div id="onboarding-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeOnboardingWizard()">
 <div class="modal-card onb-modal-card" role="dialog" aria-modal="true" aria-labelledby="onb-modal-title">
 <div class="modal-head">
@@ -1402,7 +1405,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <h2 id="onb-modal-title" style="margin:0;font-size:16px;">Monarr Setup Guide</h2>
 <span id="onb-overall-pill" class="pill info">Checking...</span>
 </div>
-<div class="small muted" style="margin-top:2px;">Dead-simple walkthrough for Email Alerts, Listen-Only IRC, Two-Way IRC Email, AI Provider Setup (AGY / Claude / Codex / Ollama) &amp; Safety Locks</div>
+<div class="small muted" style="margin-top:2px;">Full-stack 7-step walkthrough for Secrets Vault, TMDB Metadata &amp; Artwork, Native Indexers, Plex Server, Alerts &amp; IRC, AI Provider &amp; Safety Locks</div>
 </div>
 <button class="btn sm" type="button" onclick="closeOnboardingWizard()">Close</button>
 </div>
@@ -1411,8 +1414,65 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="onb-footer" class="onb-footer"></div>
 </div>
 </div>
+<!-- NATIVE INDEXER PRESET PICKER & CONFIG MODAL -->
+<div id="indexer-add-modal" class="modal-backdrop top-layer hidden" onclick="if(event.target===this)closeAddIndexerModal()">
+<div class="modal-card" style="width:min(760px,100%);" role="dialog" aria-modal="true" aria-labelledby="idx-add-title">
+<div class="modal-head">
+<div style="min-width:0;">
+<h3 id="idx-add-title" style="margin:0;font-size:15.5px;">Add Native Indexer</h3>
+<div class="small muted" style="margin-top:2px;">Direct tracker APIs &amp; feeds with AES-256-GCM Vault credential sealing</div>
+</div>
+<button class="btn sm" type="button" onclick="closeAddIndexerModal()">Close</button>
+</div>
+<div class="modal-body" style="gap:12px;">
+<div id="idx-preset-picker" class="view-stack" style="gap:10px;">
+<input id="idx-preset-search" type="search" placeholder="Search tracker presets (PTP, BTN, HDBits, BeyondHD, UNIT3D, Newznab, AvistaZ, RSS)..." oninput="filterIndexerPresets()" />
+<div id="idx-preset-list" class="preset-groups"></div>
+</div>
+<div id="idx-form-wrap" class="view-stack hidden" style="gap:10px;">
+<div class="flex" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+<button class="btn sm" type="button" onclick="showIndexerPresetPicker()">&larr; Back to Presets</button>
+<strong id="idx-form-title" style="font-size:14.5px;">Configure Indexer</strong>
+</div>
+<div id="idx-form-hint" class="hint-box hidden"></div>
+<div class="yt-oauth-grid">
+<div class="view-stack" style="gap:4px;">
+<label for="idx-f-name" class="small soft">Indexer Name</label>
+<input id="idx-f-name" type="text" placeholder="e.g. PassThePopcorn" />
+</div>
+<div class="view-stack" style="gap:4px;">
+<label for="idx-f-url" class="small soft">Base / API URL</label>
+<input id="idx-f-url" type="url" placeholder="https://passthepopcorn.me" />
+</div>
+<div class="view-stack" style="gap:4px;">
+<label for="idx-f-priority" class="small soft">Priority (lower = higher)</label>
+<input id="idx-f-priority" type="number" min="1" max="100" value="25" />
+</div>
+<div class="view-stack" style="gap:4px;">
+<label for="idx-f-rpm" class="small soft">Rate Limit (Requests / Min)</label>
+<input id="idx-f-rpm" type="number" min="1" max="600" value="10" />
+</div>
+<div class="view-stack" style="gap:4px;grid-column:1 / -1;">
+<label for="idx-f-cats" class="small soft">Categories (comma-separated Newznab/Torznab IDs, optional)</label>
+<input id="idx-f-cats" type="text" placeholder="e.g. 2000, 5000" />
+</div>
+</div>
+<div class="flex" style="gap:16px;flex-wrap:wrap;">
+<label class="check-label"><input id="idx-f-enabled" type="checkbox" checked /><span>Enabled</span></label>
+<label class="check-label"><input id="idx-f-hunt" type="checkbox" checked /><span>Allow Backlog Hunt</span></label>
+</div>
+<div id="idx-form-fields" class="view-stack" style="gap:8px;"></div>
+<div id="idx-form-result" class="small"></div>
+<div class="flex" style="gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+<button class="btn" type="button" onclick="submitNativeIndexer(false)">Save</button>
+<button class="btn primary" type="button" onclick="submitNativeIndexer(true)">Save &amp; Test</button>
+</div>
+</div>
+</div>
+</div>
+</div>
 <!-- VAULT WRITE-ONLY SECRET ENTRY MODAL -->
-<div id="vault-secret-modal" class="modal-backdrop hidden" onclick="if(event.target===this)closeVaultModal()">
+<div id="vault-secret-modal" class="modal-backdrop top-layer hidden" onclick="if(event.target===this)closeVaultModal()">
 <div class="modal-card narrow" style="width:min(520px,100%);" role="dialog" aria-modal="true">
 <div class="modal-head">
 <div style="min-width:0;">

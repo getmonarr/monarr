@@ -2833,6 +2833,7 @@ mod tests {
             proxy_url: None,
             ignore_env_proxy: None,
             egress_group: None,
+            ..Default::default()
         }
     }
 
