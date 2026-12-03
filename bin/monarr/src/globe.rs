@@ -11,10 +11,11 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -71,6 +72,7 @@ pub struct GlobeService {
     tokens: Mutex<TokenRegistry>,
     prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
     prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
+    atlas_download_lock: tokio::sync::Mutex<()>,
 }
 
 pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
@@ -149,6 +151,7 @@ impl GlobeService {
             tokens: Mutex::new(TokenRegistry::default()),
             prev_live: Mutex::new(HashMap::new()),
             prev_history: Mutex::new(HashMap::new()),
+            atlas_download_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -564,6 +567,10 @@ impl GlobeService {
         cfg_lock: &Arc<RwLock<MonarrConfig>>,
         db: &Database,
     ) -> Result<GlobeAtlasStatus> {
+        let _dl_guard = self.atlas_download_lock.try_lock().map_err(|_| {
+            MonarrError::Network("city atlas download already in progress; please wait".into())
+        })?;
+
         let data_dir = cfg_lock.read().await.general.data_dir.clone();
         let geoip_dir = data_dir.join("geoip");
         std::fs::create_dir_all(&geoip_dir)?;
@@ -589,11 +596,15 @@ impl GlobeService {
             ),
         ];
 
-        let mut gz_bytes: Option<Vec<u8>> = None;
+        let gz_tmp_path = geoip_dir.join("dbip-city-lite.mmdb.gz.part");
+        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
+        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
+
+        let mut downloaded_gz = false;
         let mut last_err = String::new();
         for url in &candidates {
             match http.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
+                Ok(mut resp) if resp.status().is_success() => {
                     if let Some(len) = resp.content_length() {
                         if len as usize > MAX_ATLAS_GZ_BYTES {
                             return Err(MonarrError::Network(format!(
@@ -602,16 +613,38 @@ impl GlobeService {
                             )));
                         }
                     }
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| MonarrError::Network(format!("atlas download failed: {e}")))?;
-                    if bytes.len() > MAX_ATLAS_GZ_BYTES {
-                        return Err(MonarrError::Network(
-                            "atlas compressed payload exceeded safety limit".into(),
-                        ));
+                    let file = tokio::fs::File::create(&gz_tmp_path).await.map_err(|e| {
+                        MonarrError::Internal(format!("failed creating atlas temp file: {e}"))
+                    })?;
+                    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+                    let mut total_written: usize = 0;
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        let _ = std::fs::remove_file(&gz_tmp_path);
+                        MonarrError::Network(format!("atlas download failed: {e}"))
+                    })? {
+                        total_written = total_written.saturating_add(chunk.len());
+                        if total_written > MAX_ATLAS_GZ_BYTES {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&gz_tmp_path);
+                            return Err(MonarrError::Network(
+                                "atlas compressed payload exceeded safety limit".into(),
+                            ));
+                        }
+                        if let Err(e) = writer.write_all(&chunk).await {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&gz_tmp_path);
+                            return Err(MonarrError::Internal(format!(
+                                "failed writing atlas download: {e}"
+                            )));
+                        }
                     }
-                    gz_bytes = Some(bytes.to_vec());
+                    if let Err(e) = writer.flush().await {
+                        let _ = std::fs::remove_file(&gz_tmp_path);
+                        return Err(MonarrError::Internal(format!(
+                            "failed flushing atlas download: {e}"
+                        )));
+                    }
+                    downloaded_gz = true;
                     break;
                 }
                 Ok(resp) => {
@@ -623,34 +656,37 @@ impl GlobeService {
             }
         }
 
-        let gz = gz_bytes.ok_or_else(|| {
-            MonarrError::Network(format!("failed downloading DB-IP Lite City atlas: {last_err}"))
-        })?;
+        if !downloaded_gz {
+            let _ = std::fs::remove_file(&gz_tmp_path);
+            return Err(MonarrError::Network(format!(
+                "failed downloading DB-IP Lite City atlas: {last_err}"
+            )));
+        }
 
-        let raw_mmdb = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut decoder = GzDecoder::new(&gz[..]);
-            let mut raw = Vec::with_capacity(64 * 1024 * 1024);
-            let mut limited = (&mut decoder).take((MAX_ATLAS_RAW_BYTES + 1) as u64);
-            limited
-                .read_to_end(&mut raw)
-                .map_err(|e| MonarrError::Parse(format!("failed decompressing MMDB: {e}")))?;
-            if raw.len() > MAX_ATLAS_RAW_BYTES {
-                return Err(MonarrError::Parse(
-                    "decompressed MMDB exceeds safety limit".into(),
-                ));
-            }
-            Ok(raw)
+        let gz_src = gz_tmp_path.clone();
+        let raw_dst = tmp_path.clone();
+        tokio::task::spawn_blocking(move || {
+            decompress_gz_file_bounded(&gz_src, &raw_dst, MAX_ATLAS_RAW_BYTES)
         })
         .await
-        .map_err(|e| MonarrError::Internal(format!("decompression task failed: {e}")))??;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&gz_tmp_path);
+            let _ = std::fs::remove_file(&tmp_path);
+            MonarrError::Internal(format!("decompression task failed: {e}"))
+        })??;
 
-        // Validate MMDB header & tree structure before touching disk.
-        let reader = MmdbReader::from_bytes(raw_mmdb.clone())?;
+        // Validate MMDB header & tree structure via file-backed pread without loading into RAM.
+        if let Err(e) = MmdbReader::from_file(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
 
-        let target_path = geoip_dir.join("dbip-city-lite.mmdb");
-        let tmp_path = geoip_dir.join("dbip-city-lite.mmdb.tmp");
-        write_atomic(&tmp_path, &target_path, &raw_mmdb)?;
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
 
+        let reader = MmdbReader::from_file(&target_path)?;
         self.resolver
             .reload_city_from_reader(reader, Some(target_path.display().to_string()));
 
@@ -781,10 +817,35 @@ impl GlobeService {
     }
 }
 
-fn write_atomic(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(tmp_path, bytes)?;
-    std::fs::rename(tmp_path, final_path)?;
-    Ok(())
+fn decompress_gz_file_bounded(
+    gz_path: &Path,
+    out_path: &Path,
+    max_raw_bytes: usize,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let gz_file = std::fs::File::open(gz_path)?;
+        let reader = BufReader::with_capacity(64 * 1024, gz_file);
+        let decoder = GzDecoder::new(reader);
+        let mut limited = decoder.take((max_raw_bytes as u64).saturating_add(1));
+
+        let out_file = std::fs::File::create(out_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let copied = std::io::copy(&mut limited, &mut writer)
+            .map_err(|e| MonarrError::Parse(format!("failed decompressing MMDB: {e}")))?;
+        writer.flush()?;
+        if copied > max_raw_bytes as u64 {
+            return Err(MonarrError::Parse(
+                "decompressed MMDB exceeds safety limit".into(),
+            ));
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(gz_path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    result
 }
 
 fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState {
@@ -798,5 +859,53 @@ fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState 
         GlobePeerState::Snubbed
     } else {
         GlobePeerState::Choked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn decompress_gz_file_bounded_streams_and_cleans_up_temp_files() {
+        let base = std::env::temp_dir().join(format!("monarr_globe_gz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let gz_path = base.join("valid.mmdb.gz.part");
+        let out_path = base.join("valid.mmdb.tmp");
+        {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"hello-mmdb-stream-payload").unwrap();
+            std::fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        }
+        decompress_gz_file_bounded(&gz_path, &out_path, 1024).unwrap();
+        assert!(!gz_path.exists());
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"hello-mmdb-stream-payload");
+
+        // Oversize stream fails and removes both temp files.
+        let gz_over = base.join("over.mmdb.gz.part");
+        let out_over = base.join("over.mmdb.tmp");
+        {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&vec![0x42u8; 64]).unwrap();
+            std::fs::write(&gz_over, enc.finish().unwrap()).unwrap();
+        }
+        let err = decompress_gz_file_bounded(&gz_over, &out_over, 32).unwrap_err();
+        assert!(err.to_string().contains("safety limit"));
+        assert!(!gz_over.exists());
+        assert!(!out_over.exists());
+
+        // Corrupt gzip stream fails and removes both temp files.
+        let gz_bad = base.join("bad.mmdb.gz.part");
+        let out_bad = base.join("bad.mmdb.tmp");
+        std::fs::write(&gz_bad, b"not-a-gzip-stream").unwrap();
+        assert!(decompress_gz_file_bounded(&gz_bad, &out_bad, 1024).is_err());
+        assert!(!gz_bad.exists());
+        assert!(!out_bad.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
