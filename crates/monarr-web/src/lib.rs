@@ -405,17 +405,16 @@ impl WebReadCache {
         &self,
         st: &WebAppState,
         hash: Option<&str>,
-        backend: Option<&str>,
     ) -> Result<Arc<Value>> {
-        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
+        if !is_cacheable_globe_hash(hash) {
             let _permit = self.acquire_heavy().await?;
-            return st.control.globe_snapshot(hash, backend).await.map(Arc::new);
+            return st.control.globe_snapshot(hash).await.map(Arc::new);
         }
-        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
-        let slot = Self::slot_for_key(&self.globe_snapshots, &key, Duration::from_millis(750));
+        let key = hash.unwrap_or("__all__");
+        let slot = Self::slot_for_key(&self.globe_snapshots, key, Duration::from_millis(750));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            st.control.globe_snapshot(hash, backend).await
+            st.control.globe_snapshot(hash).await
         })
         .await
     }
@@ -424,18 +423,17 @@ impl WebReadCache {
         &self,
         st: &WebAppState,
         hash: Option<&str>,
-        backend: Option<&str>,
     ) -> Result<Arc<Bytes>> {
-        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
-            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
+        if !is_cacheable_globe_hash(hash) {
+            let val = self.get_globe_snapshot_val(st, hash).await?;
             let raw =
                 serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
         }
-        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
-        let slot = Self::slot_for_key(&self.globe_snapshot_json, &key, Duration::from_millis(750));
+        let key = hash.unwrap_or("__all__");
+        let slot = Self::slot_for_key(&self.globe_snapshot_json, key, Duration::from_millis(750));
         slot.get_or_fetch(|| async {
-            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
+            let val = self.get_globe_snapshot_val(st, hash).await?;
             let raw =
                 serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
@@ -544,22 +542,6 @@ fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
     hash.is_none_or(|h| {
         let t = h.trim();
         t.is_empty() || (t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
-}
-
-fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
-    backend.is_none_or(|b| {
-        matches!(
-            b.trim().to_ascii_lowercase().as_str(),
-            "" | "all"
-                | "qbittorrent"
-                | "qbit"
-                | "native_bt"
-                | "native-bt"
-                | "monarr_bt"
-                | "monarr-bt"
-                | "transmission"
-        )
     })
 }
 
