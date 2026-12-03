@@ -273,6 +273,12 @@ impl MonarrRuntime {
         let email_events = events.clone();
         let triage_events = events.clone();
         let globe = crate::globe::GlobeService::init(&cfg);
+        if cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none() {
+            let globe_wan = globe.clone();
+            tokio::spawn(async move {
+                let _ = globe_wan.detect_wan_home(false).await;
+            });
+        }
         let registry = ModuleRegistry::new(events.clone(), cancel);
 
         #[cfg(feature = "indexers")]
@@ -4922,6 +4928,11 @@ impl ControlPlane for MonarrRuntime {
         backend: Option<&str>,
     ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
+        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
+            && !self.globe.has_auto_home()
+        {
+            let _ = self.globe.detect_wan_home(false).await;
+        }
         #[cfg(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -4954,7 +4965,12 @@ impl ControlPlane for MonarrRuntime {
 
     async fn globe_status(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
-        let home = crate::globe::GlobeService::home_anchor(&cfg);
+        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
+            && !self.globe.has_auto_home()
+        {
+            let _ = self.globe.detect_wan_home(false).await;
+        }
+        let home = self.globe.home_anchor(&cfg);
         let atlas = self.globe.atlas_status();
         Ok(json!({
             "enabled": cfg.globe.enabled,
@@ -4973,7 +4989,12 @@ impl ControlPlane for MonarrRuntime {
         backend: Option<&str>,
     ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
-        let home = crate::globe::GlobeService::home_anchor(&cfg);
+        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
+            && !self.globe.has_auto_home()
+        {
+            let _ = self.globe.detect_wan_home(false).await;
+        }
+        let home = self.globe.home_anchor(&cfg);
         let hash_opt = info_hash.map(|s| s.to_string());
         let backend_opt = crate::globe::parse_backend_filter(backend)
             .map(|k| crate::globe::backend_key(k).to_string());
@@ -5057,7 +5078,23 @@ impl ControlPlane for MonarrRuntime {
             cfg.globe.home_label = final_label;
         }
         let cfg = self.config.read().await.clone();
-        serde_json::to_value(crate::globe::GlobeService::home_anchor(&cfg))
+        serde_json::to_value(self.globe.home_anchor(&cfg))
+            .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn globe_reset_home(&self) -> Result<Value> {
+        self.db
+            .set_kv("globe:home", &serde_json::Value::Null)
+            .await?;
+        {
+            let mut cfg = self.config.write().await;
+            cfg.globe.home_lat = None;
+            cfg.globe.home_lon = None;
+            cfg.globe.home_label = "Local Node".to_string();
+        }
+        let _ = self.globe.detect_wan_home(true).await;
+        let cfg = self.config.read().await.clone();
+        serde_json::to_value(self.globe.home_anchor(&cfg))
             .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 

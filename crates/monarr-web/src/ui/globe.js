@@ -1499,6 +1499,7 @@
                 this._syncControls();
                 break;
               case 'startDropPin': this.startDropPin(); break;
+              case 'resetHomeWan': this.resetHomeToWan(); break;
               case 'searchHomeLocation': this.searchHomeLocation(true); break;
               case 'saveHome': {
                 const lat = document.getElementById('globe-home-lat')?.value;
@@ -1948,6 +1949,29 @@
         this._syncControls();
       } catch (e) {
         this._toast('Failed setting home: ' + e.message, 'bad');
+      }
+    }
+
+    async resetHomeToWan() {
+      try {
+        const res = await this._apiJson('/api/v1/globe/home', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ auto: true }),
+        });
+        this.home = res;
+        this.dropPinMode = false;
+        this._initialHomeSnapped = true;
+        const box = document.getElementById('globe-home-search-results');
+        if (box) { box.classList.add('hidden'); box.replaceChildren(); }
+        this.settingsOpen = false;
+        const p = document.getElementById('globe-settings-popover');
+        if (p) p.classList.add('hidden');
+        this._toast(`Anchored to WAN location: ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`, 'ok');
+        this.flyHome();
+        this._syncControls();
+      } catch (e) {
+        this._toast('Failed resolving WAN location: ' + e.message, 'bad');
       }
     }
 
@@ -2647,45 +2671,69 @@
       // 1. Geographic Continent & Country Labels (drawn behind Home/peer pills)
       if (this.layers.geoLabels) {
         const haloCol = pal.light ? 'rgba(241,245,249,0.85)' : 'rgba(6,10,18,0.85)';
-        const geoPlaced = [...reserved];
+        const zoomScale = use2D
+          ? GlobeMath.clamp(w / 1200, 0.85, 1.35)
+          : GlobeMath.clamp(Math.pow(3.2 / Math.max(1.42, this.dist), 0.78), 0.68, 1.88);
+        const geoPlaced = reserved.map((r) => ({
+          x: r.x,
+          y: r.y,
+          hw: (r.w || 110) * 0.5,
+          hh: (r.h || 24) * 0.5,
+        }));
+        const collides = (x, y, hw, hh) =>
+          geoPlaced.some((q) => Math.abs(q.x - x) < (q.hw + hw) && Math.abs(q.y - y) < (q.hh + hh));
 
-        // Continents (visible at overview zoom)
-        if (use2D || this.dist >= 2.65) {
-          ctx.font = '700 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        // Continents (visible at overview zoom, smoothly fading as you zoom in)
+        const contAlpha = use2D ? 0.52 : GlobeMath.clamp((this.dist - 2.45) / 0.65, 0, 1) * 0.54;
+        if (contAlpha > 0.04) {
+          const contPx = GlobeMath.clamp(11.0 * zoomScale, 8.5, 16.0);
+          ctx.font = `700 ${contPx.toFixed(1)}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+          ctx.lineWidth = Math.max(2.2, contPx * 0.25);
+          ctx.strokeStyle = haloCol;
+          ctx.fillStyle = pal.light
+            ? `rgba(51,65,85,${contAlpha.toFixed(2)})`
+            : `rgba(148,163,184,${contAlpha.toFixed(2)})`;
           for (const [cname, lat, lon] of GEO_CONTINENTS) {
             const p = project(lat, lon);
             if (!p || p.y < 95 || p.y > h - 68) continue;
             if (!use2D && p.z < 0.22) continue;
-            if (geoPlaced.some((q) => Math.abs(q.x - p.x) < 92 && Math.abs(q.y - p.y) < 22)) continue;
-            geoPlaced.push({ x: p.x, y: p.y });
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = haloCol;
+            const hw = ctx.measureText(cname).width * 0.5 + contPx * 0.6;
+            const hh = contPx * 0.85;
+            if (collides(p.x, p.y, hw, hh)) continue;
+            geoPlaced.push({ x: p.x, y: p.y, hw, hh });
             ctx.strokeText(cname, p.x, p.y);
-            ctx.fillStyle = pal.light ? 'rgba(51,65,85,0.52)' : 'rgba(148,163,184,0.54)';
             ctx.fillText(cname, p.x, p.y);
           }
         }
 
-        // Countries (zoom-tiered LOD)
+        // Countries (zoom-tiered LOD with zoom-scaled font sizing)
         const maxTier = use2D ? 2 : (this.dist > 3.1 ? 1 : this.dist > 2.25 ? 2 : 3);
-        ctx.font = '500 10.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
+        ctx.strokeStyle = haloCol;
+        ctx.fillStyle = pal.light ? 'rgba(30,41,59,0.74)' : 'rgba(203,213,225,0.72)';
+        let lastTier = 0;
+        let fontPx = 10.5;
         for (const [name, _iso, lat, lon, tier] of GEO_COUNTRIES) {
           if (tier > maxTier) continue;
+          if (tier !== lastTier) {
+            lastTier = tier;
+            const basePx = tier === 1 ? 11.5 : tier === 2 ? 10.0 : 9.0;
+            const weight = tier === 1 ? 600 : 500;
+            fontPx = GlobeMath.clamp(basePx * zoomScale, 7.5, 22.0);
+            ctx.font = `${weight} ${fontPx.toFixed(1)}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+            ctx.lineWidth = Math.max(2.0, fontPx * 0.24);
+          }
           const p = project(lat, lon);
           if (!p || p.y < 95 || p.y > h - 68) continue;
           if (!use2D && p.z < 0.22) continue;
-          const minDx = tier === 1 ? 66 : 58;
-          const minDy = 17;
-          if (geoPlaced.some((q) => Math.abs(q.x - p.x) < minDx && Math.abs(q.y - p.y) < minDy)) continue;
-          geoPlaced.push({ x: p.x, y: p.y });
-          ctx.lineWidth = 2.6;
-          ctx.strokeStyle = haloCol;
+          const tw = ctx.measureText(name).width;
+          const hw = tw * 0.5 + fontPx * 0.55;
+          const hh = fontPx * 0.82;
+          if (collides(p.x, p.y, hw, hh)) continue;
+          geoPlaced.push({ x: p.x, y: p.y, hw, hh });
           ctx.strokeText(name, p.x, p.y);
-          ctx.fillStyle = pal.light ? 'rgba(30,41,59,0.72)' : 'rgba(203,213,225,0.70)';
           ctx.fillText(name, p.x, p.y);
         }
         ctx.textAlign = 'left';
@@ -3041,7 +3089,7 @@
 
       const setupDot = document.getElementById('globe-setup-dot');
       if (setupDot) {
-        const needsSetup = Boolean((this.atlas && !this.atlas.city_loaded) || !this.home?.configured);
+        const needsSetup = Boolean(this.atlas && !this.atlas.city_loaded);
         setupDot.classList.toggle('hidden', !needsSetup);
       }
 
@@ -3255,12 +3303,25 @@
         sel.value = cur;
       }
 
+      const atlasLoaded = Boolean(this.atlas && this.atlas.city_loaded);
+      const atlasWrap = document.getElementById('globe-atlas-install-wrap');
+      if (atlasWrap) atlasWrap.classList.toggle('hidden', atlasLoaded);
       const atlasSt = document.getElementById('globe-atlas-status');
       if (atlasSt && this.atlas) {
-        atlasSt.textContent = this.atlas.city_loaded
-          ? `City/District MMDB Active · ${this.atlas.attribution}`
-          : 'Country Centroid Fallback (click below to enable City/District precision)';
+        atlasSt.textContent = atlasLoaded
+          ? `Active · ${this.atlas.attribution}`
+          : 'Country centroid fallback — install free offline atlas for city precision.';
       }
+      const totalMapped = this.backends.length
+        ? this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0)
+        : (this.stats.mapped_peers || 0);
+      const navBadge = document.getElementById('nav-badge-globe');
+      if (navBadge) {
+        navBadge.textContent = String(totalMapped);
+        navBadge.classList.toggle('hidden', totalMapped <= 0);
+      }
+      const navDot = document.getElementById('nav-globe-dot');
+      if (navDot) navDot.classList.toggle('live', totalMapped > 0);
       const homeLabelIn = document.getElementById('globe-home-label');
       const homeLatIn = document.getElementById('globe-home-lat');
       const homeLonIn = document.getElementById('globe-home-lon');

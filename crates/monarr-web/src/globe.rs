@@ -40,10 +40,14 @@ pub(crate) struct GlobeBanPeerReq {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct GlobeSetHomeReq {
-    lat: f64,
-    lon: f64,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    auto: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,11 +164,18 @@ pub(crate) async fn api_globe_set_home(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st
-        .control
-        .globe_set_home(body.lat, body.lon, body.label)
-        .await
-    {
+    let res = if body.auto {
+        st.control.globe_reset_home().await
+    } else {
+        let (Some(lat), Some(lon)) = (body.lat, body.lon) else {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "lat and lon are required unless auto=true",
+            );
+        };
+        st.control.globe_set_home(lat, lon, body.label).await
+    };
+    match res {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

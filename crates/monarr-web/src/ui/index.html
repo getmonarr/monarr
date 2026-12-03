@@ -635,8 +635,8 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div class="globe-actions">
 <button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">2D Map</button>
 <button id="globe-table-btn" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">Peers</button>
-<button id="globe-settings-btn" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Home Pin &amp; Map Layers">
-<span>Setup</span><span id="globe-setup-dot" class="globe-setup-dot hidden" title="City Atlas or Home Anchor not configured"></span>
+<button id="globe-settings-btn" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Location &amp; Map Layers">
+<span>Setup</span><span id="globe-setup-dot" class="globe-setup-dot hidden" title="Free offline City Atlas not yet installed"></span>
 </button>
 </div>
 </div>
@@ -696,14 +696,20 @@ Google Cloud setup (~2 min): Create an OAuth 2.0 Client ID (type <strong>TVs and
 <div class="subbox view-stack" style="gap:8px;margin-bottom:10px;">
 <div class="small" style="font-weight:600;">Offline City/District Atlas (Zero Peer Leaks)</div>
 <div id="globe-atlas-status" class="small muted">Checking status...</div>
+<div id="globe-atlas-install-wrap" class="view-stack" style="gap:6px;">
 <button id="globe-atlas-dl-btn" class="btn sm primary" type="button" data-gaction="downloadAtlas">Download Free City Atlas (DB-IP Lite)</button>
 <div class="small muted">Or configure <span class="mono">geoip_city_mmdb</span> / <span class="mono">geoip_asn_mmdb</span> in <span class="mono">monarr.toml</span>.</div>
 </div>
+</div>
 <div class="subbox view-stack" style="gap:8px;margin-bottom:10px;">
 <div class="row">
-<span class="small" style="font-weight:600;">Home Anchor (Fuzzy Pin)</span>
-<button id="globe-droppin-btn" class="btn sm" type="button" data-gaction="startDropPin">Click Globe to Place</button>
+<span class="small" style="font-weight:600;">Custom Location Override</span>
+<div class="flex" style="gap:4px;">
+<button id="globe-reset-wan-btn" class="btn sm" type="button" data-gaction="resetHomeWan" title="Reset to automatic WAN gateway location">Use WAN</button>
+<button id="globe-droppin-btn" class="btn sm" type="button" data-gaction="startDropPin">Click Globe</button>
 </div>
+</div>
+<div class="small muted">Uses your WAN gateway location by default. Override only if you want arcs anchored elsewhere.</div>
 <div class="globe-search-wrap">
 <div class="flex" style="gap:6px;">
 <input id="globe-home-search" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" style="flex:1;" aria-label="Search home location" />

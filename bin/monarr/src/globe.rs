@@ -15,13 +15,14 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const MAX_TOKEN_CACHE: usize = 8192;
-const MAX_ATLAS_GZ_BYTES: usize = 120 * 1024 * 1024;
-const MAX_ATLAS_RAW_BYTES: usize = 220 * 1024 * 1024;
+const MAX_ATLAS_GZ_BYTES: usize = 160 * 1024 * 1024;
+const MAX_ATLAS_RAW_BYTES: usize = 320 * 1024 * 1024;
 const DBIP_ATTRIBUTION: &str = "IP Geolocation by DB-IP (https://db-ip.com, CC BY 4.0)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +74,8 @@ pub struct GlobeService {
     prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
     prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
     atlas_download_lock: tokio::sync::Mutex<()>,
+    auto_home: Mutex<Option<GlobeHomeAnchor>>,
+    last_wan_probe: Mutex<Option<Instant>>,
 }
 
 pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
@@ -152,10 +155,12 @@ impl GlobeService {
             prev_live: Mutex::new(HashMap::new()),
             prev_history: Mutex::new(HashMap::new()),
             atlas_download_lock: tokio::sync::Mutex::new(()),
+            auto_home: Mutex::new(None),
+            last_wan_probe: Mutex::new(None),
         })
     }
 
-    pub fn home_anchor(cfg: &MonarrConfig) -> GlobeHomeAnchor {
+    pub fn home_anchor(&self, cfg: &MonarrConfig) -> GlobeHomeAnchor {
         match (cfg.globe.home_lat, cfg.globe.home_lon) {
             (Some(lat), Some(lon))
                 if lat.is_finite()
@@ -170,14 +175,115 @@ impl GlobeService {
                     configured: true,
                 }
             }
-            _ => GlobeHomeAnchor {
-                // Default neutral Atlantic/Prime reference until user places their anchor
-                lat: 40.71,
-                lon: -74.01,
-                label: cfg.globe.home_label.clone(),
-                configured: false,
-            },
+            _ => {
+                if let Some(auto) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
+                    return auto;
+                }
+                GlobeHomeAnchor {
+                    // Fallback until WAN edge resolves or user sets a custom pin
+                    lat: 40.71,
+                    lon: -74.01,
+                    label: cfg.globe.home_label.clone(),
+                    configured: false,
+                }
+            }
         }
+    }
+
+    pub fn has_auto_home(&self) -> bool {
+        self.auto_home
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub async fn detect_wan_home(&self, force: bool) -> Option<GlobeHomeAnchor> {
+        if !force {
+            if let Some(existing) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
+                return Some(existing);
+            }
+            if let Ok(mut guard) = self.last_wan_probe.lock() {
+                if let Some(prev) = *guard {
+                    if prev.elapsed() < Duration::from_secs(300) {
+                        return None;
+                    }
+                }
+                *guard = Some(Instant::now());
+            }
+        } else if let Ok(mut guard) = self.last_wan_probe.lock() {
+            *guard = Some(Instant::now());
+        }
+
+        let http = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .user_agent("Monarr/0.1.0")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "failed constructing HTTP client for WAN home detection");
+                return None;
+            }
+        };
+
+        // Prefer local offline City MMDB when loaded so no geo coordinates are queried externally.
+        if self.resolver.info().city_loaded {
+            if let Some(ip) = fetch_public_wan_ip(&http).await {
+                let loc = self.resolver.resolve(ip, None);
+                if loc.precision == GeoPrecision::City
+                    && (loc.lat.abs() > 0.01 || loc.lon.abs() > 0.01)
+                {
+                    let anchor = GlobeHomeAnchor {
+                        lat: ((loc.lat as f64) * 100.0).round() / 100.0,
+                        lon: ((loc.lon as f64) * 100.0).round() / 100.0,
+                        label: loc.area_label,
+                        configured: true,
+                    };
+                    if let Ok(mut guard) = self.auto_home.lock() {
+                        *guard = Some(anchor.clone());
+                    }
+                    info!(
+                        label = %anchor.label,
+                        lat = anchor.lat,
+                        lon = anchor.lon,
+                        source = "local_mmdb",
+                        "auto-resolved WAN home anchor"
+                    );
+                    return Some(anchor);
+                }
+            }
+        }
+
+        // One-shot HTTPS city lookup when City MMDB is not yet installed or lacked a city record.
+        for url in ["https://ipwho.is/", "https://get.geojs.io/v1/ip/geo.json"] {
+            let Ok(resp) = http.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if let Some(anchor) = parse_wan_geo_json(&val) {
+                if let Ok(mut guard) = self.auto_home.lock() {
+                    *guard = Some(anchor.clone());
+                }
+                info!(
+                    label = %anchor.label,
+                    lat = anchor.lat,
+                    lon = anchor.lon,
+                    source = "wan_geo",
+                    "auto-resolved WAN home anchor"
+                );
+                return Some(anchor);
+            }
+        }
+
+        warn!("unable to auto-resolve WAN home anchor; keeping fallback");
+        None
     }
 
     pub fn atlas_status(&self) -> GlobeAtlasStatus {
@@ -450,7 +556,7 @@ impl GlobeService {
 
         GlobeSnapshot {
             captured_at: Utc::now(),
-            home: Self::home_anchor(cfg),
+            home: self.home_anchor(cfg),
             atlas: self.atlas_status(),
             stats,
             active_backend: backend_filter,
@@ -696,9 +802,13 @@ impl GlobeService {
             &serde_json::Value::String(path_str.clone()),
         )
         .await?;
-        {
+        let is_auto_home = {
             let mut cfg = cfg_lock.write().await;
             cfg.globe.geoip_city_mmdb = Some(target_path);
+            cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()
+        };
+        if is_auto_home {
+            let _ = self.detect_wan_home(true).await;
         }
 
         info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
@@ -862,11 +972,101 @@ fn classify_peer_state(dl_bps: u64, ul_bps: u64, flags: &str) -> GlobePeerState 
     }
 }
 
+async fn fetch_public_wan_ip(http: &reqwest::Client) -> Option<IpAddr> {
+    if let Ok(resp) = http.get("https://1.1.1.1/cdn-cgi/trace").send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Some(ip) = parse_cloudflare_trace_ip(&body) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    if let Ok(resp) = http.get("https://api.ipify.org").send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Ok(ip) = body.trim().parse::<IpAddr>() {
+                    if !monarr_core::is_non_public_ip(ip) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cloudflare_trace_ip(body: &str) -> Option<IpAddr> {
+    for line in body.lines() {
+        if let Some(raw) = line.trim().strip_prefix("ip=") {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                if !monarr_core::is_non_public_ip(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_wan_geo_json(val: &serde_json::Value) -> Option<GlobeHomeAnchor> {
+    if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let parse_coord = |key: &str| -> Option<f64> {
+        let v = val.get(key)?;
+        v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok())
+    };
+    let lat = parse_coord("latitude")?;
+    let lon = parse_coord("longitude")?;
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat.abs() <= 0.01 && lon.abs() <= 0.01)
+    {
+        return None;
+    }
+
+    let city = val
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cc = val
+        .get("country_code")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let country = val
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let label = match (city, cc.as_deref(), country) {
+        (Some(c), Some(code), _) => format!("{c}, {code}"),
+        (Some(c), None, Some(co)) => format!("{c}, {co}"),
+        (Some(c), None, None) => c.to_string(),
+        (None, Some(code), Some(co)) => format!("{co} ({code})"),
+        (None, None, Some(co)) => co.to_string(),
+        _ => "WAN Edge".to_string(),
+    };
+
+    Some(GlobeHomeAnchor {
+        lat: (lat * 100.0).round() / 100.0,
+        lon: (lon * 100.0).round() / 100.0,
+        label,
+        configured: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use serde_json::json;
 
     #[test]
     fn decompress_gz_file_bounded_streams_and_cleans_up_temp_files() {
@@ -907,5 +1107,56 @@ mod tests {
         assert!(!out_bad.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_cloudflare_trace_ip_accepts_public_and_rejects_private() {
+        let body = "fl=21f1\nh=1.1.1.1\nip=181.53.12.90\nts=1700000000\n";
+        assert_eq!(
+            parse_cloudflare_trace_ip(body),
+            Some("181.53.12.90".parse().unwrap())
+        );
+
+        let priv_body = "ip=192.168.1.100\n";
+        assert_eq!(parse_cloudflare_trace_ip(priv_body), None);
+    }
+
+    #[test]
+    fn parse_wan_geo_json_parses_numeric_and_string_coords_and_rounds() {
+        let ipwho = json!({
+            "success": true,
+            "city": "Medellín",
+            "country": "Colombia",
+            "country_code": "CO",
+            "latitude": 6.2442,
+            "longitude": -75.5812
+        });
+        let anchor = parse_wan_geo_json(&ipwho).expect("valid ipwho payload");
+        assert_eq!(anchor.label, "Medellín, CO");
+        assert!((anchor.lat - 6.24).abs() < 1e-6);
+        assert!((anchor.lon - (-75.58)).abs() < 1e-6);
+        assert!(anchor.configured);
+
+        let geojs = json!({
+            "city": "Bogotá",
+            "country": "Colombia",
+            "country_code": "co",
+            "latitude": "4.7110",
+            "longitude": "-74.0721"
+        });
+        let anchor2 = parse_wan_geo_json(&geojs).expect("valid geojs payload");
+        assert_eq!(anchor2.label, "Bogotá, CO");
+        assert!((anchor2.lat - 4.71).abs() < 1e-6);
+        assert!((anchor2.lon - (-74.07)).abs() < 1e-6);
+
+        let null_island = json!({
+            "success": true,
+            "latitude": 0.0,
+            "longitude": 0.0
+        });
+        assert!(parse_wan_geo_json(&null_island).is_none());
+
+        let failed = json!({ "success": false, "latitude": 6.24, "longitude": -75.58 });
+        assert!(parse_wan_geo_json(&failed).is_none());
     }
 }

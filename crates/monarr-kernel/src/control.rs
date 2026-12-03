@@ -598,6 +598,9 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_set_home(&self, _lat: f64, _lon: f64, _label: String) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+    async fn globe_reset_home(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
     async fn globe_download_atlas(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
