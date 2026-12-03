@@ -198,6 +198,20 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <div class="arr-page-body">
 <div id="overview-onboarding-banner" class="onb-overview-banner hidden"></div>
 <div id="overview-kpis" class="kpi-grid"></div>
+<div id="cutover-readiness-card" class="card cutover-card">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;min-width:0;">
+<h2>Cutover Readiness</h2>
+<span id="cutover-mode-pill" class="pill muted">checking...</span>
+<span id="cutover-overall-pill" class="pill muted">Checking</span>
+</div>
+<div class="flex" style="gap:6px;flex-shrink:0;">
+<button id="btn-refresh-cutover" class="btn sm" type="button" onclick="refreshCutoverReadiness()">Refresh</button>
+</div>
+</div>
+<div id="cutover-summary-row" class="cutover-summary-grid"></div>
+<div id="cutover-checks-list" class="cutover-checks-list"></div>
+</div>
 <div id="overview-plex-sessions" class="card hidden">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">

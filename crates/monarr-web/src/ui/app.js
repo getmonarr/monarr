@@ -1116,8 +1116,158 @@
    refreshAssistantIncidents();
    attachHelpBubbles();
    loadOverviewOnboardingBanner();
+   loadCutoverReadiness(false);
   } catch (_) {}
  }
+ function renderCutoverReadiness(data) {
+  const modePill = document.getElementById('cutover-mode-pill');
+  const overallPill = document.getElementById('cutover-overall-pill');
+  const summaryBox = document.getElementById('cutover-summary-row');
+  const checksBox = document.getElementById('cutover-checks-list');
+  if (!modePill || !overallPill || !summaryBox || !checksBox) return;
+  const rawMode = String(data?.mode || 'shadow_locked').toLowerCase();
+  const modeMeta = (rawMode === 'live' || rawMode === 'cutover_active')
+   ? { label: 'cutover_active', tone: 'ok' }
+   : (rawMode === 'canary_shadow'
+    ? { label: 'canary_shadow', tone: 'info' }
+    : { label: 'shadow_read_only', tone: 'warn' });
+  modePill.className = 'pill ' + modeMeta.tone;
+  modePill.textContent = modeMeta.label;
+  modePill.title = 'Raw server policy mode: ' + rawMode;
+
+  const checks = Array.isArray(data?.checks) ? data.checks : [];
+  const order = ['shadow_lock', 'qbittorrent', 'plex_paths', 'guardian', 'bt_whitelist', 'memory_headroom'];
+  const orderedChecks = checks.slice().sort((a, b) => {
+   const ia = order.indexOf(a?.id);
+   const ib = order.indexOf(b?.id);
+   return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+  const blockCount = orderedChecks.filter(c => ['block', 'bad', 'err'].includes(String(c?.status || '').toLowerCase())).length;
+  const warnCount = orderedChecks.filter(c => String(c?.status || '').toLowerCase() === 'warn').length;
+  if (blockCount > 0) {
+   overallPill.className = 'pill bad';
+   overallPill.textContent = 'Attention';
+   overallPill.title = `${blockCount} blocked, ${warnCount} warning(s)`;
+  } else if (warnCount > 0) {
+   overallPill.className = 'pill warn';
+   overallPill.textContent = 'Attention';
+   overallPill.title = `${warnCount} warning(s)`;
+  } else if (orderedChecks.length > 0) {
+   overallPill.className = 'pill ok';
+   overallPill.textContent = 'Ready';
+   overallPill.title = 'All cutover safety interlocks nominal';
+  } else {
+   overallPill.className = 'pill muted';
+   overallPill.textContent = 'Attention';
+   overallPill.title = 'No cutover checks returned';
+  }
+
+  const tv = data?.tv_automation || {};
+  const tvBadge = tv.enabled ? (tv.dry_run ? pill('Dry-Run', 'warn') : pill('Enabled', 'ok')) : pill('Disabled', 'muted');
+  const tvCanaries = Number(tv.canary_count || 0);
+  const tvMeta = `${tv.enabled ? 'Enabled' : 'Off'} · ${tv.dry_run ? 'Dry-Run' : 'Live'} · ${tvCanaries} ${tvCanaries === 1 ? 'canary' : 'canaries'}`;
+
+  const mv = data?.movie_automation || {};
+  const mvBadge = mv.enabled ? (mv.dry_run ? pill('Dry-Run', 'warn') : pill('Enabled', 'ok')) : pill('Disabled', 'muted');
+  const mvCanaries = Number(mv.canary_count || 0);
+  const mvMeta = `${mv.enabled ? 'Enabled' : 'Off'} · ${mv.dry_run ? 'Dry-Run' : 'Live'} · ${mvCanaries} ${mvCanaries === 1 ? 'canary' : 'canaries'}`;
+
+  const qbit = data?.qbittorrent || {};
+  const cats = Array.isArray(qbit.allowed_write_categories) ? qbit.allowed_write_categories : [];
+  const qbitBadge = !qbit.configured
+   ? pill('Unconfigured', 'bad')
+   : (qbit.read_only
+    ? (cats.length > 0 ? pill('Scoped', 'ok') : pill('Read-Only', 'warn'))
+    : pill('Full Write', 'ok'));
+  const qbitMeta = !qbit.configured
+   ? 'qBittorrent not configured'
+   : (cats.length > 0 ? cats.join(', ') : (qbit.read_only ? 'No write categories' : 'All categories'));
+
+  const rssVal = (typeof data?.rss_mib === 'number' && Number.isFinite(data.rss_mib)) ? data.rss_mib : null;
+  const rssPct = rssVal !== null ? Math.min(100, Math.max(0, (rssVal / 256) * 100)) : 0;
+  const rssTone = rssVal === null ? 'muted' : (rssVal >= 180 ? 'bad' : (rssVal >= 140 ? 'warn' : 'ok'));
+  const rssLabel = rssVal !== null ? `${rssVal.toFixed(1)} MiB / 256 MiB` : 'N/A / 256 MiB';
+
+  summaryBox.replaceChildren(
+   el('div', { class: 'cutover-summary-tile' },
+    el('div', { class: 'cutover-summary-top' },
+     el('span', { class: 'cutover-summary-label', text: 'TV Automation' }),
+     tvBadge
+    ),
+    el('div', { class: 'cutover-summary-val', text: tvMeta })
+   ),
+   el('div', { class: 'cutover-summary-tile' },
+    el('div', { class: 'cutover-summary-top' },
+     el('span', { class: 'cutover-summary-label', text: 'Movie Automation' }),
+     mvBadge
+    ),
+    el('div', { class: 'cutover-summary-val', text: mvMeta })
+   ),
+   el('div', { class: 'cutover-summary-tile' },
+    el('div', { class: 'cutover-summary-top' },
+     el('span', { class: 'cutover-summary-label', text: 'qBittorrent Scope' }),
+     qbitBadge
+    ),
+    el('div', { class: 'cutover-summary-val mono', text: qbitMeta, title: qbitMeta })
+   ),
+   el('div', { class: 'cutover-summary-tile' },
+    el('div', { class: 'cutover-summary-top' },
+     el('span', { class: 'cutover-summary-label', text: 'RSS Memory' }),
+     el('span', { class: 'cutover-summary-rss mono', text: rssLabel })
+    ),
+    el('div', { class: 'cutover-rss-track', role: 'progressbar', 'aria-valuenow': String(Math.round(rssPct)), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+     el('div', { class: 'cutover-rss-fill ' + rssTone, style: `width:${rssPct.toFixed(1)}%` })
+    )
+   )
+  );
+
+  if (orderedChecks.length === 0) {
+   checksBox.replaceChildren(el('div', { class: 'empty-state', text: 'No safety interlock checks reported.' }));
+   return;
+  }
+  checksBox.replaceChildren(...orderedChecks.map(c => {
+   const st = String(c?.status || 'warn').toLowerCase();
+   const tone = st === 'ok' ? 'ok' : ((st === 'block' || st === 'bad' || st === 'err') ? 'bad' : 'warn');
+   const stText = st === 'ok' ? 'OK' : ((st === 'block' || st === 'bad' || st === 'err') ? 'BLOCK' : 'WARN');
+   const detail = c?.detail ? String(c.detail) : '-';
+   return el('div', { class: 'cutover-check-row tone-' + tone },
+    el('div', { class: 'cutover-check-main' },
+     pill(stText, tone),
+     el('span', { class: 'cutover-check-label', text: c?.label || c?.id || 'Check' })
+    ),
+    el('div', { class: 'cutover-check-detail mono', title: detail, text: detail })
+   );
+  }));
+ }
+ async function loadCutoverReadiness(manual = false) {
+  const btn = document.getElementById('btn-refresh-cutover');
+  const modePill = document.getElementById('cutover-mode-pill');
+  const overallPill = document.getElementById('cutover-overall-pill');
+  const checksBox = document.getElementById('cutover-checks-list');
+  if (btn) btn.disabled = true;
+  try {
+   const data = await apiJson('/api/v1/system/cutover-readiness');
+   renderCutoverReadiness(data);
+   if (manual) toast('Cutover readiness refreshed.', 'ok');
+  } catch (err) {
+   if (modePill) {
+    modePill.className = 'pill muted';
+    modePill.textContent = 'unavailable';
+   }
+   if (overallPill) {
+    overallPill.className = 'pill bad';
+    overallPill.textContent = 'Attention';
+   }
+   if (checksBox) {
+    checksBox.replaceChildren(
+     el('div', { class: 'small muted', text: 'Unable to load cutover readiness: ' + String(err?.message || err || 'request failed') })
+    );
+   }
+  } finally {
+   if (btn) btn.disabled = false;
+  }
+ }
+ window.refreshCutoverReadiness = () => loadCutoverReadiness(true);
  const MODULE_TAB_MAP = {
   indexers: 'indexers',
   'bt-external': 'transfers',
