@@ -216,18 +216,41 @@ enum FeedsCommands {
         /// Optional path to subscriptions/tvdl YAML
         #[arg(long)]
         tvdl: Option<PathBuf>,
+        /// Optional path to existing downloaded media root to seed/match
+        #[arg(long)]
+        scan_existing: Option<PathBuf>,
+        /// Optional path to ytdl-sub archive directory
+        #[arg(long)]
+        archive_dir: Option<PathBuf>,
         /// Persist imported presets/subscriptions (omit for dry-run preview)
         #[arg(long)]
         apply: bool,
     },
     /// List YouTube / ytdl-sub presets as JSON
     Presets,
-    /// List RSS feeds, inspect items (--feed-id), or poll a feed (--poll)
+    /// List RSS feeds, inspect items (--feed-id), poll a feed (--poll), or add a feed (`rss add <url>`)
     Rss {
         #[arg(long)]
         feed_id: Option<String>,
         #[arg(long)]
         poll: Option<String>,
+        #[command(subcommand)]
+        action: Option<RssFeedCommands>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RssFeedCommands {
+    /// Add a new RSS / Atom / Podcast feed subscription
+    Add {
+        /// Feed URL
+        url: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        preset_id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1218,29 +1241,57 @@ async fn async_main() -> Result<()> {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
             let out = match action {
-                FeedsCommands::ImportYtdlSub { file, tvdl, apply } => {
-                    let yaml = tokio::fs::read_to_string(&file).await?;
-                    let tvdl_yaml = match tvdl {
-                        Some(p) => Some(tokio::fs::read_to_string(&p).await?),
-                        None => None,
+                FeedsCommands::ImportYtdlSub {
+                    file,
+                    tvdl,
+                    scan_existing,
+                    archive_dir,
+                    apply,
+                } => {
+                    let config_yaml = tokio::fs::read_to_string(&file).await?;
+                    let subscriptions_yaml = match tvdl {
+                        Some(p) => tokio::fs::read_to_string(&p).await?,
+                        None => String::new(),
                     };
                     rt.youtube_import_ytdl_sub(serde_json::json!({
-                        "yaml": yaml,
-                        "tvdl_yaml": tvdl_yaml,
+                        "config_yaml": config_yaml,
+                        "subscriptions_yaml": subscriptions_yaml,
+                        "scan_existing_root": scan_existing,
+                        "archive_dir": archive_dir,
                         "dry_run": !apply,
                     }))
                     .await?
                 }
                 FeedsCommands::Presets => rt.youtube_list_presets().await?,
-                FeedsCommands::Rss { feed_id, poll } => {
-                    if let Some(id) = poll {
-                        rt.rss_poll_feed(&id).await?
-                    } else if let Some(id) = feed_id {
-                        rt.rss_list_items(&id, None).await?
-                    } else {
-                        rt.rss_list_feeds().await?
+                FeedsCommands::Rss {
+                    feed_id,
+                    poll,
+                    action,
+                } => match action {
+                    Some(RssFeedCommands::Add {
+                        url,
+                        title,
+                        preset_id,
+                        dry_run,
+                    }) => {
+                        rt.rss_add_feed(serde_json::json!({
+                            "feed_url": url,
+                            "title": title,
+                            "preset_id": preset_id,
+                            "dry_run": dry_run,
+                        }))
+                        .await?
                     }
-                }
+                    None => {
+                        if let Some(id) = poll {
+                            rt.rss_poll_feed(&id).await?
+                        } else if let Some(id) = feed_id {
+                            rt.rss_list_items(&id, None).await?
+                        } else {
+                            rt.rss_list_feeds().await?
+                        }
+                    }
+                },
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
