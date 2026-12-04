@@ -4,6 +4,7 @@ use ring::hmac;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::{Notify, Semaphore};
@@ -192,6 +193,29 @@ pub struct ArtworkStore {
     hmac_key: hmac::Key,
     fetch_sem: Arc<Semaphore>,
     in_flight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    writes_since_prune: Arc<AtomicU64>,
+    bytes_since_prune: Arc<AtomicU64>,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.key)
+                .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
 }
 
 impl ArtworkStore {
@@ -209,6 +233,8 @@ impl ArtworkStore {
             hmac_key: key,
             fetch_sem: Arc::new(Semaphore::new(4)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            writes_since_prune: Arc::new(AtomicU64::new(0)),
+            bytes_since_prune: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -398,11 +424,19 @@ impl ArtworkStore {
         std::fs::write(&tmp_meta, content_type.as_bytes())?;
         std::fs::rename(&tmp_data, &data_path)?;
         std::fs::rename(&tmp_meta, &meta_path)?;
-        let _ = self.prune_if_over_quota();
+        let written = bytes.len() as u64;
+        let prev_writes = self.writes_since_prune.fetch_add(1, Ordering::Relaxed);
+        let prev_bytes = self.bytes_since_prune.fetch_add(written, Ordering::Relaxed);
+        let byte_thresh = (self.max_bytes / 16).clamp(1, 8 * 1024 * 1024);
+        if prev_writes.saturating_add(1) >= 32 || prev_bytes.saturating_add(written) >= byte_thresh {
+            let _ = self.prune_if_over_quota();
+        }
         Ok(())
     }
 
     pub fn prune_if_over_quota(&self) -> Result<usize> {
+        self.writes_since_prune.store(0, Ordering::Relaxed);
+        self.bytes_since_prune.store(0, Ordering::Relaxed);
         let entries = std::fs::read_dir(&self.dir)?;
         let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total_bytes: u64 = 0;
@@ -447,6 +481,35 @@ impl ArtworkStore {
         &self.dir
     }
 
+    pub async fn read_cached_async(&self, cache_key: &str) -> Option<(Vec<u8>, String)> {
+        let this = self.clone();
+        let key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || this.read_cached(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn write_cached_async(
+        &self,
+        cache_key: &str,
+        bytes: Vec<u8>,
+        content_type: String,
+    ) -> Result<()> {
+        let this = self.clone();
+        let key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || this.write_cached(&key, &bytes, &content_type))
+            .await
+            .map_err(|e| MonarrError::Storage(format!("artwork write task failed: {e}")))?
+    }
+
+    pub async fn prune_if_over_quota_async(&self) -> Result<usize> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.prune_if_over_quota())
+            .await
+            .map_err(|e| MonarrError::Storage(format!("artwork prune task failed: {e}")))?
+    }
+
     /// Fetch from disk cache or upstream fetcher closure with single-flight coalescing,
     /// concurrency cap, magic-byte validation, and atomic cache write.
     pub async fn get_or_fetch<F, Fut>(&self, cache_key: &str, fetcher: F) -> Result<(Vec<u8>, String)>
@@ -454,14 +517,14 @@ impl ArtworkStore {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Vec<u8>, String)>>,
     {
-        if let Some(hit) = self.read_cached(cache_key) {
+        if let Some(hit) = self.read_cached_async(cache_key).await {
             return Ok(hit);
         }
 
         let mut fetcher_opt = Some(fetcher);
         loop {
             let (notify, is_leader) = {
-                let mut guard = self.in_flight.lock().expect("artwork inflight lock");
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = guard.get(cache_key) {
                     (existing.clone(), false)
                 } else {
@@ -472,8 +535,19 @@ impl ArtworkStore {
             };
 
             if !is_leader {
-                notify.notified().await;
-                if let Some(hit) = self.read_cached(cache_key) {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let still_in_flight = {
+                    let guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get(cache_key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &notify))
+                };
+                if still_in_flight {
+                    notified.await;
+                }
+                if let Some(hit) = self.read_cached_async(cache_key).await {
                     return Ok(hit);
                 }
                 if fetcher_opt.is_none() {
@@ -484,40 +558,44 @@ impl ArtworkStore {
                 continue;
             }
 
+            // Guard ensures `cache_key` is removed and waiters are woken even if this future
+            // is cancelled/dropped mid-flight.
+            let _inflight_guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                key: cache_key.to_string(),
+                notify: Arc::clone(&notify),
+            };
+
             let Some(run_fn) = fetcher_opt.take() else {
-                let mut guard = self.in_flight.lock().expect("artwork inflight lock");
-                guard.remove(cache_key);
-                notify.notify_waiters();
                 return Err(MonarrError::Internal(
                     "artwork fetcher missing on leader".into(),
                 ));
             };
 
-            let res = async {
-                let _permit = self
-                    .fetch_sem
-                    .acquire()
-                    .await
-                    .map_err(|_| MonarrError::Internal("artwork semaphore closed".into()))?;
-                let (bytes, fetched_ct) = run_fn().await?;
-                let verified_ct = validate_image_magic(&bytes)
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| {
-                        MonarrError::Parse(format!(
-                            "upstream artwork rejected by image magic check (reported '{fetched_ct}')"
-                        ))
-                    })?;
-                let _ = self.write_cached(cache_key, &bytes, &verified_ct);
-                Ok((bytes, verified_ct))
-            }
-            .await;
+            let _permit = self
+                .fetch_sem
+                .acquire()
+                .await
+                .map_err(|_| MonarrError::Internal("artwork semaphore closed".into()))?;
+            let (bytes, fetched_ct) = run_fn().await?;
+            let verified_ct = validate_image_magic(&bytes)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    MonarrError::Parse(format!(
+                        "upstream artwork rejected by image magic check (reported '{fetched_ct}')"
+                    ))
+                })?;
+            let this = self.clone();
+            let key = cache_key.to_string();
+            let ct = verified_ct.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let _ = this.write_cached(&key, &bytes, &ct);
+                bytes
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("artwork write task failed: {e}")))?;
 
-            {
-                let mut guard = self.in_flight.lock().expect("artwork inflight lock");
-                guard.remove(cache_key);
-            }
-            notify.notify_waiters();
-            return res;
+            return Ok((bytes, verified_ct));
         }
     }
 }
@@ -611,5 +689,70 @@ mod tests {
         );
         let (_, ct) = read_sidecar_bytes(&poster).unwrap();
         assert_eq!(ct, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn get_or_fetch_cleans_up_inflight_when_leader_cancelled() {
+        let dir = tempdir().unwrap();
+        let store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let s1 = store.clone();
+        let started1 = Arc::clone(&started);
+        let gate1 = Arc::clone(&gate);
+        let leader = tokio::spawn(async move {
+            s1.get_or_fetch("cancelled-key", || async move {
+                started1.notify_one();
+                gate1.notified().await;
+                Ok((vec![0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg".to_string()))
+            })
+            .await
+        });
+
+        started.notified().await;
+
+        let s2 = store.clone();
+        let follower = tokio::spawn(async move {
+            s2.get_or_fetch("cancelled-key", || async move {
+                Ok((vec![0xFF, 0xD8, 0xFF, 0xE1], "image/jpeg".to_string()))
+            })
+            .await
+        });
+
+        // Give follower a moment to register on the in-flight Notify, then cancel the leader.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        leader.abort();
+
+        let (bytes, ct) = tokio::time::timeout(std::time::Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not deadlock after leader cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ct, "image/jpeg");
+        assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE1]);
+        assert!(store.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn write_cached_throttles_prune_until_threshold() {
+        let dir = tempdir().unwrap();
+        let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
+        store.set_max_bytes_for_test(1600);
+        // Byte threshold is 1600 / 16 = 100 bytes.
+        // Pre-seed k0 directly on disk so only throttled pruning can evict it.
+        store.write_cached("k0", &vec![1u8; 1550], "image/jpeg").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 40-byte write stays below both 32 writes and 100-byte threshold: prune should NOT run yet.
+        store.write_cached("k1", &vec![2u8; 40], "image/jpeg").unwrap();
+        assert!(store.read_cached("k0").is_some());
+
+        // Another 70-byte write crosses 110 >= 100 bytes: prune triggers and evicts k0.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.write_cached("k2", &vec![3u8; 70], "image/jpeg").unwrap();
+        assert!(store.read_cached("k0").is_none());
+        assert!(store.read_cached("k1").is_some());
+        assert!(store.read_cached("k2").is_some());
     }
 }

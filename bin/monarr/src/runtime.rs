@@ -129,6 +129,50 @@ pub struct IrcBridgeTelemetry {
     pub last_error: Option<String>,
 }
 
+const ARTWORK_ENRICHMENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(crate) struct ArtworkEnrichmentCache {
+    state: std::sync::Mutex<(u64, Option<(std::time::Instant, Value)>)>,
+    build_lock: tokio::sync::Mutex<()>,
+}
+
+impl ArtworkEnrichmentCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, None)),
+            build_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+
+    fn get_fresh(&self) -> Option<Value> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.as_ref().and_then(|(ts, val)| {
+            if ts.elapsed() < ARTWORK_ENRICHMENT_CACHE_TTL {
+                Some(val.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn store_if_gen(&self, expected_gen: u64, val: Value) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some((std::time::Instant::now(), val));
+        }
+    }
+}
+
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
@@ -138,6 +182,9 @@ pub struct MonarrRuntime {
     pub registry: ModuleRegistry,
     pub globe: Arc<crate::globe::GlobeService>,
     pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
+    pub http_client: reqwest::Client,
+    pub http_client_no_proxy: reqwest::Client,
+    artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
 
     #[cfg(feature = "indexers")]
     pub indexers: IndexerHub,
@@ -862,6 +909,16 @@ impl MonarrRuntime {
             .await;
 
         let irc_bridge_telemetry = Arc::new(std::sync::Mutex::new(IrcBridgeTelemetry::default()));
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| MonarrError::Internal(format!("http client init failed: {e}")))?;
+        let http_client_no_proxy = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .map_err(|e| MonarrError::Internal(format!("no-proxy http client init failed: {e}")))?;
+        let artwork_enrichment_cache = Arc::new(ArtworkEnrichmentCache::new());
         let runtime = Arc::new(Self {
             config: shared_cfg,
             db,
@@ -871,6 +928,9 @@ impl MonarrRuntime {
             registry: registry.clone(),
             globe,
             irc_bridge_telemetry,
+            http_client,
+            http_client_no_proxy,
+            artwork_enrichment_cache,
             #[cfg(feature = "indexers")]
             indexers,
             #[cfg(feature = "indexers")]
@@ -1980,6 +2040,43 @@ fn parse_loopback_port(raw_url: &str) -> Option<u16> {
     }
 }
 
+fn parse_url_port(raw_url: &str) -> Option<u16> {
+    reqwest::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+}
+
+async fn probe_url_http(client: &reqwest::Client, url: &str) -> LocalProbeOutcome {
+    match client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let reachable = (200..400).contains(&code) || code == 401 || code == 403;
+            let body = if code == 200 {
+                resp.text().await.ok()
+            } else {
+                None
+            };
+            LocalProbeOutcome {
+                reachable,
+                status_code: Some(code),
+                body,
+                error: None,
+            }
+        }
+        Err(e) => LocalProbeOutcome {
+            reachable: false,
+            status_code: None,
+            body: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
 fn arr_kind_for_slug(slug: &str) -> Option<ArrAppKind> {
     match slug {
         "prowlarr" => Some(ArrAppKind::Prowlarr),
@@ -3080,7 +3177,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn discover_local_arr(&self) -> Result<Value> {
-        let (arr_sync, has_qbit, has_plex) = {
+        let (arr_sync, qb_urls, qb_ids, has_qbit, plex_url, has_plex) = {
             let cfg = self.config.read().await;
             let eff_plex = cfg.effective_plex_config();
             let plex_ok = eff_plex
@@ -3088,12 +3185,63 @@ impl ControlPlane for MonarrRuntime {
                 .as_ref()
                 .is_some_and(|u| !u.trim().is_empty())
                 && eff_plex.token.as_ref().is_some_and(|t| !t.is_empty());
+            let mut qb_urls = Vec::new();
+            let mut qb_ids = Vec::new();
+            if let Some(ref qb) = cfg.clients.qbittorrent {
+                if !qb.url.trim().is_empty() {
+                    qb_urls.push(qb.url.trim().to_string());
+                }
+                qb_ids.push(
+                    qb.id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "default".to_string()),
+                );
+            }
+            for qb in &cfg.clients.qbittorrent_instances {
+                if !qb.url.trim().is_empty() {
+                    qb_urls.push(qb.url.trim().to_string());
+                }
+                qb_ids.push(
+                    qb.id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "instance".to_string()),
+                );
+            }
             (
                 cfg.arr_sync.clone(),
+                qb_urls,
+                qb_ids,
                 cfg.clients.qbittorrent.is_some() || !cfg.clients.qbittorrent_instances.is_empty(),
+                eff_plex.url.clone(),
                 plex_ok,
             )
         };
+
+        #[cfg(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        let qbit_live = self
+            .transfers
+            .client_versions()
+            .await
+            .into_iter()
+            .find(|c| {
+                c.backend == monarr_core::TransferBackendKind::Qbittorrent && c.reachable
+            });
+        #[cfg(not(any(
+            feature = "bt-native",
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        )))]
+        let qbit_live: Option<monarr_core::ClientVersionInfo> = None;
 
         struct TargetSpec {
             id: &'static str,
@@ -3237,10 +3385,20 @@ impl ControlPlane for MonarrRuntime {
                 })
                 .unwrap_or_default();
 
-            let probe_port = arr_matches
-                .iter()
-                .find_map(|s| parse_loopback_port(&s.url))
-                .unwrap_or(spec.default_port);
+            let probe_port = match spec.id {
+                "qbittorrent" => qb_urls
+                    .first()
+                    .and_then(|u| parse_url_port(u))
+                    .unwrap_or(spec.default_port),
+                "plex" => plex_url
+                    .as_deref()
+                    .and_then(parse_url_port)
+                    .unwrap_or(spec.default_port),
+                _ => arr_matches
+                    .iter()
+                    .find_map(|s| parse_loopback_port(&s.url))
+                    .unwrap_or(spec.default_port),
+            };
 
             let api_key = arr_matches
                 .iter()
@@ -3252,16 +3410,58 @@ impl ControlPlane for MonarrRuntime {
                 "plex" => has_plex,
                 _ => !arr_matches.is_empty(),
             };
-            let configured_ids: Vec<String> = arr_matches.iter().map(|s| s.id.clone()).collect();
+            let configured_ids: Vec<String> = match spec.id {
+                "qbittorrent" => qb_ids.clone(),
+                _ => arr_matches.iter().map(|s| s.id.clone()).collect(),
+            };
+            let qb_url_opt = if spec.id == "qbittorrent" {
+                qb_urls.first().cloned()
+            } else {
+                None
+            };
+            let qb_live_opt = if spec.id == "qbittorrent" {
+                qbit_live.clone()
+            } else {
+                None
+            };
+            let plex_url_opt = if spec.id == "plex" {
+                plex_url.clone()
+            } else {
+                None
+            };
+            let http_no_proxy = self.http_client_no_proxy.clone();
 
             join_set.spawn(async move {
-                let ping = probe_local_http(probe_port, spec.ping_path, None).await;
                 let mut version: Option<String> = None;
+                let ping = if let Some(live) = qb_live_opt {
+                    let v = live.app_version.trim();
+                    if !v.is_empty() && v != "unknown" {
+                        version = Some(v.to_string());
+                    }
+                    LocalProbeOutcome {
+                        reachable: true,
+                        status_code: Some(200),
+                        body: version.clone(),
+                        error: None,
+                    }
+                } else if let Some(ref base) = qb_url_opt {
+                    let url = format!("{}{}", base.trim_end_matches('/'), spec.ping_path);
+                    probe_url_http(&http_no_proxy, &url).await
+                } else if let Some(ref base) = plex_url_opt {
+                    if parse_loopback_port(base).is_none() {
+                        let url = format!("{}{}", base.trim_end_matches('/'), spec.ping_path);
+                        probe_url_http(&http_no_proxy, &url).await
+                    } else {
+                        probe_local_http(probe_port, spec.ping_path, None).await
+                    }
+                } else {
+                    probe_local_http(probe_port, spec.ping_path, None).await
+                };
 
-                if spec.id == "qbittorrent" && ping.status_code == Some(200) {
+                if spec.id == "qbittorrent" && version.is_none() && ping.status_code == Some(200) {
                     if let Some(ref b) = ping.body {
                         let v = b.trim();
-                        if !v.is_empty() && v.len() <= 64 {
+                        if !v.is_empty() && v.len() <= 64 && !v.starts_with('<') {
                             version = Some(v.to_string());
                         }
                     }
@@ -3269,7 +3469,7 @@ impl ControlPlane for MonarrRuntime {
                     if let Some(ref b) = ping.body {
                         version = extract_xml_attr(b, "version");
                     }
-                } else if ping.reachable {
+                } else if spec.id != "qbittorrent" && ping.reachable {
                     if let (Some(key), Some(status_path)) =
                         (api_key.as_deref(), arr_status_path_for_slug(spec.id))
                     {
@@ -4610,7 +4810,9 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn wanted_missing(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
-        self.media.list_wanted_missing(kind).await
+        let mut val = self.media.list_wanted_missing(kind).await?;
+        deduplicate_wanted_payload(&mut val);
+        Ok(val)
     }
 
     #[cfg(any(
@@ -4621,7 +4823,9 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-subtitles"
     ))]
     async fn wanted_cutoff(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
-        self.media.list_wanted_cutoff(kind).await
+        let mut val = self.media.list_wanted_cutoff(kind).await?;
+        deduplicate_wanted_payload(&mut val);
+        Ok(val)
     }
 
     #[cfg(any(
@@ -4636,7 +4840,9 @@ impl ControlPlane for MonarrRuntime {
         kind: Option<monarr_core::MediaKind>,
         stage: Option<&str>,
     ) -> Result<Value> {
-        self.media.list_wanted_unreleased(kind, stage).await
+        let mut val = self.media.list_wanted_unreleased(kind, stage).await?;
+        deduplicate_wanted_payload(&mut val);
+        Ok(val)
     }
 
     #[cfg(any(
@@ -6015,21 +6221,17 @@ impl ControlPlane for MonarrRuntime {
             .assistant_url
             .clone()
             .unwrap_or_else(|| "http://127.0.0.1:8788".into());
-        let assistant_health = match reqwest::Client::builder()
+        let assistant_health = match self
+            .http_client
+            .get(format!("{}/health", assistant_url.trim_end_matches('/')))
             .timeout(std::time::Duration::from_secs(3))
-            .build()
+            .send()
+            .await
         {
-            Ok(client) => match client
-                .get(format!("{}/health", assistant_url.trim_end_matches('/')))
-                .send()
+            Ok(resp) => resp
+                .json::<Value>()
                 .await
-            {
-                Ok(resp) => resp
-                    .json::<Value>()
-                    .await
-                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
-                Err(e) => json!({ "ok": false, "error": e.to_string() }),
-            },
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         };
         let assistant_ready = assistant_health.get("ok").and_then(Value::as_bool) == Some(true);
@@ -7450,22 +7652,33 @@ impl ControlPlane for MonarrRuntime {
             dedicated_plex_configured || media_plex_configured || effective_plex_configured;
         let plex_tv_sections_count = cfg.media.resolved_plex_tv_section_ids().len();
         let plex_movie_sections_count = cfg.media.resolved_plex_movie_section_ids().len();
-        let configured_media_roots: Vec<&std::path::PathBuf> =
+        let configured_media_roots: Vec<std::path::PathBuf> =
             if !cfg.storage.media_roots.is_empty() {
-                cfg.storage.media_roots.iter().collect()
+                cfg.storage.media_roots.clone()
             } else if !cfg.media.discovery_roots.is_empty() {
-                cfg.media.discovery_roots.iter().collect()
+                cfg.media.discovery_roots.clone()
             } else {
-                vec![&cfg.media.tv_root, &cfg.media.movie_root]
+                vec![cfg.media.tv_root.clone(), cfg.media.movie_root.clone()]
             };
-        let media_roots_exist = !configured_media_roots.is_empty()
-            && configured_media_roots.iter().all(|p| p.exists());
         let plex_mappings_count = cfg.plex.path_mappings.len();
-        let plex_mappings_valid = cfg.plex.path_mappings.iter().all(|m| {
-            !m.monarr_prefix.trim().is_empty()
-                && !m.plex_prefix.trim().is_empty()
-                && std::path::Path::new(m.monarr_prefix.trim()).exists()
-        });
+        let mapping_checks: Vec<(String, String)> = cfg
+            .plex
+            .path_mappings
+            .iter()
+            .map(|m| (m.monarr_prefix.trim().to_string(), m.plex_prefix.trim().to_string()))
+            .collect();
+        let (media_roots_exist, plex_mappings_valid) = tokio::task::spawn_blocking(move || {
+            let roots_ok =
+                !configured_media_roots.is_empty() && configured_media_roots.iter().all(|p| p.exists());
+            let mappings_ok = mapping_checks.iter().all(|(monarr_p, plex_p)| {
+                !monarr_p.is_empty()
+                    && !plex_p.is_empty()
+                    && std::path::Path::new(monarr_p).exists()
+            });
+            (roots_ok, mappings_ok)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("cutover_readiness fs check failed: {e}")))?;
         let plex_paths_status = if !plex_enabled
             || !plex_configured
             || !media_roots_exist
@@ -7624,6 +7837,7 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "plex")]
     async fn plex_sync(&self) -> Result<Value> {
         let rep = self.plex.sync_now().await?;
+        self.artwork_enrichment_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -7855,6 +8069,7 @@ impl ControlPlane for MonarrRuntime {
         {
             let force = req.get("force").and_then(Value::as_bool).unwrap_or(true);
             let rep = self.media.refresh_item_metadata(item_id, force).await?;
+            self.artwork_enrichment_cache.invalidate();
             return serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()));
         }
         let kind = req
@@ -7879,6 +8094,7 @@ impl ControlPlane for MonarrRuntime {
             .media
             .refresh_library_metadata(kind, missing_only, force, limit, false)
             .await?;
+        self.artwork_enrichment_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -7920,9 +8136,12 @@ impl ControlPlane for MonarrRuntime {
             .get("source_ref")
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.media
+        let res = self
+            .media
             .artwork_pin(item_id, kind, source, source_ref, season, unpin)
-            .await
+            .await?;
+        self.artwork_enrichment_cache.invalidate();
+        Ok(res)
     }
 
     #[cfg(any(
@@ -7984,6 +8203,23 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn library_artwork_enrichment(&self) -> Result<Value> {
+        if let Some(cached) = self.artwork_enrichment_cache.get_fresh() {
+            return Ok(cached);
+        }
+        let _flight = self.artwork_enrichment_cache.build_lock.lock().await;
+        if let Some(cached) = self.artwork_enrichment_cache.get_fresh() {
+            return Ok(cached);
+        }
+        let expected_gen = self.artwork_enrichment_cache.current_gen();
+        let val = self.build_library_artwork_enrichment().await?;
+        self.artwork_enrichment_cache
+            .store_if_gen(expected_gen, val.clone());
+        Ok(val)
+    }
+}
+
+impl MonarrRuntime {
+    async fn build_library_artwork_enrichment(&self) -> Result<Value> {
         let plex_cfg = self.config.read().await.effective_plex_config();
         let plex_mode = plex_cfg.artwork_mode.to_ascii_lowercase();
         let catalog_items = self.db.list_catalog_items(None).await.unwrap_or_default();
@@ -8265,14 +8501,15 @@ impl MonarrRuntime {
                         "error": "No qBittorrent URL configured in monarr.toml (hide this card if using native monarr-bt)."
                     }));
                 }
-                let http = reqwest::Client::builder()
-                    .cookie_store(true)
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                let http = &self.http_client_no_proxy;
 
                 let ver_url = format!("{base}/api/v2/app/version");
-                match http.get(&ver_url).send().await {
+                match http
+                    .get(&ver_url)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         let ver = resp.text().await.unwrap_or_default();
                         let trimmed = ver.trim();
@@ -8311,6 +8548,7 @@ impl MonarrRuntime {
                 let login_url = format!("{base}/api/v2/auth/login");
                 let login_resp = http
                     .post(&login_url)
+                    .timeout(std::time::Duration::from_secs(10))
                     .form(&[
                         ("username", qb.username.as_str()),
                         ("password", pass.expose_secret()),
@@ -8319,9 +8557,24 @@ impl MonarrRuntime {
                     .await;
                 match login_resp {
                     Ok(resp) if resp.status().is_success() => {
+                        let cookie_hdr = resp
+                            .headers()
+                            .get_all(reqwest::header::SET_COOKIE)
+                            .iter()
+                            .filter_map(|hv| hv.to_str().ok())
+                            .filter_map(|raw| raw.split(';').next().map(str::trim))
+                            .filter(|kv| !kv.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         let body = resp.text().await.unwrap_or_default();
                         if body.trim() == "Ok." {
-                            let ver = match http.get(&ver_url).send().await {
+                            let mut ver_req = http
+                                .get(&ver_url)
+                                .timeout(std::time::Duration::from_secs(10));
+                            if !cookie_hdr.is_empty() {
+                                ver_req = ver_req.header(reqwest::header::COOKIE, cookie_hdr);
+                            }
+                            let ver = match ver_req.send().await {
                                 Ok(vresp) if vresp.status().is_success() => {
                                     vresp.text().await.unwrap_or_default()
                                 }
@@ -8390,13 +8643,11 @@ impl MonarrRuntime {
                         "error": "Save `prowlarr.api_key` first to verify live."
                     }));
                 };
-                let http = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
                 let status_url = format!("{base}/api/v1/system/status");
-                match http
+                match self
+                    .http_client_no_proxy
                     .get(&status_url)
+                    .timeout(std::time::Duration::from_secs(10))
                     .header("X-Api-Key", api_key.expose_secret())
                     .send()
                     .await
@@ -8486,9 +8737,8 @@ impl MonarrRuntime {
                     let api_key = self.open_vault_secret_opt("ptp.api_key").await?;
                     match (user, api_key) {
                         (Some(u), Some(k)) => {
-                            let http = build_verify_http_client()?;
                             match monarr_indexers::ptp::PtpAdapter::verify_credentials(
-                                &http,
+                                &self.http_client_no_proxy,
                                 u.expose_secret(),
                                 k.expose_secret(),
                                 None,
@@ -8513,9 +8763,8 @@ impl MonarrRuntime {
                     let passkey = self.open_vault_secret_opt("hdbits.passkey").await?;
                     match (user, passkey) {
                         (Some(u), Some(p)) => {
-                            let http = build_verify_http_client()?;
                             match monarr_indexers::hdbits::HdbitsAdapter::verify_credentials(
-                                &http,
+                                &self.http_client_no_proxy,
                                 u.expose_secret(),
                                 p.expose_secret(),
                                 None,
@@ -8540,9 +8789,8 @@ impl MonarrRuntime {
                     let rss_key = self.open_vault_secret_opt("bhd.rss_key").await?;
                     match api_key {
                         Some(k) => {
-                            let http = build_verify_http_client()?;
                             match monarr_indexers::bhd::BeyondHdAdapter::verify_credentials(
-                                &http,
+                                &self.http_client_no_proxy,
                                 k.expose_secret(),
                                 rss_key.as_ref().map(|s| s.expose_secret()),
                                 None,
@@ -8567,9 +8815,8 @@ impl MonarrRuntime {
                     let passkey = self.open_vault_secret_opt("filelist.passkey").await?;
                     match (user, passkey) {
                         (Some(u), Some(p)) => {
-                            let http = build_verify_http_client()?;
                             match monarr_indexers::filelist::FileListAdapter::verify_credentials(
-                                &http,
+                                &self.http_client_no_proxy,
                                 u.expose_secret(),
                                 p.expose_secret(),
                                 None,
@@ -9285,13 +9532,133 @@ fn canonical_slots_for_indexer(
     slots
 }
 
-#[cfg(feature = "indexers")]
-fn build_verify_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| MonarrError::Internal(e.to_string()))
+fn wanted_source_priority(catalog_item_id: &str) -> u8 {
+    let lower = catalog_item_id.trim().to_ascii_lowercase();
+    if lower.starts_with("sonarr:")
+        || lower.starts_with("radarr:")
+        || lower.starts_with("lidarr:")
+        || lower.starts_with("chaptarr:")
+        || lower.starts_with("whisparr:")
+    {
+        2
+    } else if lower.starts_with("fs:") {
+        0
+    } else {
+        1
+    }
+}
+
+fn deduplicate_wanted_payload(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let Some(items_val) = obj.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if items_val.len() <= 1 {
+        return;
+    }
+
+    let original = std::mem::take(items_val);
+    let mut deduped: Vec<Value> = Vec::with_capacity(original.len());
+    let mut index_by_key: std::collections::HashMap<
+        (String, String, Option<i64>, Option<i64>),
+        Vec<usize>,
+    > = std::collections::HashMap::new();
+    let mut dropped_by_stage: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for item in original {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_title = if kind == "tv" {
+            item.get("series_title")
+                .or_else(|| item.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        } else {
+            item.get("title").and_then(Value::as_str).unwrap_or("")
+        };
+        let norm_title = monarr_db::horizon::normalize_title_key(raw_title);
+        if norm_title.is_empty() {
+            deduped.push(item);
+            continue;
+        }
+        let season = item.get("season").and_then(Value::as_i64);
+        let episode = item.get("episode").and_then(Value::as_i64);
+        let cid = item
+            .get("catalog_item_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let prio = wanted_source_priority(cid);
+        let year = item.get("year").and_then(Value::as_i64);
+
+        let key = (kind.clone(), norm_title, season, episode);
+        let mut matched_idx: Option<usize> = None;
+        if let Some(indices) = index_by_key.get(&key) {
+            for &idx in indices {
+                let existing = &deduped[idx];
+                let existing_cid = existing
+                    .get("catalog_item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let existing_prio = wanted_source_priority(existing_cid);
+                if kind == "movie" && prio > 0 && existing_prio > 0 {
+                    let ey = existing.get("year").and_then(Value::as_i64);
+                    if year.is_some() && ey.is_some() && year != ey {
+                        continue;
+                    }
+                }
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(idx) = matched_idx {
+            let existing_cid = deduped[idx]
+                .get("catalog_item_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let existing_prio = wanted_source_priority(existing_cid);
+            let replaced = if prio > existing_prio {
+                std::mem::replace(&mut deduped[idx], item)
+            } else {
+                item
+            };
+            if let Some(st) = replaced.get("availability_state").and_then(Value::as_str) {
+                *dropped_by_stage.entry(st.to_string()).or_insert(0) += 1;
+            }
+        } else {
+            let idx = deduped.len();
+            deduped.push(item);
+            index_by_key.entry(key).or_default().push(idx);
+        }
+    }
+
+    let new_len = deduped.len();
+    *items_val = deduped;
+    obj.insert("count".to_string(), json!(new_len));
+
+    let dropped_total: usize = dropped_by_stage.values().sum();
+    if dropped_total > 0 {
+        if let Some(sc) = obj.get_mut("stage_counts").and_then(Value::as_object_mut) {
+            for (stage_key, dropped) in dropped_by_stage {
+                if let Some(cur) = sc.get(&stage_key).and_then(Value::as_u64) {
+                    sc.insert(stage_key, json!(cur.saturating_sub(dropped as u64)));
+                }
+            }
+            if let Some(cur_total) = sc.get("total").and_then(Value::as_u64) {
+                sc.insert(
+                    "total".to_string(),
+                    json!(cur_total.saturating_sub(dropped_total as u64)),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "indexers")]
@@ -9746,5 +10113,212 @@ mod tests {
             reloaded.should_send(&ev_down, t0 + chrono::Duration::hours(7)),
             "new outage after recovery + cooldown should alert"
         );
+    }
+
+    #[cfg(all(feature = "media-tv", feature = "media-movies"))]
+    #[tokio::test]
+    async fn wanted_unreleased_deduplicates_fs_vs_arr_preferring_arr() {
+        let tmp = TempDirGuard::new("monarr-wanted-dedup");
+        let rt = build_test_runtime(&tmp.0).await;
+        let now = chrono::Utc::now();
+        let future_air = now + chrono::Duration::days(14);
+
+        // Seed overlapping fs:tv:* and sonarr:* series for the same title + episodes S03E05, S03E06.
+        for (item_id, ext_id) in [
+            ("fs:tv:aa0649b7709d69e8", "tvdb:415151"),
+            ("sonarr:415151", "tvdb:415151"),
+        ] {
+            rt.db
+                .upsert_catalog_item(&CatalogItem {
+                    id: item_id.to_string(),
+                    kind: MediaKind::Tv,
+                    title: "Percy Jackson and the Olympians".to_string(),
+                    year: Some(2023),
+                    external_id: Some(ext_id.to_string()),
+                    monitored: true,
+                    quality_profile: "HD-1080p".to_string(),
+                    root_path: std::path::PathBuf::from("/tv"),
+                    status: "continuing".to_string(),
+                    metadata_json: json!({}),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+
+            for (ep, ep_title) in [(5, "Ep Five"), (6, "Ep Six")] {
+                rt.db
+                    .upsert_catalog_node(&monarr_core::CatalogNode {
+                        id: format!("{item_id}:s03e0{ep}"),
+                        catalog_item_id: item_id.to_string(),
+                        parent_node_id: Some(format!("{item_id}:s03")),
+                        node_kind: monarr_core::CatalogNodeKind::Episode,
+                        index_number: Some(3),
+                        secondary_index: Some(ep),
+                        title: ep_title.to_string(),
+                        monitored: true,
+                        air_or_release_at: Some(future_air + chrono::Duration::days(ep as i64)),
+                        status: monarr_core::NodeStatus::Missing,
+                        cutoff_met: false,
+                        domain_meta: json!({}),
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let res = rt.wanted_unreleased(Some(MediaKind::Tv), None).await.unwrap();
+        assert_eq!(res["count"], 2, "must deduplicate fs:tv vs sonarr: episodes");
+        assert_eq!(res["stage_counts"]["upcoming"], 2);
+        assert_eq!(res["stage_counts"]["total"], 2);
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for it in items {
+            assert_eq!(it["catalog_item_id"], "sonarr:415151");
+        }
+
+        // Also verify payload-level deduplication for fs:* vs radarr:* movies.
+        let mut movie_payload = json!({
+            "count": 2,
+            "stage_counts": { "in_cinemas": 0, "upcoming": 2, "tba": 0, "total": 2 },
+            "items": [
+                {
+                    "kind": "movie",
+                    "catalog_item_id": "fs:movie:1234",
+                    "title": "The Odyssey",
+                    "year": 2026,
+                    "availability_state": "upcoming",
+                },
+                {
+                    "kind": "movie",
+                    "catalog_item_id": "radarr:99",
+                    "title": "The Odyssey",
+                    "year": 2026,
+                    "availability_state": "upcoming",
+                }
+            ]
+        });
+        deduplicate_wanted_payload(&mut movie_payload);
+        assert_eq!(movie_payload["count"], 1);
+        assert_eq!(movie_payload["stage_counts"]["upcoming"], 1);
+        assert_eq!(movie_payload["stage_counts"]["total"], 1);
+        assert_eq!(movie_payload["items"][0]["catalog_item_id"], "radarr:99");
+    }
+
+    #[tokio::test]
+    async fn discover_local_arr_reports_configured_qbittorrent_reachable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp = if req.contains("POST /api/v2/auth/login") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk."
+                    } else if req.contains("GET /api/v2/app/version") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nv5.2.3"
+                    } else if req.contains("GET /api/v2/app/webapiVersion") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n2.11.4"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = TempDirGuard::new("monarr-discover-qbit");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            id: Some("qbit-main".to_string()),
+            url: format!("http://127.0.0.1:{}", addr.port()),
+            username: "admin".to_string(),
+            password: SecretString::new("pass".to_string()),
+            default_category: None,
+            read_only: true,
+            allowed_write_categories: vec![],
+            audit_concurrency: 4,
+        });
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        let disc = rt.discover_local_arr().await.expect("discover_local_arr");
+        server.abort();
+
+        let qbit = disc["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "qbittorrent")
+            .expect("qbittorrent app entry");
+        assert_eq!(qbit["configured"], true);
+        assert_eq!(qbit["reachable"], true);
+        assert_eq!(qbit["port"], addr.port());
+        assert_eq!(qbit["version"], "v5.2.3");
+    }
+
+    #[tokio::test]
+    async fn library_artwork_enrichment_uses_ttl_cache_and_invalidates() {
+        let tmp = TempDirGuard::new("monarr-enrich-cache");
+        let rt = build_test_runtime(&tmp.0).await;
+        let now = chrono::Utc::now();
+
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "radarr:1".into(),
+                kind: MediaKind::Movie,
+                title: "First Movie".into(),
+                year: Some(2024),
+                external_id: Some("tmdb:1".into()),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: std::path::PathBuf::from("/movies"),
+                status: "available".into(),
+                metadata_json: json!({ "poster_url": "https://image.tmdb.org/t/p/w342/a.jpg" }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let first = rt.library_artwork_enrichment().await.unwrap();
+        assert!(first["items"].get("radarr:1").is_some());
+        assert!(first["items"].get("radarr:2").is_none());
+
+        // Insert a second item while cache is still warm.
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "radarr:2".into(),
+                kind: MediaKind::Movie,
+                title: "Second Movie".into(),
+                year: Some(2025),
+                external_id: Some("tmdb:2".into()),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: std::path::PathBuf::from("/movies"),
+                status: "available".into(),
+                metadata_json: json!({ "poster_url": "https://image.tmdb.org/t/p/w342/b.jpg" }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let cached = rt.library_artwork_enrichment().await.unwrap();
+        assert!(cached["items"].get("radarr:2").is_none(), "should return cached snapshot within TTL");
+
+        rt.artwork_enrichment_cache.invalidate();
+        let refreshed = rt.library_artwork_enrichment().await.unwrap();
+        assert!(refreshed["items"].get("radarr:2").is_some(), "should reflect new item after invalidation");
     }
 }

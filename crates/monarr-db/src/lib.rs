@@ -35,6 +35,7 @@ const MIGRATION_0012: &str = include_str!("../migrations/0012_native_metadata_ar
 const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.sql");
 const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sql");
 const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
+const MIGRATION_0017: &str = include_str!("../migrations/0017_burnin_indexes.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -806,6 +807,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(format!("migration 0015 index failed: {e}")))?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (15, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        let applied_v17: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 17",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v17.is_none() {
+            conn.execute_batch(MIGRATION_0017)
+                .map_err(|e| MonarrError::Database(format!("migration 0017 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -7069,5 +7089,184 @@ mod tests {
         assert!(db.delete_native_indexer("ptp-native").await.unwrap());
         assert!(!db.delete_native_indexer("ptp-native").await.unwrap());
         assert!(db.list_native_indexers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_0017_burnin_indexes_present_and_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        let (has_17, idx_names): (bool, Vec<String>) = db
+            .with_conn(|conn| {
+                let v17: Option<i64> = conn
+                    .query_row(
+                        "SELECT version FROM schema_migrations WHERE version = 17",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+                            'idx_grab_history_created',
+                            'idx_watch_events_watched_at',
+                            'idx_guardian_audit_created'
+                        )",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut names = Vec::new();
+                for row in rows {
+                    names.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok((v17 == Some(17), names))
+            })
+            .await
+            .unwrap();
+        assert!(has_17);
+        assert!(idx_names.contains(&"idx_grab_history_created".to_string()));
+        assert!(idx_names.contains(&"idx_watch_events_watched_at".to_string()));
+        assert!(idx_names.contains(&"idx_guardian_audit_created".to_string()));
+
+        // Re-running migrations on an already-migrated DB must be idempotent.
+        db.run_migrations().unwrap();
+    }
+
+    #[tokio::test]
+    async fn horizon_monthly_premieres_not_truncated_by_regular_episodes() {
+        use crate::horizon::{HorizonEventRow, HorizonPremieresQuery, HorizonTitleRow};
+        let db = Database::open_in_memory().unwrap();
+        let month_start = chrono::DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = month_start;
+
+        let filler_show = HorizonTitleRow {
+            id: "tv:filler:1".into(),
+            kind: "tv".into(),
+            title: "Daily Filler".into(),
+            normalized_title: "daily filler".into(),
+            year: Some(2020),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: Some("Network".into()),
+            genre: Some("Drama".into()),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 100,
+            heat_score: 10,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: None,
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&filler_show).await.unwrap();
+
+        // Insert 650 non-premiere TV episodes earlier in the month than the premiere.
+        db.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(|e| MonarrError::Database(e.to_string()))?;
+            for i in 0..650i64 {
+                let air_dt = month_start + chrono::Duration::minutes(i);
+                tx.execute(
+                    "INSERT INTO horizon_events (
+                        id, title_id, kind, milestone, premiere_kind, season, episode,
+                        episode_title, release_time_utc, has_exact_time, primary_source,
+                        source_count, confidence, updated_at
+                    ) VALUES (?1, 'tv:filler:1', 'tv', 'episode_air', NULL, 2, ?2, 'Ep', ?3, 1, 'tvmaze', 1, 0.9, ?3)",
+                    params![format!("ev:filler:{i}"), i + 2, air_dt.to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let premiere_show = HorizonTitleRow {
+            id: "tv:premiere:999".into(),
+            kind: "tv".into(),
+            title: "Late Month Premiere".into(),
+            normalized_title: "late month premiere".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: Some(999),
+            network: Some("HBO".into()),
+            genre: Some("Sci-Fi".into()),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 500,
+            heat_score: 80,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: true,
+            first_seen_at: now,
+            source_added_at: None,
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&premiere_show).await.unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:premiere:999:s01e01".into(),
+            title_id: premiere_show.id.clone(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("new_series".into()),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: Some("Pilot".into()),
+            release_time_utc: month_start + chrono::Duration::days(20),
+            has_exact_time: true,
+            overview: None,
+            episode_flags: Vec::new(),
+            primary_source: "tvmaze".into(),
+            source_count: 1,
+            confidence: 0.95,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let premieres = db
+            .horizon_list_monthly_premieres(HorizonPremieresQuery {
+                year: 2026,
+                month: 12,
+                kind: None,
+                milestone: None,
+                network: None,
+                genre: None,
+                hide_in_library: false,
+                sort: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(premieres.new_tv.len(), 1);
+        assert_eq!(premieres.new_tv[0].title, "Late Month Premiere");
     }
 }
