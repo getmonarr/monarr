@@ -3266,6 +3266,7 @@ define_media_module!(
 mod tests {
     use super::*;
     use monarr_core::config::ExternalClientsConfig;
+    use monarr_scoring::{ArrQualityProfile, CustomFormat};
     use tempfile::tempdir;
 
     #[tokio::test]
