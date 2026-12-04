@@ -1174,7 +1174,7 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
     row-gap: 6px;
     column-gap: 8px;
   }
-  .main-col { padding-top: 0; }
+  .main-col { padding-top: 0; min-height: calc(100vh - var(--topbar-h, 104px)); min-height: calc(100dvh - var(--topbar-h, 104px)); }
   .sidebar { top: 0; z-index: 60; }
   .arr-logo-zone { order: 1; padding: 0; gap: 6px; }
   .arr-logo-zone .sb-sub { display: none; }
@@ -1194,13 +1194,6 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
   .tv-nag-banner .tv-nag-main { flex-wrap: wrap; }
   #tab-transfers .table-wrap table { min-width: 680px; }
   #tab-transfers .name-col { min-width: 250px; max-width: 340px; padding-right: 14px; }
-  .globe-section {
-    height: calc(100vh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 8px);
-    height: calc(100dvh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 8px);
-    min-height: 360px;
-  }
-  .globe-hud-top { top: 8px; left: 8px; right: 8px; gap: 4px; }
-  .globe-topbar { padding: 4px 6px; gap: 4px; }
   .globe-filter-row { max-height: 82px; overflow-y: auto; }
 }
 
@@ -1824,7 +1817,7 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
 }
 .globe-section {
   position: relative; width: 100%;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   height: calc(100vh - var(--globe-top, calc(var(--topbar-h, 54px) + var(--nag-h, 0px))) - 6px);
   height: calc(100dvh - var(--globe-top, calc(var(--topbar-h, 54px) + var(--nag-h, 0px))) - 6px);
   min-height: 400px;
@@ -2213,6 +2206,24 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
   #globe-replay-slider { width: 110px !important; }
   .globe-cam-rail { right: 8px; bottom: 10px; padding: 4px; gap: 2px; }
   .globe-cam-btn { width: 30px; height: 28px; font-size: 14px; }
+}
+@media (max-width: 780px) {
+  .globe-section {
+    flex: 0 0 auto;
+    height: calc(100vh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 6px);
+    height: calc(100dvh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 6px);
+    max-height: calc(100dvh - var(--topbar-h, 104px) - 4px);
+    min-height: 360px;
+  }
+  .globe-hud-top { top: 6px; left: 8px; right: 8px; gap: 4px; }
+  .globe-topbar { padding: 4px 6px; gap: 4px; }
+  .globe-topbar-left, .globe-topbar-center, .globe-topbar-right { gap: 4px; }
+  .globe-exit-btn, .globe-act-btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+  .globe-seg-btn { height: 26px; padding: 0 7px; font-size: 11px; gap: 4px; }
+  .globe-kpi { font-size: 11px; padding: 3px 6px; }
+  .globe-filter-bar { gap: 4px; }
+  .globe-dock { bottom: 8px; padding: 5px 8px; gap: 5px; }
+  .globe-cam-rail { bottom: 8px; }
 }
 
 /* ---- Native Metadata Search & Artwork Picker ---- */

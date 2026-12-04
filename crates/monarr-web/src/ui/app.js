@@ -476,7 +476,7 @@
   root.style.setProperty('--nag-h', `${nagH}px`);
   const globeSec = document.getElementById('tab-globe');
   if (globeSec && !globeSec.classList.contains('hidden')) {
-   const top = Math.max(topH + nagH, Math.round(globeSec.getBoundingClientRect().top));
+   const top = Math.max(topH + nagH, Math.round(globeSec.getBoundingClientRect().top + window.scrollY));
    root.style.setProperty('--globe-top', `${top}px`);
   }
  }
@@ -1591,13 +1591,19 @@
   if (target) target.classList.remove('hidden');
   syncNavTree(true);
   attachHelpBubbles();
+  window.scrollTo({ top: 0, behavior: 'auto' });
   syncLayoutMetrics();
+  if (tab === 'globe') {
+   requestAnimationFrame(() => {
+    syncLayoutMetrics();
+    window.dispatchEvent(new Event('resize'));
+   });
+  }
   const title = tab === 'wanted'
    ? (WANTED_SUB_TITLES[state.wanted.sub] || TAB_TITLES.wanted)
    : (resolvedSystemSub === 'vault' ? 'Secrets Vault' : (TAB_TITLES[tab] || tab));
   document.getElementById('topbar-title').textContent = title;
   pushNavHistory(tab, null, hashOverride);
-  window.scrollTo({ top: 0, behavior: 'auto' });
   window.refreshActiveTab(false, opts);
  };
  window.refreshActiveTab = (includeBadges = false, opts = {}) => {
