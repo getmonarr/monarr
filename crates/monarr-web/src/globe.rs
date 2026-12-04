@@ -1,13 +1,13 @@
 use crate::{
-    bytes_json_response, check_auth, check_ws_query_token, err_status, json_err, WebAppState,
-    WebReadCache, WebTelemetryState, WsActiveGuard, WsKind,
+    bytes_json_response, check_auth, check_ws_query_token, err_status, json_err,
+    send_ws_with_timeout, WebAppState, WebReadCache, WebTelemetryState, WsActiveGuard, WsKind,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use monarr_core::{GlobePeerView, GlobeSnapshot};
+use monarr_core::GlobePeerView;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -117,7 +117,7 @@ pub(crate) async fn api_globe_snapshot(
         .get_globe_snapshot_json(&st, q.hash.as_deref(), q.backend.as_deref())
         .await
     {
-        Ok(bytes) => bytes_json_response((*bytes).clone()),
+        Ok(bytes) => bytes_json_response(bytes),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -243,15 +243,23 @@ pub(crate) async fn ws_globe(
         .backend
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all");
-    match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| {
-            handle_globe_ws(socket, st, initial_hash, initial_backend, tel, cache)
-        }),
+    let ws = match ws {
+        Ok(ws) => ws,
         Err(rejection) => {
             tel.record_ws_error();
-            rejection.into_response()
+            return rejection.into_response();
         }
-    }
+    };
+    let Some(permit) = tel.try_acquire_ws_permit() else {
+        tel.record_ws_error();
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active websocket connections",
+        );
+    };
+    ws.on_upgrade(move |socket| {
+        handle_globe_ws(socket, st, initial_hash, initial_backend, tel, cache, permit)
+    })
 }
 
 fn peer_composite_key(p: &GlobePeerView) -> String {
@@ -265,8 +273,9 @@ async fn handle_globe_ws(
     mut active_backend: Option<String>,
     tel: Arc<WebTelemetryState>,
     cache: Arc<WebReadCache>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let _ws_guard = WsActiveGuard::new(tel, WsKind::Globe);
+    let _ws_guard = WsActiveGuard::new(tel, WsKind::Globe, permit);
     let mut tick_ms = 500u64;
     if let Ok(status_val) = st.control.globe_status().await {
         if let Some(ms) = status_val.get("tick_ms").and_then(Value::as_u64) {
@@ -283,22 +292,22 @@ async fn handle_globe_ws(
         if send_full_snapshot {
             send_full_snapshot = false;
             match cache
-                .get_globe_snapshot_val(&st, active_hash.as_deref(), active_backend.as_deref())
+                .get_globe_snapshot(&st, active_hash.as_deref(), active_backend.as_deref())
                 .await
             {
-                Ok(val) => {
-                    if let Ok(snap) = serde_json::from_value::<GlobeSnapshot>((*val).clone()) {
-                        prev_peers.clear();
-                        for p in &snap.peers {
-                            prev_peers.insert(peer_composite_key(p), p.clone());
-                        }
+                Ok(cached) => {
+                    prev_peers.clear();
+                    for p in &cached.snapshot.peers {
+                        prev_peers.insert(peer_composite_key(p), p.clone());
                     }
-                    let msg = json!({
-                        "type": "snapshot",
-                        "data": &*val,
-                    });
-                    if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                        break;
+                    let mut frame = Vec::with_capacity(28 + cached.raw_json.len());
+                    frame.extend_from_slice(br#"{"type":"snapshot","data":"#);
+                    frame.extend_from_slice(&cached.raw_json);
+                    frame.push(b'}');
+                    if let Ok(txt) = String::from_utf8(frame) {
+                        if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
@@ -306,10 +315,8 @@ async fn handle_globe_ws(
                         "type": "error",
                         "error": e.to_string(),
                     });
-                    if socket
-                        .send(Message::Text(err_msg.to_string().into()))
+                    if !send_ws_with_timeout(&mut socket, Message::Text(err_msg.to_string().into()))
                         .await
-                        .is_err()
                     {
                         break;
                     }
@@ -319,24 +326,22 @@ async fn handle_globe_ws(
 
         tokio::select! {
             _ = interval.tick() => {
-                let Ok(val) = cache.get_globe_snapshot_val(&st, active_hash.as_deref(), active_backend.as_deref()).await else {
+                let Ok(cached) = cache.get_globe_snapshot(&st, active_hash.as_deref(), active_backend.as_deref()).await else {
                     continue;
                 };
-                let Ok(snap) = serde_json::from_value::<GlobeSnapshot>((*val).clone()) else {
-                    continue;
-                };
+                let snap = &cached.snapshot;
                 let mut cur_keys = HashSet::with_capacity(snap.peers.len());
-                let mut upsert = Vec::new();
+                let mut upsert: Vec<&GlobePeerView> = Vec::new();
                 let mut next_map = HashMap::with_capacity(snap.peers.len());
 
-                for p in snap.peers {
-                    let ck = peer_composite_key(&p);
+                for p in &snap.peers {
+                    let ck = peer_composite_key(p);
                     cur_keys.insert(ck.clone());
-                    let changed = prev_peers.get(&ck) != Some(&p);
+                    let changed = prev_peers.get(&ck) != Some(p);
                     if changed {
-                        upsert.push(p.clone());
+                        upsert.push(p);
                     }
-                    next_map.insert(ck, p);
+                    next_map.insert(ck, p.clone());
                 }
 
                 let remove: Vec<String> = prev_peers
@@ -350,16 +355,16 @@ async fn handle_globe_ws(
                 let delta = json!({
                     "type": "delta",
                     "captured_at": snap.captured_at,
-                    "home": snap.home,
-                    "stats": snap.stats,
+                    "home": &snap.home,
+                    "stats": &snap.stats,
                     "active_backend": snap.active_backend,
-                    "backends": snap.backends,
-                    "torrents": snap.torrents,
+                    "backends": &snap.backends,
+                    "torrents": &snap.torrents,
                     "upsert": upsert,
                     "remove": remove,
-                    "pulses": snap.pulses,
+                    "pulses": &snap.pulses,
                 });
-                if socket.send(Message::Text(delta.to_string().into())).await.is_err() {
+                if !send_ws_with_timeout(&mut socket, Message::Text(delta.to_string().into())).await {
                     break;
                 }
             }
@@ -388,7 +393,7 @@ async fn handle_globe_ws(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if !send_ws_with_timeout(&mut socket, Message::Pong(p)).await {
                             break;
                         }
                     }
@@ -416,8 +421,8 @@ mod tests {
     use monarr_core::geoip::GeoPrecision;
     use monarr_core::{
         EventBus, GlobeAtlasStatus, GlobeBackendSummary, GlobeHomeAnchor, GlobePeerState,
-        GlobeStats, GlobeTorrentSummary, ModuleDescriptor, MonarrConfig, Result, SecretString,
-        TransferBackendKind,
+        GlobeSnapshot, GlobeStats, GlobeTorrentSummary, ModuleDescriptor, MonarrConfig, Result,
+        SecretString, TransferBackendKind,
     };
     use monarr_kernel::ControlPlane;
     use std::net::SocketAddr;
@@ -833,5 +838,25 @@ mod tests {
         assert!(head2.contains("101 Switching Protocols"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_read_cache_shares_parsed_globe_snapshot_without_re_fetching() {
+        let ctrl = Arc::new(GlobeTestControl {
+            tick: std::sync::atomic::AtomicU64::new(0),
+        });
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = WebReadCache::new();
+        let s1 = cache.get_globe_snapshot(&st, None, None).await.unwrap();
+        let s2 = cache.get_globe_snapshot(&st, None, None).await.unwrap();
+        let raw = cache.get_globe_snapshot_json(&st, None, None).await.unwrap();
+        assert!(Arc::ptr_eq(&s1.snapshot, &s2.snapshot));
+        assert_eq!(s1.raw_json, raw);
+        assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

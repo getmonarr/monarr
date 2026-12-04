@@ -1,6 +1,6 @@
 use crate::{check_auth, err_status, json_err, WebAppState};
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,7 +11,56 @@ use monarr_core::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_QBIT_SESSIONS: usize = 256;
+const QBIT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+
+#[derive(Default)]
+struct QbitSessionStore {
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+impl QbitSessionStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mint(&self) -> String {
+        let now = Instant::now();
+        let sid = format!("qbit-{}", uuid::Uuid::new_v4().simple());
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        while guard.len() >= MAX_QBIT_SESSIONS {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.insert(sid.clone(), now + QBIT_SESSION_TTL);
+        sid
+    }
+
+    fn validate(&self, sid: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = guard.get(sid).copied() {
+            if exp > now {
+                return true;
+            }
+            guard.remove(sid);
+        }
+        false
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct QbitInfoQuery {
@@ -22,6 +71,7 @@ struct QbitInfoQuery {
 }
 
 pub fn router() -> Router<WebAppState> {
+    let sessions = Arc::new(QbitSessionStore::new());
     Router::new()
         .route("/api/v2/auth/login", post(qbit_login))
         .route("/api/v2/app/version", get(qbit_app_version))
@@ -34,9 +84,10 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v2/torrents/start", post(qbit_torrents_resume))
         .route("/api/v2/torrents/recheck", post(qbit_torrents_recheck))
         .route("/api/v2/torrents/delete", post(qbit_torrents_delete))
+        .layer(Extension(sessions))
 }
 
-fn check_qbit_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
+fn check_qbit_auth(cfg: &WebConfig, sessions: &QbitSessionStore, headers: &HeaderMap) -> bool {
     if check_auth(cfg, headers) {
         return true;
     }
@@ -51,9 +102,7 @@ fn check_qbit_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     };
     for pair in cookie_hdr.split(';') {
         if let Some((k, v)) = pair.trim().split_once('=') {
-            if k.trim() == "SID"
-                && monarr_core::SecretString::new(v.trim().to_string()) == *expected
-            {
+            if k.trim() == "SID" && sessions.validate(v.trim()) {
                 return true;
             }
         }
@@ -61,27 +110,36 @@ fn check_qbit_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     false
 }
 
-async fn qbit_login(State(st): State<WebAppState>, body: Bytes) -> Response {
+fn is_valid_qbit_username(username: &str) -> bool {
+    let u = username.trim();
+    u.eq_ignore_ascii_case("admin") || u.eq_ignore_ascii_case("monarr")
+}
+
+async fn qbit_login(
+    State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
+    body: Bytes,
+) -> Response {
+    let mut username = String::new();
     let mut password = String::new();
     for (k, v) in url::form_urlencoded::parse(&body) {
-        if k == "password" {
+        if k == "username" {
+            username = v.into_owned();
+        } else if k == "password" {
             password = v.into_owned();
         }
     }
 
     if let Some(ref expected) = st.cfg.auth_token {
-        if !expected.is_empty() && monarr_core::SecretString::new(password) != *expected {
+        if !expected.is_empty()
+            && (!is_valid_qbit_username(&username)
+                || monarr_core::SecretString::new(password) != *expected)
+        {
             return (StatusCode::OK, "Fails.").into_response();
         }
     }
 
-    let sid = st
-        .cfg
-        .auth_token
-        .as_ref()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.expose_secret().to_string())
-        .unwrap_or_else(|| "monarr-local".to_string());
+    let sid = sessions.mint();
 
     let mut headers = HeaderMap::new();
     if let Ok(val) = format!("SID={sid}; Path=/; HttpOnly; SameSite=Strict").parse() {
@@ -90,15 +148,23 @@ async fn qbit_login(State(st): State<WebAppState>, body: Bytes) -> Response {
     (StatusCode::OK, headers, "Ok.").into_response()
 }
 
-async fn qbit_app_version(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st.cfg, &headers) {
+async fn qbit_app_version(
+    State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     (StatusCode::OK, "monarr/0.1.0").into_response()
 }
 
-async fn qbit_webapi_version(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st.cfg, &headers) {
+async fn qbit_webapi_version(
+    State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     (StatusCode::OK, "2.9.3").into_response()
@@ -139,10 +205,11 @@ fn to_qbit_torrent_json(t: TransferInfo) -> Value {
 
 async fn qbit_torrents_info(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<QbitInfoQuery>,
 ) -> Response {
-    if !check_qbit_auth(&st.cfg, &headers) {
+    if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     let mut list = match st.control.list_transfers().await {
@@ -358,10 +425,11 @@ fn parse_urlencoded_add(body: &[u8]) -> ParsedAddPayload {
 
 async fn qbit_torrents_add(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st.cfg, &headers) {
+    if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     let content_type = headers
@@ -439,11 +507,12 @@ fn parse_hashes_and_delete_flag(body: &[u8]) -> (Vec<String>, bool) {
 
 async fn apply_qbit_control(
     st: &WebAppState,
+    sessions: &QbitSessionStore,
     headers: &HeaderMap,
     body: &[u8],
     action: TransferAction,
 ) -> Response {
-    if !check_qbit_auth(&st.cfg, headers) {
+    if !check_qbit_auth(&st.cfg, sessions, headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     let (hashes, delete_files) = parse_hashes_and_delete_flag(body);
@@ -463,32 +532,36 @@ async fn apply_qbit_control(
 
 async fn qbit_torrents_pause(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Pause).await
+    apply_qbit_control(&st, &sessions, &headers, &body, TransferAction::Pause).await
 }
 
 async fn qbit_torrents_resume(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Resume).await
+    apply_qbit_control(&st, &sessions, &headers, &body, TransferAction::Resume).await
 }
 
 async fn qbit_torrents_recheck(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Recheck).await
+    apply_qbit_control(&st, &sessions, &headers, &body, TransferAction::Recheck).await
 }
 
 async fn qbit_torrents_delete(
     State(st): State<WebAppState>,
+    Extension(sessions): Extension<Arc<QbitSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Remove).await
+    apply_qbit_control(&st, &sessions, &headers, &body, TransferAction::Remove).await
 }

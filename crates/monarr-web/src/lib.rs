@@ -15,9 +15,9 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
-    ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
-    TransferInfo, TransferSource, TransferState,
+    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, GlobeSnapshot,
+    MediaKind, Module, ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString,
+    TransferAction, TransferInfo, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -56,12 +56,20 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
-const MAX_WANTED_CACHE_KEYS: usize = 4;
+const MAX_WANTED_CACHE_KEYS: usize = 32;
 const MAX_CONCURRENT_HEAVY_FETCHES: usize = 2;
+const MAX_CONCURRENT_WS_CONNECTIONS: usize = 32;
+
+static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_cache_access_seq() -> u64 {
+    CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
 pub(crate) struct SingleFlightCache<T> {
     ttl: Duration,
+    last_accessed: AtomicU64,
     inner: tokio::sync::RwLock<Option<(Instant, Arc<T>)>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
@@ -70,9 +78,19 @@ impl<T> SingleFlightCache<T> {
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
+            last_accessed: AtomicU64::new(next_cache_access_seq()),
             inner: tokio::sync::RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn touch(&self) {
+        self.last_accessed
+            .store(next_cache_access_seq(), Ordering::Relaxed);
+    }
+
+    fn last_accessed(&self) -> u64 {
+        self.last_accessed.load(Ordering::Relaxed)
     }
 
     async fn get_or_fetch<F, Fut>(&self, fetch: F) -> Result<Arc<T>>
@@ -127,9 +145,15 @@ impl<T> SingleFlightCache<T> {
     }
 }
 
+pub(crate) struct CachedGlobeSnapshot {
+    pub(crate) snapshot: Arc<GlobeSnapshot>,
+    pub(crate) raw_json: Bytes,
+}
+
 /// Shared short-TTL read cache across heavy web API endpoints so concurrent sessions share one fetch and serialization.
 pub(crate) struct WebReadCache {
     heavy_fetch_sem: Arc<Semaphore>,
+    status_json: SingleFlightCache<Bytes>,
     transfers: SingleFlightCache<Vec<TransferInfo>>,
     transfers_full_json: SingleFlightCache<Bytes>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
@@ -139,8 +163,7 @@ pub(crate) struct WebReadCache {
     wanted_unreleased: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
     wanted_full_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
     calendar_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
-    globe_snapshots: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
-    globe_snapshot_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
+    globe_snapshots: Mutex<HashMap<String, Arc<SingleFlightCache<CachedGlobeSnapshot>>>>,
     guardian_audit_json: SingleFlightCache<Bytes>,
 }
 
@@ -148,6 +171,7 @@ impl WebReadCache {
     pub(crate) fn new() -> Self {
         Self {
             heavy_fetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_FETCHES)),
+            status_json: SingleFlightCache::new(Duration::from_secs(4)),
             transfers: SingleFlightCache::new(Duration::from_secs(4)),
             transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
@@ -158,7 +182,6 @@ impl WebReadCache {
             wanted_full_json: Mutex::new(HashMap::new()),
             calendar_json: Mutex::new(HashMap::new()),
             globe_snapshots: Mutex::new(HashMap::new()),
-            globe_snapshot_json: Mutex::new(HashMap::new()),
             guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
         }
     }
@@ -177,14 +200,36 @@ impl WebReadCache {
     ) -> Arc<SingleFlightCache<T>> {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(key) {
+            existing.touch();
             return Arc::clone(existing);
         }
         if guard.len() >= MAX_WANTED_CACHE_KEYS {
-            guard.clear();
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_accessed())
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
         }
         let created = Arc::new(SingleFlightCache::new(ttl));
         guard.insert(key.to_string(), Arc::clone(&created));
         created
+    }
+
+    pub(crate) async fn get_status_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.status_json
+            .get_or_fetch(|| async {
+                let val = st.control.status_json().await?;
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn invalidate_status(&self) {
+        self.status_json.invalidate().await;
     }
 
     pub(crate) async fn get_transfers(&self, st: &WebAppState) -> Result<Arc<Vec<TransferInfo>>> {
@@ -413,21 +458,32 @@ impl WebReadCache {
         slot.get_or_fetch(fetch_raw).await
     }
 
-    pub(crate) async fn get_globe_snapshot_val(
+    pub(crate) async fn get_globe_snapshot(
         &self,
         st: &WebAppState,
         hash: Option<&str>,
         backend: Option<&str>,
-    ) -> Result<Arc<Value>> {
+    ) -> Result<Arc<CachedGlobeSnapshot>> {
+        let parse = |val: Value| -> Result<CachedGlobeSnapshot> {
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            let snapshot: GlobeSnapshot =
+                serde_json::from_value(val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            Ok(CachedGlobeSnapshot {
+                snapshot: Arc::new(snapshot),
+                raw_json: Bytes::from(raw),
+            })
+        };
         if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
             let _permit = self.acquire_heavy().await?;
-            return st.control.globe_snapshot(hash, backend).await.map(Arc::new);
+            let val = st.control.globe_snapshot(hash, backend).await?;
+            return Ok(Arc::new(parse(val)?));
         }
         let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
         let slot = Self::slot_for_key(&self.globe_snapshots, &key, Duration::from_millis(750));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            st.control.globe_snapshot(hash, backend).await
+            let val = st.control.globe_snapshot(hash, backend).await?;
+            parse(val)
         })
         .await
     }
@@ -437,27 +493,15 @@ impl WebReadCache {
         st: &WebAppState,
         hash: Option<&str>,
         backend: Option<&str>,
-    ) -> Result<Arc<Bytes>> {
-        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
-            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
-            let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            return Ok(Arc::new(Bytes::from(raw)));
-        }
-        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
-        let slot = Self::slot_for_key(&self.globe_snapshot_json, &key, Duration::from_millis(750));
-        slot.get_or_fetch(|| async {
-            let val = self.get_globe_snapshot_val(st, hash, backend).await?;
-            let raw =
-                serde_json::to_vec(&*val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            Ok(Bytes::from(raw))
-        })
-        .await
+    ) -> Result<Bytes> {
+        let cached = self.get_globe_snapshot(st, hash, backend).await?;
+        Ok(cached.raw_json.clone())
     }
 
     pub(crate) async fn prune_expired(&self) {
         let short = Duration::from_secs(6);
         let tiny = Duration::from_secs(5);
+        self.status_json.prune_if_expired(short).await;
         self.transfers.prune_if_expired(short).await;
         self.transfers_full_json.prune_if_expired(short).await;
         self.library_all.prune_if_expired(short).await;
@@ -471,7 +515,6 @@ impl WebReadCache {
         Self::prune_map(&self.wanted_full_json, short).await;
         Self::prune_map(&self.calendar_json, short).await;
         Self::prune_map(&self.globe_snapshots, tiny).await;
-        Self::prune_map(&self.globe_snapshot_json, tiny).await;
     }
 
     async fn prune_map<T>(
@@ -762,6 +805,7 @@ pub(crate) struct WebTelemetryState {
     ws_globe_active: AtomicU64,
     ws_total_connected: AtomicU64,
     ws_errors: AtomicU64,
+    ws_conn_sem: Arc<Semaphore>,
     auto_remediate_enabled: AtomicBool,
     remediate_semaphore: Arc<Semaphore>,
     events: Option<EventBus>,
@@ -772,6 +816,10 @@ pub(crate) struct WebTelemetryState {
 impl WebTelemetryState {
     pub(crate) fn with_runtime(events: EventBus, assistant_url: String) -> Self {
         Self::new_inner(Some(events), assistant_url)
+    }
+
+    pub(crate) fn try_acquire_ws_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.ws_conn_sem).try_acquire_owned().ok()
     }
 
     fn new_inner(events: Option<EventBus>, assistant_url: String) -> Self {
@@ -791,6 +839,7 @@ impl WebTelemetryState {
             ws_globe_active: AtomicU64::new(0),
             ws_total_connected: AtomicU64::new(0),
             ws_errors: AtomicU64::new(0),
+            ws_conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
             auto_remediate_enabled: AtomicBool::new(true),
             remediate_semaphore: Arc::new(Semaphore::new(1)),
             events,
@@ -1269,10 +1318,15 @@ pub(crate) enum WsKind {
 pub(crate) struct WsActiveGuard {
     tel: Arc<WebTelemetryState>,
     kind: WsKind,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl WsActiveGuard {
-    pub(crate) fn new(tel: Arc<WebTelemetryState>, kind: WsKind) -> Self {
+    pub(crate) fn new(
+        tel: Arc<WebTelemetryState>,
+        kind: WsKind,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
         tel.ws_total_connected.fetch_add(1, Ordering::Relaxed);
         match kind {
             WsKind::Events => {
@@ -1282,8 +1336,19 @@ impl WsActiveGuard {
                 tel.ws_globe_active.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Self { tel, kind }
+        Self {
+            tel,
+            kind,
+            _permit: permit,
+        }
     }
+}
+
+pub(crate) async fn send_ws_with_timeout(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 impl Drop for WsActiveGuard {
@@ -1443,7 +1508,7 @@ struct LibraryParams {
 
 #[derive(Debug, Deserialize)]
 struct ExplainParams {
-    title: String,
+    title: Option<String>,
     profile: Option<String>,
 }
 
@@ -1752,15 +1817,19 @@ async fn local_lan_auth_middleware(
         }
     }
 
-    // CSRF Origin check on browser state-mutating requests when an Origin header is sent.
-    if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-        if let Some(origin_raw) = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        {
-            let origin_host = url::Url::parse(origin_raw.trim())
+    // CSRF / CSWSH Origin check on browser state-mutating requests and WebSocket upgrades
+    // when an Origin header is sent (including GET upgrades with auth_bypass_local_lan).
+    let is_ws_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || is_ws_upgrade {
+        if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+            let origin_host = origin_hdr
+                .to_str()
                 .ok()
+                .and_then(|s| url::Url::parse(s.trim()).ok())
                 .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
             let expected_host = req
                 .headers()
@@ -1777,10 +1846,13 @@ async fn local_lan_auth_middleware(
         }
     }
 
-    // Require auth on non-loopback /media/* requests when auth_token is configured.
-    if req.uri().path().starts_with("/media") {
-        let is_non_loopback = peer_ip.is_some_and(|ip| !ip.is_loopback());
-        if is_non_loopback && !check_auth(&st.cfg, req.headers()) {
+    // Require auth on /media/* requests when auth_token is configured.
+    // Loopback (without proxy forwarding headers) or verified LAN bypass is permitted;
+    // missing peer_ip must never bypass auth.
+    if req.uri().path() == "/media" || req.uri().path().starts_with("/media/") {
+        let is_direct_loopback =
+            peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(req.headers());
+        if !is_direct_loopback && !check_auth(&st.cfg, req.headers()) {
             let query_tok = req.uri().query().and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
                     .find(|(k, _)| k == "token")
@@ -1877,6 +1949,7 @@ fn build_router_with_telemetry(
 ) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
         .route("/api/v1/status", get(api_status))
         .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
@@ -2470,13 +2543,17 @@ pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-async fn api_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_status(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.status_json().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    match cache.get_status_json(&st).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -2500,6 +2577,7 @@ async fn api_modules_list(State(st): State<WebAppState>, headers: HeaderMap) -> 
 
 async fn api_module_toggle(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id_str): AxumPath<String>,
     Json(body): Json<ToggleReq>,
@@ -2514,7 +2592,10 @@ async fn api_module_toggle(
         );
     };
     match st.control.toggle_module(id, body.enabled).await {
-        Ok(desc) => Json(desc).into_response(),
+        Ok(desc) => {
+            cache.invalidate_status().await;
+            Json(desc).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -2525,12 +2606,13 @@ async fn api_config_get(State(st): State<WebAppState>, headers: HeaderMap) -> Re
     }
     match st.control.get_redacted_config().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_config_patch(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(patch): Json<Value>,
 ) -> Response {
@@ -2538,7 +2620,10 @@ async fn api_config_patch(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.patch_config(patch).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_status().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -2549,7 +2634,7 @@ async fn api_indexers_list(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
     match st.control.list_indexers().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -2629,7 +2714,7 @@ async fn api_search(
             cache_and_redact_search_urls(&mut v);
             Json(v).into_response()
         }
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -2675,13 +2760,13 @@ async fn api_transfers_list(
     if !has_filters && !has_paging {
         return match cache.get_transfers_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            Err(e) => json_err(err_status(&e), e.to_string()),
         };
     }
 
     let list = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
     };
 
     let matched: Vec<&TransferInfo> = list
@@ -2721,6 +2806,7 @@ async fn api_transfers_list(
         .collect();
 
     let total = matched.len();
+    let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
     #[derive(Serialize)]
     struct TransfersSlicePayload<'a> {
         transfers: Vec<&'a TransferInfo>,
@@ -2728,13 +2814,13 @@ async fn api_transfers_list(
         #[serde(skip_serializing_if = "Option::is_none")]
         offset: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        limit: Option<Option<usize>>,
+        limit: Option<usize>,
     }
 
     if has_paging {
         let offset = p.offset.unwrap_or(0);
         let iter = matched.into_iter().skip(offset);
-        let paged: Vec<&TransferInfo> = match p.limit {
+        let paged: Vec<&TransferInfo> = match clamped_limit {
             Some(lim) => iter.take(lim).collect(),
             None => iter.collect(),
         };
@@ -2742,7 +2828,7 @@ async fn api_transfers_list(
             transfers: paged,
             total,
             offset: Some(offset),
-            limit: Some(p.limit),
+            limit: clamped_limit,
         })
         .into_response()
     } else {
@@ -3122,7 +3208,10 @@ async fn api_library_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let kind = p.kind.as_deref().and_then(MediaKind::parse);
+    let kind = match parse_optional_media_kind(p.kind.as_deref()) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     let q_needle = p
         .q
         .as_deref()
@@ -3141,13 +3230,13 @@ async fn api_library_list(
     if kind.is_none() && q_needle.is_none() && avail_filter.is_none() && !has_paging {
         return match cache.get_library_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            Err(e) => json_err(err_status(&e), e.to_string()),
         };
     }
 
     let items = match cache.get_library_all(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
     };
     let now = chrono::Utc::now();
     let matched: Vec<&CatalogItem> = items
@@ -3193,10 +3282,11 @@ async fn api_library_list(
         .library_artwork_enrichment()
         .await
         .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
+    let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
     if has_paging {
         let offset = p.offset.unwrap_or(0);
         let iter = matched.into_iter().skip(offset);
-        let paged_items: Vec<&CatalogItem> = match p.limit {
+        let paged_items: Vec<&CatalogItem> = match clamped_limit {
             Some(lim) => iter.take(lim).collect(),
             None => iter.collect(),
         };
@@ -3208,13 +3298,15 @@ async fn api_library_list(
                 val
             })
             .collect();
-        Json(json!({
+        let mut payload = json!({
             "items": enriched,
             "total": total,
             "offset": offset,
-            "limit": p.limit,
-        }))
-        .into_response()
+        });
+        if let Some(lim) = clamped_limit {
+            payload["limit"] = json!(lim);
+        }
+        Json(payload).into_response()
     } else {
         let enriched: Vec<Value> = matched
             .into_iter()
@@ -3346,20 +3438,37 @@ async fn api_calendar(
     }
 }
 
-async fn api_scoring_explain(Query(p): Query<ExplainParams>) -> impl IntoResponse {
+async fn api_scoring_explain(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    q_res: std::result::Result<Query<ExplainParams>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Query(p) = match q_res {
+        Ok(q) => q,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid query parameters"),
+    };
+    let Some(title) = p.title.as_deref() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing required query parameter 'title'",
+        );
+    };
     let profile = QualityProfile::preset(p.profile.as_deref().unwrap_or("default"));
-    let mut base = serde_json::to_value(evaluate_release(&p.title, &profile)).unwrap_or_default();
+    let mut base = serde_json::to_value(evaluate_release(title, &profile)).unwrap_or_default();
     if let Some(obj) = base.as_object_mut() {
         obj.insert(
             "sonarr_parse".into(),
-            serde_json::to_value(parse_episode_title(&p.title)).unwrap_or_default(),
+            serde_json::to_value(parse_episode_title(title)).unwrap_or_default(),
         );
         obj.insert(
             "radarr_parse".into(),
-            serde_json::to_value(parse_movie_title(&p.title)).unwrap_or_default(),
+            serde_json::to_value(parse_movie_title(title)).unwrap_or_default(),
         );
     }
-    Json(base)
+    Json(base).into_response()
 }
 
 async fn api_tv_detail(
@@ -3507,23 +3616,36 @@ async fn api_movies_exclusion_delete(
 
 #[derive(Debug, Default, Deserialize)]
 struct NativeManualImportQuery {
-    folder: String,
+    folder: Option<String>,
     kind: Option<String>,
 }
 
 async fn api_manual_import_preview(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Query(q): Query<NativeManualImportQuery>,
+    q_res: std::result::Result<
+        Query<NativeManualImportQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let Query(q) = match q_res {
+        Ok(q) => q,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid query parameters"),
+    };
+    let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing required query parameter 'folder'",
+        );
+    };
     let kind = match parse_optional_media_kind(q.kind.as_deref()) {
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.manual_import_preview(&q.folder, kind).await)
+    json_control_result(st.control.manual_import_preview(folder, kind).await)
 }
 
 async fn api_manual_import_execute(
@@ -3735,9 +3857,10 @@ async fn api_activity_history(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
     json_control_result(
         st.control
-            .activity_history(q.item_id.as_deref(), q.limit.unwrap_or(50))
+            .activity_history(q.item_id.as_deref(), limit)
             .await,
     )
 }
@@ -3985,7 +4108,7 @@ async fn api_guardian_audit(
     }
     match cache.get_guardian_audit_json(&st).await {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -4064,6 +4187,7 @@ async fn api_secrets_list(State(st): State<WebAppState>, headers: HeaderMap) -> 
 
 async fn api_secrets_set(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(key): AxumPath<String>,
     Json(payload): Json<Value>,
@@ -4071,18 +4195,27 @@ async fn api_secrets_set(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.secrets_set(&key, payload).await)
+    let res = st.control.secrets_set(&key, payload).await;
+    if res.is_ok() {
+        cache.invalidate_status().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_secrets_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(key): AxumPath<String>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.secrets_delete(&key).await)
+    let res = st.control.secrets_delete(&key).await;
+    if res.is_ok() {
+        cache.invalidate_status().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_secrets_test(
@@ -4098,13 +4231,18 @@ async fn api_secrets_test(
 
 async fn api_secrets_visibility_set(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.secrets_visibility_set(payload).await)
+    let res = st.control.secrets_visibility_set(payload).await;
+    if res.is_ok() {
+        cache.invalidate_status().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_secrets_extract_passkey(
@@ -4124,7 +4262,7 @@ async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMa
     }
     match st.control.mediaserver_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -4139,14 +4277,14 @@ struct ArtworkQuery {
     kind: Option<String>,
     season: Option<i32>,
     source: Option<String>,
-    exp: i64,
-    sig: String,
+    exp: Option<i64>,
+    sig: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct MetadataLookupQuery {
     kind: Option<String>,
-    q: String,
+    q: Option<String>,
     year: Option<i32>,
 }
 
@@ -4240,13 +4378,31 @@ async fn api_plex_auth_pin_check(
 async fn api_plex_artwork_signed(
     State(st): State<WebAppState>,
     AxumPath(item_id): AxumPath<String>,
-    Query(q): Query<ArtworkQuery>,
+    q_res: std::result::Result<Query<ArtworkQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let Query(q) = match q_res {
+        Ok(q) => q,
+        Err(_) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "missing or invalid 'exp' and 'sig' query parameters",
+            )
+        }
+    };
+    let (Some(exp), Some(sig)) = (
+        q.exp,
+        q.sig.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing required 'exp' and 'sig' query parameters",
+        );
+    };
     let kind = q.kind.as_deref().unwrap_or("poster");
     let season = q.season.unwrap_or(-1);
     match st
         .control
-        .artwork_signed(&item_id, kind, season, q.source.as_deref(), q.exp, &q.sig)
+        .artwork_signed(&item_id, kind, season, q.source.as_deref(), exp, sig)
         .await
     {
         Ok((bytes, ct)) => (
@@ -4279,13 +4435,26 @@ async fn api_metadata_status(State(st): State<WebAppState>, headers: HeaderMap) 
 async fn api_metadata_lookup(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Query(q): Query<MetadataLookupQuery>,
+    q_res: std::result::Result<
+        Query<MetadataLookupQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let Query(q) = match q_res {
+        Ok(q) => q,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid query parameters"),
+    };
+    let Some(query) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing required query parameter 'q'",
+        );
+    };
     let kind = q.kind.as_deref().unwrap_or("tv");
-    json_control_result(st.control.metadata_lookup(kind, &q.q, q.year).await)
+    json_control_result(st.control.metadata_lookup(kind, query, q.year).await)
 }
 
 async fn api_metadata_refresh(
@@ -5160,9 +5329,10 @@ async fn api_horizon_conflicts(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
     match st
         .control
-        .horizon_conflicts(q.status.as_deref(), q.limit.unwrap_or(50))
+        .horizon_conflicts(q.status.as_deref(), limit)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -5178,7 +5348,8 @@ async fn api_horizon_audit(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.horizon_audit(q.limit.unwrap_or(50)).await {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match st.control.horizon_audit(limit).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -5636,7 +5807,7 @@ async fn api_youtube_channels_list(
         "q": q.q,
         "download_enabled": q.download_enabled,
         "source": q.source,
-        "limit": q.limit.unwrap_or(200),
+        "limit": q.limit.unwrap_or(200).clamp(1, 500),
         "offset": q.offset.unwrap_or(0),
     });
     match st.control.youtube_channels_list(query).await {
@@ -5740,7 +5911,7 @@ async fn api_youtube_videos_list(
         "channel_id": q.channel_id,
         "status": q.status,
         "q": q.q,
-        "limit": q.limit.unwrap_or(100),
+        "limit": q.limit.unwrap_or(100).clamp(1, 500),
         "offset": q.offset.unwrap_or(0),
     });
     match st.control.youtube_videos_list(query).await {
@@ -6224,24 +6395,37 @@ async fn ws_events(
     if !(check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref())) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| handle_ws(socket, st.events, tel)),
+    let ws = match ws {
+        Ok(ws) => ws,
         Err(rejection) => {
             tel.record_ws_error();
-            rejection.into_response()
+            return rejection.into_response();
         }
-    }
+    };
+    let Some(permit) = tel.try_acquire_ws_permit() else {
+        tel.record_ws_error();
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active websocket connections",
+        );
+    };
+    ws.on_upgrade(move |socket| handle_ws(socket, st.events, tel, permit))
 }
 
-async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetryState>) {
-    let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events);
+async fn handle_ws(
+    mut socket: WebSocket,
+    events: EventBus,
+    tel: Arc<WebTelemetryState>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events, permit);
     let mut rx = events.subscribe();
     loop {
         tokio::select! {
             ev_res = rx.recv() => match ev_res {
                 Ok(ev) => {
                     if let Ok(txt) = serde_json::to_string(&ev) {
-                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                        if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
                             break;
                         }
                     }
@@ -6253,10 +6437,8 @@ async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetr
                         "skipped": skipped,
                         "at": chrono::Utc::now(),
                     });
-                    if socket
-                        .send(Message::Text(notice.to_string().into()))
+                    if !send_ws_with_timeout(&mut socket, Message::Text(notice.to_string().into()))
                         .await
-                        .is_err()
                     {
                         break;
                     }
@@ -6271,7 +6453,7 @@ async fn handle_ws(mut socket: WebSocket, events: EventBus, tel: Arc<WebTelemetr
                 }
                 None | Some(Err(_)) => break,
                 Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+                    if !send_ws_with_timeout(&mut socket, Message::Pong(payload)).await {
                         break;
                     }
                 }
@@ -8725,12 +8907,25 @@ mod tests {
         assert_eq!(wp["count"], 1);
         assert_eq!(wp["items"][0]["series_title"], "Andor");
 
-        // Scoring explain includes sonarr_parse & radarr_parse.
+        // Scoring explain requires auth and includes sonarr_parse & radarr_parse.
+        let explain_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/scoring/explain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explain_unauth.status(), StatusCode::UNAUTHORIZED);
+
         let explain = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/scoring/explain?title=Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-NTb")
+                    .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -11742,5 +11937,898 @@ mod tests {
             500
         ));
         assert!(should_capture_http_site_error("/api/v1/library", 200));
+    }
+
+    #[tokio::test]
+    async fn f009_status_cache_lru_eviction_queue_status_and_ws_semaphore() {
+        struct CacheProbeControl {
+            status_calls: AtomicU64,
+            queue_calls: AtomicU64,
+            transfers: Vec<TransferInfo>,
+        }
+        #[async_trait]
+        impl ControlPlane for CacheProbeControl {
+            async fn status_json(&self) -> Result<Value> {
+                let n = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({ "ok": true, "call": n }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn secrets_set(&self, key: &str, _req: Value) -> Result<Value> {
+                Ok(json!({ "key": key, "saved": true }))
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.clone())
+            }
+            async fn sonarr_compat_queue(&self) -> Result<Value> {
+                self.queue_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "totalRecords": 99 }))
+            }
+            async fn radarr_compat_queue(&self) -> Result<Value> {
+                self.queue_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "totalRecords": 99 }))
+            }
+        }
+
+        let probe = Arc::new(CacheProbeControl {
+            status_calls: AtomicU64::new(0),
+            queue_calls: AtomicU64::new(0),
+            transfers: vec![
+                make_transfer("h1", "Show.S01E01", Some("tv-sonarr"), &[], "downloading", None),
+                make_transfer("h2", "Show.S01E02", Some("tv"), &[], "seeding", None),
+                make_transfer("h3", "Movie.2025", Some("radarr"), &[], "error", None),
+            ],
+        });
+        // Adjust h1 and h3 progress < 1.0 so they count as active queue items.
+        let mut transfers = probe.transfers.clone();
+        transfers[0].progress = 0.5;
+        transfers[2].progress = 0.25;
+        let probe = Arc::new(CacheProbeControl {
+            status_calls: AtomicU64::new(0),
+            queue_calls: AtomicU64::new(0),
+            transfers,
+        });
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("f009-tok")),
+                    enable_sonarr_compat: true,
+                    enable_radarr_compat: true,
+                    ..Default::default()
+                },
+                control: Arc::clone(&probe) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Concurrent /api/v1/status polls share a single cached status_json() fetch.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(probe.status_calls.load(Ordering::SeqCst), 1);
+
+        // Module toggle invalidates status cache.
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/modules/indexers/toggle")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.status_calls.load(Ordering::SeqCst), 2);
+
+        // Config patch and vault mutation invalidate status cache.
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.status_calls.load(Ordering::SeqCst), 3);
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/secrets/tmdb.api_key")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"value":"abc"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.status_calls.load(Ordering::SeqCst), 4);
+
+        // Single-entry LRU eviction preserves 31 existing entries when 33rd key is inserted.
+        let cache = WebReadCache::new();
+        for i in 0..33 {
+            let k = format!("k{i}");
+            let _ = WebReadCache::slot_for_key(&cache.wanted_missing, &k, Duration::from_secs(5));
+        }
+        {
+            let guard = cache.wanted_missing.lock().unwrap();
+            assert_eq!(guard.len(), 32);
+            assert!(!guard.contains_key("k0"));
+            assert!(guard.contains_key("k1"));
+            assert!(guard.contains_key("k32"));
+        }
+
+        // Sonarr/Radarr queue/status uses lightweight transfers count without calling *_compat_queue.
+        let sq = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/queue/status")
+                    .header("X-Api-Key", "f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sq.status(), StatusCode::OK);
+        let sq_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(sq.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sq_json["totalCount"], 1);
+        assert_eq!(sq_json["errors"], false);
+
+        let rq = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/queue/status")
+                    .header("X-Api-Key", "f009-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rq.status(), StatusCode::OK);
+        let rq_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(rq.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rq_json["totalCount"], 1);
+        assert_eq!(rq_json["errors"], true);
+        assert_eq!(probe.queue_calls.load(Ordering::SeqCst), 0);
+
+        // WebSocket semaphore bounds concurrent connections and returns 503 when exhausted.
+        let tel = Arc::new(WebTelemetryState::with_runtime(
+            EventBus::default(),
+            "http://127.0.0.1:8788".into(),
+        ));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WS_CONNECTIONS {
+            held.push(tel.try_acquire_ws_permit().expect("permit available"));
+        }
+        assert!(tel.try_acquire_ws_permit().is_none());
+        let limited_app = build_router_with_telemetry(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("f009-tok")),
+                    ..Default::default()
+                },
+                control: probe,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+            Arc::clone(&tel),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, limited_app).await;
+        });
+        assert_eq!(
+            send_ws_upgrade_status(addr, "/ws/events?token=f009-tok", None).await,
+            503
+        );
+        drop(held);
+        assert_eq!(
+            send_ws_upgrade_status(addr, "/ws/events?token=f009-tok", None).await,
+            101
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn f010_api_qa_query_validation_clamping_err_status_and_auth_order() {
+        struct ErrorProbeControl;
+        #[async_trait]
+        impl ControlPlane for ErrorProbeControl {
+            async fn status_json(&self) -> Result<Value> {
+                Err(MonarrError::Policy("policy denied".into()))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("denied".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Err(MonarrError::NotFound("no config".into()))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_indexers(&self) -> Result<Value> {
+                Err(MonarrError::Config("bad indexer cfg".into()))
+            }
+            async fn search_indexers(&self, _q: SearchQuery) -> Result<Value> {
+                Err(MonarrError::RateLimited {
+                    retry_after_ms: 30_000,
+                })
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Err(MonarrError::Policy("transfers denied".into()))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Err(MonarrError::NotFound("library missing".into()))
+            }
+            async fn guardian_audit(&self) -> Result<Value> {
+                Err(MonarrError::Parse("bad audit".into()))
+            }
+            async fn mediaserver_status(&self) -> Result<Value> {
+                Err(MonarrError::NotFound("no media server".into()))
+            }
+            async fn activity_history(&self, _item_id: Option<&str>, limit: usize) -> Result<Value> {
+                Ok(json!({ "limit": limit }))
+            }
+            async fn horizon_conflicts(&self, _status: Option<&str>, limit: usize) -> Result<Value> {
+                Ok(json!({ "limit": limit }))
+            }
+            async fn horizon_audit(&self, limit: usize) -> Result<Value> {
+                Ok(json!({ "limit": limit }))
+            }
+            async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "limit": query["limit"] }))
+            }
+            async fn youtube_videos_list(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "limit": query["limit"] }))
+            }
+        }
+
+        let err_app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("f010-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ErrorProbeControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // /api/v1/health returns 200 OK open.
+        let health = err_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // Unauth checks run BEFORE query extraction on scoring/explain, manual-import, metadata/lookup.
+        for uri in [
+            "/api/v1/scoring/explain",
+            "/api/v1/manual-import",
+            "/api/v1/metadata/lookup",
+        ] {
+            let unauth = err_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "GET {uri}");
+
+            let bad_q = err_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer f010-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_q.status(), StatusCode::BAD_REQUEST, "authed GET {uri}");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(bad_q.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(body["error"].is_string());
+        }
+
+        // /api/v1/artwork/{id} remains signature-authed and returns JSON 400 when exp/sig missing.
+        let art_bad = err_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/artwork/item1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(art_bad.status(), StatusCode::BAD_REQUEST);
+        let art_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(art_bad.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(art_json["error"].is_string());
+
+        // err_status mapping verified across all refactored routes.
+        for (uri, expected_status) in [
+            ("/api/v1/status", StatusCode::FORBIDDEN),
+            ("/api/v1/config", StatusCode::NOT_FOUND),
+            ("/api/v1/indexers", StatusCode::BAD_REQUEST),
+            ("/api/v1/search?q=dune", StatusCode::TOO_MANY_REQUESTS),
+            ("/api/v1/transfers", StatusCode::FORBIDDEN),
+            ("/api/v1/library", StatusCode::NOT_FOUND),
+            ("/api/v1/guardian/audit", StatusCode::BAD_REQUEST),
+            ("/api/v1/mediaserver/status", StatusCode::NOT_FOUND),
+        ] {
+            let r = err_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer f010-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), expected_status, "err_status mismatch for {uri}");
+        }
+
+        // Limit clamping (1..=500) on history, horizon, youtube endpoints.
+        for uri in [
+            "/api/v1/activity/history?limit=9999",
+            "/api/v1/horizon/conflicts?limit=9999",
+            "/api/v1/horizon/audit?limit=9999",
+            "/api/v1/youtube/channels?limit=9999",
+            "/api/v1/youtube/videos?limit=9999",
+        ] {
+            let r = err_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer f010-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{uri}");
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["limit"], 500, "expected clamped limit 500 for {uri}");
+        }
+
+        // Library ?kind=bogus returns 400, and transfers/library omit limit when absent & clamp limit.
+        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        *tc.transfers.write().await = vec![
+            make_transfer("h1", "Alpha", None, &[], "seeding", None),
+            make_transfer("h2", "Beta", None, &[], "seeding", None),
+        ];
+        let ok_app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: tc,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let bad_kind = ok_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library?kind=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+        for uri in [
+            "/api/v1/transfers?offset=0",
+            "/api/v1/library?offset=0",
+        ] {
+            let r = ok_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(v.get("limit").is_none(), "{uri} must not serialize limit: null");
+        }
+
+        for uri in [
+            "/api/v1/transfers?offset=0&limit=9999",
+            "/api/v1/library?offset=0&limit=9999",
+        ] {
+            let r = ok_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["limit"], 500, "{uri} must clamp limit to 500");
+        }
+    }
+
+    #[tokio::test]
+    async fn f011_arr_compat_and_qbit_compat_hardening() {
+        struct ArrHealthControl {
+            created_tag_calls: AtomicU64,
+        }
+        #[async_trait]
+        impl ControlPlane for ArrHealthControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "runtime_mutations_locked": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("unused".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_indexers(&self) -> Result<Value> {
+                Ok(json!({
+                    "indexers": [{
+                        "id": "btn",
+                        "name": "BTN",
+                        "enabled": true,
+                        "circuit_open_until": "2026-12-04T00:00:00Z",
+                        "last_error": "timeout"
+                    }]
+                }))
+            }
+            async fn sonarr_compat_tags(&self) -> Result<Value> {
+                Ok(json!([{ "id": 11, "label": "4k" }]))
+            }
+            async fn arr_compat_tag_create(&self, _domain: &str, label: &str) -> Result<Value> {
+                self.created_tag_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "id": 12, "label": label }))
+            }
+            async fn calendar_events(
+                &self,
+                _start: Option<&str>,
+                _end: Option<&str>,
+                _include_unmonitored: bool,
+                _horizon_overlay: Option<&str>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "count": 1,
+                    "items": [{
+                        "kind": "tv",
+                        "catalog_item_id": "sonarr:15",
+                        "node_id": "sonarr:101",
+                        "series_title": "Andor",
+                        "title": "Kassa",
+                        "season": 1,
+                        "episode": 1,
+                        "monitored": true,
+                        "has_file": false,
+                        "release_date": "2026-12-01"
+                    }]
+                }))
+            }
+        }
+
+        let ctrl = Arc::new(ArrHealthControl {
+            created_tag_calls: AtomicU64::new(0),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("main-tok")),
+                    auth_bypass_local_lan: true,
+                    enable_sonarr_compat: true,
+                    sonarr_compat_api_key: Some(SecretString::new("dedicated-sonarr-key")),
+                    enable_radarr_compat: true,
+                    radarr_compat_api_key: Some(SecretString::new("dedicated-radarr-key")),
+                    enable_qbit_compat: true,
+                    ..Default::default()
+                },
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Dedicated compat key cannot be bypassed by LAN IP when auth_bypass_local_lan=true,
+        // and returns {"message": "Unauthorized"}.
+        let mut lan_unauth_req = Request::builder()
+            .uri("/sonarr/api/v3/system/status")
+            .body(Body::empty())
+            .unwrap();
+        lan_unauth_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 4444))));
+        let lan_unauth = app.clone().oneshot(lan_unauth_req).await.unwrap();
+        assert_eq!(lan_unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(lan_unauth.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unauth_body["message"], "Unauthorized");
+
+        // Invalid CSV numeric IDs return 400 Bad Request instead of unfiltered results.
+        for uri in [
+            "/sonarr/api/v3/episode?episodeIds=abc",
+            "/sonarr/api/v3/episodefile?episodeFileIds=1,bad",
+            "/radarr/api/v3/moviefile?movieFileIds=xyz",
+        ] {
+            let key = if uri.starts_with("/radarr") {
+                "dedicated-radarr-key"
+            } else {
+                "dedicated-sonarr-key"
+            };
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("X-Api-Key", key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        // PUT /tag/{id} stops creating duplicate tags.
+        let put_match = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/sonarr/api/v3/tag/11")
+                    .header("X-Api-Key", "dedicated-sonarr-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":11,"label":"4k"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_match.status(), StatusCode::OK);
+        let put_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/sonarr/api/v3/tag/999")
+                    .header("X-Api-Key", "dedicated-sonarr-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":999,"label":"missing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ctrl.created_tag_calls.load(Ordering::SeqCst), 0);
+
+        // /sonarr/api/v3/health populates real warnings from indexers & runtime lock.
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/health")
+                    .header("X-Api-Key", "dedicated-sonarr-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let health_arr: Value = serde_json::from_slice(
+            &axum::body::to_bytes(health.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(health_arr.as_array().unwrap().len() >= 2);
+
+        // /sonarr/api/v3/calendar returns TV episode array and system/status derives urlBase dynamically.
+        let cal = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/calendar?includeSeries=true")
+                    .header("X-Api-Key", "dedicated-sonarr-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cal.status(), StatusCode::OK);
+        let cal_arr: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cal.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cal_arr[0]["seriesId"], 15);
+        assert_eq!(cal_arr[0]["series"]["title"], "Andor");
+
+        let sys = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/system/status")
+                    .header("X-Api-Key", "dedicated-sonarr-key")
+                    .header("x-forwarded-prefix", "/proxy/sonarr")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sys_v: Value = serde_json::from_slice(
+            &axum::body::to_bytes(sys.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sys_v["urlBase"], "/proxy/sonarr");
+        assert_eq!(sys_v["authentication"], "forms");
+
+        // qBit login validates username & password and issues opaque SID != main-tok.
+        let bad_user = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/auth/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("username=attacker&password=main-tok"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(bad_user.headers().get(header::SET_COOKIE).is_none());
+
+        let good_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/auth/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=main-tok"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie_hdr = good_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!cookie_hdr.contains("main-tok"));
+        let sid_cookie = cookie_hdr.split(';').next().unwrap();
+
+        // Raw auth_token as SID is rejected; minted opaque SID is accepted.
+        let raw_sid_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/qbit/api/v2/app/version")
+                    .header(header::COOKIE, "SID=main-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_sid_res.status(), StatusCode::FORBIDDEN);
+
+        let opaque_sid_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/qbit/api/v2/app/version")
+                    .header(header::COOKIE, sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opaque_sid_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening() {
+        let media_router = Router::new().route("/test.mkv", get(|| async { "ok" }));
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("f012-tok")),
+                    auth_bypass_local_lan: true,
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            Some(media_router),
+        );
+
+        // Mismatched Origin on GET WebSocket upgrade is blocked with 403 even with auth_bypass_local_lan=true.
+        for ws_path in ["/ws/events", "/ws/globe"] {
+            let mut req = Request::builder()
+                .uri(ws_path)
+                .header(header::HOST, "localhost:8787")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 25], 12345))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "CSWSH {ws_path}");
+        }
+
+        // /media/* with peer_ip = None must NOT skip auth.
+        let media_no_peer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/test.mkv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media_no_peer.status(), StatusCode::UNAUTHORIZED);
+
+        // /media/* with verified LAN ConnectInfo and auth_bypass_local_lan=true succeeds.
+        let mut media_lan = Request::builder()
+            .uri("/media/test.mkv")
+            .body(Body::empty())
+            .unwrap();
+        media_lan
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 25], 12345))));
+        let media_lan_resp = app.oneshot(media_lan).await.unwrap();
+        assert_eq!(media_lan_resp.status(), StatusCode::OK);
     }
 }

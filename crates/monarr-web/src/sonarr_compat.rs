@@ -5,17 +5,18 @@
 //! toggle or removed cleanly by deleting this file and its mount block in `lib.rs`.
 
 use crate::arr_compat::{
-    self, check_arr_auth, parse_csv_u64, unauth_response, ApiKeyQuery, ArrCompatDomain,
-    ManualImportQuery, PagingQuery,
+    self, check_arr_auth, derive_authentication_mode, derive_url_base, parse_csv_u64,
+    unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery,
 };
-use crate::{err_status, json_err, WebAppState};
-use axum::extract::{Path as AxumPath, Query, State};
+use crate::{err_status, json_err, WebAppState, WebReadCache};
+use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 const DOMAIN: ArrCompatDomain = ArrCompatDomain::Sonarr;
 
@@ -51,6 +52,16 @@ struct EpisodeFileQuery {
     series_id: Option<u64>,
     #[serde(rename = "episodeFileIds")]
     episode_file_ids: Option<String>,
+    apikey: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CalendarQuery {
+    start: Option<String>,
+    end: Option<String>,
+    unmonitored: Option<bool>,
+    #[serde(rename = "includeSeries")]
+    include_series: Option<bool>,
     apikey: Option<String>,
 }
 
@@ -97,6 +108,7 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/history", get(history_list))
         .route("/api/v3/wanted/missing", get(wanted_missing))
         .route("/api/v3/wanted/cutoff", get(wanted_cutoff))
+        .route("/api/v3/calendar", get(sonarr_calendar))
         .route(
             "/api/v3/manualimport",
             get(manual_import_get).post(manual_import_post),
@@ -125,12 +137,15 @@ async fn api_versions(
 
 async fn system_status(
     State(st): State<WebAppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
+    let authentication = derive_authentication_mode(&st.cfg, DOMAIN);
+    let url_base = derive_url_base(&headers, orig_uri.path(), "/sonarr");
     Json(json!({
         "appName": "Sonarr",
         "instanceName": "Monarr (Sonarr Compat)",
@@ -151,10 +166,10 @@ async fn system_status(
         "isDocker": true,
         "mode": "console",
         "branch": "main",
-        "authentication": "forms",
+        "authentication": authentication,
         "sqliteVersion": "3.46.0",
         "migrationVersion": 212,
-        "urlBase": "/sonarr",
+        "urlBase": url_base,
         "runtimeVersion": "8.0.0",
         "runtimeName": ".NET",
         "packageVersion": "4.0.14.2939",
@@ -245,11 +260,11 @@ async fn tags_create(
 async fn tags_update(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<u64>,
+    AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_update(st, DOMAIN, headers, q, body).await
+    arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await
 }
 
 async fn series_list(
@@ -356,7 +371,10 @@ async fn episode_list(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let ep_ids = parse_csv_u64(q.episode_ids.as_deref());
+    let ep_ids = match parse_csv_u64(q.episode_ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(resp) => return resp,
+    };
     match st
         .control
         .sonarr_compat_episodes(
@@ -450,7 +468,10 @@ async fn episode_file_list(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let file_ids = parse_csv_u64(q.episode_file_ids.as_deref());
+    let file_ids = match parse_csv_u64(q.episode_file_ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(resp) => return resp,
+    };
     match st
         .control
         .sonarr_compat_episode_files(q.series_id, file_ids)
@@ -565,30 +586,102 @@ async fn queue_list(
 
 async fn queue_status(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::queue_status_for_domain(&st, &cache, DOMAIN, &headers, &q).await
+}
+
+fn deterministic_sonarr_id(raw: &str, offset: u64) -> u64 {
+    if let Some(num) = raw.strip_prefix("sonarr:").and_then(|s| s.parse::<u64>().ok()) {
+        return num;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    offset + (hash % 1_000_000_000) + 1
+}
+
+async fn sonarr_calendar(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<CalendarQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let total = st
+    let cal = match st
         .control
-        .sonarr_compat_queue()
+        .calendar_events(
+            q.start.as_deref(),
+            q.end.as_deref(),
+            q.unmonitored.unwrap_or(false),
+            Some("off"),
+        )
         .await
-        .ok()
-        .and_then(|v| v.get("totalRecords").and_then(Value::as_u64))
-        .unwrap_or(0);
-    Json(json!({
-        "id": 1,
-        "totalCount": total,
-        "count": total,
-        "unknownCount": 0,
-        "errors": false,
-        "warnings": false,
-        "unknownErrors": false,
-        "unknownWarnings": false,
-    }))
-    .into_response()
+    {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+
+    let include_series = q.include_series.unwrap_or(false);
+    let mut out = Vec::new();
+    if let Some(items) = cal.get("items").and_then(Value::as_array) {
+        for (idx, it) in items.iter().enumerate() {
+            let kind = it.get("kind").and_then(Value::as_str);
+            let event_type = it.get("event_type").and_then(Value::as_str);
+            let is_tv = kind == Some("tv") || (kind.is_none() && event_type == Some("episode_air"));
+            if !is_tv {
+                continue;
+            }
+            let cat_id = it
+                .get("catalog_item_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let node_id = it
+                .get("node_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let series_id = if cat_id.is_empty() {
+                (idx as u64) + 1
+            } else {
+                deterministic_sonarr_id(cat_id, 1)
+            };
+            let ep_id = if node_id.is_empty() {
+                100_000_000 + (idx as u64) + 1
+            } else {
+                deterministic_sonarr_id(node_id, 100_000_000)
+            };
+            let mut ep = json!({
+                "id": ep_id,
+                "seriesId": series_id,
+                "seasonNumber": it.get("season").and_then(Value::as_i64).unwrap_or(1),
+                "episodeNumber": it.get("episode").and_then(Value::as_i64).unwrap_or(1),
+                "title": it.get("title").and_then(Value::as_str).unwrap_or("Episode"),
+                "airDate": it.get("release_date").cloned().unwrap_or(Value::Null),
+                "airDateUtc": it.get("air_date_utc").cloned().unwrap_or(Value::Null),
+                "monitored": it.get("monitored").and_then(Value::as_bool).unwrap_or(true),
+                "hasFile": it.get("has_file").and_then(Value::as_bool).unwrap_or(false),
+                "episodeFileId": 0,
+            });
+            if include_series {
+                if let Some(obj) = ep.as_object_mut() {
+                    obj.insert(
+                        "series".to_string(),
+                        json!({
+                            "id": series_id,
+                            "title": it.get("series_title").and_then(Value::as_str).unwrap_or("Series"),
+                        }),
+                    );
+                }
+            }
+            out.push(ep);
+        }
+    }
+    Json(Value::Array(out)).into_response()
 }
 
 async fn history_list(

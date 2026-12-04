@@ -2,17 +2,18 @@
 //! when `web.enable_radarr_compat = true`.
 
 use crate::arr_compat::{
-    self, check_arr_auth, unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery,
-    PagingQuery, parse_csv_u64,
+    self, check_arr_auth, derive_authentication_mode, derive_url_base, parse_csv_u64,
+    unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery,
 };
-use crate::{err_status, json_err, WebAppState};
-use axum::extract::{Path as AxumPath, Query, State};
+use crate::{err_status, json_err, WebAppState, WebReadCache};
+use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 const DOMAIN: ArrCompatDomain = ArrCompatDomain::Radarr;
 
@@ -134,12 +135,15 @@ async fn api_versions(
 
 async fn system_status(
     State(st): State<WebAppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
+    let authentication = derive_authentication_mode(&st.cfg, DOMAIN);
+    let url_base = derive_url_base(&headers, orig_uri.path(), "/radarr");
     Json(json!({
         "appName": "Radarr",
         "instanceName": "Monarr (Radarr Compat)",
@@ -160,10 +164,10 @@ async fn system_status(
         "isDocker": true,
         "mode": "console",
         "branch": "master",
-        "authentication": "forms",
+        "authentication": authentication,
         "sqliteVersion": "3.46.0",
         "migrationVersion": 236,
-        "urlBase": "/radarr",
+        "urlBase": url_base,
         "runtimeVersion": "8.0.0",
         "runtimeName": ".NET",
         "packageVersion": "5.14.0.9383",
@@ -236,11 +240,11 @@ async fn tags_create(
 async fn tags_update(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<u64>,
+    AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_update(st, DOMAIN, headers, q, body).await
+    arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await
 }
 
 async fn movie_list(
@@ -371,7 +375,10 @@ async fn movie_file_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let file_ids = parse_csv_u64(q.movie_file_ids.as_deref());
+    let file_ids = match parse_csv_u64(q.movie_file_ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(resp) => return resp,
+    };
     match st
         .control
         .radarr_compat_movie_files(q.movie_id, file_ids)
@@ -550,30 +557,11 @@ async fn queue_list(
 
 async fn queue_status(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    let total = st
-        .control
-        .radarr_compat_queue()
-        .await
-        .ok()
-        .and_then(|v| v.get("totalRecords").and_then(Value::as_u64))
-        .unwrap_or(0);
-    Json(json!({
-        "id": 1,
-        "totalCount": total,
-        "count": total,
-        "unknownCount": 0,
-        "errors": false,
-        "warnings": false,
-        "unknownErrors": false,
-        "unknownWarnings": false,
-    }))
-    .into_response()
+    arr_compat::queue_status_for_domain(&st, &cache, DOMAIN, &headers, &q).await
 }
 
 async fn history_list(
