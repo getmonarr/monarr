@@ -898,8 +898,19 @@ impl MediaManager {
         folder: &Path,
         kind_hint: Option<MediaKind>,
     ) -> Result<Value> {
-        let files = collect_importable_media_files(folder);
-        if files.is_empty() {
+        let folder_owned = folder.to_path_buf();
+        let files_with_sizes: Vec<(PathBuf, u64)> = tokio::task::spawn_blocking(move || {
+            collect_importable_media_files(&folder_owned)
+                .into_iter()
+                .map(|p| {
+                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    (p, size)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("manual_import_preview fs task failed: {e}")))?;
+        if files_with_sizes.is_empty() {
             return Ok(Value::Array(Vec::new()));
         }
 
@@ -921,14 +932,14 @@ impl MediaManager {
             self.db.list_scene_mappings(None).await.unwrap_or_default()
         };
 
-        let mut records = Vec::with_capacity(files.len());
-        for (idx, path) in files.iter().enumerate() {
+        let mut records = Vec::with_capacity(files_with_sizes.len());
+        for (idx, (path, size)) in files_with_sizes.iter().enumerate() {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let size = *size;
 
             let parsed_ep = parse_episode_title(&name);
             let parsed_mv = parse_movie_title(&name);
@@ -1091,14 +1102,26 @@ impl MediaManager {
                 *roots.entry(root_s).or_insert(0) += 1;
             }
         }
-        let arr: Vec<Value> = roots
-            .into_keys()
+        let root_paths: Vec<String> = roots.into_keys().collect();
+        let accessible_flags = tokio::task::spawn_blocking(move || {
+            root_paths
+                .into_iter()
+                .map(|p| {
+                    let ok = Path::new(&p).exists();
+                    (p, ok)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("root_folders fs check failed: {e}")))?;
+        let arr: Vec<Value> = accessible_flags
+            .into_iter()
             .enumerate()
-            .map(|(idx, p)| {
+            .map(|(idx, (p, accessible))| {
                 json!({
                     "id": idx + 1,
                     "path": p,
-                    "accessible": Path::new(&p).exists(),
+                    "accessible": accessible,
                     "freeSpace": 1_000_000_000_000_u64,
                     "unmappedFolders": [],
                 })
@@ -1239,9 +1262,31 @@ impl MediaManager {
     }
 
     pub async fn arr_compat_history(&self, kind: MediaKind, page_size: usize) -> Result<Value> {
+        self.arr_compat_history_paged(kind, 1, page_size).await
+    }
+
+    pub async fn radarr_compat_history_paged(
+        &self,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Value> {
+        self.arr_compat_history_paged(MediaKind::Movie, page, page_size)
+            .await
+    }
+
+    pub async fn arr_compat_history_paged(
+        &self,
+        kind: MediaKind,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Value> {
+        let eff_page = page.max(1);
+        let eff_size = page_size.clamp(1, 500);
+        let offset = (eff_page - 1).saturating_mul(eff_size);
+        let total = self.db.count_grab_history_for_kind(kind).await?;
         let rows = self
             .db
-            .list_grab_history_for_kind(kind, page_size.max(1), 0)
+            .list_grab_history_for_kind(kind, eff_size, offset)
             .await?;
         let items = self.db.list_catalog_items(Some(kind)).await?;
         let item_map: HashMap<String, CatalogItem> =
@@ -1251,6 +1296,49 @@ impl MediaManager {
         } else {
             "radarr"
         };
+        let mut compat_map = self
+            .db
+            .list_compat_id_map(domain, "item")
+            .await
+            .unwrap_or_default();
+        let missing_entries: Vec<(String, Option<u64>)> = rows
+            .iter()
+            .filter_map(|r| {
+                let it = item_map.get(&r.catalog_item_id)?;
+                if compat_map.contains_key(&it.id) {
+                    return None;
+                }
+                let pref = if kind == MediaKind::Tv {
+                    crate::tv_automation::sonarr_compat_series_id(it)
+                } else {
+                    radarr_compat_movie_id_preferred(it)
+                };
+                Some((it.id.clone(), Some(pref)))
+            })
+            .collect();
+        if !missing_entries.is_empty() {
+            if let Ok(assigned) = self
+                .db
+                .get_or_assign_compat_ids_batch(domain, "item", &missing_entries)
+                .await
+            {
+                compat_map.extend(assigned);
+            }
+        }
+
+        let all_files = self.db.list_media_files(None).await.unwrap_or_default();
+        let mut files_by_item: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+        for f in all_files {
+            files_by_item
+                .entry(f.catalog_item_id.clone())
+                .or_default()
+                .push(f);
+        }
+        let all_details = self
+            .db
+            .list_all_media_file_details()
+            .await
+            .unwrap_or_default();
 
         let mut records = Vec::new();
         for r in rows {
@@ -1262,19 +1350,35 @@ impl MediaManager {
             } else {
                 radarr_compat_movie_id_preferred(it)
             };
-            let item_cid = self
-                .db
-                .get_or_assign_compat_id(domain, "item", &it.id, Some(pref))
-                .await
-                .unwrap_or(pref);
+            let item_cid = compat_map.get(&it.id).copied().unwrap_or(pref);
+
+            let mut qm = if kind == MediaKind::Tv {
+                parse_episode_title(&r.release_title).quality
+            } else {
+                parse_movie_title(&r.release_title).quality
+            };
+            if qm.quality == ArrQuality::Unknown {
+                if let Some(det) = all_details.get(&it.id).and_then(|v| v.first()) {
+                    if let Ok(parsed_qm) = serde_json::from_value::<QualityModel>(det.quality_json.clone()) {
+                        if parsed_qm.quality != ArrQuality::Unknown {
+                            qm = parsed_qm;
+                        }
+                    }
+                }
+            }
+            if qm.quality == ArrQuality::Unknown {
+                if let Some(mf) = files_by_item.get(&it.id).and_then(|v| v.first()) {
+                    let aq = ArrQuality::from_name(&mf.quality_label);
+                    if aq != ArrQuality::Unknown {
+                        qm.quality = aq;
+                    }
+                }
+            }
 
             let mut entry = json!({
                 "id": deterministic_compat_id(&r.id, 1),
                 "sourceTitle": r.release_title,
-                "quality": {
-                    "quality": { "id": 0, "name": "Unknown" },
-                    "revision": { "version": 1, "real": 0, "isRepack": false }
-                },
+                "quality": quality_json_for_compat(kind, &qm),
                 "date": r.created_at.to_rfc3339(),
                 "eventType": if r.outcome == "imported" { "downloadFolderImported" } else { "grabbed" },
                 "downloadId": r.info_hash.unwrap_or_default().to_ascii_uppercase(),
@@ -1291,10 +1395,9 @@ impl MediaManager {
             }
             records.push(entry);
         }
-        let total = records.len();
         Ok(json!({
-            "page": 1,
-            "pageSize": page_size.max(20),
+            "page": eff_page,
+            "pageSize": eff_size,
             "sortKey": "date",
             "sortDirection": "descending",
             "totalRecords": total,
@@ -2039,6 +2142,8 @@ impl MediaManager {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| root_folder_path.join(&folder_name));
+        self.validate_compat_media_paths(MediaKind::Movie, &root_folder_path, &movie_path)
+            .await?;
         let monitored = body
             .get("monitored")
             .and_then(Value::as_bool)
@@ -2197,10 +2302,16 @@ impl MediaManager {
                 .list_transfer_bindings_for_item(&item.id)
                 .await
                 .unwrap_or_default();
-            for mf in files {
-                let nlink = StorageEngine::inspect_file(&mf.path)
-                    .map(|i| i.nlink)
-                    .unwrap_or(1);
+            let file_paths: Vec<PathBuf> = files.iter().map(|mf| mf.path.clone()).collect();
+            let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
+                file_paths
+                    .into_iter()
+                    .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|_| vec![1; files.len()]);
+            for (mf, nlink) in files.into_iter().zip(nlinks.into_iter()) {
                 let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
                     bindings
                         .iter()
@@ -2208,8 +2319,8 @@ impl MediaManager {
                 });
                 let verdict = build_safety_verdict(nlink, hnr_locked);
                 if verdict.safe_to_delete_file {
-                    if mf.path.exists() {
-                        let _ = std::fs::remove_file(&mf.path);
+                    if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&mf.path).await;
                     }
                     let _ = self.db.delete_media_file(&mf.id).await;
                     files_deleted += 1;
@@ -2368,9 +2479,14 @@ impl MediaManager {
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
             .await
             .unwrap_or_default();
-        let nlink = StorageEngine::inspect_file(&mf.path)
-            .map(|i| i.nlink)
-            .unwrap_or(1);
+        let mf_path = mf.path.clone();
+        let nlink = tokio::task::spawn_blocking(move || {
+            StorageEngine::inspect_file(&mf_path)
+                .map(|i| i.nlink)
+                .unwrap_or(1)
+        })
+        .await
+        .unwrap_or(1);
         let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
             bindings
                 .iter()
@@ -2378,8 +2494,8 @@ impl MediaManager {
         });
         let verdict = build_safety_verdict(nlink, hnr_locked);
         if verdict.safe_to_delete_file {
-            if mf.path.exists() {
-                let _ = std::fs::remove_file(&mf.path);
+            if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&mf.path).await;
             }
             self.db.delete_media_file(&mf.id).await?;
         } else {
@@ -2539,19 +2655,38 @@ impl MediaManager {
             .list_all_transfer_bindings()
             .await
             .unwrap_or_default();
+        let mut binding_map: HashMap<String, Vec<&TransferBinding>> =
+            HashMap::with_capacity(bindings.len());
+        for b in &bindings {
+            binding_map
+                .entry(b.info_hash.to_ascii_lowercase())
+                .or_default()
+                .push(b);
+        }
         let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
         let item_map: HashMap<String, CatalogItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        let mut compat_map = self
+            .db
+            .list_compat_id_map("radarr", "item")
+            .await
+            .unwrap_or_default();
         let movie_cat = self.media_cfg().movie_download_category;
-        let mut records = Vec::new();
+
+        let mut matched_rows = Vec::with_capacity(transfers.len());
+        let mut missing_compat: Vec<(String, Option<u64>)> = Vec::new();
         for t in transfers {
             let is_mv_cat = t
                 .category
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&movie_cat));
-            let binding = bindings
-                .iter()
-                .find(|b| b.info_hash.eq_ignore_ascii_case(&t.info_hash));
+            let hash_key = t.info_hash.to_ascii_lowercase();
+            let binding = binding_map.get(&hash_key).and_then(|list| {
+                list.iter()
+                    .copied()
+                    .find(|b| item_map.contains_key(&b.catalog_item_id))
+                    .or_else(|| list.first().copied())
+            });
             let matched_item = binding.and_then(|b| item_map.get(&b.catalog_item_id));
             if matched_item.is_none() && (!is_mv_cat || t.progress >= 1.0) {
                 continue;
@@ -2561,10 +2696,34 @@ impl MediaManager {
             {
                 continue;
             }
-            let movie_cid = match matched_item {
-                Some(it) => Some(self.radarr_movie_compat_id(it).await),
-                None => None,
-            };
+            if let Some(it) = matched_item {
+                if !compat_map.contains_key(&it.id) {
+                    missing_compat.push((it.id.clone(), Some(radarr_compat_movie_id_preferred(it))));
+                }
+            }
+            matched_rows.push((t, matched_item.map(|it| it.id.clone())));
+        }
+
+        if !missing_compat.is_empty() {
+            if let Ok(assigned) = self
+                .db
+                .get_or_assign_compat_ids_batch("radarr", "item", &missing_compat)
+                .await
+            {
+                compat_map.extend(assigned);
+            }
+        }
+
+        let mut records = Vec::with_capacity(matched_rows.len());
+        for (t, matched_item_id) in matched_rows {
+            let movie_cid = matched_item_id.as_deref().map(|iid| {
+                compat_map.get(iid).copied().unwrap_or_else(|| {
+                    item_map
+                        .get(iid)
+                        .map(radarr_compat_movie_id_preferred)
+                        .unwrap_or(0)
+                })
+            });
             let size_left = ((t.total_bytes as f64) * (1.0_f64 - t.progress).max(0.0)) as u64;
             let parsed = parse_movie_title(&t.name);
             records.push(json!({
@@ -2596,6 +2755,16 @@ impl MediaManager {
 
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.radarr_compat_wanted_paged(cutoff, 1, page_size).await
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn radarr_compat_wanted_paged(
+        &self,
+        cutoff: bool,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Value> {
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
         let mut records = Vec::new();
         if cutoff {
@@ -2627,6 +2796,14 @@ impl MediaManager {
         } else {
             let now = Utc::now();
             let movies = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
+            let items_with_files: HashSet<String> = self
+                .db
+                .list_media_files(None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.catalog_item_id)
+                .collect();
             for it in movies {
                 if !it.monitored {
                     continue;
@@ -2635,12 +2812,7 @@ impl MediaManager {
                 if !RadarrDomain::is_movie_available(&meta, 0, now) {
                     continue;
                 }
-                let files = self
-                    .db
-                    .list_media_files(Some(it.id.clone()))
-                    .await
-                    .unwrap_or_default();
-                if !files.is_empty() {
+                if items_with_files.contains(&it.id) {
                     continue;
                 }
                 records.push(
@@ -2649,15 +2821,18 @@ impl MediaManager {
                 );
             }
         }
+        let eff_page = page.max(1);
+        let eff_size = page_size.max(1);
+        let offset = (eff_page - 1).saturating_mul(eff_size);
         let total = records.len();
-        records.truncate(page_size.max(1));
+        let paged: Vec<Value> = records.into_iter().skip(offset).take(eff_size).collect();
         Ok(json!({
-            "page": 1,
-            "pageSize": page_size.max(20),
+            "page": eff_page,
+            "pageSize": eff_size,
             "sortKey": "digitalRelease",
             "sortDirection": "descending",
             "totalRecords": total,
-            "records": records,
+            "records": paged,
         }))
     }
 
@@ -2990,7 +3165,9 @@ impl MediaManager {
                 }
                 Ok(json!({ "renamed": renamed }))
             }
-            other => Ok(json!({ "ignored_command": other })),
+            other => Err(MonarrError::Parse(format!(
+                "unsupported radarr command '{other}'"
+            ))),
         }
     }
 
@@ -3833,6 +4010,95 @@ mod tests {
             mgr.arr_compat_tags("sonarr").await.unwrap()[0]["id"],
             son_id
         );
+    }
+
+    #[tokio::test]
+    async fn compat_history_pagination_quality_queue_and_path_containment_work() {
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        // Path traversal / outside-root add must fail closed.
+        let bad_root = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Escape",
+                "tmdbId": 1001,
+                "rootFolderPath": "/etc"
+            }))
+            .await;
+        assert!(matches!(bad_root, Err(MonarrError::Policy(_))));
+
+        let bad_trav = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Escape2",
+                "tmdbId": 1002,
+                "rootFolderPath": mv_root.to_string_lossy(),
+                "path": format!("{}/../outside", mv_root.display())
+            }))
+            .await;
+        assert!(matches!(bad_trav, Err(MonarrError::Policy(_))));
+
+        // Valid add succeeds.
+        let added = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Dune",
+                "year": 2021,
+                "tmdbId": 438631,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(added["title"], "Dune");
+
+        // Unsupported command returns explicit error.
+        let cmd_err = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "BogusCommand" }))
+            .await;
+        assert!(matches!(cmd_err, Err(MonarrError::Parse(_))));
+
+        // Paged history returns real totalRecords, (page-1)*pageSize slicing, and parsed quality.
+        let now = Utc::now();
+        for idx in 0..3 {
+            db.insert_grab_history(&monarr_core::GrabHistoryRecord {
+                id: format!("g-{idx}"),
+                indexer_id: "btn".into(),
+                catalog_item_id: "radarr:438631".into(),
+                node_id: None,
+                info_hash: Some(format!("hash{idx}")),
+                release_title: format!("Dune.2021.2160p.WEB-DL.DDP5.1-GRP{idx}"),
+                score: 100,
+                outcome: "grabbed".into(),
+                reason: Some("ok".into()),
+                created_at: now - Duration::seconds(idx as i64 * 10),
+            })
+            .await
+            .unwrap();
+        }
+        let page2 = mgr.radarr_compat_history_paged(2, 2).await.unwrap();
+        assert_eq!(page2["page"], 2);
+        assert_eq!(page2["pageSize"], 2);
+        assert_eq!(page2["totalRecords"], 3);
+        let recs = page2["records"].as_array().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_ne!(recs[0]["quality"]["quality"]["name"], "Unknown");
+        assert_eq!(recs[0]["quality"]["quality"]["name"], "WEBDL-2160p");
     }
 }
 

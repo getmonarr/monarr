@@ -192,19 +192,25 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     parsed.to_string()
 }
 
+fn find_http_url_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
+            return Some(i);
+        }
+        if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Redact only `http://` / `https://` URL spans embedded inside prose error messages or logs,
 /// keeping HTTP status codes, hostnames, and diagnostic error text intact.
 pub fn redact_embedded_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
-        let (http_pos, https_pos) = (rest.find("http://"), rest.find("https://"));
-        let start = match (http_pos, https_pos) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => pos,
-        };
+    while let Some(start) = find_http_url_start(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
         let end = after
@@ -286,9 +292,13 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         }
         serde_json::Value::String(s) => {
             let lower = s.to_ascii_lowercase();
-            if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.contains("passkey=")
+            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                && !s.chars().any(char::is_whitespace)
+            {
+                *s = redact_url_secrets(s);
+            } else if lower.contains("http://") || lower.contains("https://") {
+                *s = redact_embedded_urls(s);
+            } else if lower.contains("passkey=")
                 || lower.contains("authkey=")
                 || lower.contains("torrent_pass=")
                 || lower.contains("apikey=")
@@ -380,5 +390,24 @@ mod tests {
         assert!(!s.contains("oauth_cs"));
         assert!(!s.contains("rk123"));
         assert!(!s.contains("au123"));
+    }
+
+    #[test]
+    fn json_redaction_scrubs_embedded_urls_in_prose_strings() {
+        let mut j = serde_json::json!({
+            "summary": "announce failed for https://tracker.example/0123456789abcdef0123456789abcdef/announce (HTTP 502)",
+            "nested": {
+                "msg": "GET https://api.example/rss?apikey=SECRET999 returned 403"
+            }
+        });
+        redact_json_secrets(&mut j);
+        let summary = j["summary"].as_str().unwrap();
+        assert!(!summary.contains("0123456789abcdef"));
+        assert!(summary.contains("REDACTED_KEY"));
+        assert!(summary.contains("announce failed for "));
+        assert!(summary.contains("(HTTP 502)"));
+        let msg = j["nested"]["msg"].as_str().unwrap();
+        assert!(!msg.contains("SECRET999"));
+        assert!(msg.contains("returned 403"));
     }
 }

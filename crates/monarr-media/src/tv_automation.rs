@@ -10,7 +10,7 @@ use monarr_core::{
 };
 use monarr_db::{ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry};
 use monarr_scoring::{
-    canonical_title_matches, normalize_search_title, parse_episode_title, CustomFormat,
+    canonical_title_matches, normalize_search_title, parse_episode_title, ArrQuality, CustomFormat,
     DelayProfile, QualityModel, ReleaseProfile,
 };
 use monarr_storage::StorageEngine;
@@ -2383,6 +2383,8 @@ impl MediaManager {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| root_folder_path.join(&folder_name));
+        self.validate_compat_media_paths(MediaKind::Tv, &root_folder_path, &series_path)
+            .await?;
 
         let existing = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         if let Some(tid) = tvdb_id {
@@ -2610,10 +2612,16 @@ impl MediaManager {
                 .list_transfer_bindings_for_item(&item.id)
                 .await
                 .unwrap_or_default();
-            for mf in files {
-                let nlink = StorageEngine::inspect_file(&mf.path)
-                    .map(|i| i.nlink)
-                    .unwrap_or(1);
+            let file_paths: Vec<PathBuf> = files.iter().map(|mf| mf.path.clone()).collect();
+            let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
+                file_paths
+                    .into_iter()
+                    .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|_| vec![1; files.len()]);
+            for (mf, nlink) in files.into_iter().zip(nlinks.into_iter()) {
                 let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
                     bindings
                         .iter()
@@ -2621,8 +2629,8 @@ impl MediaManager {
                 });
                 let verdict = build_safety_verdict(nlink, hnr_locked);
                 if verdict.safe_to_delete_file {
-                    if mf.path.exists() {
-                        let _ = std::fs::remove_file(&mf.path);
+                    if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&mf.path).await;
                     }
                     let _ = self.db.delete_media_file(&mf.id).await;
                     files_deleted += 1;
@@ -2947,9 +2955,14 @@ impl MediaManager {
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
             .await
             .unwrap_or_default();
-        let nlink = StorageEngine::inspect_file(&mf.path)
-            .map(|i| i.nlink)
-            .unwrap_or(1);
+        let mf_path = mf.path.clone();
+        let nlink = tokio::task::spawn_blocking(move || {
+            StorageEngine::inspect_file(&mf_path)
+                .map(|i| i.nlink)
+                .unwrap_or(1)
+        })
+        .await
+        .unwrap_or(1);
         let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
             bindings
                 .iter()
@@ -2957,8 +2970,8 @@ impl MediaManager {
         });
         let verdict = build_safety_verdict(nlink, hnr_locked);
         if verdict.safe_to_delete_file {
-            if mf.path.exists() {
-                let _ = std::fs::remove_file(&mf.path);
+            if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&mf.path).await;
             }
             self.db.delete_media_file(&mf.id).await?;
             let mut nodes = self
@@ -3166,7 +3179,22 @@ impl MediaManager {
                 }
                 Ok(json!({ "results": grabbed }))
             }
-            other => Ok(json!({ "ignored_command": other })),
+            "DownloadedEpisodesScan" => {
+                let path = body
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        MonarrError::Parse("DownloadedEpisodesScan missing 'path'".into())
+                    })?;
+                let preview = self
+                    .manual_import_preview(&path, Some(MediaKind::Tv))
+                    .await?;
+                Ok(json!({ "scan": preview }))
+            }
+            other => Err(MonarrError::Parse(format!(
+                "unsupported sonarr command '{other}'"
+            ))),
         }
     }
 
@@ -3323,9 +3351,22 @@ impl MediaManager {
             .list_all_transfer_bindings()
             .await
             .unwrap_or_default();
+        let mut binding_map: HashMap<String, Vec<&TransferBinding>> =
+            HashMap::with_capacity(bindings.len());
+        for b in &bindings {
+            binding_map
+                .entry(b.info_hash.to_ascii_lowercase())
+                .or_default()
+                .push(b);
+        }
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let item_map: HashMap<String, CatalogItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        let compat_map = self
+            .db
+            .list_compat_id_map("sonarr", "item")
+            .await
+            .unwrap_or_default();
 
         let tv_cat = self.media_cfg().tv_download_category;
         let mut records = Vec::new();
@@ -3334,9 +3375,13 @@ impl MediaManager {
                 .category
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&tv_cat));
-            let binding = bindings
-                .iter()
-                .find(|b| b.info_hash.eq_ignore_ascii_case(&t.info_hash));
+            let hash_key = t.info_hash.to_ascii_lowercase();
+            let binding = binding_map.get(&hash_key).and_then(|list| {
+                list.iter()
+                    .copied()
+                    .find(|b| item_map.contains_key(&b.catalog_item_id))
+                    .or_else(|| list.first().copied())
+            });
             let matched_item = binding.and_then(|b| item_map.get(&b.catalog_item_id));
             if matched_item.is_none() && (!is_tv_cat || t.progress >= 1.0) {
                 continue;
@@ -3346,11 +3391,17 @@ impl MediaManager {
             {
                 continue;
             }
+            let series_id = matched_item.map(|it| {
+                compat_map
+                    .get(&it.id)
+                    .copied()
+                    .unwrap_or_else(|| sonarr_compat_series_id(it))
+            });
             let size_left = ((t.total_bytes as f64) * (1.0_f64 - t.progress).max(0.0)) as u64;
             let parsed = parse_episode_title(&t.name);
             records.push(json!({
                 "id": deterministic_compat_id(&t.info_hash, 1),
-                "seriesId": matched_item.map(sonarr_compat_series_id),
+                "seriesId": series_id,
                 "episodeId": binding.and_then(|b| b.node_ids.first()).map(|n| deterministic_compat_id(n, 100_000_000)),
                 "title": t.name,
                 "size": t.total_bytes,
@@ -3381,16 +3432,48 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_history(&self, page_size: usize) -> Result<Value> {
-        self.arr_compat_history(MediaKind::Tv, page_size).await
+        self.sonarr_compat_history_paged(1, page_size).await
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_history_paged(&self, page: usize, page_size: usize) -> Result<Value> {
+        self.arr_compat_history_paged(MediaKind::Tv, page, page_size)
+            .await
     }
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.sonarr_compat_wanted_paged(cutoff, 1, page_size).await
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_wanted_paged(
+        &self,
+        cutoff: bool,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Value> {
         let now = Utc::now();
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let item_map: HashMap<String, CatalogItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
         let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
+        let cutoff_quality_by_node: HashMap<String, String> = if cutoff {
+            self.db
+                .list_wanted_cutoff_tv_nodes()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.current_quality.map(|q| (r.node_id, q)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let compat_map = self
+            .db
+            .list_compat_id_map("sonarr", "item")
+            .await
+            .unwrap_or_default();
         let mut records = Vec::new();
         for n in nodes {
             if n.node_kind != CatalogNodeKind::Episode || !n.monitored {
@@ -3414,9 +3497,13 @@ impl MediaManager {
             if !it.monitored {
                 continue;
             }
-            records.push(json!({
+            let series_cid = compat_map
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| sonarr_compat_series_id(it));
+            let mut rec = json!({
                 "id": sonarr_compat_episode_id(&n),
-                "seriesId": sonarr_compat_series_id(it),
+                "seriesId": series_cid,
                 "seasonNumber": n.index_number.unwrap_or(0),
                 "episodeNumber": n.secondary_index.unwrap_or(0),
                 "title": n.title,
@@ -3424,17 +3511,37 @@ impl MediaManager {
                 "airDateUtc": n.air_or_release_at.map(|d| d.to_rfc3339()),
                 "hasFile": n.status == NodeStatus::Available,
                 "monitored": n.monitored,
-            }));
+            });
+            if let Some(q_label) = cutoff_quality_by_node.get(&n.id) {
+                let aq = ArrQuality::from_name(q_label);
+                let qm = QualityModel {
+                    quality: aq,
+                    ..Default::default()
+                };
+                rec["quality"] = json!({
+                    "quality": {
+                        "id": qm.quality.sonarr_id(),
+                        "name": qm.quality.title(),
+                        "source": qm.quality.source(),
+                        "resolution": qm.quality.resolution_px(),
+                    },
+                    "revision": qm.revision,
+                });
+            }
+            records.push(rec);
         }
+        let eff_page = page.max(1);
+        let eff_size = page_size.max(1);
+        let offset = (eff_page - 1).saturating_mul(eff_size);
         let total = records.len();
-        records.truncate(page_size.max(1));
+        let paged: Vec<Value> = records.into_iter().skip(offset).take(eff_size).collect();
         Ok(json!({
-            "page": 1,
-            "pageSize": page_size.max(20),
+            "page": eff_page,
+            "pageSize": eff_size,
             "sortKey": "airDateUtc",
             "sortDirection": "descending",
             "totalRecords": total,
-            "records": records,
+            "records": paged,
         }))
     }
 }
@@ -4294,5 +4401,112 @@ mod tests {
         assert!(hardlinked_ep_path.exists());
         assert!(db.get_catalog_item("sonarr:399999").await.unwrap().is_none());
         assert!(db.is_excluded(MediaKind::Tv, "399999").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_commands_path_containment_and_wanted_paging_work() {
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        let scan_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        assert!(matches!(
+            mgr.sonarr_compat_series_add(json!({
+                "title": "BadShow",
+                "tvdbId": 9991,
+                "rootFolderPath": "/tmp/evil"
+            }))
+            .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        let added = mgr
+            .sonarr_compat_series_add(json!({
+                "title": "Severance",
+                "tvdbId": 371980,
+                "rootFolderPath": tv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(added["title"], "Severance");
+
+        // DownloadedEpisodesScan works and unsupported commands return Err.
+        let scan_res = mgr
+            .sonarr_compat_execute_command(&json!({
+                "name": "DownloadedEpisodesScan",
+                "path": scan_dir.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        assert!(scan_res["scan"].is_array());
+        assert!(matches!(
+            mgr.sonarr_compat_execute_command(&json!({ "name": "UnknownCmd" }))
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // Wanted paging slices with (page - 1) * page_size and keeps real totalRecords.
+        // Remove the TVMaze-populated series first so episode count is deterministic offline & online.
+        let _ = db.delete_catalog_item("sonarr:371980").await;
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "monarr:tv:paging-test".into(),
+            kind: MediaKind::Tv,
+            title: "PagingShow".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: tv_root.join("PagingShow"),
+            status: "wanted".into(),
+            metadata_json: json!({ "sonarr_id": 7777 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        for ep in 1..=3 {
+            db.upsert_catalog_node(&CatalogNode {
+                id: format!("monarr:tv:paging-test:s01e0{ep}"),
+                catalog_item_id: "monarr:tv:paging-test".into(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(ep),
+                title: format!("Ep {ep}"),
+                monitored: true,
+                air_or_release_at: Some(now - Duration::days(ep as i64)),
+                status: NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let wanted_p2 = mgr.sonarr_compat_wanted_paged(false, 2, 2).await.unwrap();
+        assert_eq!(wanted_p2["page"], 2);
+        assert_eq!(wanted_p2["pageSize"], 2);
+        assert_eq!(wanted_p2["totalRecords"], 3);
+        assert_eq!(wanted_p2["records"].as_array().unwrap().len(), 1);
     }
 }

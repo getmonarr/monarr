@@ -5,7 +5,8 @@ use base64::Engine as _;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use monarr_core::config::{FeedsDomainConfig, YouTubeOAuthConfig};
 use monarr_core::{
-    CatalogItem, EventBus, MediaKind, MonarrError, MonarrEvent, Result, SecretString,
+    mask_secret_hint, CatalogItem, EventBus, MediaKind, MonarrError, MonarrEvent, Result,
+    SecretString, SecretVault,
 };
 use monarr_db::youtube::{
     NewYouTubeVideoInput, OAuthSubscriptionInput, YouTubeChannelPatch, YouTubeChannelRow,
@@ -34,6 +35,7 @@ const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const YOUTUBE_CHANNELS_API: &str = "https://www.googleapis.com/youtube/v3/channels";
 const YOUTUBE_SUBSCRIPTIONS_API: &str = "https://www.googleapis.com/youtube/v3/subscriptions";
 const KV_OAUTH_CFG_KEY: &str = "youtube.oauth.config";
+const VAULT_OAUTH_SECRET_KEY: &str = "youtube.oauth.client_secret";
 const MAX_ATOM_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_BODY_BYTES: usize = 1024 * 1024;
 
@@ -111,6 +113,7 @@ pub struct YouTubeEngine {
     cfg: Arc<RwLock<FeedsDomainConfig>>,
     db: Database,
     events: EventBus,
+    vault: SecretVault,
     http: reqwest::Client,
     dl_sem: Arc<Semaphore>,
     queue_notify: Arc<Notify>,
@@ -121,8 +124,18 @@ pub struct YouTubeEngine {
 
 impl YouTubeEngine {
     pub fn new(cfg: FeedsDomainConfig, db: Database, events: EventBus) -> Self {
+        Self::with_vault(cfg, db, events, SecretVault::ephemeral())
+    }
+
+    pub fn with_vault(
+        cfg: FeedsDomainConfig,
+        db: Database,
+        events: EventBus,
+        vault: SecretVault,
+    ) -> Self {
         let permits = cfg.max_concurrent_downloads.clamp(1, 4);
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(25))
             .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
             .build()
@@ -131,6 +144,7 @@ impl YouTubeEngine {
             cfg: Arc::new(RwLock::new(cfg)),
             db,
             events,
+            vault,
             http,
             dl_sem: Arc::new(Semaphore::new(permits)),
             queue_notify: Arc::new(Notify::new()),
@@ -229,10 +243,55 @@ impl YouTubeEngine {
             .as_ref()
             .map(|k| k.client_id.trim().to_string())
             .filter(|s| !s.is_empty());
-        let kv_secret = kv
+        let legacy_kv_secret = kv
             .as_ref()
             .map(|k| k.client_secret.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && s != "[REDACTED]");
+
+        let vault_secret = match self.db.get_vault_secret_blob(VAULT_OAUTH_SECRET_KEY).await {
+            Ok(Some(blob)) => self
+                .vault
+                .open(VAULT_OAUTH_SECRET_KEY, &blob.ciphertext, &blob.nonce)
+                .ok()
+                .map(|s| s.expose_secret().trim().to_string())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        };
+
+        // Best-effort transparent migration: seal legacy plaintext secret from kv_settings
+        // into SecretVault and scrub plaintext from kv_settings.
+        if let Some(ref legacy) = legacy_kv_secret {
+            let mut migrated = vault_secret.is_some();
+            if vault_secret.is_none() {
+                if let Ok((ciphertext, nonce)) = self.vault.seal(VAULT_OAUTH_SECRET_KEY, legacy) {
+                    if self
+                        .db
+                        .upsert_vault_secret(
+                            VAULT_OAUTH_SECRET_KEY,
+                            &ciphertext,
+                            &nonce,
+                            "YouTube OAuth Client Secret",
+                            &mask_secret_hint(legacy),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        migrated = true;
+                    }
+                }
+            }
+            if migrated {
+                if let Some(ref k) = kv {
+                    let scrubbed_kv = json!({
+                        "client_id": k.client_id,
+                        "redirect_uri": k.redirect_uri,
+                        "default_download_enabled": k.default_download_enabled,
+                        "auto_poll_enabled": k.auto_poll_enabled,
+                    });
+                    let _ = self.db.set_kv(KV_OAUTH_CFG_KEY, &scrubbed_kv).await;
+                }
+            }
+        }
 
         let client_id = if !cfg.client_id.trim().is_empty() {
             cfg.client_id.trim().to_string()
@@ -244,7 +303,10 @@ impl YouTubeEngine {
         let client_secret = if !cfg_secret.is_empty() && cfg_secret != "[REDACTED]" {
             cfg_secret
         } else {
-            kv_secret.or(env_secret).unwrap_or_default()
+            vault_secret
+                .or(legacy_kv_secret)
+                .or(env_secret)
+                .unwrap_or_default()
         };
 
         let redirect_uri = cfg
@@ -295,9 +357,24 @@ impl YouTubeEngine {
             .unwrap_or(existing.default_download_enabled);
         let auto_poll_enabled = req.auto_poll_enabled.unwrap_or(existing.auto_poll_enabled);
 
+        if client_secret.is_empty() {
+            let _ = self.db.delete_vault_secret(VAULT_OAUTH_SECRET_KEY).await;
+        } else {
+            let (ciphertext, nonce) = self.vault.seal(VAULT_OAUTH_SECRET_KEY, &client_secret)?;
+            self.db
+                .upsert_vault_secret(
+                    VAULT_OAUTH_SECRET_KEY,
+                    &ciphertext,
+                    &nonce,
+                    "YouTube OAuth Client Secret",
+                    &mask_secret_hint(&client_secret),
+                )
+                .await?;
+        }
+
+        // Never store plaintext client_secret in kv_settings.
         let kv_val = json!({
             "client_id": client_id,
-            "client_secret": client_secret,
             "redirect_uri": redirect_uri,
             "default_download_enabled": default_download_enabled,
             "auto_poll_enabled": auto_poll_enabled,
@@ -333,6 +410,11 @@ impl YouTubeEngine {
         let cfg = self.cfg.read().await.clone();
         let active_count = self.active_downloads.lock().map(|g| g.len()).unwrap_or(0);
 
+        let cookies_configured = match cfg.cookies_file.as_ref() {
+            Some(p) => tokio::fs::try_exists(p).await.unwrap_or(false),
+            None => false,
+        };
+
         Ok(json!({
             "binaries": {
                 "yt_dlp": yt_dlp,
@@ -356,7 +438,7 @@ impl YouTubeEngine {
                 "skip_shorts_default": cfg.skip_shorts_default,
                 "min_duration_secs_default": cfg.min_duration_secs_default,
                 "max_concurrent_downloads": cfg.max_concurrent_downloads,
-                "cookies_configured": cfg.cookies_file.as_ref().is_some_and(|p| p.exists()),
+                "cookies_configured": cookies_configured,
             },
             "stats": stats,
             "active_downloads": active_count,
@@ -2789,5 +2871,73 @@ mod tests {
         let (gid, gext) = derive_video_id_from_url("https://vimeo.com/123456");
         assert!(gid.starts_with("ytdlp-"));
         assert_eq!(gext, "yt-dlp");
+    }
+
+    #[tokio::test]
+    async fn oauth_client_secret_uses_vault_and_migrates_legacy_kv_plaintext() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let events = EventBus::default();
+        let engine = YouTubeEngine::with_vault(
+            FeedsDomainConfig::default(),
+            db.clone(),
+            events,
+            vault.clone(),
+        );
+
+        // Save OAuth config via engine -> must encrypt in vault and NOT store plaintext in kv_settings.
+        let saved = engine
+            .save_oauth_config(OAuthConfigSaveReq {
+                client_id: "cid-123".into(),
+                client_secret: Some("super-secret-oauth".into()),
+                redirect_uri: Some("http://localhost:8080/cb".into()),
+                default_download_enabled: Some(true),
+                auto_poll_enabled: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["client_secret_configured"], true);
+
+        let raw_kv = db.get_kv(KV_OAUTH_CFG_KEY).await.unwrap().unwrap();
+        assert!(!raw_kv.to_string().contains("super-secret-oauth"));
+        assert!(db
+            .get_vault_secret_blob(VAULT_OAUTH_SECRET_KEY)
+            .await
+            .unwrap()
+            .is_some());
+
+        let resolved = engine.resolve_oauth_creds().await;
+        assert_eq!(resolved.client_id, "cid-123");
+        assert_eq!(resolved.client_secret, "super-secret-oauth");
+
+        // Legacy plaintext in kv_settings -> fallback read + auto-scrub to vault.
+        let db2 = Database::open_in_memory().unwrap();
+        db2.set_kv(
+            KV_OAUTH_CFG_KEY,
+            &json!({
+                "client_id": "legacy-cid",
+                "client_secret": "legacy-plaintext-secret",
+                "redirect_uri": null
+            }),
+        )
+        .await
+        .unwrap();
+        let engine2 = YouTubeEngine::with_vault(
+            FeedsDomainConfig::default(),
+            db2.clone(),
+            EventBus::default(),
+            vault,
+        );
+        let resolved2 = engine2.resolve_oauth_creds().await;
+        assert_eq!(resolved2.client_id, "legacy-cid");
+        assert_eq!(resolved2.client_secret, "legacy-plaintext-secret");
+
+        let scrubbed_kv = db2.get_kv(KV_OAUTH_CFG_KEY).await.unwrap().unwrap();
+        assert!(!scrubbed_kv.to_string().contains("legacy-plaintext-secret"));
+        assert!(db2
+            .get_vault_secret_blob(VAULT_OAUTH_SECRET_KEY)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

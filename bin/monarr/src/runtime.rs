@@ -394,7 +394,7 @@ impl MonarrRuntime {
                 warn!(error = %err, "failed to load persisted email_config from database");
             }
         }
-        match crate::email::load_irc_bridge_config_from_db(&db).await {
+        match crate::email::load_irc_bridge_config_from_db_with_vault(&db, &vault).await {
             Ok(Some(saved_bridge)) => {
                 cfg.racer.irc_bridge = saved_bridge;
             }
@@ -754,10 +754,11 @@ impl MonarrRuntime {
             )
             .await;
         #[cfg(feature = "media-feeds")]
-        let youtube = monarr_arr::domains::youtube::YouTubeEngine::new(
+        let youtube = monarr_arr::domains::youtube::YouTubeEngine::with_vault(
             cfg.arr.feeds.clone(),
             db.clone(),
             events.clone(),
+            vault.clone(),
         );
         #[cfg(feature = "media-feeds")]
         registry
@@ -1360,10 +1361,13 @@ impl MonarrRuntime {
                                         let sender_ok = sender_email
                                             .as_deref()
                                             .is_some_and(|e| allowed.iter().any(|a| a == e));
-                                        let auth_ok = crate::email::verify_bridge_sender_auth(
-                                            &msg.auth_results,
-                                            bcfg.require_dkim_or_spf_pass,
-                                        );
+                                        let auth_ok =
+                                            crate::email::verify_inbound_bridge_email_auth(
+                                                &msg,
+                                                sender_email.as_deref(),
+                                                bcfg.trusted_authserv_id.as_deref(),
+                                                bcfg.require_dkim_or_spf_pass,
+                                            );
                                         if !sender_ok || !auth_ok {
                                             let mut guard =
                                                 poll_tel.lock().unwrap_or_else(|e| e.into_inner());
@@ -6631,7 +6635,7 @@ impl ControlPlane for MonarrRuntime {
             let guard = self.config.read().await;
             crate::email::merge_irc_bridge_config(&guard.racer.irc_bridge, &body)?
         };
-        crate::email::save_irc_bridge_config_to_db(&self.db, &next).await?;
+        crate::email::save_irc_bridge_config_to_db_with_vault(&self.db, &self.vault, &next).await?;
         let status = crate::email::redacted_irc_bridge_status(&next);
         self.config.write().await.racer.irc_bridge = next.clone();
         let test = match crate::email::test_irc_bridge_connection(&next).await {
@@ -6730,7 +6734,8 @@ impl ControlPlane for MonarrRuntime {
             bridge_cfg.blocked_outbound_channels = vec!["#BTN-Announce".to_string()];
         }
 
-        crate::email::save_irc_bridge_config_to_db(&self.db, &bridge_cfg).await?;
+        crate::email::save_irc_bridge_config_to_db_with_vault(&self.db, &self.vault, &bridge_cfg)
+            .await?;
         let status = crate::email::redacted_irc_bridge_status(&bridge_cfg);
         self.config.write().await.racer.irc_bridge = bridge_cfg.clone();
 
@@ -7749,18 +7754,20 @@ impl ControlPlane for MonarrRuntime {
             .iter()
             .map(|m| (m.monarr_prefix.trim().to_string(), m.plex_prefix.trim().to_string()))
             .collect();
-        let (media_roots_exist, plex_mappings_valid) = tokio::task::spawn_blocking(move || {
-            let roots_ok =
-                !configured_media_roots.is_empty() && configured_media_roots.iter().all(|p| p.exists());
-            let mappings_ok = mapping_checks.iter().all(|(monarr_p, plex_p)| {
-                !monarr_p.is_empty()
-                    && !plex_p.is_empty()
-                    && std::path::Path::new(monarr_p).exists()
-            });
-            (roots_ok, mappings_ok)
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(format!("cutover_readiness fs check failed: {e}")))?;
+        let (media_roots_exist, plex_mappings_valid, rss_mib) =
+            tokio::task::spawn_blocking(move || {
+                let roots_ok = !configured_media_roots.is_empty()
+                    && configured_media_roots.iter().all(|p| p.exists());
+                let mappings_ok = mapping_checks.iter().all(|(monarr_p, plex_p)| {
+                    !monarr_p.is_empty()
+                        && !plex_p.is_empty()
+                        && std::path::Path::new(monarr_p).exists()
+                });
+                let rss_mib = read_linux_rss_mib();
+                (roots_ok, mappings_ok, rss_mib)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("cutover_readiness fs check failed: {e}")))?;
         let plex_paths_status = if !plex_enabled
             || !plex_configured
             || !media_roots_exist
@@ -7775,7 +7782,6 @@ impl ControlPlane for MonarrRuntime {
         let movie_canary_count = cfg.media.movie_canary_item_ids.len();
         let guardian_locked = cfg.guardian.dry_run || cfg.guardian.lock_dry_run;
         let bt_strict_mode = format!("{:?}", cfg.bt_native.private_tracker_mode).to_ascii_lowercase();
-        let rss_mib = read_linux_rss_mib();
 
         let mut checks = Vec::new();
         checks.push(json!({

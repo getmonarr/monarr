@@ -590,6 +590,10 @@ pub struct NotificationPayload {
     pub message: String,
     pub dry_run: bool,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

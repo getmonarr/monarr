@@ -1250,11 +1250,18 @@ impl MediaManager {
         let tv_naming = self.load_sonarr_naming().await;
         let mv_naming = self.load_radarr_naming().await;
 
+        let file_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
+            file_paths
+                .into_iter()
+                .map(|p| StorageEngine::inspect_file(&p).map(|id| id.nlink).unwrap_or(1))
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|_| vec![1; files.len()]);
+
         let mut previews = Vec::new();
-        for f in files {
-            let nlink = StorageEngine::inspect_file(&f.path)
-                .map(|id| id.nlink)
-                .unwrap_or(1);
+        for (f, nlink) in files.into_iter().zip(nlinks.into_iter()) {
             let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
                 bindings
                     .iter()
@@ -1401,9 +1408,9 @@ impl MediaManager {
                 continue;
             }
             if let Some(parent) = prop.parent() {
-                std::fs::create_dir_all(parent)?;
+                tokio::fs::create_dir_all(parent).await?;
             }
-            std::fs::rename(&cur, &prop)?;
+            tokio::fs::rename(&cur, &prop).await?;
             let _ = self.db.update_media_file_path(&mf_id, &prop).await?;
             renamed.push(json!({
                 "media_file_id": mf_id,

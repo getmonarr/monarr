@@ -173,7 +173,25 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     for idx in &mut updated.indexers {
         if let Some(old) = prev.indexers.iter().find(|i| i.id == idx.id) {
             keep_if_redacted(&mut idx.api_key, &old.api_key);
+            keep_if_redacted(&mut idx.api_user, &old.api_user);
+            keep_if_redacted(&mut idx.passkey, &old.passkey);
             keep_if_redacted(&mut idx.cookie, &old.cookie);
+        }
+    }
+    for wh in &mut updated.mediaserver.external_webhooks {
+        if let Some(old) = prev
+            .mediaserver
+            .external_webhooks
+            .iter()
+            .find(|w| !wh.name.is_empty() && w.name == wh.name)
+            .or_else(|| {
+                prev.mediaserver
+                    .external_webhooks
+                    .iter()
+                    .find(|w| w.url == wh.url && w.kind == wh.kind)
+            })
+        {
+            keep_if_redacted(&mut wh.token, &old.token);
         }
     }
     for net in &mut updated.racer.irc_networks {
@@ -1265,6 +1283,8 @@ pub struct IrcEmailBridgeConfig {
     pub blocked_outbound_channels: Vec<String>,
     #[serde(default = "default_bridge_max_reply_lines")]
     pub max_reply_lines: usize,
+    #[serde(default)]
+    pub trusted_authserv_id: Option<String>,
 }
 
 fn default_imaps_port() -> u16 {
@@ -1308,6 +1328,7 @@ impl Default for IrcEmailBridgeConfig {
             summarize_with_assistant: true,
             blocked_outbound_channels: default_blocked_irc_channels(),
             max_reply_lines: default_bridge_max_reply_lines(),
+            trusted_authserv_id: None,
         }
     }
 }
@@ -1734,6 +1755,8 @@ pub struct NotificationChannelConfig {
     pub target: String,
     pub webhook_secret: Option<SecretString>,
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_local: bool,
 }
 
 impl Default for NotificationChannelConfig {
@@ -1744,6 +1767,7 @@ impl Default for NotificationChannelConfig {
             target: String::new(),
             webhook_secret: None,
             enabled: false,
+            allow_local: false,
         }
     }
 }
@@ -2279,5 +2303,182 @@ mod tests {
         assert!(!def.apply_overlays);
         let from_empty_toml: CollectionsModuleConfig = toml::from_str("").unwrap();
         assert!(from_empty_toml.dry_run);
+    }
+
+    #[test]
+    fn apply_json_patch_preserves_all_secret_string_fields_across_redacted_roundtrip() {
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-tok-1"));
+        cfg.web.sonarr_compat_api_key = Some(SecretString::new("sonarr-key-1"));
+        cfg.web.radarr_compat_api_key = Some(SecretString::new("radarr-key-1"));
+        cfg.mcp.auth_token = Some(SecretString::new("mcp-tok-1"));
+        cfg.media.tmdb_api_key = Some(SecretString::new("tmdb-key-1"));
+        cfg.media.tvdb_api_key = Some(SecretString::new("tvdb-key-1"));
+        cfg.media.plex_token = Some(SecretString::new("media-plex-1"));
+        cfg.media.opensubtitles_api_key = Some(SecretString::new("os-key-1"));
+        cfg.plex.token = Some(SecretString::new("plex-tok-1"));
+        cfg.clients.qbittorrent = Some(QbittorrentConfig {
+            id: Some("qb-main".into()),
+            url: "http://127.0.0.1:8080".into(),
+            username: "admin".into(),
+            password: SecretString::new("qb-pw-1"),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 4,
+        });
+        cfg.clients.qbittorrent_instances.push(QbittorrentConfig {
+            id: Some("qb-inst".into()),
+            url: "http://127.0.0.1:8081".into(),
+            username: "admin2".into(),
+            password: SecretString::new("qb-inst-pw-1"),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 4,
+        });
+        cfg.clients.transmission = Some(TransmissionConfig {
+            url: "http://127.0.0.1:9091".into(),
+            username: Some("tr".into()),
+            password: Some(SecretString::new("tr-pw-1")),
+            read_only: false,
+        });
+        cfg.indexers.push(IndexerConfig {
+            id: "ptp-native".into(),
+            name: "PTP".into(),
+            kind: IndexerKind::Ptp,
+            url: "https://passthepopcorn.me".into(),
+            api_key: Some(SecretString::new("ptp-api-key")),
+            api_user: Some(SecretString::new("ptp-api-user")),
+            passkey: Some(SecretString::new("ptp-passkey")),
+            cookie: Some(SecretString::new("ptp-cookie")),
+            ..Default::default()
+        });
+        cfg.racer.irc_networks.push(IrcNetworkConfig {
+            name: "btn".into(),
+            server: "irc.broadcasthe.net".into(),
+            port: 6697,
+            use_tls: true,
+            nick: "monarr_obs".into(),
+            nickserv_password: Some(SecretString::new("ns-pw-1")),
+            sasl_password: Some(SecretString::new("sasl-pw-1")),
+            invite_command: Some(SecretString::new("PRIVMSG Vertigo :!invite")),
+            channels: vec!["#BTN-Announce".into()],
+            ..Default::default()
+        });
+        cfg.racer.irc_bridge.password = Some(SecretString::new("bridge-pw-1"));
+        cfg.arr_sync.push(ArrSourceConfig {
+            id: "sonarr-1".into(),
+            name: "Sonarr".into(),
+            kind: ArrAppKind::Sonarr,
+            url: "http://127.0.0.1:8989".into(),
+            api_key: SecretString::new("arr-sync-key-1"),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: true,
+        });
+        cfg.arr.notifications.channels.push(NotificationChannelConfig {
+            name: "discord-ops".into(),
+            kind: "discord".into(),
+            target: "https://discord.com/api/webhooks/1/2".into(),
+            webhook_secret: Some(SecretString::new("wh-hmac-secret-1")),
+            enabled: true,
+            allow_local: false,
+        });
+        cfg.arr.comics.comicvine_api_key = Some(SecretString::new("cv-key-1"));
+        cfg.arr.adult.stashdb_api_key = Some(SecretString::new("stash-key-1"));
+        cfg.arr.feeds.oauth.client_secret = SecretString::new("yt-oauth-secret-1");
+        cfg.horizon.curator.api_key = Some(SecretString::new("curator-key-1"));
+        cfg.email.muddlemail_provision_token = Some(SecretString::new("mbx-tok-1"));
+        cfg.email.password = Some(SecretString::new("email-pw-1"));
+        cfg.usenet.servers.push(NntpServerConfig {
+            name: "news".into(),
+            host: "news.example.com".into(),
+            port: 563,
+            use_tls: true,
+            username: Some("u".into()),
+            password: Some(SecretString::new("nntp-pw-1")),
+            connections: 8,
+            priority: 0,
+        });
+        cfg.mediaserver.external_webhooks.push(ExternalMediaWebhook {
+            name: "tautulli-hook".into(),
+            kind: "tautulli".into(),
+            url: "https://hook.example.com/notify".into(),
+            token: Some(SecretString::new("ext-wh-token-1")),
+        });
+
+        let redacted = cfg.to_redacted_json().unwrap();
+        let serialized = redacted.to_string();
+        for secret in [
+            "web-tok-1",
+            "sonarr-key-1",
+            "radarr-key-1",
+            "mcp-tok-1",
+            "tmdb-key-1",
+            "tvdb-key-1",
+            "media-plex-1",
+            "os-key-1",
+            "plex-tok-1",
+            "qb-pw-1",
+            "qb-inst-pw-1",
+            "tr-pw-1",
+            "ptp-api-key",
+            "ptp-api-user",
+            "ptp-passkey",
+            "ptp-cookie",
+            "ns-pw-1",
+            "sasl-pw-1",
+            "PRIVMSG Vertigo",
+            "bridge-pw-1",
+            "arr-sync-key-1",
+            "wh-hmac-secret-1",
+            "cv-key-1",
+            "stash-key-1",
+            "yt-oauth-secret-1",
+            "curator-key-1",
+            "mbx-tok-1",
+            "email-pw-1",
+            "nntp-pw-1",
+            "ext-wh-token-1",
+        ] {
+            assert!(!serialized.contains(secret), "secret leaked in redacted json: {secret}");
+        }
+
+        // Round-trip the entire redacted JSON back into apply_json_patch with a benign toggle.
+        let mut patch = redacted;
+        patch["modules"]["racer"] = serde_json::json!(false);
+        cfg.apply_json_patch(&patch).unwrap();
+
+        assert_eq!(cfg.web.auth_token.as_ref().unwrap().expose_secret(), "web-tok-1");
+        assert_eq!(cfg.web.sonarr_compat_api_key.as_ref().unwrap().expose_secret(), "sonarr-key-1");
+        assert_eq!(cfg.web.radarr_compat_api_key.as_ref().unwrap().expose_secret(), "radarr-key-1");
+        assert_eq!(cfg.mcp.auth_token.as_ref().unwrap().expose_secret(), "mcp-tok-1");
+        assert_eq!(cfg.media.tmdb_api_key.as_ref().unwrap().expose_secret(), "tmdb-key-1");
+        assert_eq!(cfg.media.tvdb_api_key.as_ref().unwrap().expose_secret(), "tvdb-key-1");
+        assert_eq!(cfg.media.plex_token.as_ref().unwrap().expose_secret(), "media-plex-1");
+        assert_eq!(cfg.media.opensubtitles_api_key.as_ref().unwrap().expose_secret(), "os-key-1");
+        assert_eq!(cfg.plex.token.as_ref().unwrap().expose_secret(), "plex-tok-1");
+        assert_eq!(cfg.clients.qbittorrent.as_ref().unwrap().password.expose_secret(), "qb-pw-1");
+        assert_eq!(cfg.clients.qbittorrent_instances[0].password.expose_secret(), "qb-inst-pw-1");
+        assert_eq!(cfg.clients.transmission.as_ref().unwrap().password.as_ref().unwrap().expose_secret(), "tr-pw-1");
+        assert_eq!(cfg.indexers[0].api_key.as_ref().unwrap().expose_secret(), "ptp-api-key");
+        assert_eq!(cfg.indexers[0].api_user.as_ref().unwrap().expose_secret(), "ptp-api-user");
+        assert_eq!(cfg.indexers[0].passkey.as_ref().unwrap().expose_secret(), "ptp-passkey");
+        assert_eq!(cfg.indexers[0].cookie.as_ref().unwrap().expose_secret(), "ptp-cookie");
+        assert_eq!(cfg.racer.irc_networks[0].nickserv_password.as_ref().unwrap().expose_secret(), "ns-pw-1");
+        assert_eq!(cfg.racer.irc_networks[0].sasl_password.as_ref().unwrap().expose_secret(), "sasl-pw-1");
+        assert_eq!(cfg.racer.irc_networks[0].invite_command.as_ref().unwrap().expose_secret(), "PRIVMSG Vertigo :!invite");
+        assert_eq!(cfg.racer.irc_bridge.password.as_ref().unwrap().expose_secret(), "bridge-pw-1");
+        assert_eq!(cfg.arr_sync[0].api_key.expose_secret(), "arr-sync-key-1");
+        assert_eq!(cfg.arr.notifications.channels[0].webhook_secret.as_ref().unwrap().expose_secret(), "wh-hmac-secret-1");
+        assert_eq!(cfg.arr.comics.comicvine_api_key.as_ref().unwrap().expose_secret(), "cv-key-1");
+        assert_eq!(cfg.arr.adult.stashdb_api_key.as_ref().unwrap().expose_secret(), "stash-key-1");
+        assert_eq!(cfg.arr.feeds.oauth.client_secret.expose_secret(), "yt-oauth-secret-1");
+        assert_eq!(cfg.horizon.curator.api_key.as_ref().unwrap().expose_secret(), "curator-key-1");
+        assert_eq!(cfg.email.muddlemail_provision_token.as_ref().unwrap().expose_secret(), "mbx-tok-1");
+        assert_eq!(cfg.email.password.as_ref().unwrap().expose_secret(), "email-pw-1");
+        assert_eq!(cfg.usenet.servers[0].password.as_ref().unwrap().expose_secret(), "nntp-pw-1");
+        assert_eq!(cfg.mediaserver.external_webhooks[0].token.as_ref().unwrap().expose_secret(), "ext-wh-token-1");
     }
 }

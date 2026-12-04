@@ -37,6 +37,7 @@ const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.
 const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sql");
 const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
 const MIGRATION_0017: &str = include_str!("../migrations/0017_burnin_indexes.sql");
+const MIGRATION_0018: &str = include_str!("../migrations/0018_burnin_wave7_indexes.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -832,6 +833,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
+        let applied_v18: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 18",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v18.is_none() {
+            conn.execute_batch(MIGRATION_0018)
+                .map_err(|e| MonarrError::Database(format!("migration 0018 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -944,7 +964,10 @@ impl Database {
     }
 
     pub async fn backup_into(&self, dest: &Path) -> Result<()> {
-        if dest.is_dir() {
+        if tokio::fs::metadata(dest)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
             return Err(MonarrError::Database(format!(
                 "backup destination '{}' is a directory",
                 dest.display()
@@ -952,11 +975,11 @@ impl Database {
         }
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                tokio::fs::create_dir_all(parent).await?;
             }
         }
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
+        if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+            tokio::fs::remove_file(dest).await?;
         }
         let dest_str = dest.to_string_lossy().into_owned();
         self.with_conn(move |conn| {
@@ -2048,6 +2071,44 @@ impl Database {
         .await
     }
 
+    pub async fn list_watch_progress_for_profile(
+        &self,
+        profile: &str,
+    ) -> Result<Vec<WatchProgressRow>> {
+        let prof = profile.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT media_file_id, profile_name, position_secs, duration_secs, completed, updated_at
+                     FROM watch_progress
+                     WHERE profile_name = ?1
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![prof], |row| {
+                    let updated: String = row.get(5)?;
+                    Ok(WatchProgressRow {
+                        media_file_id: row.get(0)?,
+                        profile_name: row.get(1)?,
+                        position_secs: row.get(2)?,
+                        duration_secs: row.get(3)?,
+                        completed: row.get::<_, i64>(4)? != 0,
+                        updated_at: DateTime::parse_from_rfc3339(&updated)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     // ---- KV Settings ----
 
     pub async fn set_kv(&self, key: &str, val: &serde_json::Value) -> Result<()> {
@@ -2816,6 +2877,24 @@ impl Database {
                 out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    pub async fn count_grab_history_for_kind(&self, kind: MediaKind) -> Result<usize> {
+        let kind_s = kind.as_str().to_string();
+        self.with_conn(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM grab_history g
+                     INNER JOIN catalog_items c ON c.id = g.catalog_item_id
+                     WHERE c.kind = ?1",
+                    params![kind_s],
+                    |row| row.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(count.max(0) as usize)
         })
         .await
     }
@@ -5571,6 +5650,35 @@ impl Database {
         .await
     }
 
+    pub async fn list_compat_id_map(
+        &self,
+        domain: &str,
+        entity_kind: &str,
+    ) -> Result<HashMap<String, u64>> {
+        let dom = domain.to_string();
+        let ek = entity_kind.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT internal_id, compat_id FROM compat_id_map
+                     WHERE domain = ?1 AND entity_kind = ?2",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![dom, ek], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = HashMap::new();
+            for r in rows {
+                let (iid, cid) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                out.insert(iid, cid.max(0) as u64);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn resolve_compat_id(
         &self,
         domain: &str,
@@ -8067,5 +8175,93 @@ mod tests {
         assert_eq!(db.delete_tag("radarr:12").await.unwrap(), 0);
         assert!(db.list_tags().await.unwrap().is_empty());
         assert!(db.list_all_item_tags().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave7_indexes_compat_map_and_watch_progress_profile_work() {
+        let db = Database::open_in_memory().unwrap();
+        let idx_names: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        assert!(idx_names.contains(&"idx_blocklist_lower_hash".to_string()));
+        assert!(idx_names.contains(&"idx_blocklist_source_title".to_string()));
+        assert!(idx_names.contains(&"idx_transfer_bindings_title_bl".to_string()));
+        assert!(idx_names.contains(&"idx_watch_progress_profile".to_string()));
+
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "radarr:555".into(),
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: Some("438631".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/movies/Dune"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-555".into(),
+            catalog_item_id: "radarr:555".into(),
+            path: PathBuf::from("/movies/Dune/Dune.mkv"),
+            size_bytes: 1024,
+            dev: 1,
+            ino: 555,
+            quality_label: "Bluray-1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&WatchProgressRow {
+            media_file_id: "mf-555".into(),
+            profile_name: "alice".into(),
+            position_secs: 120.0,
+            duration_secs: 7200.0,
+            completed: false,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_watch_progress(&WatchProgressRow {
+            media_file_id: "mf-555".into(),
+            profile_name: "bob".into(),
+            position_secs: 45.0,
+            duration_secs: 7200.0,
+            completed: false,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let alice_rows = db.list_watch_progress_for_profile("alice").await.unwrap();
+        assert_eq!(alice_rows.len(), 1);
+        assert_eq!(alice_rows[0].media_file_id, "mf-555");
+        assert_eq!(alice_rows[0].position_secs, 120.0);
+
+        let cid = db
+            .get_or_assign_compat_id("radarr", "item", "radarr:555", Some(438631))
+            .await
+            .unwrap();
+        let cmap = db.list_compat_id_map("radarr", "item").await.unwrap();
+        assert_eq!(cmap.get("radarr:555"), Some(&cid));
     }
 }

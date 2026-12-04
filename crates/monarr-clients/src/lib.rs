@@ -1771,9 +1771,14 @@ impl TransferBackend for TransferRouter {
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let futs = backends.into_iter().map(|b| async move {
+            let res = b.list_transfers().await;
+            (b, res)
+        });
+        let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
-        for b in backends {
-            match b.list_transfers().await {
+        for (b, res) in results {
+            match res {
                 Ok(mut items) => all.append(&mut items),
                 Err(e) => {
                     warn!(backend = %b.name(), error = %e, "backend list_transfers failed (isolated)");
@@ -1785,9 +1790,14 @@ impl TransferBackend for TransferRouter {
 
     async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
         let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let futs = backends.into_iter().map(|b| async move {
+            let res = b.list_all_peers().await;
+            (b, res)
+        });
+        let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
-        for b in backends {
-            match b.list_all_peers().await {
+        for (b, res) in results {
+            match res {
                 Ok(mut batches) => all.append(&mut batches),
                 Err(e) => {
                     warn!(backend = %b.name(), error = %e, "backend list_all_peers failed (isolated)");
@@ -4156,5 +4166,88 @@ mod tests {
         let v2 = router.client_versions().await;
         assert_eq!(v2.len(), 1);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transfer_router_list_transfers_runs_concurrently() {
+        use std::time::{Duration, Instant};
+
+        struct TimedListBackend {
+            name: &'static str,
+            delay: Duration,
+            hash: &'static str,
+        }
+        #[async_trait]
+        impl TransferBackend for TimedListBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                tokio::time::sleep(self.delay).await;
+                Ok(vec![TransferInfo {
+                    id: self.hash.into(),
+                    info_hash: self.hash.into(),
+                    name: self.name.into(),
+                    backend: TransferBackendKind::Qbittorrent,
+                    state: TransferState::Seeding,
+                    is_private: true,
+                    tracker_domain: None,
+                    tracker_status: None,
+                    category: None,
+                    tags: Vec::new(),
+                    save_path: PathBuf::from("/downloads"),
+                    total_bytes: 100,
+                    downloaded_bytes: 100,
+                    uploaded_bytes: 0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    progress: 1.0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: Vec::new(),
+                }])
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        for (i, h) in ["h1", "h2", "h3", "h4"].into_iter().enumerate() {
+            router
+                .register_backend(Arc::new(TimedListBackend {
+                    name: Box::leak(format!("b{i}").into_boxed_str()),
+                    delay: Duration::from_millis(120),
+                    hash: h,
+                }))
+                .await;
+        }
+        let t0 = Instant::now();
+        let items = router.list_transfers().await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(items.len(), 4);
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "expected concurrent join_all (~120ms), got {elapsed:?}"
+        );
     }
 }

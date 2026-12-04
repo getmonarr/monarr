@@ -171,6 +171,8 @@ impl MediaManager {
         events: EventBus,
     ) -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
             .user_agent("Monarr/0.1.0")
             .build()
             .unwrap_or_default();
@@ -178,6 +180,8 @@ impl MediaManager {
             .unwrap_or_else(|_| {
                 reqwest::Client::builder()
                     .no_proxy()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(20))
                     .user_agent("Monarr/0.1.0")
                     .build()
                     .unwrap_or_default()
@@ -216,24 +220,30 @@ impl MediaManager {
     }
 
     pub fn media_cfg(&self) -> MediaConfig {
-        self.cfg.read().expect("media_cfg read").clone()
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_media_config(&self, next: MediaConfig) {
         let next_tmdb = next.tmdb_api_key.clone();
-        *self.cfg.write().expect("media_cfg write") = next;
-        *self.tmdb_api_key.write().expect("tmdb_api_key write") = next_tmdb;
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.tmdb_api_key.write().unwrap_or_else(|e| e.into_inner()) = next_tmdb;
     }
 
     pub fn mutation_policy(&self) -> MutationPolicy {
         self.mutation_policy
             .read()
-            .expect("mutation_policy read")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
     pub fn set_mutation_policy(&self, policy: MutationPolicy) {
-        *self.mutation_policy.write().expect("mutation_policy write") = policy;
+        *self
+            .mutation_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     pub fn ensure_domain_mutation_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
@@ -253,6 +263,51 @@ impl MediaManager {
             MediaKind::Adult => cfg.movie_root.join("adult"),
             MediaKind::ChannelFeed => cfg.tv_root.join("feeds"),
         }
+    }
+
+    pub(crate) async fn validate_compat_media_paths(
+        &self,
+        kind: MediaKind,
+        root_folder_path: &Path,
+        item_path: &Path,
+    ) -> Result<()> {
+        if has_parent_dir_component(root_folder_path) || has_parent_dir_component(item_path) {
+            return Err(MonarrError::Policy(
+                "media path cannot contain parent traversal ('..')".into(),
+            ));
+        }
+        let cfg = self.media_cfg();
+        let mut configured_roots = vec![self.default_root_for(kind)];
+        configured_roots.extend(self.discovery_roots.iter().cloned());
+        configured_roots.extend(cfg.discovery_roots.iter().cloned());
+
+        let root_cand = root_folder_path.to_path_buf();
+        let item_cand = item_path.to_path_buf();
+
+        tokio::task::spawn_blocking(move || {
+            let norm_roots: Vec<PathBuf> = configured_roots
+                .iter()
+                .map(|r| resolve_path_for_containment(r))
+                .collect();
+            let norm_root_cand = resolve_path_for_containment(&root_cand);
+            let norm_item_cand = resolve_path_for_containment(&item_cand);
+
+            if !norm_roots.iter().any(|r| norm_root_cand.starts_with(r)) {
+                return Err(MonarrError::Policy(format!(
+                    "rootFolderPath '{}' is outside configured media roots",
+                    root_cand.display()
+                )));
+            }
+            if !norm_roots.iter().any(|r| norm_item_cand.starts_with(r)) {
+                return Err(MonarrError::Policy(format!(
+                    "path '{}' is outside configured media roots",
+                    item_cand.display()
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("path validation task failed: {e}")))?
     }
 
     pub async fn add_item(&self, req: AddCatalogRequest) -> Result<CatalogItem> {
@@ -318,10 +373,10 @@ impl MediaManager {
         item_id: &str,
         profile_override: Option<&str>,
     ) -> Result<Vec<RankedCandidate>> {
-        let items = self.db.list_catalog_items(None).await?;
-        let item = items
-            .into_iter()
-            .find(|i| i.id == item_id)
+        let item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
 
         let query = SearchQuery {
@@ -1881,6 +1936,52 @@ fn resolve_search_roots(
         }
     }
     deduped
+}
+
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn resolve_path_for_containment(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Normalize '.' cleanly first.
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+
+    // Resolve symlinks on the deepest existing ancestor so symlink escapes are caught.
+    let mut existing = clean.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    if existing.exists() {
+        if let Ok(mut canon) = std::fs::canonicalize(&existing) {
+            for seg in suffix.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+    }
+    clean
 }
 
 fn normalize_path_key(path: &Path) -> String {
