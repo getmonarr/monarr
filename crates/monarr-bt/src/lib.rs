@@ -81,6 +81,7 @@ pub struct NativeBtEngine {
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
     resume_perms_cache: ResumePermissionsCache,
+    partfile_perms_cache: ResumePermissionsCache,
     dials: Arc<dials::BtTuningDials>,
     controller: Arc<controller::BtTuningController>,
     coordinator: SwarmCoordinator,
@@ -190,6 +191,7 @@ impl NativeBtEngine {
             entries,
             telemetry,
             resume_perms_cache: ResumePermissionsCache::new(),
+            partfile_perms_cache: ResumePermissionsCache::new(),
             dials,
             controller,
             coordinator,
@@ -597,16 +599,11 @@ impl NativeBtEngine {
         let mut completed_fired_at_most_once = true;
         let mut min_interval_respected = true;
         let mut persistent_session_key_verified = true;
-        let file_permissions_0600 = self
-            .resume_perms_cache
-            .check(self.cfg.resume_dir.clone())
-            .await;
-        let partfile_resume_dir = self.cfg.resume_dir.clone();
-        let partfile_permissions_0600 = tokio::task::spawn_blocking(move || {
-            verify_partfile_permissions_0600(&partfile_resume_dir)
-        })
-        .await
-        .unwrap_or(false);
+        let (file_permissions_0600, partfile_permissions_0600) = tokio::join!(
+            self.resume_perms_cache.check(self.cfg.resume_dir.clone()),
+            self.partfile_perms_cache
+                .check_with(self.cfg.resume_dir.clone(), verify_partfile_permissions_0600),
+        );
         let zero_utp_dht_crosstalk_when_strict =
             !strict_active || self.coordinator.utp_dht_crosstalk_blocked_count() == 0;
         let mut violations = Vec::new();

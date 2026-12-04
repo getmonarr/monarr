@@ -519,6 +519,17 @@ impl ResumePermissionsCache {
     /// Return cached resume-directory permission status, refreshing off the async executor
     /// via `spawn_blocking` on cold start or once the TTL has elapsed (stale-while-revalidate).
     pub async fn check(&self, resume_dir: PathBuf) -> bool {
+        self.check_with(resume_dir, check_resume_file_permissions)
+            .await
+    }
+
+    /// Return cached permission status computed by `check_fn`, refreshing off the async
+    /// executor via `spawn_blocking` on cold start or once the TTL has elapsed
+    /// (stale-while-revalidate).
+    pub async fn check_with<F>(&self, resume_dir: PathBuf, check_fn: F) -> bool
+    where
+        F: FnOnce(&Path) -> bool + Send + 'static,
+    {
         let now = Instant::now();
         enum Action {
             Return(bool),
@@ -549,11 +560,9 @@ impl ResumePermissionsCache {
         match action {
             Action::Return(ok) => ok,
             Action::ColdStart => {
-                let ok = tokio::task::spawn_blocking(move || {
-                    check_resume_file_permissions(&resume_dir)
-                })
-                .await
-                .unwrap_or(true);
+                let ok = tokio::task::spawn_blocking(move || check_fn(&resume_dir))
+                    .await
+                    .unwrap_or(true);
                 if let Ok(mut st) = self.state.lock() {
                     st.last_ok = ok;
                     st.checked_at = Some(Instant::now());
@@ -564,7 +573,7 @@ impl ResumePermissionsCache {
             Action::StaleRefresh(stale_ok) => {
                 let state = Arc::clone(&self.state);
                 tokio::task::spawn_blocking(move || {
-                    let ok = check_resume_file_permissions(&resume_dir);
+                    let ok = check_fn(&resume_dir);
                     if let Ok(mut st) = state.lock() {
                         st.last_ok = ok;
                         st.checked_at = Some(Instant::now());
