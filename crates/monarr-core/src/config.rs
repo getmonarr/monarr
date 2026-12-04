@@ -555,6 +555,9 @@ pub struct McpConfig {
     pub require_explicit_confirm_for_destructive: bool,
     /// Fence/sanitize untrusted external strings (torrent names, tracker messages, indexer titles).
     pub fence_untrusted_data: bool,
+    /// Optional subset of toolsets to expose in `tools/list` (empty exposes all).
+    #[serde(default)]
+    pub toolsets: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -567,6 +570,7 @@ impl Default for McpConfig {
             read_only: false,
             require_explicit_confirm_for_destructive: true,
             fence_untrusted_data: true,
+            toolsets: Vec::new(),
         }
     }
 }

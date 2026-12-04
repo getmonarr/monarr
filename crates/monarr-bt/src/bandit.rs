@@ -338,7 +338,7 @@ impl ContextualDialBandit {
         corrupt_delta: u64,
         proto_err_delta: u64,
     ) -> f64 {
-        if corrupt_delta > 0 || proto_err_delta > 0 {
+        if corrupt_delta >= 3 || proto_err_delta > 0 {
             return -50.0;
         }
         let rss_excess_mib = ((rss_bytes.unwrap_or(0) as f64) / (1024.0 * 1024.0) - 220.0).max(0.0);
@@ -350,6 +350,33 @@ impl ContextualDialBandit {
         let waste_factor = (1.0 - 0.15 * wire_overhead_pct).clamp(0.1, 1.0);
         let stall_pen = 0.02 * (stalls_delta.min(200) as f64);
         dl_mibs * waste_factor - stall_pen - 0.05 * rss_excess_mib
+    }
+
+    pub fn parse_context(name: &str) -> Option<WorkloadContext> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "large_fast" | "largefast" => Some(WorkloadContext::LargeFast),
+            "small_swarm" | "smallswarm" => Some(WorkloadContext::SmallSwarm),
+            "slow_rare" | "slowrare" => Some(WorkloadContext::SlowRare),
+            "seeding" => Some(WorkloadContext::Seeding),
+            _ => None,
+        }
+    }
+
+    pub fn reset_context(&mut self, ctx: WorkloadContext) {
+        self.contexts.remove(&ctx);
+        if self.active_trial.as_ref().is_some_and(|t| t.context == ctx) {
+            self.active_trial = None;
+            self.last_trial_ended_at = None;
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        self.contexts.clear();
+        self.active_trial = None;
+        self.last_trial_ended_at = None;
+        self.total_trials = 0;
+        self.kept_trials = 0;
+        self.rolled_back_trials = 0;
     }
 
     pub fn active_context(&self) -> Option<WorkloadContext> {

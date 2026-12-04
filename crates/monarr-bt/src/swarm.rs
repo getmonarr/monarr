@@ -401,7 +401,7 @@ impl TorrentRuntimeEntry {
             last_hillclimb_at: Mutex::new(None),
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
-            piece_buf_pool: Arc::new(PieceBufferPool::new(96)),
+            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(16, 4 * 1024 * 1024)),
             lifecycle_epoch: AtomicU64::new(0),
             announce_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_stop_cancel: Mutex::new(None),
@@ -715,6 +715,7 @@ pub struct SwarmCoordinator {
     dht_notify: Arc<Notify>,
     dial_limiter: Option<Arc<DialRateLimiter>>,
     half_open_sem: Option<Arc<tokio::sync::Semaphore>>,
+    active_downloading_swarms: Arc<AtomicUsize>,
     ipv6_disabled_until: Arc<Mutex<Option<Instant>>>,
     detached_stop_inflight: Arc<AtomicUsize>,
     detached_stop_notify: Arc<Notify>,
@@ -778,6 +779,7 @@ impl SwarmCoordinator {
             dht_notify: Arc::new(Notify::new()),
             dial_limiter,
             half_open_sem,
+            active_downloading_swarms: Arc::new(AtomicUsize::new(0)),
             ipv6_disabled_until: Arc::new(Mutex::new(None)),
             detached_stop_inflight: Arc::new(AtomicUsize::new(0)),
             detached_stop_notify: Arc::new(Notify::new()),
@@ -786,6 +788,20 @@ impl SwarmCoordinator {
 
     pub fn detached_stop_inflight_count(&self) -> usize {
         self.detached_stop_inflight.load(Ordering::Acquire)
+    }
+
+    pub fn refresh_active_downloading_swarms(&self) -> usize {
+        if let Ok(guard) = self.entries.try_read() {
+            let count = guard
+                .values()
+                .filter(|e| e.current_state() == TransferState::Downloading)
+                .count();
+            self.active_downloading_swarms
+                .store(count, Ordering::Relaxed);
+            count
+        } else {
+            self.active_downloading_swarms.load(Ordering::Relaxed)
+        }
     }
 
     pub async fn drain_detached_stops(&self, max_wait: Duration) {
@@ -1439,7 +1455,9 @@ impl SwarmCoordinator {
                 Arc::clone(&self.telemetry),
                 Arc::clone(&entry.piece_buf_pool),
             );
+            pk.set_active_downloading_swarms(Arc::clone(&self.active_downloading_swarms));
         }
+        self.refresh_active_downloading_swarms();
         let token = {
             let Ok(mut g) = entry.swarm_cancel.lock() else {
                 return;
@@ -1619,6 +1637,7 @@ impl SwarmCoordinator {
 
     pub async fn stop_swarm(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         Self::cancel_swarm_and_peers(entry);
+        self.refresh_active_downloading_swarms();
         if flush_stopped {
             let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let _ = self
@@ -1637,6 +1656,7 @@ impl SwarmCoordinator {
     /// tracker announce in a tracked background task guarded by `lifecycle_epoch` + `announce_lock`.
     pub fn stop_swarm_detached(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         Self::cancel_swarm_and_peers(entry);
+        self.refresh_active_downloading_swarms();
         if flush_stopped {
             let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let stop_tok = CancellationToken::new();
@@ -1869,14 +1889,41 @@ impl SwarmCoordinator {
             return;
         }
 
+        self.refresh_active_downloading_swarms();
+        let active_dl = self
+            .active_downloading_swarms
+            .load(Ordering::Relaxed)
+            .max(1);
         let now = Instant::now();
         let mut to_dial = Vec::new();
-        let batch_cap = if connected_count < 25 { 40 } else { 32 };
+        let batch_cap = if active_dl > 1 && self.half_open_sem.is_some() {
+            let cap_raw = self.dials.max_half_open_connections.load(Ordering::Relaxed) as usize;
+            let half_open_cap = if cap_raw > 0 { cap_raw } else { 30 };
+            if connected_count < 6 {
+                ((half_open_cap * 2) / active_dl).clamp(3, 12)
+            } else if connected_count < 15 {
+                (half_open_cap / active_dl).clamp(2, 8)
+            } else {
+                (half_open_cap / active_dl).clamp(1, 4)
+            }
+        } else if connected_count < 25 {
+            40
+        } else {
+            32
+        };
         let mut budget = (max_peers - connected_count)
             .min(global_limit - global_now)
             .min(batch_cap);
         if let Some(ref sem) = self.half_open_sem {
             let avail = sem.available_permits();
+            if active_dl > 1 {
+                let cap_raw = self.dials.max_half_open_connections.load(Ordering::Relaxed) as usize;
+                let half_open_cap = if cap_raw > 0 { cap_raw } else { 30 };
+                let reserved = (half_open_cap / 3).max(4);
+                if connected_count >= 10 && avail <= reserved {
+                    return;
+                }
+            }
             if avail == 0 && waiting_cands > 0 {
                 self.telemetry
                     .half_open_saturated_count
@@ -3399,6 +3446,7 @@ impl SwarmCoordinator {
             .store(entry.metainfo.total_size, Ordering::Relaxed);
         entry.piece_buf_pool.clear();
         entry.dial_notify.notify_one();
+        self.refresh_active_downloading_swarms();
 
         let _ = self
             .announce_event(entry, AnnounceEvent::Completed, true)
@@ -3762,5 +3810,97 @@ mod tests {
         assert_eq!(entry.current_state(), TransferState::Paused);
         assert_eq!(entry.downloaded_bytes.load(Ordering::Relaxed), 0);
         assert!(!entry.picker.lock().unwrap().have().has(0));
+    }
+
+    #[tokio::test]
+    async fn fair_half_open_throttling_reserves_slots_for_cold_start_swarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let warm = Arc::new(dummy_runtime_entry(dir.path()));
+        let cold = Arc::new(dummy_runtime_entry(dir.path()));
+        // Give warm torrent 12 connected peers; leave cold torrent at 0 peers.
+        {
+            let mut peers = warm.peers.lock().unwrap();
+            for i in 1..=12u16 {
+                let (tx, _rx) = tokio::sync::mpsc::channel(1);
+                let cancel = CancellationToken::new();
+                let addr: SocketAddr = format!("198.51.100.{i}:6881").parse().unwrap();
+                peers.insert(
+                    i as u64,
+                    PeerHandle {
+                        key: i as u64,
+                        addr,
+                        client: "test".into(),
+                        peer_bf: Bitfield::new(1),
+                        am_choking: true,
+                        am_interested: false,
+                        peer_choking: false,
+                        peer_interested: false,
+                        downloaded_from_peer: Arc::new(AtomicU64::new(0)),
+                        uploaded_to_peer: 0,
+                        dl_meter: Arc::new(RateMeter::new()),
+                        ul_meter: Arc::new(RateMeter::new()),
+                        peer_reqq: Arc::new(AtomicU32::new(64)),
+                        peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+                        peer_ut_metadata_id: Arc::new(AtomicU8::new(0)),
+                        last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+                        connected_at_ms: 0,
+                        is_inbound: false,
+                        connect_rtt_ms: None,
+                        have_rx_count: Arc::new(AtomicU64::new(0)),
+                        pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+                        tx,
+                        cancel,
+                    },
+                );
+            }
+        }
+        {
+            let mut q = warm.peer_candidates.lock().unwrap();
+            q.push_back("203.0.113.10:6881".parse().unwrap());
+        }
+        {
+            let mut q = cold.peer_candidates.lock().unwrap();
+            q.push_back("203.0.113.11:6881".parse().unwrap());
+        }
+
+        let cfg = BtNativeConfig {
+            max_half_open_connections: 30,
+            ..Default::default()
+        };
+        let entries = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        {
+            let mut g = entries.write().await;
+            g.insert("aa".repeat(20), Arc::clone(&warm));
+            g.insert("bb".repeat(20), Arc::clone(&cold));
+        }
+        let tel = Arc::new(BtTelemetryCounters::default());
+        let coord = SwarmCoordinator::new(
+            cfg,
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            entries,
+            Arc::clone(&tel),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Hold 20 of 30 permits so only 10 remain (== (30/3).max(4) reservation threshold).
+        let sem = coord.half_open_sem.as_ref().unwrap().clone();
+        let _held = sem.acquire_many(20).await.unwrap();
+        let cancel = CancellationToken::new();
+
+        // Warm swarm (>=10 peers) must hold back without incrementing half_open_saturated_count.
+        coord.dial_candidates(&warm, &cancel).await;
+        assert_eq!(warm.peer_candidates.lock().unwrap().len(), 1);
+        assert_eq!(tel.half_open_saturated_count.load(Ordering::Relaxed), 0);
+
+        // Cold-start swarm (<10 peers) is still allowed to consume from the reserved pool.
+        coord.dial_candidates(&cold, &cancel).await;
+        assert_eq!(cold.peer_candidates.lock().unwrap().len(), 0);
+        cancel.cancel();
     }
 }

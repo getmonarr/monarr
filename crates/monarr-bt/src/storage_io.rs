@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_OPEN_FILES: usize = 64;
-const WRITE_QUEUE_MAX_BYTES: usize = 48 * 1024 * 1024;
-const WRITE_WORKERS: usize = 4;
+const MAX_OPEN_FILES: usize = 192;
+const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const WRITE_WORKERS: usize = 8;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,10 @@ impl Bitfield {
 
     pub fn is_complete(&self) -> bool {
         self.count_ones() == self.piece_count
+    }
+
+    pub fn is_byte_full(&self, byte_idx: usize) -> bool {
+        self.bytes.get(byte_idx).copied() == Some(0xFF)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -465,8 +469,9 @@ fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()
 /// `mmap`/`munmap` page-fault and TLB-shootdown churn on every completed piece.
 #[derive(Debug)]
 pub struct PieceBufferPool {
-    buffers: Mutex<Vec<Vec<u8>>>,
+    state: Mutex<(Vec<Vec<u8>>, usize)>,
     max_pooled: usize,
+    max_pooled_bytes: usize,
 }
 
 impl Default for PieceBufferPool {
@@ -477,17 +482,24 @@ impl Default for PieceBufferPool {
 
 impl PieceBufferPool {
     pub fn new(max_pooled: usize) -> Self {
+        Self::with_byte_cap(max_pooled, usize::MAX)
+    }
+
+    pub fn with_byte_cap(max_pooled: usize, max_pooled_bytes: usize) -> Self {
         Self {
-            buffers: Mutex::new(Vec::with_capacity(max_pooled.min(64))),
+            state: Mutex::new((Vec::with_capacity(max_pooled.min(64)), 0)),
             max_pooled,
+            max_pooled_bytes,
         }
     }
 
     pub fn acquire(&self, len: usize) -> Vec<u8> {
         if len > 0 {
-            if let Ok(mut g) = self.buffers.lock() {
-                if let Some(pos) = g.iter().rposition(|b| b.len() == len) {
-                    return g.swap_remove(pos);
+            if let Ok(mut g) = self.state.lock() {
+                if let Some(pos) = g.0.iter().rposition(|b| b.len() == len) {
+                    let buf = g.0.swap_remove(pos);
+                    g.1 = g.1.saturating_sub(buf.len());
+                    return buf;
                 }
             }
         }
@@ -495,24 +507,31 @@ impl PieceBufferPool {
     }
 
     pub fn release(&self, buf: Vec<u8>) {
-        if buf.is_empty() || self.max_pooled == 0 {
+        if buf.is_empty() || self.max_pooled == 0 || self.max_pooled_bytes == 0 {
             return;
         }
-        if let Ok(mut g) = self.buffers.lock() {
-            if g.len() < self.max_pooled {
-                g.push(buf);
+        if let Ok(mut g) = self.state.lock() {
+            if g.0.len() < self.max_pooled && g.1.saturating_add(buf.len()) <= self.max_pooled_bytes
+            {
+                g.1 = g.1.saturating_add(buf.len());
+                g.0.push(buf);
             }
         }
     }
 
     pub fn clear(&self) {
-        if let Ok(mut g) = self.buffers.lock() {
-            g.clear();
+        if let Ok(mut g) = self.state.lock() {
+            g.0.clear();
+            g.1 = 0;
         }
     }
 
     pub fn len(&self) -> usize {
-        self.buffers.lock().map(|g| g.len()).unwrap_or(0)
+        self.state.lock().map(|g| g.0.len()).unwrap_or(0)
+    }
+
+    pub fn pooled_bytes(&self) -> usize {
+        self.state.lock().map(|g| g.1).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -731,12 +750,34 @@ impl DiskIoEngine {
             .expected_hash(piece)
             .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
         if data.len() != expected_len {
+            let actual_len = data.len();
+            if let Some(bp) = buf_pool {
+                bp.release(data);
+            }
             return Err(MonarrError::Transfer {
                 backend: "native_bt".into(),
                 message: format!(
-                    "piece {piece} length mismatch: expected {expected_len}, got {}",
-                    data.len()
+                    "piece {piece} length mismatch: expected {expected_len}, got {actual_len}"
                 ),
+            });
+        }
+
+        // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes SHA-1
+        // verification and corrupt pieces release their buffer without consuming a disk worker slot.
+        let (data, hash_ok) = tokio::task::spawn_blocking(move || {
+            let ok = Sha1::digest(&data).as_slice() == expected_hash;
+            (data, ok)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("sha1 verify join error: {e}")))?;
+
+        if !hash_ok {
+            if let Some(bp) = buf_pool {
+                bp.release(data);
+            }
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("SHA-1 mismatch on piece {piece}"),
             });
         }
 
@@ -751,13 +792,6 @@ impl DiskIoEngine {
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             let res = (|| -> Result<()> {
-                if Sha1::digest(&data).as_slice() != expected_hash {
-                    return Err(MonarrError::Transfer {
-                        backend: "native_bt".into(),
-                        message: format!("SHA-1 mismatch on piece {piece}"),
-                    });
-                }
-
                 let global_offset = (piece as u64) * map.piece_length;
                 let slices = map.map_range(global_offset, data.len())?;
 
@@ -1027,6 +1061,22 @@ mod tests {
         pool.release(reused_a);
         pool.clear();
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn piece_buffer_pool_enforces_byte_cap() {
+        let pool = PieceBufferPool::with_byte_cap(16, 512 * 1024);
+        let b1 = pool.acquire(262_144);
+        let b2 = pool.acquire(262_144);
+        let b3 = pool.acquire(262_144);
+        pool.release(b1);
+        pool.release(b2);
+        pool.release(b3);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.pooled_bytes(), 512 * 1024);
+        let reused = pool.acquire(262_144);
+        assert_eq!(reused.len(), 262_144);
+        assert_eq!(pool.pooled_bytes(), 262_144);
     }
 
     #[tokio::test]

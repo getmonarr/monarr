@@ -185,6 +185,19 @@ impl NativeBtEngine {
         self.controller.windows_snapshot()
     }
 
+    pub async fn diagnose(&self) -> serde_json::Value {
+        let snap = self.telemetry_snapshot().await;
+        self.controller.diagnose_telemetry(&snap)
+    }
+
+    pub fn rl_bandit_control(&self, req: &serde_json::Value) -> Result<serde_json::Value> {
+        let res = self.controller.rl_bandit_control(req)?;
+        if req.get("action").and_then(|v| v.as_str()) != Some("status") {
+            let _ = self.controller.save_persisted_state(&self.cfg.resume_dir);
+        }
+        Ok(res)
+    }
+
     pub fn listen_port(&self) -> u16 {
         self.coordinator.effective_listen_port()
     }

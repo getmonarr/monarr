@@ -5,7 +5,7 @@ use crate::wire::BLOCK_SIZE;
 use rand::Rng;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,8 @@ pub struct PiecePicker {
     max_in_flight_pieces: usize,
     piece_length_hint: usize,
     known_min_avail: u32,
+    unopened_avail_hist: Vec<u32>,
+    min_unopened_avail: u32,
     remaining_bytes: u64,
     cursor: usize,
     request_timeout: Duration,
@@ -147,6 +149,7 @@ pub struct PiecePicker {
     dials: Arc<BtTuningDials>,
     telemetry: Option<Arc<BtTelemetryCounters>>,
     buf_pool: Option<Arc<PieceBufferPool>>,
+    active_downloading_swarms: Option<Arc<AtomicUsize>>,
     peer_rates: HashMap<u64, u64>,
     pending_timeout_cancels: Vec<(u64, u32, u32, u32)>,
     pub duplicate_blocks: u64,
@@ -174,6 +177,7 @@ impl PiecePicker {
         } else {
             0
         };
+        let unopened_count = (0..count).filter(|&i| !have.has(i as u32)).count() as u32;
         Self {
             have,
             piece_sizes,
@@ -182,6 +186,8 @@ impl PiecePicker {
             max_in_flight_pieces,
             piece_length_hint,
             known_min_avail: 1,
+            unopened_avail_hist: vec![unopened_count],
+            min_unopened_avail: 0,
             remaining_bytes,
             cursor,
             request_timeout: Duration::from_secs(30),
@@ -189,6 +195,7 @@ impl PiecePicker {
             dials: Arc::new(BtTuningDials::default()),
             telemetry: None,
             buf_pool: None,
+            active_downloading_swarms: None,
             peer_rates: HashMap::new(),
             pending_timeout_cancels: Vec::new(),
             duplicate_blocks: 0,
@@ -207,6 +214,43 @@ impl PiecePicker {
         self.dials = dials;
         self.telemetry = Some(telemetry);
         self.buf_pool = Some(buf_pool);
+    }
+
+    pub fn set_active_downloading_swarms(&mut self, counter: Arc<AtomicUsize>) {
+        self.active_downloading_swarms = Some(counter);
+    }
+
+    fn hist_inc(&mut self, avail: u32) {
+        let idx = avail as usize;
+        if idx >= self.unopened_avail_hist.len() {
+            self.unopened_avail_hist.resize(idx + 1, 0);
+        }
+        self.unopened_avail_hist[idx] = self.unopened_avail_hist[idx].saturating_add(1);
+        if avail > 0 && (self.min_unopened_avail == 0 || avail < self.min_unopened_avail) {
+            self.min_unopened_avail = avail;
+            self.known_min_avail = avail;
+        }
+    }
+
+    fn hist_dec(&mut self, avail: u32) {
+        let idx = avail as usize;
+        if let Some(slot) = self.unopened_avail_hist.get_mut(idx) {
+            *slot = slot.saturating_sub(1);
+        }
+    }
+
+    fn sync_min_unopened_avail(&mut self) -> u32 {
+        let mut a = (self.min_unopened_avail.max(1)) as usize;
+        while a < self.unopened_avail_hist.len() && self.unopened_avail_hist[a] == 0 {
+            a += 1;
+        }
+        self.min_unopened_avail = if a < self.unopened_avail_hist.len() {
+            a as u32
+        } else {
+            0
+        };
+        self.known_min_avail = self.min_unopened_avail.max(1);
+        self.min_unopened_avail
     }
 
     fn alloc_piece_buf(&self, len: usize) -> Vec<u8> {
@@ -230,9 +274,20 @@ impl PiecePicker {
         let mem_bytes = (self.dials.in_flight_mem_budget_mib.load(Ordering::Relaxed) as usize)
             .saturating_mul(1024 * 1024);
         let cap = (self.dials.max_in_flight_pieces_cap.load(Ordering::Relaxed) as usize).max(32);
-        (mem_bytes / self.piece_length_hint.max(16_384))
-            .clamp(32, cap)
-            .max(self.max_in_flight_pieces.min(cap))
+        let active_dl = self
+            .active_downloading_swarms
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(1)
+            .max(1);
+        if active_dl <= 1 {
+            (mem_bytes / self.piece_length_hint.max(16_384))
+                .clamp(32, cap)
+                .max(self.max_in_flight_pieces.min(cap))
+        } else {
+            let per_swarm_mem = (mem_bytes / active_dl).max(8 * 1024 * 1024);
+            (per_swarm_mem / self.piece_length_hint.max(16_384)).clamp(4, cap)
+        }
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -274,36 +329,50 @@ impl PiecePicker {
     }
 
     pub fn on_peer_bitfield(&mut self, bf: &Bitfield) {
-        let mut saw_new = false;
         for idx in 0..self.availability.len().min(bf.piece_count()) {
-            if bf.has(idx as u32) {
-                if self.availability[idx] == 0 {
-                    saw_new = true;
+            let p = idx as u32;
+            if bf.has(p) {
+                let old_avail = self.availability[idx];
+                let new_avail = old_avail.saturating_add(1);
+                self.availability[idx] = new_avail;
+                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                    self.hist_dec(old_avail);
+                    self.hist_inc(new_avail);
                 }
-                self.availability[idx] = self.availability[idx].saturating_add(1);
             }
-        }
-        if saw_new {
-            self.known_min_avail = 1;
         }
     }
 
     pub fn on_peer_have(&mut self, index: u32) {
-        if let Some(slot) = self.availability.get_mut(index as usize) {
-            if *slot == 0 {
-                self.known_min_avail = 1;
+        let idx = index as usize;
+        if idx < self.availability.len() {
+            let old_avail = self.availability[idx];
+            let new_avail = old_avail.saturating_add(1);
+            self.availability[idx] = new_avail;
+            if new_avail != old_avail
+                && !self.have.has(index)
+                && !self.in_flight.contains_key(&index)
+            {
+                self.hist_dec(old_avail);
+                self.hist_inc(new_avail);
             }
-            *slot = slot.saturating_add(1);
         }
     }
 
     pub fn on_peer_disconnected(&mut self, peer_key: u64, peer_bf: &Bitfield) {
         for idx in 0..self.availability.len().min(peer_bf.piece_count()) {
-            if peer_bf.has(idx as u32) {
-                self.availability[idx] = self.availability[idx].saturating_sub(1);
+            let p = idx as u32;
+            if peer_bf.has(p) {
+                let old_avail = self.availability[idx];
+                let new_avail = old_avail.saturating_sub(1);
+                self.availability[idx] = new_avail;
+                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                    self.hist_dec(old_avail);
+                    self.hist_inc(new_avail);
+                }
             }
         }
-        self.known_min_avail = self.known_min_avail.saturating_sub(1).max(1);
+        self.sync_min_unopened_avail();
         self.peer_rates.remove(&peer_key);
         for piece in self.in_flight.values_mut() {
             piece.release_peer(peer_key);
@@ -630,13 +699,26 @@ impl PiecePicker {
             };
 
             let start = self.cursor % n_pieces;
+            let exact_min = self.sync_min_unopened_avail();
+            if exact_min == 0 {
+                break;
+            }
             let mut best_avail = u32::MAX;
             let mut picks: Vec<u32> = Vec::with_capacity(pieces_want);
-            let mut early_break = false;
 
-            for offset in 0..n_pieces {
-                scan_iters_accum += 1;
+            let mut offset = 0usize;
+            while offset < n_pieces {
                 let idx = (start + offset) % n_pieces;
+                if offset + 8 <= n_pieces
+                    && (idx & 7) == 0
+                    && idx + 8 <= n_pieces
+                    && self.have.is_byte_full(idx / 8)
+                {
+                    scan_iters_accum += 1;
+                    offset += 8;
+                    continue;
+                }
+                scan_iters_accum += 1;
                 let avail = self.availability[idx];
                 let piece_idx = idx as u32;
                 if avail == 0
@@ -644,6 +726,7 @@ impl PiecePicker {
                     || self.in_flight.contains_key(&piece_idx)
                     || !peer_bf.has(piece_idx)
                 {
+                    offset += 1;
                     continue;
                 }
                 if avail < best_avail {
@@ -653,15 +736,12 @@ impl PiecePicker {
                 } else if avail == best_avail && picks.len() < pieces_want {
                     picks.push(piece_idx);
                 }
-                if best_avail <= self.known_min_avail && picks.len() >= pieces_want {
-                    early_break = true;
+                if best_avail <= exact_min && picks.len() >= pieces_want {
                     break;
                 }
+                offset += 1;
             }
 
-            if !early_break && peer_bf.is_complete() && best_avail < u32::MAX {
-                self.known_min_avail = best_avail.max(1);
-            }
             if picks.is_empty() {
                 break;
             }
@@ -704,6 +784,9 @@ impl PiecePicker {
                     }
                 }
                 self.cursor = (next_idx as usize + 1) % n_pieces;
+                if let Some(&av) = self.availability.get(next_idx as usize) {
+                    self.hist_dec(av);
+                }
                 if piece_sz == 0 {
                     self.have.set(next_idx);
                     opened_any = true;
@@ -1119,8 +1202,13 @@ impl PiecePicker {
     }
 
     pub fn commit_verified_piece(&mut self, index: u32) {
-        self.in_flight.remove(&index);
+        let was_in_flight = self.in_flight.remove(&index).is_some();
         if !self.have.has(index) {
+            if !was_in_flight {
+                if let Some(&av) = self.availability.get(index as usize) {
+                    self.hist_dec(av);
+                }
+            }
             if let Some(&sz) = self.piece_sizes.get(index as usize) {
                 self.remaining_bytes = self.remaining_bytes.saturating_sub(sz as u64);
             }
@@ -1129,12 +1217,15 @@ impl PiecePicker {
     }
 
     pub fn fail_piece(&mut self, index: u32) {
-        if let Some(piece) = self.in_flight.remove(&index) {
+        let was_in_flight = if let Some(piece) = self.in_flight.remove(&index) {
             self.release_piece_buf(piece.data);
-        }
-        if let Some(&av) = self.availability.get(index as usize) {
-            if av > 0 {
-                self.known_min_avail = self.known_min_avail.min(av).max(1);
+            true
+        } else {
+            false
+        };
+        if was_in_flight && !self.have.has(index) {
+            if let Some(&av) = self.availability.get(index as usize) {
+                self.hist_inc(av);
             }
         }
     }
@@ -1985,5 +2076,64 @@ mod tests {
             Some(0),
         );
         assert_eq!(sole.len(), 16);
+    }
+
+    #[test]
+    fn unopened_availability_histogram_keeps_exact_min_avail_and_cuts_scans() {
+        let now = Instant::now();
+        let n = 64usize;
+        let map = dummy_map(n, 16_384, n as u64 * 16_384);
+        let tel = Arc::new(BtTelemetryCounters::default());
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        picker.set_runtime_hooks(
+            Arc::new(BtTuningDials::default()),
+            Arc::clone(&tel),
+            Arc::new(PieceBufferPool::default()),
+        );
+        let active_dl = Arc::new(AtomicUsize::new(25));
+        picker.set_active_downloading_swarms(Arc::clone(&active_dl));
+        assert!(
+            picker.effective_max_in_flight() >= 32,
+            "multi-swarm scaling preserves >= 8 MiB floor per swarm"
+        );
+
+        let full = Bitfield::full(n);
+        picker.on_peer_bitfield(&full);
+        picker.on_peer_bitfield(&full);
+        // Disconnect peer 2 on piece 0 only -> piece 0 has avail 1, pieces 1..64 have avail 2.
+        let mut partial = Bitfield::new(n);
+        for i in 1..n {
+            partial.set(i as u32);
+        }
+        picker.on_peer_bitfield(&partial);
+        assert_eq!(picker.sync_min_unopened_avail(), 2);
+
+        // Make piece 63 scarce (avail=2) while pieces 0..63 have avail=3 -> exact_min stays 2.
+        picker.on_peer_disconnected(99, &full);
+        picker.on_peer_bitfield(&full);
+        // Now pieces 0..64: idx 0 has avail 2, 1..64 have avail 3.
+        assert_eq!(picker.sync_min_unopened_avail(), 2);
+        let reqs = picker.next_requests(1, &full, 1, now);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].index, 0);
+        // After opening piece 0, exact_min immediately advances in O(1) histogram to 3!
+        assert_eq!(picker.sync_min_unopened_avail(), 3);
+        // Failing piece 0 restores exact_min back to 2.
+        picker.fail_piece(0);
+        assert_eq!(picker.sync_min_unopened_avail(), 2);
+        // Opening 0 and committing keeps exact_min at 3.
+        let _ = picker.next_requests(1, &full, 1, now);
+        picker.commit_verified_piece(0);
+        assert_eq!(picker.sync_min_unopened_avail(), 3);
+
+        // Next pick stops at early break rather than scanning all 64 pieces repeatedly.
+        let before = tel.picker_scan_iters_total.load(Ordering::Relaxed);
+        let reqs2 = picker.next_requests(2, &full, 1, now);
+        let delta = tel.picker_scan_iters_total.load(Ordering::Relaxed) - before;
+        assert_eq!(reqs2.len(), 1);
+        assert!(
+            delta < n as u64,
+            "expected early break on exact_min=3, scanned {delta}"
+        );
     }
 }

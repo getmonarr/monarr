@@ -445,6 +445,12 @@ pub trait ControlPlane: Send + Sync {
     async fn bt_native_telemetry_windows(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
+    async fn bt_native_diagnose(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_native_rl_control(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
 
     // -------------------------------------------------------------------------
     // Native TV Automation & Temporary Sonarr v3 Compatibility Surface
@@ -553,7 +559,11 @@ pub trait ControlPlane: Send + Sync {
     async fn quality_definition_upsert(&self, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
-    async fn manual_import_preview(&self, _folder: &str, _kind: Option<MediaKind>) -> Result<Value> {
+    async fn manual_import_preview(
+        &self,
+        _folder: &str,
+        _kind: Option<MediaKind>,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media".into()))
     }
     async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
@@ -891,7 +901,12 @@ pub trait ControlPlane: Send + Sync {
     async fn metadata_status(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("metadata".into()))
     }
-    async fn metadata_lookup(&self, _kind: &str, _query: &str, _year: Option<i32>) -> Result<Value> {
+    async fn metadata_lookup(
+        &self,
+        _kind: &str,
+        _query: &str,
+        _year: Option<i32>,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("metadata".into()))
     }
     async fn metadata_refresh(&self, _req: Value) -> Result<Value> {

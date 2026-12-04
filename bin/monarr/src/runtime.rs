@@ -2878,6 +2878,24 @@ impl ControlPlane for MonarrRuntime {
         Ok(self.bt_native.telemetry_windows())
     }
 
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_diagnose(&self) -> Result<Value> {
+        Ok(self.bt_native.diagnose().await)
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
+        let action = req
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status");
+        if action != "status" {
+            self.ensure_mutations_allowed("bt_native_rl_control")
+                .await?;
+        }
+        self.bt_native.rl_bandit_control(&req)
+    }
+
     #[cfg(any(
         feature = "bt-native",
         feature = "bt-external",

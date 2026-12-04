@@ -47,6 +47,8 @@ pub struct TelemetryWindowSample {
     #[serde(default)]
     pub eft_straggler_preemptions_delta: u64,
     pub rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub downloading_torrents: usize,
     pub bottleneck_hints: Vec<String>,
 }
 
@@ -204,7 +206,7 @@ impl BtTuningController {
                 sample.corrupt_pieces_delta,
                 sample.protocol_errors_delta,
             );
-            let tripwire = sample.corrupt_pieces_delta > 0 || sample.protocol_errors_delta > 0;
+            let tripwire = sample.protocol_errors_delta > 0 || sample.corrupt_pieces_delta >= 3;
             if let Some(act) = g.bandit.step(&self.dials, ctx, reward, tripwire, now) {
                 let decision = ControllerDecision {
                     ts_utc: Utc::now(),
@@ -396,6 +398,197 @@ impl BtTuningController {
         })
     }
 
+    /// Analyze live counters, recent causal windows, dials, and RL state into actionable bottlenecks.
+    pub fn diagnose_telemetry(&self, snap: &BtEngineTelemetry) -> Value {
+        let dials = self.dials.snapshot();
+        let (last_win, rl_status) = if let Ok(g) = self.state.lock() {
+            (g.windows.back().cloned(), g.bandit.status_json())
+        } else {
+            (None, json!({}))
+        };
+        let mut bottlenecks = Vec::new();
+        let c = &snap.counters;
+
+        let half_open_delta = last_win
+            .as_ref()
+            .map(|w| w.half_open_saturated_delta)
+            .unwrap_or(0);
+        if half_open_delta > 25
+            || (c.half_open_saturated_count > 100 && snap.downloading_torrents > 1)
+        {
+            bottlenecks.push(json!({
+                "id": "half_open_starvation",
+                "severity": if half_open_delta > 200 { "high" } else { "medium" },
+                "metric": {
+                    "half_open_saturated_total": c.half_open_saturated_count,
+                    "half_open_saturated_delta": half_open_delta,
+                    "dial_connect_timeouts": c.dial_connect_timeouts,
+                    "max_half_open_connections": dials.get("max_half_open_connections"),
+                    "downloading_torrents": snap.downloading_torrents,
+                },
+                "summary": "Outbound dialing saturated global half-open connection slots.",
+                "suggested_action": "Raise [bt_native].max_half_open_connections if router/OS allows, or check slow cold-start peer backoffs."
+            }));
+        }
+
+        let write_wait_delta = last_win
+            .as_ref()
+            .map(|w| w.write_budget_wait_us_delta)
+            .unwrap_or(0);
+        if write_wait_delta > 100_000 || c.write_budget_wait_count > 50 {
+            bottlenecks.push(json!({
+                "id": "write_budget_stall",
+                "severity": if write_wait_delta > 1_000_000 { "high" } else { "medium" },
+                "metric": {
+                    "write_budget_wait_count": c.write_budget_wait_count,
+                    "write_budget_wait_us_total": c.write_budget_wait_us_total,
+                    "write_budget_wait_us_delta": write_wait_delta,
+                    "write_queue_pending_bytes": c.write_queue_pending_bytes,
+                },
+                "summary": "Disk write queue budget or flush workers delayed verified piece commits.",
+                "suggested_action": "Check storage array latency or allow higher write queue/worker concurrency."
+            }));
+        }
+
+        let rss_mib = snap
+            .process_rss_bytes
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let in_flight_delta = last_win
+            .as_ref()
+            .map(|w| w.in_flight_cap_hits_delta)
+            .unwrap_or(0);
+        let cap_val = dials.get("max_in_flight_pieces_cap").copied().unwrap_or(0);
+        if rss_mib > 512 || in_flight_delta > 500 || (c.in_flight_cap_hits > 1000 && cap_val <= 160)
+        {
+            bottlenecks.push(json!({
+                "id": "in_flight_memory_pressure",
+                "severity": if rss_mib > 700 { "high" } else { "medium" },
+                "metric": {
+                    "rss_mib": rss_mib,
+                    "in_flight_cap_hits": c.in_flight_cap_hits,
+                    "in_flight_cap_hits_delta": in_flight_delta,
+                    "max_in_flight_pieces_cap": cap_val,
+                },
+                "summary": "High concurrent piece buffering or tight max_in_flight_pieces_cap.",
+                "suggested_action": "Balance in_flight_mem_budget_mib vs active downloading torrents or check piece pool caps."
+            }));
+        }
+
+        let scans_per_piece = c.picker_scan_iters_total / c.total_pieces_verified.max(1);
+        if scans_per_piece > 2000 && c.total_pieces_verified > 100 {
+            bottlenecks.push(json!({
+                "id": "picker_scan_overhead",
+                "severity": "medium",
+                "metric": {
+                    "picker_scan_iters_total": c.picker_scan_iters_total,
+                    "total_pieces_verified": c.total_pieces_verified,
+                    "scans_per_verified_piece": scans_per_piece,
+                },
+                "summary": "High piece-picker availability scan iterations per verified piece.",
+                "suggested_action": "Ensure O(1) availability histogram and bitfield byte-skip are active."
+            }));
+        }
+
+        let waste_pct = if c.total_wire_rx_bytes > 0 {
+            (c.total_duplicate_block_bytes as f64 / c.total_wire_rx_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        if waste_pct > 1.0 && c.total_wire_rx_bytes > 10 * 1024 * 1024 {
+            bottlenecks.push(json!({
+                "id": "duplicate_waste_spike",
+                "severity": if waste_pct > 2.5 { "high" } else { "medium" },
+                "metric": {
+                    "duplicate_pct": (waste_pct * 1000.0).round() / 1000.0,
+                    "total_duplicate_block_bytes": c.total_duplicate_block_bytes,
+                    "eft_straggler_preemptions": c.eft_straggler_preemptions,
+                    "eft_convergence_margin_ms": dials.get("eft_convergence_margin_ms"),
+                },
+                "summary": "Elevated duplicate block waste across wire RX.",
+                "suggested_action": "Widen eft_convergence_margin_ms / endgame_age_gate_ms or reduce disk flush stall."
+            }));
+        }
+
+        if c.protocol_errors > 0 || c.total_corrupt_pieces > 0 {
+            bottlenecks.push(json!({
+                "id": "corrupt_or_protocol_errors",
+                "severity": if c.protocol_errors > 0 { "high" } else { "low" },
+                "metric": {
+                    "total_corrupt_pieces": c.total_corrupt_pieces,
+                    "corrupt_auto_bans": c.corrupt_auto_bans,
+                    "protocol_errors": c.protocol_errors,
+                },
+                "summary": "External peers sent corrupt SHA-1 pieces or malformed protocol frames.",
+                "suggested_action": "Verify bad peer IPs are auto-banned cleanly and review recent_security_events."
+            }));
+        }
+
+        json!({
+            "summary": if bottlenecks.is_empty() {
+                "healthy: no active multi-swarm or storage bottlenecks detected".to_string()
+            } else {
+                format!("detected {} bottleneck(s)", bottlenecks.len())
+            },
+            "compliance_ok": snap.compliance_audit.overall_compliant,
+            "auto_tune_enabled": self.is_auto_tune_enabled(),
+            "rl_active_context": rl_status.get("active_context").cloned().unwrap_or(Value::Null),
+            "downloading_torrents": snap.downloading_torrents,
+            "seeding_torrents": snap.seeding_torrents,
+            "connected_peers_total": snap.connected_peers_total,
+            "rss_mib": rss_mib,
+            "bottlenecks": bottlenecks,
+            "rl_bandit": rl_status,
+        })
+    }
+
+    /// Inspect or reset the contextual bandit RL controller.
+    pub fn rl_bandit_control(&self, req: &Value) -> Result<Value> {
+        let action = req
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status");
+        match action {
+            "status" => Ok(self.dials_status_json()),
+            "set_enabled" => {
+                let enabled = req.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| {
+                    MonarrError::Config(
+                        "rl_bandit_control 'set_enabled' requires boolean 'enabled'".into(),
+                    )
+                })?;
+                self.set_auto_tune_enabled(enabled);
+                Ok(self.dials_status_json())
+            }
+            "reset_context" => {
+                let ctx_str = req.get("context").and_then(|v| v.as_str()).ok_or_else(|| {
+                    MonarrError::Config(
+                        "rl_bandit_control 'reset_context' requires 'context'".into(),
+                    )
+                })?;
+                let ctx = crate::bandit::ContextualDialBandit::parse_context(ctx_str).ok_or_else(
+                    || {
+                        MonarrError::Config(format!(
+                            "unknown RL context '{ctx_str}' (expected large_fast, small_swarm, slow_rare, seeding)"
+                        ))
+                    },
+                )?;
+                if let Ok(mut g) = self.state.lock() {
+                    g.bandit.reset_context(ctx);
+                }
+                Ok(self.dials_status_json())
+            }
+            "reset_all" => {
+                if let Ok(mut g) = self.state.lock() {
+                    g.bandit.reset_all();
+                }
+                Ok(self.dials_status_json())
+            }
+            other => Err(MonarrError::Config(format!(
+                "unknown rl_bandit_control action '{other}' (expected status, set_enabled, reset_context, reset_all)"
+            ))),
+        }
+    }
+
     fn apply_rollback_locked(
         &self,
         decisions: &mut VecDeque<ControllerDecision>,
@@ -554,9 +747,13 @@ impl BtTuningController {
             }
         }
 
-        // Priority 2: Back off in-flight piece budget if disk writes or RSS show pressure.
+        // 2. Back off in-flight piece budget if disk writes or multi-swarm RSS show pressure.
         let rss = sample.rss_bytes.unwrap_or(0);
-        if sample.write_budget_wait_us_delta > 100_000 || rss > 260 * 1024 * 1024 {
+        let rss_limit_bytes = (320u64 + (sample.downloading_torrents as u64).saturating_mul(8))
+            .min(640)
+            * 1024
+            * 1024;
+        if sample.write_budget_wait_us_delta >= 250_000 || rss > rss_limit_bytes {
             if let Some(&cap_cur) = current.get("max_in_flight_pieces_cap") {
                 let next = cap_cur.saturating_sub(32).max(128);
                 if next != cap_cur {
@@ -564,9 +761,10 @@ impl BtTuningController {
                     return Some((
                         patch,
                         format!(
-                            "backpressure detected (write_wait={}us, rss={} MiB): reducing max_in_flight_pieces_cap",
+                            "backpressure detected (write_wait={}us, rss={} MiB, dl={}): reducing max_in_flight_pieces_cap",
                             sample.write_budget_wait_us_delta,
-                            rss / (1024 * 1024)
+                            rss / (1024 * 1024),
+                            sample.downloading_torrents
                         ),
                     ));
                 }
@@ -576,7 +774,7 @@ impl BtTuningController {
         // Priority 3: Open more in-flight pieces if picker hits cap cleanly with spare RAM & I/O.
         if sample.in_flight_cap_hits_delta > 1000
             && sample.write_budget_wait_us_delta < 50_000
-            && rss < 240 * 1024 * 1024
+            && rss < rss_limit_bytes.saturating_sub(32 * 1024 * 1024)
         {
             if let (Some(&cap_cur), Some(cap_spec)) = (
                 current.get("max_in_flight_pieces_cap"),
@@ -647,6 +845,7 @@ impl BtTuningController {
                 eft_slow_peer_gated_hits_delta: 0,
                 eft_straggler_preemptions_delta: 0,
                 rss_bytes: snap.process_rss_bytes,
+                downloading_torrents: snap.downloading_torrents,
                 bottleneck_hints: Vec::new(),
             };
             return (0.0, false, sample);
@@ -748,6 +947,7 @@ impl BtTuningController {
             eft_slow_peer_gated_hits_delta: eft_gate_d,
             eft_straggler_preemptions_delta: eft_preempt_d,
             rss_bytes: snap.process_rss_bytes,
+            downloading_torrents: snap.downloading_torrents,
             bottleneck_hints: hints,
         };
         (dt, true, sample)
