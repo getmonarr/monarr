@@ -1126,9 +1126,9 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
 
 @media (max-width: 1480px) {
   .topbar-right { gap: 4px; }
-  .cmd-trigger { min-width: 155px; max-width: 210px; }
-  .client-badges .pill { max-width: 96px; padding: 2px 6px; font-size: 10.5px; }
-  #shadow-pill { max-width: 108px; padding: 2px 6px; font-size: 10.5px; }
+  .cmd-trigger { min-width: 132px; max-width: 176px; }
+  .client-badges .pill { max-width: none; padding: 2px 7px; font-size: 11px; }
+  #shadow-pill { max-width: none; padding: 2px 7px; font-size: 11px; }
   .arr-header .header-icon-btn { padding: 4px 7px; font-size: 11px; }
 }
 
@@ -1195,10 +1195,13 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
   #tab-transfers .table-wrap table { min-width: 680px; }
   #tab-transfers .name-col { min-width: 250px; max-width: 340px; padding-right: 14px; }
   .globe-section {
-    height: calc(100vh - var(--topbar-h, 96px) - var(--nag-h, 0px));
-    height: calc(100dvh - var(--topbar-h, 96px) - var(--nag-h, 0px));
+    height: calc(100vh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 8px);
+    height: calc(100dvh - var(--globe-top, calc(var(--topbar-h, 104px) + var(--nag-h, 0px))) - 8px);
     min-height: 360px;
   }
+  .globe-hud-top { top: 8px; left: 8px; right: 8px; gap: 4px; }
+  .globe-topbar { padding: 4px 6px; gap: 4px; }
+  .globe-filter-row { max-height: 82px; overflow-y: auto; }
 }
 
 @media (max-width: 640px) {
@@ -1822,8 +1825,8 @@ details.cal-collapse-group[open] > summary { border-bottom: 1px solid var(--bord
 .globe-section {
   position: relative; width: 100%;
   flex: 1 1 auto;
-  height: calc(100vh - var(--topbar-h, 54px) - var(--nag-h, 0px));
-  height: calc(100dvh - var(--topbar-h, 54px) - var(--nag-h, 0px));
+  height: calc(100vh - var(--globe-top, calc(var(--topbar-h, 54px) + var(--nag-h, 0px))) - 6px);
+  height: calc(100dvh - var(--globe-top, calc(var(--topbar-h, 54px) + var(--nag-h, 0px))) - 6px);
   min-height: 400px;
   gap: 0 !important; overflow: hidden;
 }

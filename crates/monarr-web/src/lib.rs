@@ -2049,6 +2049,7 @@ fn build_router_with_telemetry(
 ) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/favicon.ico", get(favicon_svg))
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
         .route("/api/v1/status", get(api_status))
@@ -2629,6 +2630,19 @@ async fn api_web_errors_dismiss(
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "status": "ok", "service": "monarr" }))
+}
+
+async fn favicon_svg() -> Response {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0ea5e9"/><path d="M7 23V9h4l5 8 5-8h4v14h-3.8v-8.2L17.3 21h-2.6L10.8 14.8V23H7z" fill="#fff"/></svg>"##;
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        SVG,
+    )
+        .into_response()
 }
 
 async fn index_html(State(st): State<WebAppState>) -> impl IntoResponse {

@@ -1662,7 +1662,14 @@ impl MonarrRuntime {
                 .set_btn_rpc_client(Some(Arc::clone(&client)))
                 .await;
             #[cfg(feature = "crossseed")]
-            self.crossseed.set_btn_rpc_client(Some(client)).await;
+            self.crossseed.set_btn_rpc_client(Some(Arc::clone(&client))).await;
+            #[cfg(not(test))]
+            {
+                let warm_client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    let _ = warm_client.fetch_intel_snapshot().await;
+                });
+            }
         }
         Ok(true)
     }

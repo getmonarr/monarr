@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Monarr — Unified Modular Media &amp; Tracker Stack</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230ea5e9'/%3E%3Cpath d='M7 23V9h4l5 8 5-8h4v14h-3.8v-8.2L17.3 21h-2.6L10.8 14.8V23H7z' fill='%23fff'/%3E%3C/svg%3E" />
 <style>/*__MONARR_CSS__*/</style>
 </head>
 <body>
@@ -47,10 +48,10 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </button>
 </div>
 <div class="topbar-left">
-<button class="cmd-trigger" type="button" onclick="openCmdPalette()" aria-label="Search series, movies, transfers or view">
+<button class="cmd-trigger" type="button" onclick="openCmdPalette()" aria-label="Search series, movies, transfers or view" title="Search series, movies, transfers or view (⌘K)">
 <span class="cmd-trigger-label">
 <span data-ico="search" data-ico-size="13"></span>
-<span class="trunc">Search series, movies, transfers or view...</span>
+<span class="trunc">Search library...</span>
 </span>
 <kbd>&#8984;K</kbd>
 </button>
@@ -58,7 +59,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 <div class="topbar-right">
 <div id="client-badges" class="client-badges"></div>
-<button id="shadow-pill" class="pill warn hidden" type="button" style="cursor:pointer;" onclick="openOnboardingWizard(6)" title="Shadow Read-Only active — click to inspect Safety Locks">Shadow Read-Only</button>
+<button id="shadow-pill" class="pill warn hidden" type="button" style="cursor:pointer;" onclick="openOnboardingWizard(6)" title="Shadow Read-Only active — click to inspect Safety Locks">Read-Only</button>
 <div class="modules-pill-wrap">
 <button id="status-pill" class="pill info" type="button" style="cursor:pointer;" aria-haspopup="true" aria-expanded="false" onclick="toggleModulesPopover(event)" title="Click to inspect running and disabled modules">checking...</button>
 </div>

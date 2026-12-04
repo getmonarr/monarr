@@ -474,6 +474,11 @@
   const nagH = (nag && !nag.classList.contains('hidden')) ? Math.max(0, Math.round(nag.getBoundingClientRect().height || 0)) : 0;
   root.style.setProperty('--topbar-h', `${topH}px`);
   root.style.setProperty('--nag-h', `${nagH}px`);
+  const globeSec = document.getElementById('tab-globe');
+  if (globeSec && !globeSec.classList.contains('hidden')) {
+   const top = Math.max(topH + nagH, Math.round(globeSec.getBoundingClientRect().top));
+   root.style.setProperty('--globe-top', `${top}px`);
+  }
  }
  function isMachineIdLike(val) {
   return /^[a-f0-9]{32,48}$/i.test(String(val || '').trim());
@@ -1147,8 +1152,11 @@
   if (!cb) return;
   const items = (clients || []).map(c => {
    const rawName = String(c.client_name || c.backend || '').trim();
-   const shortName = /^qbittorrent$/i.test(rawName) ? 'qBit' : rawName;
-   const lbl = `${shortName} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
+   const shortName = /^qbittorrent$/i.test(rawName)
+    ? 'qBit'
+    : (/^monarr\s+native\s+bt$/i.test(rawName) ? 'Native BT' : rawName);
+   const rawVer = String(c.app_version || '').replace(/^Monarr\//i, '');
+   const lbl = `${shortName}${rawVer ? ' ' + rawVer : ''}${c.read_only ? ' (RO)' : ''}`.trim();
    const b = String(c.backend || '').trim().toLowerCase();
    const bkey = b === 'monarr_bt' || b === 'monarr-bt' || b === 'native_bt' || b === 'native-bt'
     ? 'native_bt'
@@ -9026,9 +9034,9 @@
    return;
   }
   const refMins = k === 'movie' ? 120 : 45;
-  const fmtEst = (mbMin) => {
+  const fmtEst = (mbMin, zeroLabel = '∞') => {
    const v = Number(mbMin || 0);
-   if (v <= 0) return '∞';
+   if (v <= 0) return zeroLabel;
    const gb = (v * refMins) / 1024;
    return gb >= 1 ? `${gb.toFixed(1)} GiB` : `${Math.round(v * refMins)} MiB`;
   };
@@ -9049,7 +9057,7 @@
     const maxIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.maxSize ?? 0), style: 'width:76px;padding:3px 6px;' });
     const estEl = el('span', { class: 'mono small muted' });
     const refreshEst = () => {
-     estEl.textContent = `${fmtEst(minIn.value)} – ${fmtEst(maxIn.value)}`;
+     estEl.textContent = `${fmtEst(minIn.value, '0 B')} – ${fmtEst(maxIn.value, '∞')}`;
     };
     refreshEst();
     minIn.addEventListener('input', refreshEst);
