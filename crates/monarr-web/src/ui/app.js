@@ -166,6 +166,7 @@
  const state = {
   activeTab: 'overview',
   systemSub: null,
+  _lastNavGroup: 'system',
   navExpanded: { activity: false, wanted: false, settings: false, system: true },
   unlocked: false,
   mutationsLocked: false,
@@ -179,6 +180,8 @@
    offset: 0,
    limit: 48,
    total: 0,
+   sortKey: 'title',
+   sortDir: 'asc',
    view: ['grid', 'overview', 'table'].includes(savedMediaViews.tv) ? savedMediaViews.tv : 'grid',
   },
   movies: {
@@ -188,6 +191,8 @@
    offset: 0,
    limit: 48,
    total: 0,
+   sortKey: 'title',
+   sortDir: 'asc',
    view: ['grid', 'overview', 'table'].includes(savedMediaViews.movies) ? savedMediaViews.movies : 'grid',
    collections: null,
    exclusions: null,
@@ -261,7 +266,17 @@
    hideInLibrary: false,
    q: '',
   },
-  transfers: { q: '', state: '', offset: 0, limit: 50, total: 0 },
+  transfers: {
+   q: '',
+   state: '',
+   offset: 0,
+   limit: 50,
+   total: 0,
+   btPanelOpen: false,
+   btPanelTab: 'telemetry',
+   btTelemetry: null,
+   btDials: null,
+  },
   prevTab: 'overview',
   prevWantedSub: 'missing',
   _inPopstate: false,
@@ -392,6 +407,59 @@
   }
   return (idx >= 2 ? val.toFixed(1) : Math.round(val)) + ' ' + units[idx];
  }
+ function fmtFloat(val, maxDec = 3) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '0';
+  return String(Number(n.toFixed(maxDec)));
+ }
+ function fmtCount(n) {
+  const num = Number(n ?? 0);
+  return Number.isFinite(num) ? num.toLocaleString() : '0';
+ }
+ function stripHtmlTags(raw) {
+  if (raw == null) return '';
+  const s = String(raw);
+  if (!/[<&]/.test(s)) return s;
+  try {
+   const doc = new DOMParser().parseFromString(s, 'text/html');
+   const txt = (doc && doc.body && doc.body.textContent) || '';
+   if (txt) return txt.replace(/\s+/g, ' ').trim();
+  } catch (_) {}
+  return s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+ }
+ function isMachineIdLike(val) {
+  return /^[a-f0-9]{32,48}$/i.test(String(val || '').trim());
+ }
+ function friendlyPlexServerName(plex) {
+  if (!plex) return 'Plex Media Server';
+  const candidates = [plex.friendly_name, plex.health?.friendly_name, plex.server_name];
+  for (const c of candidates) {
+   const s = String(c || '').trim();
+   if (s && !isMachineIdLike(s)) return s;
+  }
+  if (plex.url) {
+   try {
+    const u = new URL(plex.url);
+    if (u.hostname) return `Plex (${u.hostname})`;
+   } catch (_) {}
+  }
+  return plex.connected ? 'Plex Media Server' : 'Not connected';
+ }
+ function makeKeyboardActivatable(node, fn) {
+  if (!node || typeof fn !== 'function') return node;
+  if (!node.hasAttribute('tabindex')) node.setAttribute('tabindex', '0');
+  if (!node.hasAttribute('role') && !['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(node.tagName)) {
+   node.setAttribute('role', 'button');
+  }
+  node.addEventListener('keydown', (e) => {
+   if (e.key !== 'Enter' && e.key !== ' ') return;
+   const t = e.target;
+   if (t && t !== node && ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY'].includes(t.tagName)) return;
+   e.preventDefault();
+   fn(e);
+  });
+  return node;
+ }
  function fmtDate(iso) {
   if (!iso) return '-';
   return String(iso).slice(0, 10);
@@ -509,14 +577,71 @@
  function invalidateReadCache() {
   readDedupeCache.clear();
  }
+ function getModalFocusable(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll('button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+   .filter(n => n.offsetParent !== null || n.getClientRects().length > 0);
+ }
  function pushModal(id, closeFn) {
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const idx = modalStack.findIndex(m => m.id === id);
-  if (idx >= 0) modalStack.splice(idx, 1);
-  modalStack.push({ id, close: closeFn });
+  let preservedPrev = prevFocus;
+  if (idx >= 0) {
+   preservedPrev = modalStack[idx].prevFocus || prevFocus;
+   modalStack.splice(idx, 1);
+  }
+  modalStack.push({ id, close: closeFn, prevFocus: preservedPrev });
+  const node = document.getElementById(id);
+  if (node) {
+   setTimeout(() => {
+    if (node.classList.contains('hidden')) return;
+    if (document.activeElement && node.contains(document.activeElement)) return;
+    const focusables = getModalFocusable(node);
+    if (focusables.length > 0) focusables[0].focus();
+   }, 20);
+  }
  }
  function popModal(id) {
   const idx = modalStack.findIndex(m => m.id === id);
-  if (idx >= 0) modalStack.splice(idx, 1);
+  if (idx < 0) return;
+  const [removed] = modalStack.splice(idx, 1);
+  if (removed && removed.prevFocus && removed.prevFocus.isConnected && modalStack.length === 0) {
+   setTimeout(() => {
+    try { removed.prevFocus.focus(); } catch (_) {}
+   }, 10);
+  }
+ }
+ function trapModalFocus(e) {
+  if (e.key !== 'Tab') return false;
+  let activeNode = null;
+  const cmdNode = document.getElementById('cmd-palette');
+  if (cmdNode && !cmdNode.classList.contains('hidden')) activeNode = cmdNode;
+  if (!activeNode) {
+   for (let i = modalStack.length - 1; i >= 0; i--) {
+    const n = document.getElementById(modalStack[i].id);
+    if (n && !n.classList.contains('hidden')) {
+     activeNode = n;
+     break;
+    }
+   }
+  }
+  if (!activeNode) return false;
+  const focusables = getModalFocusable(activeNode);
+  if (focusables.length === 0) return false;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey) {
+   if (document.activeElement === first || !activeNode.contains(document.activeElement)) {
+    e.preventDefault();
+    last.focus();
+    return true;
+   }
+  } else if (document.activeElement === last || !activeNode.contains(document.activeElement)) {
+   e.preventDefault();
+   first.focus();
+   return true;
+  }
+  return false;
  }
  function closeTopModal() {
   for (let i = modalStack.length - 1; i >= 0; i--) {
@@ -743,13 +868,24 @@
   }
   showGate('');
  };
+ let mobileSidebarPrevFocus = null;
  window.toggleMobileSidebar = (open) => {
   const sb = document.getElementById('sidebar');
   const bd = document.getElementById('sidebar-backdrop');
   if (!sb || !bd) return;
-  const next = typeof open === 'boolean' ? open : !sb.classList.contains('open');
+  const wasOpen = sb.classList.contains('open');
+  const next = typeof open === 'boolean' ? open : !wasOpen;
   sb.classList.toggle('open', next);
   bd.classList.toggle('hidden', !next);
+  if (next && !wasOpen) {
+   mobileSidebarPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+   const firstNav = sb.querySelector('.nav-item, .nav-subitem, button');
+   if (firstNav) setTimeout(() => firstNav.focus(), 20);
+  } else if (!next && wasOpen && mobileSidebarPrevFocus && mobileSidebarPrevFocus.isConnected) {
+   const target = mobileSidebarPrevFocus;
+   mobileSidebarPrevFocus = null;
+   setTimeout(() => { try { target.focus(); } catch (_) {} }, 10);
+  }
  };
  const modPopState = { filter: '', lastStatus: null };
 
@@ -775,10 +911,15 @@
   const btn = document.getElementById('status-pill');
   if (!pop || !btn || pop.classList.contains('hidden')) return;
   const r = btn.getBoundingClientRect();
+  const popWidth = Math.max(240, Math.min(460, window.innerWidth - 16));
+  const desiredLeft = Math.round(r.right - popWidth);
+  const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, desiredLeft));
   const top = Math.max(8, Math.min(window.innerHeight - 180, Math.round(r.bottom + 8)));
-  const right = Math.max(12, Math.min(window.innerWidth - 24, Math.round(window.innerWidth - r.right)));
+  pop.style.width = `${popWidth}px`;
+  pop.style.left = `${left}px`;
+  pop.style.right = 'auto';
   pop.style.top = `${top}px`;
-  pop.style.right = `${right}px`;
+  pop.style.maxHeight = `${Math.max(200, window.innerHeight - top - 12)}px`;
  }
 
  function ensureModulesPopoverShell(pop) {
@@ -1115,7 +1256,7 @@
  function setNavBadge(id, val, hideZero = false) {
   const node = document.getElementById(id);
   if (!node || val == null) return;
-  node.textContent = String(val);
+  node.textContent = fmtCount(val);
   node.classList.toggle('hidden', hideZero && Number(val) === 0);
  }
  function applySharedBadgeCounts({ tv, mv, tr, wm, wc, cal }) {
@@ -1186,7 +1327,10 @@
  }
  function syncNavTree() {
   const ownerGroup = activeNavGroup();
-  if (ownerGroup) state.navExpanded[ownerGroup] = true;
+  if (ownerGroup && state._lastNavGroup !== ownerGroup) {
+   state.navExpanded[ownerGroup] = true;
+   state._lastNavGroup = ownerGroup;
+  }
   for (const grp of ['activity', 'wanted', 'settings', 'system']) {
    const node = document.getElementById('nav-group-' + grp);
    if (!node) continue;
@@ -1248,7 +1392,10 @@
  }
  function pushNavHistory(tab, sub, hashOverride = null) {
   if (state._inPopstate || !window.history || !window.history.pushState) return;
-  const hash = hashOverride || (tab === 'wanted' && sub ? `#wanted/${sub}` : `#${tab}`);
+  const subHash = tab === 'wanted' && sub
+   ? (['queue', 'history', 'blocklist'].includes(sub) ? `#activity/${sub}` : `#wanted/${sub}`)
+   : `#${tab}`;
+  const hash = hashOverride || subHash;
   const historyTab = hashOverride === '#vault' ? 'vault' : tab;
   if (window.location.hash === hash) return;
   try {
@@ -1268,6 +1415,9 @@
    } else if (h.startsWith('wanted/')) {
     const sub = h.slice('wanted/'.length);
     window.showWantedSub(WANTED_SUB_TITLES[sub] ? sub : 'missing');
+   } else if (h.startsWith('activity/')) {
+    const sub = h.slice('activity/'.length);
+    window.showWantedSub(WANTED_SUB_TITLES[sub] ? sub : 'queue');
    } else if (h === 'overview') {
     window.showTab('overview', { initialStatus });
    } else if (TAB_TITLES[h] && document.getElementById('tab-' + h)) {
@@ -1454,20 +1604,23 @@
     ? `${fmtBytes(inodeStats.unique_bytes)} unique · ${Number(inodeStats.shared_hardlink_files || 0).toLocaleString()} hardlinked (${fmtBytes(inodeStats.saved_bytes)} saved)`
     : 'No disk roots scanned yet';
    const kpis = [
-    { label: 'TV Series', val: tv.total ?? 0, sub: 'Tracked in SQLite graph', tab: 'tv' },
-    { label: 'Movies', val: mv.total ?? 0, sub: 'TMDb & availability tracked', tab: 'movies' },
-    { label: 'Active Transfers', val: tr.total ?? 0, sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
-    { label: 'Missing (Released)', val: Number(missingCount).toLocaleString(), sub: `${Number(cutoffCount).toLocaleString()} cutoff upgrades · ${Number(unreleasedCount).toLocaleString()} unreleased`, tab: 'wanted' },
-    { label: 'Disk Inventory', val: Number(totalInodes).toLocaleString(), sub: diskSub, tab: 'guardian' },
+    { label: 'TV Series', val: fmtCount(tv.total ?? 0), sub: 'Tracked in SQLite graph', tab: 'tv' },
+    { label: 'Movies', val: fmtCount(mv.total ?? 0), sub: 'TMDb & availability tracked', tab: 'movies' },
+    { label: 'Active Transfers', val: fmtCount(tr.total ?? 0), sub: (status.clients[0]?.client_name || 'Client') + ' live', tab: 'transfers' },
+    { label: 'Missing (Released)', val: fmtCount(missingCount), sub: `${fmtCount(cutoffCount)} cutoff upgrades · ${fmtCount(unreleasedCount)} unreleased`, tab: 'wanted' },
+    { label: 'Disk Inventory', val: fmtCount(totalInodes), sub: diskSub, tab: 'guardian' },
     { label: 'Indexers Healthy', val: `${idxs.length - openCircuits}/${idxs.length}`, sub: openCircuits ? `${openCircuits} circuit open` : 'All rate budgets nominal', tab: 'indexers' },
-    { label: 'Release Calendar', val: cal.count ?? 0, sub: 'Windowed episode & movie dates', tab: 'calendar' },
+    { label: 'Release Calendar', val: fmtCount(cal.count ?? 0), sub: 'Windowed episode & movie dates', tab: 'calendar' },
    ];
    kpiBox.replaceChildren(...kpis.map(k =>
-    el('div', { class: 'kpi-card', onclick: () => window.showTab(k.tab) },
-     makeHelpBtn(`kpi:${k.tab}`, k.label, `${k.val} — ${k.sub}`),
-     el('div', { class: 'kpi-label', text: k.label }),
-     el('div', { class: 'kpi-val', text: k.val }),
-     el('div', { class: 'kpi-sub', text: k.sub })
+    makeKeyboardActivatable(
+     el('div', { class: 'kpi-card', onclick: () => window.showTab(k.tab) },
+      makeHelpBtn(`kpi:${k.tab}`, k.label, `${k.val} — ${k.sub}`),
+      el('div', { class: 'kpi-label', text: k.label }),
+      el('div', { class: 'kpi-val', text: k.val }),
+      el('div', { class: 'kpi-sub', text: k.sub })
+     ),
+     () => window.showTab(k.tab)
     )
    ));
    const todayKey = localTodayKey();
@@ -2606,7 +2759,7 @@
    };
    expandBtn.addEventListener('click', toggle);
    return el('div', { class: `event-item tone-${meta.tone}` },
-    el('div', { class: 'event-row', onclick: toggle },
+    makeKeyboardActivatable(el('div', { class: 'event-row', onclick: toggle },
      el('div', { class: 'event-main' },
       pill(meta.badge, meta.tone),
       meta.dryRun ? pill('Dry-Run', 'muted') : null,
@@ -2637,7 +2790,7 @@
       el('span', { class: 'mono small muted', title: primary.atIso, text: fmtLocalTime(primary.atIso) }),
       expandBtn
      )
-    ),
+    ), toggle),
     detailNode
    );
   }));
@@ -2822,9 +2975,61 @@
      )
     )
    ),
-   el('span', { class: 'small muted', text: 'Click any item to open Hero Detail, Seasons & Provenance' })
+   el('span', {
+    class: 'small muted',
+    text: kind === 'tv'
+     ? 'Click any item to open Hero Detail, Seasons & Provenance'
+     : 'Click any item to open Hero Detail & Provenance',
+   })
   );
  }
+ window.openOverviewPortArr = async () => {
+  openAddModalCard('Port Local *arr Instances (Read-Only Shadow)', true);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  body.replaceChildren(el('div', { class: 'small muted', text: 'Probing local Sonarr / Radarr / Prowlarr instances...' }));
+  try {
+   const d = await apiJson('/api/v1/arr/discover');
+   const apps = Array.isArray(d?.apps) ? d.apps : [];
+   const out = el('div', { class: 'view-stack', style: 'gap:8px;' });
+   body.replaceChildren(
+    el('div', { class: 'small soft', text: 'Shadow-port imports catalogs, quality profiles, custom formats, and indexers read-only into Monarr SQLite without altering existing *arr apps.' }),
+    el('div', { class: 'cards-grid' }, ...apps.map(a =>
+     el('div', { class: 'subbox row' },
+      el('div', {},
+       el('strong', { text: `${a.name} :${a.port}` }),
+       el('div', { class: 'small muted', text: a.configured ? 'Configured in monarr.toml' : 'Not configured' })
+      ),
+      pill(a.reachable ? 'Reachable' : 'Offline', a.reachable ? 'ok' : 'muted')
+     )
+    )),
+    el('div', { class: 'flex', style: 'gap:8px;justify-content:flex-end;flex-wrap:wrap;' },
+     el('button', {
+      type: 'button',
+      class: 'btn sm',
+      text: 'Open Modules & *arr Port',
+      onclick: () => { window.closeAddModal(); window.showTab('modules'); },
+     }),
+     el('button', {
+      type: 'button',
+      class: 'btn sm primary',
+      text: 'Confirm & Run Shadow Port',
+      onclick: async (ev) => {
+       await withBusyButton(ev.currentTarget, 'Porting...', async () => {
+        const rep = await apiJson('/api/v1/arr/port', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        toast(`Shadow ported *arr stacks`, 'ok');
+        out.replaceChildren(el('pre', { class: 'code-out', style: 'max-height:220px;', text: JSON.stringify(rep, null, 2) }));
+        refreshBadges();
+       });
+      },
+     })
+    ),
+    out
+   );
+  } catch (e) {
+   body.replaceChildren(el('div', { class: 'alert-err', text: `Discovery failed: ${e?.message || 'error'}` }));
+  }
+ };
  async function loadTv() {
   syncMediaViewButtons('tv');
   const box = document.getElementById('tv-container');
@@ -2837,10 +3042,29 @@
    if (state.tv.monitored === 'true') items = items.filter(i => i.monitored);
    if (state.tv.monitored === 'false') items = items.filter(i => !i.monitored);
    state.tv.total = d.total ?? items.length;
-   document.getElementById('tv-summary').textContent = `TV Series · ${state.tv.total} tracked`;
+   document.getElementById('tv-summary').textContent = `TV Series · ${fmtCount(state.tv.total)} tracked`;
    loadMetadataCoverageBadge('tv');
    if (items.length === 0) {
-    box.replaceChildren(el('div', { class: 'empty-state', text: 'No TV series match current filter.' }));
+    const hasFilter = Boolean(state.tv.q || state.tv.monitored);
+    box.replaceChildren(
+     el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
+      el('div', { text: hasFilter ? 'No TV series match current filter.' : 'No TV series tracked yet.' }),
+      el('div', { class: 'flex', style: 'gap:8px;justify-content:center;' },
+       hasFilter ? el('button', {
+        type: 'button',
+        class: 'btn sm primary',
+        text: 'Clear Filters',
+        onclick: () => {
+         state.tv.q = ''; state.tv.monitored = ''; state.tv.offset = 0;
+         const s = document.getElementById('tv-search'); if (s) s.value = '';
+         const m = document.getElementById('tv-monitored-filter'); if (m) m.value = '';
+         loadTv();
+        },
+       }) : el('button', { type: 'button', class: 'btn sm primary', text: 'Discover Disk Library', onclick: () => window.discoverLibraryFromUi() }),
+       el('button', { type: 'button', class: 'btn sm', text: '+ Add Series', onclick: () => window.openAddLibraryModal('tv') })
+      )
+     )
+    );
    } else if (state.tv.view === 'grid') {
     box.replaceChildren(
      el('div', { class: 'media-grid' }, ...items.map(renderTvCard)),
@@ -2867,7 +3091,7 @@
   const pct = total > 0 ? Math.min(100, Math.round((have / total) * 100)) : 0;
   const tone = tvStatusTone(item);
   const eyebrow = [m.network, m.certification].filter(Boolean).join(' · ') || 'TV Series';
-  return el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
+  return makeKeyboardActivatable(el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
    buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: `width:${pct}%;` })
@@ -2879,7 +3103,7 @@
      el('span', { class: 'trunc', text: item.quality_profile || 'default' })
     )
    )
-  );
+  ), () => openItemDrawer('tv', item.id));
  }
  function renderTvOverview(items) {
   return el('div', { class: 'arr-overview-list' }, ...items.map(item => {
@@ -2887,7 +3111,7 @@
    const have = m.episode_file_count ?? 0;
    const total = m.episode_count ?? 0;
    const tone = tvStatusTone(item);
-   return el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('tv', item.id) },
+   return makeKeyboardActivatable(el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('tv', item.id) },
     buildPosterMedia(item.title, item.year, m.network, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
     el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
      el('div', { class: 'row' },
@@ -2906,7 +3130,7 @@
       pill(fmtBytes(m.size_on_disk), 'muted')
      )
     )
-   );
+   ), () => openItemDrawer('tv', item.id));
   }));
  }
  async function loadMovies() {
@@ -3070,10 +3294,28 @@
    const d = await apiJson(url, { abortKey: 'view:movies' });
    const items = d.items || [];
    state.movies.total = d.total ?? items.length;
-   document.getElementById('movies-summary').textContent = `Movies · ${state.movies.total} tracked films`;
+   document.getElementById('movies-summary').textContent = `Movies · ${fmtCount(state.movies.total)} tracked films`;
    loadMetadataCoverageBadge('movie');
    if (items.length === 0) {
-    box.replaceChildren(el('div', { class: 'empty-state', text: 'No movies match current filter.' }));
+    const hasFilter = Boolean(state.movies.q || state.movies.status);
+    box.replaceChildren(
+     el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
+      el('div', { text: hasFilter ? 'No movies match current filter.' : 'No movies tracked yet.' }),
+      el('div', { class: 'flex', style: 'gap:8px;justify-content:center;' },
+       hasFilter ? el('button', {
+        type: 'button',
+        class: 'btn sm primary',
+        text: 'Clear Filters',
+        onclick: () => {
+         state.movies.q = ''; state.movies.status = ''; state.movies.offset = 0;
+         const s = document.getElementById('movies-search'); if (s) s.value = '';
+         const stSel = document.getElementById('movies-status-filter'); if (stSel) stSel.value = '';
+         loadMovies();
+        },
+       }) : el('button', { type: 'button', class: 'btn sm primary', text: '+ Add Movie', onclick: () => window.openAddLibraryModal('movie') })
+      )
+     )
+    );
    } else if (state.movies.view === 'grid') {
     box.replaceChildren(
      el('div', { class: 'media-grid' }, ...items.map(renderMovieCard)),
@@ -3100,7 +3342,7 @@
   const tone = movieStatusTone(availState);
   const statusText = movieStatusText(item, availState);
   const eyebrow = m.studio || m.collection_title || 'Movie';
-  return el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
+  return makeKeyboardActivatable(el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
    buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: 'width:100%;' })
@@ -3112,7 +3354,7 @@
      el('span', { class: 'trunc', text: item.quality_profile || 'default' })
     )
    )
-  );
+  ), () => openItemDrawer('movie', item.id));
  }
  function renderMovieOverview(items) {
   return el('div', { class: 'arr-overview-list' }, ...items.map(item => {
@@ -3121,7 +3363,7 @@
    const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
    const tone = movieStatusTone(availState);
    const statusText = movieStatusText(item, availState);
-   return el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('movie', item.id) },
+   return makeKeyboardActivatable(el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('movie', item.id) },
     buildPosterMedia(item.title, item.year, m.studio, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
     el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
      el('div', { class: 'row' },
@@ -3140,21 +3382,78 @@
       pill(fmtBytes(m.size_on_disk), 'muted')
      )
     )
-   );
+   ), () => openItemDrawer('movie', item.id));
   }));
  }
+ function sortMediaItems(items, kind, sortKey, sortDir) {
+  const mult = sortDir === 'desc' ? -1 : 1;
+  return items.slice().sort((a, b) => {
+   const ma = a.metadata_json || {};
+   const mb = b.metadata_json || {};
+   let cmp = 0;
+   if (sortKey === 'title') {
+    cmp = String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
+   } else if (sortKey === 'network') {
+    const va = kind === 'tv' ? (ma.network || '') : (ma.studio || '');
+    const vb = kind === 'tv' ? (mb.network || '') : (mb.studio || '');
+    cmp = String(va).localeCompare(String(vb), undefined, { sensitivity: 'base' });
+   } else if (sortKey === 'profile') {
+    cmp = String(a.quality_profile || 'default').localeCompare(String(b.quality_profile || 'default'), undefined, { sensitivity: 'base' });
+   } else if (sortKey === 'status') {
+    if (kind === 'tv') {
+     const pa = (ma.episode_count || 0) > 0 ? (ma.episode_file_count || 0) / ma.episode_count : (ma.episode_file_count || 0);
+     const pb = (mb.episode_count || 0) > 0 ? (mb.episode_file_count || 0) / mb.episode_count : (mb.episode_file_count || 0);
+     cmp = pa - pb || ((ma.episode_file_count || 0) - (mb.episode_file_count || 0));
+    } else {
+     const sa = a.availability_state || a.status || '';
+     const sb = b.availability_state || b.status || '';
+     cmp = String(sa).localeCompare(String(sb));
+    }
+   } else if (sortKey === 'size') {
+    cmp = Number(ma.size_on_disk || 0) - Number(mb.size_on_disk || 0);
+   }
+   return cmp !== 0 ? cmp * mult : String(a.title || '').localeCompare(String(b.title || '')) * mult;
+  });
+ }
  function renderMediaTable(items, kind) {
+  const bucket = kind === 'tv' ? state.tv : state.movies;
+  const sortKey = bucket.sortKey || 'title';
+  const sortDir = bucket.sortDir || 'asc';
+  const sorted = sortMediaItems(items, kind, sortKey, sortDir);
+  const cols = [
+   { key: 'title', label: 'Title' },
+   { key: 'network', label: kind === 'tv' ? 'Network' : 'Studio' },
+   { key: 'profile', label: 'Profile' },
+   { key: 'status', label: kind === 'tv' ? 'Episodes' : 'Status' },
+   { key: 'size', label: 'Size on Disk' },
+  ];
+  const toggleSort = (key) => {
+   if (bucket.sortKey === key) bucket.sortDir = bucket.sortDir === 'asc' ? 'desc' : 'asc';
+   else {
+    bucket.sortKey = key;
+    bucket.sortDir = key === 'size' || key === 'status' ? 'desc' : 'asc';
+   }
+   const container = document.getElementById(kind === 'tv' ? 'tv-container' : 'movies-container');
+   if (container) container.replaceChildren(renderMediaTable(items, kind));
+  };
   return el('div', { class: 'table-wrap' },
    el('table', {},
     el('thead', {}, el('tr', {},
      el('th', { style: 'width:34px;', text: '' }),
-     el('th', { text: 'Title' }),
-     el('th', { text: kind === 'tv' ? 'Network' : 'Studio' }),
-     el('th', { text: 'Profile' }),
-     el('th', { text: kind === 'tv' ? 'Episodes' : 'Status' }),
-     el('th', { text: 'Size on Disk' })
+     ...cols.map(c => {
+      const isActive = sortKey === c.key;
+      const ariaSort = isActive ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none';
+      const arrow = isActive ? (sortDir === 'asc' ? '▲' : '▼') : '⇅';
+      return el('th', { 'aria-sort': ariaSort },
+       el('button', {
+        type: 'button',
+        class: 'th-sort-btn' + (isActive ? ' active' : ''),
+        onclick: () => toggleSort(c.key),
+       }, el('span', { text: c.label }), el('span', { class: 'small', text: arrow }))
+      );
+     })
     )),
-    el('tbody', {}, ...items.map(it => {
+    el('tbody', {}, ...sorted.map(it => {
      const m = it.metadata_json || {};
      const availState = it.availability_state || (it.status === 'available' ? 'on_disk' : (it.monitored ? 'missing_released' : 'unmonitored'));
      const statusCell = kind === 'tv'
@@ -3167,7 +3466,7 @@
           : null
         )
        );
-     return el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
+     return makeKeyboardActivatable(el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
       el('td', {}, svgIcon(it.monitored ? 'bookmarkOn' : 'bookmarkOff', 14)),
       el('td', {},
        el('strong', { text: it.title }),
@@ -3177,7 +3476,7 @@
       el('td', {}, pill(it.quality_profile || 'default', 'muted')),
       statusCell,
       el('td', { class: 'mono', text: fmtBytes(m.size_on_disk) })
-     );
+     ), () => openItemDrawer(kind, it.id));
     }))
    )
   );
@@ -3188,7 +3487,7 @@
   const hasPrev = offset > 0;
   const hasNext = offset + limit < total;
   container.replaceChildren(
-   el('span', { class: 'mono', text: `Showing ${start}–${end} of ${total}` }),
+   el('span', { class: 'mono', text: `Showing ${fmtCount(start)}–${fmtCount(end)} of ${fmtCount(total)}` }),
    el('div', { class: 'flex' },
     el('button', { class: 'btn sm', disabled: !hasPrev, onclick: () => onPage(Math.max(0, offset - limit)) }, 'Previous'),
     el('button', { class: 'btn sm', disabled: !hasNext, onclick: () => onPage(offset + limit) }, 'Next')
@@ -3214,8 +3513,11 @@
  async function loadDrawerData() {
   const { kind, itemId } = state.drawer;
   try {
-   const url = kind === 'tv' ? `/api/v1/tv/${encodeURIComponent(itemId)}` : `/api/v1/movies/${encodeURIComponent(itemId)}`;
+   const [url, qps] = kind === 'tv'
+    ? [`/api/v1/tv/${encodeURIComponent(itemId)}`, null]
+    : [`/api/v1/movies/${encodeURIComponent(itemId)}`, await apiJson('/api/v1/profiles/quality?kind=movie').catch(() => [])];
    const data = await apiJson(url);
+   if (qps) data.quality_profiles = qps;
    state.drawer.data = data;
    const item = data.item || {};
    const meta = (kind === 'tv' ? data.series_meta : data.movie_meta) || {};
@@ -3489,9 +3791,32 @@
    );
    return;
   }
+  if (kind === 'transfer') {
+   await renderTransferInspectorBody(body, data);
+   return;
+  }
   // Movie drawer
   const item = data.item || {};
   const mm = data.movie_meta || {};
+  const movieProfiles = Array.isArray(data.quality_profiles) ? data.quality_profiles : [];
+  let monDraft = item.monitored !== false;
+  const monChk = el('input', { type: 'checkbox', checked: monDraft, disabled: state.mutationsLocked });
+  monChk.addEventListener('change', () => { monDraft = Boolean(monChk.checked); });
+  const profOpts = [];
+  const seenProf = new Set();
+  for (const p of movieProfiles) {
+   const pid = String(p.id || p.name || '').trim();
+   if (!pid || seenProf.has(pid)) continue;
+   seenProf.add(pid);
+   profOpts.push({ id: pid, label: p.name || pid });
+  }
+  const curProf = String(item.quality_profile_id || item.quality_profile || 'default');
+  if (curProf && !seenProf.has(curProf)) {
+   profOpts.unshift({ id: curProf, label: item.quality_profile || curProf });
+  }
+  const profSel = el('select', { disabled: state.mutationsLocked, style: 'min-width:170px;' },
+   ...profOpts.map(p => el('option', { value: p.id, selected: p.id === curProf || p.label === item.quality_profile, text: p.label }))
+  );
   const stages = [
    { key: 'announced', label: 'Announced', date: null, reached: true },
    { key: 'in_cinemas', label: 'In Cinemas', date: mm.in_cinemas, reached: Boolean(mm.in_cinemas && new Date(mm.in_cinemas) <= new Date()) },
@@ -3526,6 +3851,34 @@
   }
   body.replaceChildren(
    movieHero,
+   el('div', { class: 'subbox row', style: 'flex-wrap:wrap;gap:10px;' },
+    el('div', { class: 'flex', style: 'gap:12px;flex-wrap:wrap;align-items:center;' },
+     el('label', { class: 'check-label' }, monChk, el('span', { text: 'Monitored' })),
+     el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' },
+      el('span', { class: 'muted', text: 'Quality Profile' }),
+      profSel
+     )
+    ),
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     disabled: state.mutationsLocked,
+     title: state.mutationsLocked ? 'Disabled in Shadow Read-Only mode' : 'Save movie monitoring & quality profile',
+     onclick: (ev) => withBusyButton(ev.currentTarget, 'Saving...', async () => {
+      await apiJson(`/api/v1/movies/${encodeURIComponent(itemId)}`, {
+       method: 'PATCH',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+        monitored: monDraft,
+        quality_profile_id: profSel.value,
+       }),
+      });
+      toast('Updated movie settings', 'ok');
+      await loadDrawerData();
+      if (state.activeTab === 'movies') loadMovies();
+     }),
+    }, 'Save Movie Settings')
+   ),
    el('div', { class: 'avail-stepper' }, ...stages.map(st =>
     el('div', { class: 'avail-step' + (st.reached ? ' reached' : '') },
      el('span', { class: 'step-dot' }),
@@ -3775,15 +4128,16 @@
    tone = 'bad';
    rail = 'cal-rail-missing';
   }
-  const primaryTitle = kind === 'tv'
+  const primaryTitle = stripHtmlTags(kind === 'tv'
    ? (item.series_title || item.title || 'Untitled Series')
-   : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`;
-  const secondaryTitle = kind === 'tv'
+   : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`);
+  const rawSecondary = kind === 'tv'
    ? (item.series_title && item.title && item.title !== item.series_title ? item.title : '')
    : [badgeText, item.certification].filter(Boolean).join(' · ');
+  const secondaryTitle = stripHtmlTags(rawSecondary);
   const airTimeLocal = extractAirTimeLocal(item);
   const metaParts = [
-   item.network || item.studio,
+   stripHtmlTags(item.network || item.studio || ''),
    airTimeLocal,
    item.runtime ? `${item.runtime}m` : null,
    item.quality_profile,
@@ -3916,7 +4270,7 @@
    return `${sStr} – ${eStr}`;
   }
   if (view === 'agenda') return 'Release Agenda';
-  return 'Release Forecast & Triage';
+  return 'Horizon Radar & Triage';
  }
  function syncCalendarControls() {
   const cal = state.calendar;
@@ -5556,7 +5910,7 @@
    );
   }
 
-  return el('article', {
+  return makeKeyboardActivatable(el('article', {
    class: `cal-card ${meta.rail}`,
    onclick: () => catId && openItemDrawer(meta.kind, catId),
   },
@@ -5571,7 +5925,7 @@
      el('div', { class: 'cal-card-title', text: meta.primaryTitle }),
      meta.secondaryTitle ? el('div', { class: 'cal-card-sub', text: meta.secondaryTitle }) : null,
      renderCalendarFlags(meta, 3),
-     opts.showOverview && raw.overview ? el('div', { class: 'small muted', text: raw.overview }) : null,
+     opts.showOverview && raw.overview ? el('div', { class: 'small muted', text: stripHtmlTags(raw.overview) }) : null,
      breakdown ? el('div', { class: 'cal-heat-breakdown', text: breakdown }) : null
     ),
     pill(meta.label, meta.tone)
@@ -5581,7 +5935,7 @@
     el('span', { class: 'small muted trunc', text: meta.metaText || (meta.kind === 'tv' ? 'TV Series' : 'Movie') }),
     actionBtns.length > 0 ? el('div', { class: 'flex', style: 'gap:6px;' }, ...actionBtns) : null
    )
-  );
+  ), () => catId && openItemDrawer(meta.kind, catId));
  }
  function renderCalendar() {
   syncCalendarControls();
@@ -5645,7 +5999,7 @@
    const maxShown = 3;
    const shown = dayEntries.slice(0, maxShown);
    const overflow = dayEntries.length - shown.length;
-   cells.push(el('div', {
+   cells.push(makeKeyboardActivatable(el('div', {
     class: 'cal-day-cell'
      + (isWknd ? ' is-weekend' : '')
      + (isOutside ? ' is-outside' : '')
@@ -5692,7 +6046,7 @@
       },
      }) : null
     )
-   ));
+   ), () => window.selectCalendarDay(ymd)));
   }
   const selectedEntries = byDate.get(cal.selectedDate) || [];
   const inspector = el('aside', { class: 'cal-inspector', 'aria-label': 'Selected day inspector' },
@@ -5782,7 +6136,7 @@
          },
         }, '+ Track');
        }
-       return el('article', {
+       return makeKeyboardActivatable(el('article', {
         class: `cal-week-card ${meta.rail}`,
         onclick: () => catId && openItemDrawer(meta.kind, catId),
        },
@@ -5800,7 +6154,7 @@
          el('span', { class: 'small muted trunc', text: meta.airTimeLocal || meta.metaText || '' }),
          footAction
         )
-       );
+       ), () => catId && openItemDrawer(meta.kind, catId));
       }))
     )
    ));
@@ -5999,7 +6353,7 @@
   const todayKey = localTodayKey();
   const meta = classifyCalendarItem(item, todayKey);
   const id = item.catalog_item_id || (item.source !== 'horizon' ? item.id : null);
-  return el('div', {
+  return makeKeyboardActivatable(el('div', {
    class: `row ${meta.rail}`,
    style: 'padding:8px 11px;border-radius:6px;background:var(--panel);border:1px solid var(--border);cursor:pointer;',
    onclick: () => id && openItemDrawer(meta.kind, id),
@@ -6016,7 +6370,7 @@
     meta.metaText ? el('span', { class: 'small muted', text: meta.metaText }) : null,
     pill(meta.label, meta.tone)
    )
-  );
+  ), () => id && openItemDrawer(meta.kind, id));
  }
  // ---- HORIZON RADAR OPS DRAWER ----
  function syncHorizonDrawerTabs() {
@@ -6171,8 +6525,8 @@
    rightBadges.appendChild(pill(`${Number(card.popularity_users).toLocaleString()} users`, 'warn'));
   }
   backdropEl.appendChild(el('div', { class: 'horizon-badges-top' }, leftBadges, rightBadges));
-  const titleLine = `${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`;
-  const subLine = [card.network, card.genre, card.show_type].filter(Boolean).join(' // ');
+  const titleLine = stripHtmlTags(`${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`);
+  const subLine = stripHtmlTags([card.network, card.genre, card.show_type].filter(Boolean).join(' // '));
   backdropEl.appendChild(
    el('div', { class: 'horizon-backdrop-overlay' },
     el('strong', { style: 'color:#fff;font-size:14.5px;line-height:1.25;', text: titleLine }),
@@ -6182,10 +6536,10 @@
   const epTag = card.kind === 'tv' && card.season != null && card.episode != null
    ? `S${String(card.season).padStart(2, '0')}E${String(card.episode).padStart(2, '0')}`
    : null;
-  const schedText = card.air_schedule
+  const schedText = stripHtmlTags(card.air_schedule
    || (card.release_time_utc
     ? `${fmtDate(card.release_time_utc)}${epTag ? ' \u2022 ' + epTag : ''}${card.episode_title ? ' \u2014 ' + card.episode_title : ''}`
-    : 'Schedule TBA');
+    : 'Schedule TBA'));
   const schedRow = el('div', { class: 'row', style: 'gap:6px;' },
    el('span', { class: 'small soft trunc', text: schedText }),
    card.release_time_utc ? pill(fmtCountdown(card.release_time_utc, card.has_exact_time), card.has_exact_time ? 'info' : 'muted') : null
@@ -6199,10 +6553,11 @@
   if (card.primary_source) {
    chips.appendChild(pill(`${card.primary_source} (${card.source_count || 1}x)`, (card.confidence || 0) >= 0.85 ? 'ok' : 'warn'));
   }
-  const synEl = card.overview
+  const cleanOverview = stripHtmlTags(card.overview || '');
+  const synEl = cleanOverview
    ? el('div', {
      class: 'horizon-syn',
-     text: card.overview,
+     text: cleanOverview,
      title: 'Click to expand synopsis',
      onclick: (ev) => ev.currentTarget.classList.toggle('expanded'),
     })
@@ -6469,6 +6824,7 @@
  };
  // ---- WANTED & ACTIVITY ----
  window.setWantedSub = (sub) => {
+  if (!WANTED_SUB_TITLES[sub]) sub = 'missing';
   state.wanted.sub = sub;
   state.wanted.stage = '';
   state.wanted.offset = 0;
@@ -6482,6 +6838,14 @@
   if (summaryEl) summaryEl.textContent = 'Loading...';
   if (state.activeTab === 'wanted') {
    document.getElementById('topbar-title').textContent = WANTED_SUB_TITLES[sub] || 'Wanted & Activity';
+   if (!state._inPopstate && window.history && window.history.replaceState) {
+    const targetHash = ['queue', 'history', 'blocklist'].includes(sub) ? `#activity/${sub}` : `#wanted/${sub}`;
+    if (window.location.hash !== targetHash) {
+     try {
+      window.history.replaceState({ tab: 'wanted', sub }, '', targetHash);
+     } catch (_) {}
+    }
+   }
   }
   syncNavTree();
   loadWanted();
@@ -6533,7 +6897,23 @@
      ));
     }
     if (items.length === 0) {
-     box.replaceChildren(el('div', { class: 'empty-state', text: `No ${sub} items match filter.` }));
+     const hasFilter = Boolean(state.wanted.q || state.wanted.kind || state.wanted.stage);
+     box.replaceChildren(
+      el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
+       el('div', { text: hasFilter ? `No ${sub} items match current filter.` : `No ${sub} items right now.` }),
+       hasFilter ? el('button', {
+        type: 'button',
+        class: 'btn sm primary',
+        text: 'Clear Filters',
+        onclick: () => {
+         state.wanted.q = ''; state.wanted.kind = ''; state.wanted.stage = ''; state.wanted.offset = 0;
+         const ws = document.getElementById('wanted-search'); if (ws) ws.value = '';
+         const wk = document.getElementById('wanted-kind'); if (wk) wk.value = '';
+         loadWanted();
+        },
+       }) : null
+      )
+     );
     } else if (sub === 'unreleased') {
      box.replaceChildren(el('div', { class: 'table-wrap' },
       el('table', {},
@@ -6692,6 +7072,391 @@
   state.transfers.offset = 0;
   loadTransfers();
  });
+ window.toggleBtPanel = (forceOpen) => {
+  const panel = document.getElementById('bt-panel');
+  if (!panel) return;
+  const next = typeof forceOpen === 'boolean' ? forceOpen : panel.classList.contains('hidden');
+  state.transfers.btPanelOpen = next;
+  panel.classList.toggle('hidden', !next);
+  const btn = document.getElementById('bt-panel-toggle-btn');
+  if (btn) btn.classList.toggle('active', next);
+  if (next) loadBtPanel();
+ };
+ window.setBtPanelTab = (tab) => {
+  state.transfers.btPanelTab = tab === 'dials' ? 'dials' : 'telemetry';
+  document.querySelectorAll('#bt-panel-tabs .seg-btn').forEach(b => {
+   b.classList.toggle('active', b.dataset.btview === state.transfers.btPanelTab);
+  });
+  renderBtPanel();
+ };
+ async function loadBtPanel() {
+  const body = document.getElementById('bt-panel-body');
+  if (!body) return;
+  body.replaceChildren(el('div', { class: 'small muted', text: 'Loading Native BT telemetry and tuning dials...' }));
+  const [telRes, dialsRes] = await Promise.allSettled([
+   apiJson('/api/v1/transfers/bt-telemetry'),
+   apiJson('/api/v1/transfers/bt-dials'),
+  ]);
+  state.transfers.btTelemetry = telRes.status === 'fulfilled' ? telRes.value : { error: telRes.reason?.message || 'Native BT telemetry unavailable' };
+  state.transfers.btDials = dialsRes.status === 'fulfilled' ? dialsRes.value : { error: dialsRes.reason?.message || 'Native BT dials unavailable' };
+  renderBtPanel();
+ }
+ window.loadBtPanel = loadBtPanel;
+ function renderBtPanel() {
+  const body = document.getElementById('bt-panel-body');
+  const strictPill = document.getElementById('bt-strict-pill');
+  if (!body) return;
+  const tel = state.transfers.btTelemetry;
+  const dialsData = state.transfers.btDials;
+  if (strictPill && tel && !tel.error) {
+   const strictOn = Boolean(tel.strict_private_mode_active);
+   strictPill.className = 'pill ' + (strictOn ? 'ok' : 'warn');
+   strictPill.textContent = strictOn ? 'Strict Private Mode: ON' : 'Strict Private Mode: OFF';
+  } else if (strictPill) {
+   strictPill.className = 'pill muted';
+   strictPill.textContent = 'Native BT Offline';
+  }
+  if (state.transfers.btPanelTab === 'dials') {
+   if (!dialsData || dialsData.error) {
+    body.replaceChildren(el('div', { class: 'empty-state', text: dialsData?.error || 'Native BT dials unavailable (enable bt-native module).' }));
+    return;
+   }
+   const specs = Array.isArray(dialsData.specs) ? dialsData.specs : [];
+   const currentDials = dialsData.dials || {};
+   const canary = dialsData.canary || null;
+   const inputs = {};
+   const dialsGrid = specs.length > 0
+    ? el('div', { class: 'cards-grid' }, ...specs.map(spec => {
+       const curVal = currentDials[spec.key] ?? spec.default_value ?? 0;
+       const inp = el('input', {
+        type: 'number',
+        min: spec.min != null ? String(spec.min) : '0',
+        max: spec.max != null ? String(spec.max) : '',
+        value: String(curVal),
+        disabled: state.mutationsLocked,
+        style: 'width:110px;padding:4px 8px;',
+       });
+       inputs[spec.key] = { inp, orig: Number(curVal) };
+       return el('div', { class: 'subbox view-stack', style: 'gap:4px;' },
+        el('div', { class: 'row' },
+         el('strong', { class: 'small mono', text: spec.key }),
+         pill(spec.unit || 'val', 'muted')
+        ),
+        spec.description ? el('div', { class: 'small muted', text: spec.description }) : null,
+        el('div', { class: 'row' },
+         el('span', { class: 'small mono muted', text: `Range ${spec.min ?? 0}–${spec.max ?? '∞'}` }),
+         inp
+        )
+       );
+      }))
+    : el('div', { class: 'small muted', text: 'No dial specifications returned.' });
+   body.replaceChildren(
+    el('div', { class: 'subbox row', style: 'flex-wrap:wrap;gap:8px;' },
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      pill(`Epoch: ${dialsData.tuning_epoch ?? 0}`, 'info'),
+      pill(dialsData.auto_tune_enabled ? 'RL Auto-Tune: ON' : 'RL Auto-Tune: OFF', dialsData.auto_tune_enabled ? 'ok' : 'muted'),
+      dialsData.reward_ema != null ? pill(`Reward EMA: ${fmtFloat(dialsData.reward_ema, 3)}`, 'info') : null,
+      canary ? pill('Canary Trial Active', 'warn') : null
+     ),
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      el('button', {
+       type: 'button',
+       class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+       disabled: state.mutationsLocked,
+       text: 'Apply Canary Patch',
+       onclick: async (ev) => {
+        const patch = {};
+        for (const [k, obj] of Object.entries(inputs)) {
+         const v = Number(obj.inp.value);
+         if (Number.isFinite(v) && v !== obj.orig) patch[k] = Math.round(v);
+        }
+        if (Object.keys(patch).length === 0) {
+         toast('Adjust at least one dial value before patching', 'warn');
+         return;
+        }
+        await withBusyButton(ev.currentTarget, 'Patching...', async () => {
+         await apiJson('/api/v1/transfers/bt-dials', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ patch, canary_ttl_secs: 120, reason: 'UI manual tune' }),
+         });
+         toast(`Applied canary dial patch (${Object.keys(patch).length} dial(s))`, 'ok');
+         loadBtPanel();
+        });
+       },
+      }),
+      el('button', {
+       type: 'button',
+       class: 'btn sm ok' + (state.mutationsLocked ? ' btn-locked' : ''),
+       disabled: state.mutationsLocked || !canary,
+       text: 'Commit Canary',
+       onclick: async (ev) => withBusyButton(ev.currentTarget, 'Committing...', async () => {
+        await apiJson('/api/v1/transfers/bt-dials/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        toast('Committed Native BT canary dials', 'ok');
+        loadBtPanel();
+       }),
+      }),
+      el('button', {
+       type: 'button',
+       class: 'btn sm bad' + (state.mutationsLocked ? ' btn-locked' : ''),
+       disabled: state.mutationsLocked || !canary,
+       text: 'Rollback Canary',
+       onclick: async (ev) => withBusyButton(ev.currentTarget, 'Rolling back...', async () => {
+        await apiJson('/api/v1/transfers/bt-dials/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        toast('Rolled back Native BT canary dials', 'warn');
+        loadBtPanel();
+       }),
+      })
+     )
+    ),
+    state.mutationsLocked ? el('div', { class: 'hint-box', style: 'margin-top:0;', text: 'Shadow Read-Only lock is active — dial mutations, commits, and rollbacks are blocked until unlocked.' }) : null,
+    dialsGrid
+   );
+   return;
+  }
+  if (!tel || tel.error) {
+   body.replaceChildren(el('div', { class: 'empty-state', text: tel?.error || 'Native BT telemetry unavailable (enable bt-native module).' }));
+   return;
+  }
+  const strictOn = Boolean(tel.strict_private_mode_active);
+  const c = tel.counters || {};
+  const dc = tel.disk_cache || {};
+  body.replaceChildren(
+   el('div', { class: 'subbox row', style: 'flex-wrap:wrap;gap:8px;' },
+    el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+     pill(tel.listener_running ? `Port ${tel.listen_port} Listening` : 'Listener Stopped', tel.listener_running ? 'ok' : 'bad'),
+     pill(`Torrents: ${fmtCount(tel.active_torrents)} (${fmtCount(tel.downloading_torrents)} DL / ${fmtCount(tel.seeding_torrents)} Seed)`, 'info'),
+     pill(`Peers: ${fmtCount(tel.connected_peers_total)}`, 'ok'),
+     pill(`Banned IPs: ${fmtCount(tel.banned_ips_count)}`, (tel.banned_ips_count || 0) > 0 ? 'warn' : 'muted'),
+     tel.process_rss_bytes ? pill(`RSS: ${fmtBytes(tel.process_rss_bytes)}`, 'muted') : null
+    ),
+    el('button', {
+     type: 'button',
+     class: 'btn sm' + (strictOn && state.mutationsLocked ? ' btn-locked' : ''),
+     disabled: strictOn && state.mutationsLocked,
+     text: strictOn ? 'Disable Strict Private Mode' : 'Enable Strict Private Mode',
+     onclick: async (ev) => withBusyButton(ev.currentTarget, 'Updating...', async () => {
+      await apiJson('/api/v1/transfers/bt-strict-mode', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ enabled: !strictOn }),
+      });
+      toast(`Strict Private Mode ${!strictOn ? 'enabled' : 'disabled'}`, 'ok');
+      loadBtPanel();
+     }),
+    })
+   ),
+   el('div', { class: 'two-col' },
+    el('div', { class: 'subbox view-stack', style: 'gap:4px;' },
+     el('strong', { class: 'small', text: 'Engine & Compliance' }),
+     el('div', { class: 'small mono muted', text: `Peer ID: ${tel.peer_id_prefix || '-'} · UA: ${tel.user_agent || '-'}` }),
+     el('div', { class: 'small mono muted', text: `Private Mode: ${tel.private_tracker_mode || '-'} · DHT Socket: ${tel.dht_socket_running ? 'Running' : 'Disabled'}` }),
+     el('div', { class: 'small mono muted', text: `Uptime: ${fmtCount(tel.uptime_secs)}s · Epoch: ${tel.tuning_epoch ?? 0}` })
+    ),
+    el('div', { class: 'subbox view-stack', style: 'gap:4px;' },
+     el('strong', { class: 'small', text: 'Disk Cache & Counters' }),
+     el('div', { class: 'small mono muted', text: `Cache Hit/Miss: ${fmtCount(dc.hits)} / ${fmtCount(dc.misses)} · Used: ${fmtBytes(dc.used_bytes)}` }),
+     el('div', { class: 'small mono muted', text: `Timeouts: ${fmtCount(c.dial_connect_timeouts)} · Half-Open Sat: ${fmtCount(c.half_open_saturated_count)}` })
+    )
+   )
+  );
+ }
+ window.openTransferInspector = async (infoHash) => {
+  if (!infoHash) return;
+  state.drawer = { kind: 'transfer', itemId: infoHash, sub: 'main', data: null };
+  document.getElementById('detail-drawer').classList.remove('hidden');
+  pushModal('detail-drawer', window.closeDrawer);
+  document.getElementById('drawer-title').textContent = 'Transfer Inspector';
+  document.getElementById('drawer-subtitle').textContent = infoHash;
+  document.getElementById('drawer-actions').replaceChildren();
+  document.getElementById('drawer-tabs').replaceChildren();
+  document.getElementById('drawer-body').replaceChildren(el('div', { class: 'muted', text: 'Inspecting transfer details...' }));
+  try {
+   const detail = await apiJson(`/api/v1/transfers/${encodeURIComponent(infoHash)}`);
+   state.drawer.data = detail;
+   const info = detail.info || {};
+   document.getElementById('drawer-title').textContent = info.name || infoHash;
+   document.getElementById('drawer-subtitle').textContent = `${info.backend || 'bt'} · ${info.tracker_domain || 'no tracker'} · ${infoHash}`;
+   const tabs = [
+    { id: 'main', label: 'Overview & Controls' },
+    { id: 'trackers', label: `Trackers & Peers (${(detail.trackers || []).length}/${(detail.peers || []).length})` },
+    { id: 'files', label: `Files (${(info.files || detail.files || []).length})` },
+   ];
+   document.getElementById('drawer-tabs').replaceChildren(...tabs.map(t =>
+    el('button', {
+     class: 'chip' + (state.drawer.sub === t.id ? ' active' : ''),
+     text: t.label,
+     onclick: () => {
+      state.drawer.sub = t.id;
+      document.querySelectorAll('#drawer-tabs .chip').forEach(c => c.classList.toggle('active', c.textContent === t.label));
+      renderDrawerBody();
+     },
+    })
+   ));
+   await renderTransferInspectorBody(document.getElementById('drawer-body'), detail);
+  } catch (e) {
+   document.getElementById('drawer-body').replaceChildren(el('div', { class: 'alert-err', text: `Failed to inspect transfer: ${e?.message || 'error'}` }));
+  }
+ };
+ async function renderTransferInspectorBody(body, detail) {
+  if (!body || !detail) return;
+  const info = detail.info || {};
+  const hash = info.info_hash || state.drawer.itemId;
+  const sub = state.drawer.sub || 'main';
+  const locked = Boolean(state.mutationsLocked);
+  const runCtrl = async (action, deletePolicy = undefined, btn = null) => {
+   await withBusyButton(btn, action + '...', async () => {
+    const payload = { action };
+    if (deletePolicy) payload.delete_policy = deletePolicy;
+    await apiJson(`/api/v1/transfers/${encodeURIComponent(hash)}/control`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(payload),
+    });
+    toast(`Transfer ${action} succeeded`, 'ok');
+    if (action === 'remove') {
+     window.closeDrawer();
+     loadTransfers();
+    } else {
+     await window.openTransferInspector(hash);
+     loadTransfers();
+    }
+   });
+  };
+  if (sub === 'trackers') {
+   const trackers = Array.isArray(detail.trackers) ? detail.trackers : [];
+   const peers = Array.isArray(detail.peers) ? detail.peers : [];
+   body.replaceChildren(
+    el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+     el('strong', { class: 'small', text: `Trackers (${trackers.length})` }),
+     trackers.length === 0
+      ? el('div', { class: 'small muted', text: 'No trackers reported.' })
+      : el('div', { class: 'table-wrap' },
+         el('table', {},
+          el('thead', {}, el('tr', {}, el('th', { text: 'Tier' }), el('th', { text: 'Status' }), el('th', { text: 'URL' }), el('th', { text: 'Message' }))),
+          el('tbody', {}, ...trackers.map(tr => el('tr', {},
+           el('td', { class: 'mono', text: tr.tier ?? '-' }),
+           el('td', {}, pill(tr.status || 'unknown', tr.status === 'working' ? 'ok' : (tr.status === 'error' ? 'bad' : 'muted'))),
+           el('td', { class: 'mono small', text: tr.url || '-' }),
+           el('td', { class: 'small muted', text: tr.msg || '-' })
+          )))
+         )
+        )
+    ),
+    el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+     el('div', { class: 'row' },
+      el('strong', { class: 'small', text: `Connected Peers Summary (${peers.length})` }),
+      el('span', { class: 'small muted', text: `↓ ${fmtBytes(info.download_rate_bps || 0)}/s · ↑ ${fmtBytes(info.upload_rate_bps || 0)}/s` })
+     ),
+     peers.length === 0
+      ? el('div', { class: 'small muted', text: 'No active peers connected.' })
+      : el('div', { class: 'table-wrap' },
+         el('table', {},
+          el('thead', {}, el('tr', {}, el('th', { text: 'Client' }), el('th', { text: 'Progress' }), el('th', { text: 'Down' }), el('th', { text: 'Up' }), el('th', { text: 'Flags' }))),
+          el('tbody', {}, ...peers.slice(0, 60).map(p => el('tr', {},
+           el('td', { class: 'small', text: p.client || p.peer_id || 'Peer' }),
+           el('td', { class: 'mono small', text: `${Math.round((p.progress || 0) * 100)}%` }),
+           el('td', { class: 'mono small', text: `${fmtBytes(p.dl_rate_bps || 0)}/s` }),
+           el('td', { class: 'mono small', text: `${fmtBytes(p.ul_rate_bps || 0)}/s` }),
+           el('td', { class: 'mono small muted', text: p.flags || '-' })
+          )))
+         )
+        )
+    )
+   );
+   return;
+  }
+  if (sub === 'files') {
+   const files = Array.isArray(info.files) ? info.files : (Array.isArray(detail.files) ? detail.files : []);
+   body.replaceChildren(
+    locked ? el('div', { class: 'hint-box', style: 'margin-top:0;', text: 'Runtime mutations are locked (Shadow Read-Only) — file priority changes are disabled until unlocked.' }) : null,
+    files.length === 0
+     ? el('div', { class: 'empty-state', text: 'No file list available for this transfer.' })
+     : el('div', { class: 'table-wrap' },
+        el('table', {},
+         el('thead', {}, el('tr', {}, el('th', { text: 'File Path' }), el('th', { text: 'Size' }), el('th', { text: 'Progress' }), el('th', { text: 'Priority' }))),
+         el('tbody', {}, ...files.map((f, idx) => {
+          const fid = f.id ?? f.index ?? idx;
+          const prioSel = el('select', { disabled: locked, style: 'padding:3px 6px;' },
+           el('option', { value: '0', selected: f.priority === 0, text: 'Skip (0)' }),
+           el('option', { value: '1', selected: f.priority == null || f.priority === 1, text: 'Normal (1)' }),
+           el('option', { value: '6', selected: f.priority === 6, text: 'High (6)' }),
+           el('option', { value: '7', selected: f.priority === 7, text: 'Maximal (7)' })
+          );
+          prioSel.addEventListener('change', async () => {
+           try {
+            await apiJson(`/api/v1/transfers/${encodeURIComponent(hash)}/file-priority`, {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ file_ids: [fid], priority: Number(prioSel.value) }),
+            });
+            toast(`Updated file priority for #${fid}`, 'ok');
+           } catch (_) {}
+          });
+          return el('tr', {},
+           el('td', { class: 'mono small', style: 'max-width:340px;word-break:break-word;', text: f.path || f.name || '-' }),
+           el('td', { class: 'mono small', text: fmtBytes(f.size_bytes) }),
+           el('td', { class: 'mono small', text: `${Math.round((f.progress || 0) * 100)}%` }),
+           el('td', {}, prioSel)
+          );
+         }))
+        )
+       )
+   );
+   return;
+  }
+  const pct = Math.round((info.progress || 0) * 100);
+  const seedHrs = ((info.seed_time_secs || 0) / 3600).toFixed(1) + 'h';
+  const polSel = el('select', { disabled: locked, style: 'padding:4px 8px;' },
+   el('option', { value: 'safe_hardlink', text: 'Safe Hardlink (keep shared files)' }),
+   el('option', { value: 'torrent_only', text: 'Torrent Entry Only (keep files)' }),
+   el('option', { value: 'force_delete', text: 'Force Delete Files' })
+  );
+  let deleteArmed = false;
+  const delBtn = el('button', {
+   type: 'button',
+   class: 'btn sm bad' + (locked ? ' btn-locked' : ''),
+   disabled: locked,
+   text: 'Delete Transfer',
+   onclick: async () => {
+    if (!deleteArmed) {
+     deleteArmed = true;
+     delBtn.textContent = 'Confirm Delete';
+     return;
+    }
+    await runCtrl('remove', polSel.value, delBtn);
+   },
+  });
+  body.replaceChildren(
+   el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
+    el('div', { class: 'row', style: 'flex-wrap:wrap;gap:8px;' },
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+      pill(info.state || '-', info.state === 'seeding' ? 'ok' : (info.state === 'error' ? 'bad' : 'info')),
+      pill(info.backend || 'bt', 'muted'),
+      info.category ? pill(info.category, 'violet') : null,
+      info.is_private ? pill('Private Tracker', 'info') : null
+     ),
+     el('span', { class: 'mono small', text: `${pct}% · ${fmtBytes(info.total_bytes)}` })
+    ),
+    el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill ' + (pct === 100 ? '' : 'info'), style: `width:${pct}%;` })),
+    el('div', { class: 'small mono muted', text: `Save Path: ${info.save_path || '-'}` }),
+    el('div', { class: 'small mono muted', text: `Ratio: ${Number(info.ratio || 0).toFixed(2)} · Seed Time: ${seedHrs} · Uploaded: ${fmtBytes(info.uploaded_bytes)}` })
+   ),
+   el('div', { class: 'subbox view-stack', style: 'gap:10px;' },
+    el('strong', { class: 'small', text: 'Transfer Controls' }),
+    locked ? el('div', { class: 'hint-box', style: 'margin-top:0;', text: 'Runtime mutations are locked by Shadow Read-Only policy (`runtime_mutations_locked`). Pause, Resume, Recheck, Delete, and file priority changes require unlocking mutations in monarr.toml.' }) : null,
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+     el('button', { type: 'button', class: 'btn sm' + (locked ? ' btn-locked' : ''), disabled: locked, text: 'Pause', onclick: (ev) => runCtrl('pause', undefined, ev.currentTarget) }),
+     el('button', { type: 'button', class: 'btn sm primary' + (locked ? ' btn-locked' : ''), disabled: locked, text: 'Resume', onclick: (ev) => runCtrl('resume', undefined, ev.currentTarget) }),
+     el('button', { type: 'button', class: 'btn sm' + (locked ? ' btn-locked' : ''), disabled: locked, text: 'Recheck', onclick: (ev) => runCtrl('recheck', undefined, ev.currentTarget) })
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;padding-top:6px;border-top:1px solid var(--border);' },
+     polSel,
+     delBtn
+    )
+   )
+  );
+ }
  async function loadTransfers() {
   try {
    let url = `/api/v1/transfers?offset=${state.transfers.offset}&limit=${state.transfers.limit}`;
@@ -6700,16 +7465,35 @@
    const d = await apiJson(url, { abortKey: 'view:transfers' });
    const rows = d.transfers || [];
    state.transfers.total = d.total ?? rows.length;
-   document.getElementById('transfers-summary').textContent = `${state.transfers.total} transfers synced`;
+   document.getElementById('transfers-summary').textContent = `${fmtCount(state.transfers.total)} transfers synced · Click any row to inspect & control`;
    const tb = document.getElementById('transfers-body');
    if (rows.length === 0) {
-    tb.replaceChildren(el('tr', {}, el('td', { colspan: '6' }, el('div', { class: 'empty-state', text: 'No transfers match filter.' }))));
+    const hasFilter = Boolean(state.transfers.q || state.transfers.state);
+    tb.replaceChildren(el('tr', {}, el('td', { colspan: '6' },
+     el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
+      el('div', { text: hasFilter ? 'No transfers match current filter.' : 'No active transfers in queue.' }),
+      hasFilter ? el('button', {
+       type: 'button',
+       class: 'btn sm primary',
+       text: 'Clear Filters',
+       onclick: () => {
+        state.transfers.q = ''; state.transfers.state = ''; state.transfers.offset = 0;
+        const ts = document.getElementById('transfer-search'); if (ts) ts.value = '';
+        const tf = document.getElementById('transfer-state-filter'); if (tf) tf.value = '';
+        loadTransfers();
+       },
+      }) : null
+     )
+    )));
    } else {
     tb.replaceChildren(...rows.map(t => {
      const pct = Math.round((t.progress || 0) * 100);
      const seedHrs = ((t.seed_time_secs || 0) / 3600).toFixed(1) + 'h';
      const stTone = t.state === 'seeding' ? 'ok' : (t.state === 'downloading' ? 'info' : (t.state === 'error' ? 'bad' : 'muted'));
-     return el('tr', {},
+     return makeKeyboardActivatable(el('tr', {
+      class: 'clickable',
+      onclick: () => t.info_hash && window.openTransferInspector(t.info_hash),
+     },
       el('td', { style: 'max-width:420px;' },
        el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
        el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
@@ -6719,7 +7503,7 @@
          type: 'button',
          style: 'padding:1px 7px;font-size:11px;',
          title: 'Open this torrent on the Swarm Globe',
-         onclick: () => window.openTorrentOnGlobe(t.info_hash),
+         onclick: (ev) => { ev.stopPropagation(); window.openTorrentOnGlobe(t.info_hash); },
         }, 'Globe') : null
        )
       ),
@@ -6735,13 +7519,14 @@
        ' ',
        ...(t.tags || []).slice(0, 3).map(tag => pill(tag, 'muted'))
       )
-     );
+     ), () => t.info_hash && window.openTransferInspector(t.info_hash));
     }));
    }
    renderPager(document.getElementById('transfers-pager'), state.transfers.offset, state.transfers.limit, state.transfers.total, (off) => {
     state.transfers.offset = off;
     loadTransfers();
    });
+   if (state.transfers.btPanelOpen) loadBtPanel();
   } catch (_) {}
  }
  // ---- INDEXERS & SCORER LAB ----
@@ -7101,12 +7886,26 @@
    } catch (_) {}
   });
  };
+ window.loadScorerSample = () => {
+  const inp = document.getElementById('lab-title');
+  if (inp) {
+   inp.value = 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR';
+   window.runScorerLab();
+  }
+ };
  window.runScorerLab = async () => {
   const title = document.getElementById('lab-title').value.trim();
   const prof = document.getElementById('lab-profile').value;
   const out = document.getElementById('lab-output');
   if (!title) {
-   if (out) out.replaceChildren(el('div', { class: 'small warn', text: 'Enter a release title above to evaluate parsing and Custom Format scoring.' }));
+   if (out) {
+    out.replaceChildren(
+     el('div', { class: 'subbox flex', style: 'gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;' },
+      el('span', { class: 'small soft', text: 'Enter a release title above, or load the sample release to inspect parsing and Custom Format scoring.' }),
+      el('button', { type: 'button', class: 'btn sm primary', text: 'Load & Evaluate Sample', onclick: () => window.loadScorerSample() })
+     )
+    );
+   }
    return;
   }
   try {
@@ -7137,28 +7936,34 @@
    document.getElementById('nav-badge-guardian').textContent = String(d.eligible_prune_count ?? 0);
    document.getElementById('nav-badge-guardian').classList.remove('hidden');
    const st = stRep?.stats || {};
+   const hardlinkCount = byCls.protected_hardlink ?? byCls.hardlink_protected ?? 0;
+   const hardlinkCls = byCls.protected_hardlink != null ? 'protected_hardlink' : 'hardlink_protected';
+   const dryDefault = d.dry_run_default !== false;
    const hardlinkSub = st.total_files > 0
-    ? `${Number(st.total_files).toLocaleString()} files indexed · ${Number(st.shared_hardlink_files || 0).toLocaleString()} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
+    ? `${fmtCount(st.total_files)} files indexed · ${fmtCount(st.shared_hardlink_files || 0)} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
     : 'Shared library inodes';
    const kpis = [
-    { label: 'Total Audited', val: state.guardian.entries.length, sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
-    { label: 'Eligible Prune', val: d.eligible_prune_count ?? 0, sub: 'Dry-run safety default active', cls: 'eligible_prune' },
-    { label: 'Tag Protected', val: byCls.protected_tag || 0, sub: 'keep / cross-seed rules', cls: 'protected_tag' },
-    { label: 'Hardlink Protected', val: byCls.hardlink_protected || 0, sub: hardlinkSub, cls: 'hardlink_protected' },
+    { label: 'Total Audited', val: fmtCount(state.guardian.entries.length), sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
+    { label: 'Eligible Prune', val: fmtCount(d.eligible_prune_count ?? 0), sub: dryDefault ? 'Dry Run default — actions simulated only' : 'Live prune mode active — click to filter', cls: 'eligible_prune' },
+    { label: 'Tag Protected', val: fmtCount(byCls.protected_tag || 0), sub: 'keep / cross-seed rules', cls: 'protected_tag' },
+    { label: 'Hardlink Protected', val: fmtCount(hardlinkCount), sub: hardlinkSub, cls: hardlinkCls },
    ];
    if (st.total_files !== undefined) {
     kpis.push({
      label: 'Disk Inodes Indexed',
-     val: Number(st.total_files).toLocaleString(),
-     sub: `${Number(st.unique_inodes || 0).toLocaleString()} unique · ${fmtBytes(st.unique_bytes)} on disk`,
+     val: fmtCount(st.total_files),
+     sub: `${fmtCount(st.unique_inodes || 0)} unique · ${fmtBytes(st.unique_bytes)} on disk`,
      cls: 'all',
     });
    }
    document.getElementById('guardian-kpis').replaceChildren(...kpis.map(k =>
-    el('div', { class: 'kpi-card', onclick: () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); } },
-     el('div', { class: 'kpi-label', text: k.label }),
-     el('div', { class: 'kpi-val', text: k.val }),
-     el('div', { class: 'kpi-sub', text: k.sub })
+    makeKeyboardActivatable(
+     el('div', { class: 'kpi-card', onclick: () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); } },
+      el('div', { class: 'kpi-label', text: k.label }),
+      el('div', { class: 'kpi-val', text: k.val }),
+      el('div', { class: 'kpi-sub', text: k.sub })
+     ),
+     () => { state.guardian.filter = k.cls; state.guardian.offset = 0; renderGuardianTable(); }
     )
    ));
    const chips = ['all', ...Object.keys(byCls).sort()];
@@ -7183,17 +7988,39 @@
    (!q || (e.name || '').toLowerCase().includes(q) || (e.tracker_domain || '').toLowerCase().includes(q))
   );
   const slice = filtered.slice(state.guardian.offset, state.guardian.offset + state.guardian.limit);
-  document.getElementById('guardian-body').replaceChildren(...slice.map(e => {
-   const clsTone = e.classification === 'eligible_prune' ? 'warn' : (e.classification?.includes('protected') ? 'ok' : 'info');
-   return el('tr', {},
-    el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
-    el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
-    el('td', {}, pill(e.classification || '-', clsTone)),
-    el('td', { class: 'mono small', text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
-    el('td', { class: 'mono', text: `nlink:${e.shared_hardlinks ?? '?'}` }),
-    el('td', { class: 'small soft', text: `${e.recommended_action || '-'} — ${e.reason || '-'}` })
+  const gBody = document.getElementById('guardian-body');
+  if (slice.length === 0) {
+   const hasFilter = Boolean(q || state.guardian.filter !== 'all');
+   gBody.replaceChildren(
+    el('tr', {}, el('td', { colspan: '6' },
+     el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
+      el('div', { text: hasFilter ? 'No guardian entries match current filter.' : 'No transfers audited yet.' }),
+      hasFilter ? el('button', {
+       type: 'button',
+       class: 'btn sm primary',
+       text: 'Reset Filter',
+       onclick: () => {
+        state.guardian.filter = 'all'; state.guardian.offset = 0;
+        const gs = document.getElementById('guard-search'); if (gs) gs.value = '';
+        renderGuardianTable();
+       },
+      }) : null
+     )
+    ))
    );
-  }));
+  } else {
+   gBody.replaceChildren(...slice.map(e => {
+    const clsTone = e.classification === 'eligible_prune' ? 'warn' : (e.classification?.includes('protected') ? 'ok' : 'info');
+    return el('tr', {},
+     el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
+     el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
+     el('td', {}, pill(e.classification || '-', clsTone)),
+     el('td', { class: 'mono small', text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
+     el('td', { class: 'mono', text: `nlink:${e.shared_hardlinks ?? '?'}` }),
+     el('td', { class: 'small soft', text: `${e.recommended_action || '-'} — ${e.reason || '-'}` })
+    );
+   }));
+  }
   renderPager(document.getElementById('guardian-pager'), state.guardian.offset, state.guardian.limit, filtered.length, (off) => {
    state.guardian.offset = off;
    renderGuardianTable();
@@ -7600,11 +8427,12 @@
  }
  async function loadOpsTab() {
   try {
-   const [reqs, tel, notif, ch] = await Promise.all([
+   const [reqs, tel, notif, ch, retRules] = await Promise.all([
     apiJson('/api/v1/requests').catch(() => []),
     apiJson('/api/v1/telemetry').catch(() => ({})),
     apiJson('/api/v1/notifications').catch(() => []),
     apiJson('/api/v1/livetv/channels').catch(() => []),
+    apiJson('/api/v1/retention/rules').catch(() => []),
    ]);
    const reqList = document.getElementById('requests-list');
    reqList.replaceChildren(...((reqs || []).length === 0
@@ -7650,14 +8478,43 @@
     })
    ));
    const recent = Array.isArray(tel.recent_events) ? tel.recent_events : [];
+   const rulesArr = Array.isArray(retRules) ? retRules : [];
    document.getElementById('ops-summary-box').replaceChildren(
     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
-     pill(`Plays: ${tel.total_events ?? 0}`, 'info'),
-     pill(`Completed: ${tel.completed_plays ?? 0}`, 'ok'),
-     pill(`Unique Items: ${tel.unique_items_watched ?? 0}`, 'muted'),
-     pill(`Notifications: ${(notif || []).length}`, 'muted'),
-     pill(`Live TV Channels: ${(ch || []).length}`, 'violet')
+     pill(`Plays: ${fmtCount(tel.total_events ?? 0)}`, 'info'),
+     pill(`Completed: ${fmtCount(tel.completed_plays ?? 0)}`, 'ok'),
+     pill(`Unique Items: ${fmtCount(tel.unique_items_watched ?? 0)}`, 'muted'),
+     pill(`Retention Rules: ${fmtCount(rulesArr.length)}`, 'info'),
+     pill(`Notifications: ${fmtCount((notif || []).length)}`, 'muted'),
+     pill(`Live TV Channels: ${fmtCount((ch || []).length)}`, 'violet')
     ),
+    rulesArr.length > 0
+     ? el('div', { class: 'view-stack', style: 'gap:6px;margin-top:4px;' },
+        el('strong', { class: 'small', text: `Retention Rules (${rulesArr.length})` }),
+        ...rulesArr.map(rule => el('div', { class: 'subbox row', style: 'padding:6px 10px;gap:8px;flex-wrap:wrap;' },
+         el('div', { style: 'min-width:0;flex:1;' },
+          el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
+           el('strong', { class: 'small', text: rule.name || rule.id }),
+           pill(rule.media_kind || 'movie', 'info'),
+           pill(rule.dry_run !== false ? 'Dry-Run' : 'Live', rule.dry_run !== false ? 'warn' : 'ok'),
+           pill(rule.enabled !== false ? 'Enabled' : 'Disabled', rule.enabled !== false ? 'ok' : 'muted')
+          ),
+          el('div', { class: 'small muted mono', text: `>${rule.min_unwatched_days ?? 180}d unwatched · grace ${rule.grace_days ?? 7}d · HnR lock: ${rule.respect_hnr_lock !== false} · hardlinks: ${rule.respect_hardlinks !== false}` })
+         ),
+         el('button', {
+          type: 'button',
+          class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+          disabled: state.mutationsLocked,
+          text: 'Delete',
+          onclick: async (ev) => withBusyButton(ev.currentTarget, 'Deleting...', async () => {
+           await apiJson(`/api/v1/retention/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
+           toast(`Deleted retention rule "${rule.name || rule.id}"`, 'ok');
+           loadOpsTab();
+          }),
+         })
+        ))
+       )
+     : el('div', { class: 'small muted', text: 'No retention rules configured yet. Click + Retention Rule above to create one.' }),
     recent.length === 0
      ? el('div', { class: 'small muted', text: 'No watch telemetry events recorded yet.' })
      : el('div', { class: 'view-stack', style: 'gap:4px;' },
@@ -7670,6 +8527,86 @@
   } catch (_) {}
  }
  window.loadOpsTab = loadOpsTab;
+ window.openRetentionRuleModal = () => {
+  openAddModalCard('Create Retention Rule', false);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  const nameIn = el('input', { type: 'text', placeholder: 'e.g. Prune Stale Unwatched Movies', style: 'width:100%;' });
+  const kindSel = el('select', { style: 'width:100%;' },
+   el('option', { value: 'movie', text: 'Movies' }),
+   el('option', { value: 'tv', text: 'TV Series' })
+  );
+  const daysIn = el('input', { type: 'number', min: '1', value: '180', style: 'width:100px;' });
+  const graceIn = el('input', { type: 'number', min: '0', value: '7', style: 'width:100px;' });
+  const hnrCb = el('input', { type: 'checkbox', checked: true });
+  const hlCb = el('input', { type: 'checkbox', checked: true });
+  const dryCb = el('input', { type: 'checkbox', checked: true });
+  const enCb = el('input', { type: 'checkbox', checked: true });
+  body.replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Rule Name' }), nameIn),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Media Kind' }), kindSel),
+   el('div', { class: 'flex', style: 'gap:12px;flex-wrap:wrap;' },
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Min Unwatched Days' }), daysIn),
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Grace Days' }), graceIn)
+   ),
+   el('div', { class: 'flex', style: 'gap:12px;flex-wrap:wrap;' },
+    el('label', { class: 'check-label' }, hnrCb, el('span', { text: 'Respect HnR Lock' })),
+    el('label', { class: 'check-label' }, hlCb, el('span', { text: 'Respect Hardlinks' })),
+    el('label', { class: 'check-label' }, dryCb, el('span', { text: 'Dry-Run Only' })),
+    el('label', { class: 'check-label' }, enCb, el('span', { text: 'Enabled' }))
+   ),
+   el('div', { class: 'row', style: 'justify-content:flex-end;' },
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     disabled: state.mutationsLocked,
+     text: 'Save Retention Rule',
+     onclick: async (ev) => {
+      const name = nameIn.value.trim();
+      if (!name) { toast('Rule name is required', 'warn'); return; }
+      await withBusyButton(ev.currentTarget, 'Saving...', async () => {
+       await apiJson('/api/v1/retention/rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         name,
+         media_kind: kindSel.value,
+         min_unwatched_days: Math.max(1, Number(daysIn.value) || 180),
+         grace_days: Math.max(0, Number(graceIn.value) || 7),
+         respect_hnr_lock: hnrCb.checked,
+         respect_hardlinks: hlCb.checked,
+         dry_run: dryCb.checked,
+         enabled: enCb.checked,
+        }),
+       });
+       window.closeAddModal();
+       toast(`Saved retention rule "${name}"`, 'ok');
+       loadOpsTab();
+      });
+     },
+    })
+   )
+  );
+  setTimeout(() => nameIn.focus(), 20);
+ };
+ window.testNotificationFromUi = async (btnEl = null) => {
+  await withBusyButton(btnEl, 'Testing...', async () => {
+   try {
+    const res = await apiJson('/api/v1/notifications/test', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({
+      channel: 'default',
+      title: 'Monarr Test Notification',
+      message: 'Test event triggered from Automation & Ops dashboard',
+      dry_run: true,
+     }),
+    });
+    toast(`Test notification dispatched (${res.status || res.channel || 'ok'})`, 'ok');
+    loadOpsTab();
+   } catch (_) {}
+  });
+ };
  window.submitMediaRequest = async () => {
   const title = document.getElementById('req-title').value.trim();
   if (!title) return;
@@ -7730,6 +8667,149 @@
   document.getElementById('rules-kind-movie').classList.toggle('active', k === 'movie');
   loadRulesTab();
  };
+ function formatDelayOrReleaseProfileDetails(x) {
+  const pj = x?.profile_json || {};
+  const parts = [];
+  if (pj.preferredProtocol || pj.preferred_protocol) {
+   parts.push(`Preferred: ${pj.preferredProtocol || pj.preferred_protocol}`);
+  }
+  if (pj.usenetDelay != null || pj.usenet_delay != null) {
+   parts.push(`Usenet Delay: ${pj.usenetDelay ?? pj.usenet_delay}m`);
+  }
+  if (pj.torrentDelay != null || pj.torrent_delay != null) {
+   parts.push(`Torrent Delay: ${pj.torrentDelay ?? pj.torrent_delay}m`);
+  }
+  if (pj.bypassIfHighestQuality != null) {
+   parts.push(`Bypass Highest: ${pj.bypassIfHighestQuality ? 'Yes' : 'No'}`);
+  }
+  if (pj.bypassIfAboveCustomFormatScore != null) {
+   parts.push(`Bypass CF >= ${pj.minimumCustomFormatScore ?? 0}: ${pj.bypassIfAboveCustomFormatScore ? 'Yes' : 'No'}`);
+  }
+  if (Array.isArray(pj.required) && pj.required.length) parts.push(`Must Contain: ${pj.required.join(', ')}`);
+  if (Array.isArray(pj.ignored) && pj.ignored.length) parts.push(`Must Not Contain: ${pj.ignored.join(', ')}`);
+  if (Array.isArray(pj.tags) && pj.tags.length) parts.push(`Tags: ${pj.tags.join(', ')}`);
+  if (parts.length > 0) return parts;
+  return Object.entries(pj).slice(0, 6).map(([key, val]) => `${key}: ${typeof val === 'object' ? JSON.stringify(val) : String(val)}`);
+ }
+ function formatProfileOrderBadge(orderIdx) {
+  const n = Number(orderIdx ?? 0);
+  if (!Number.isFinite(n) || n >= 2147483647) return 'Default (Lowest Priority)';
+  return `Order ${n}`;
+ }
+ window.openQualityProfileModal = (existing = null) => {
+  const k = state.rules.kind;
+  const pj = existing?.profile_json || {};
+  openAddModalCard(existing ? `Edit Quality Profile · ${existing.name}` : `Add Quality Profile (${k.toUpperCase()})`, false);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  const nameIn = el('input', { type: 'text', value: existing?.name || '', placeholder: 'e.g. UHD Bluray + WEB', style: 'width:100%;' });
+  const cutoffIn = el('input', { type: 'text', value: String(pj.cutoff ?? pj.cutoff_quality ?? 'WEB-DL-1080p'), placeholder: 'e.g. Bluray-2160p or 7', style: 'width:100%;' });
+  const minCfIn = el('input', { type: 'number', value: String(pj.min_format_score ?? pj.minFormatScore ?? 0), style: 'width:110px;' });
+  const cutCfIn = el('input', { type: 'number', value: String(pj.cutoff_format_score ?? pj.cutoffFormatScore ?? 10000), style: 'width:110px;' });
+  const upgCb = el('input', { type: 'checkbox', checked: (pj.upgrade_allowed ?? pj.upgradeAllowed) !== false });
+  body.replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Profile Name' }), nameIn),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Cutoff Quality / ID' }), cutoffIn),
+   el('div', { class: 'flex', style: 'gap:12px;flex-wrap:wrap;' },
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Min CF Score' }), minCfIn),
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Cutoff CF Score' }), cutCfIn)
+   ),
+   el('label', { class: 'check-label' }, upgCb, el('span', { text: 'Upgrades Allowed' })),
+   el('div', { class: 'row', style: 'justify-content:flex-end;' },
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     disabled: state.mutationsLocked,
+     text: existing ? 'Save Profile' : 'Create Profile',
+     onclick: async (ev) => {
+      const name = nameIn.value.trim();
+      if (!name) { toast('Profile name is required', 'warn'); return; }
+      const rawCut = cutoffIn.value.trim();
+      const parsedCut = /^\d+$/.test(rawCut) ? Number(rawCut) : rawCut;
+      const nextJson = Object.assign({}, pj, {
+       name,
+       cutoff: parsedCut,
+       min_format_score: Number(minCfIn.value) || 0,
+       minFormatScore: Number(minCfIn.value) || 0,
+       cutoff_format_score: Number(cutCfIn.value) || 0,
+       cutoffFormatScore: Number(cutCfIn.value) || 0,
+       upgrade_allowed: upgCb.checked,
+       upgradeAllowed: upgCb.checked,
+      });
+      await withBusyButton(ev.currentTarget, 'Saving...', async () => {
+       await apiJson('/api/v1/profiles/quality', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         id: existing?.id || undefined,
+         kind: k,
+         name,
+         source_app: existing?.source_app || 'monarr',
+         profile_json: nextJson,
+        }),
+       });
+       window.closeAddModal();
+       toast(`Saved quality profile "${name}"`, 'ok');
+       loadRulesTab();
+      });
+     },
+    })
+   )
+  );
+  setTimeout(() => nameIn.focus(), 20);
+ };
+ window.openCustomFormatModal = (existing = null) => {
+  const k = state.rules.kind;
+  openAddModalCard(existing ? `Edit Custom Format · ${existing.name}` : `Add Custom Format (${k.toUpperCase()})`, true);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  const nameIn = el('input', { type: 'text', value: existing?.name || '', placeholder: 'e.g. HDR10Plus / x265 HD', style: 'width:100%;' });
+  const renCb = el('input', { type: 'checkbox', checked: Boolean(existing?.include_when_renaming) });
+  const defaultSpecs = Array.isArray(existing?.specs_json)
+   ? existing.specs_json
+   : [{ name: 'ReleaseTitleMatch', implementation: 'ReleaseTitleSpecification', negate: false, required: true, fields: { value: '\\b(HDR10\\+|DV)\\b' } }];
+  const specsTa = el('textarea', { rows: '9', class: 'mono', style: 'width:100%;font-size:12px;' }, JSON.stringify(defaultSpecs, null, 2));
+  body.replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Custom Format Name' }), nameIn),
+   el('label', { class: 'check-label' }, renCb, el('span', { text: 'Include Custom Format when Organizer renames files' })),
+   el('div', { class: 'view-stack', style: 'gap:4px;' },
+    el('label', { class: 'small soft', text: 'Specifications JSON (TRaSH / Sonarr v4 / Radarr v5 format)' }),
+    specsTa
+   ),
+   el('div', { class: 'row', style: 'justify-content:flex-end;' },
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+     disabled: state.mutationsLocked,
+     text: existing ? 'Save Custom Format' : 'Create Custom Format',
+     onclick: async (ev) => {
+      const name = nameIn.value.trim();
+      if (!name) { toast('Custom Format name is required', 'warn'); return; }
+      let parsedSpecs;
+      try { parsedSpecs = JSON.parse(specsTa.value); }
+      catch (err) { toast('Invalid Specifications JSON: ' + err.message, 'bad'); return; }
+      await withBusyButton(ev.currentTarget, 'Saving...', async () => {
+       await apiJson('/api/v1/profiles/custom-formats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         id: existing?.id || undefined,
+         kind: k,
+         name,
+         include_when_renaming: renCb.checked,
+         specs_json: parsedSpecs,
+        }),
+       });
+       window.closeAddModal();
+       toast(`Saved custom format "${name}"`, 'ok');
+       loadRulesTab();
+      });
+     },
+    })
+   )
+  );
+  setTimeout(() => nameIn.focus(), 20);
+ };
  async function loadRulesTab() {
   const k = state.rules.kind;
   try {
@@ -7743,30 +8823,40 @@
    ]);
    state.rules.cfs = cfs || [];
    document.getElementById('rules-summary').replaceChildren(
-    pill(`Quality Profiles: ${qps.length}`, 'info'),
-    pill(`Custom Formats: ${cfs.length}`, 'ok'),
-    pill(`Delay Profiles: ${dps.length}`, 'warn'),
-    pill(`Release Profiles: ${rps.length}`, 'violet'),
-    pill(`Quality Defs: ${(qdefs || []).length}`, 'muted')
+    pill(`Quality Profiles: ${fmtCount(qps.length)}`, 'info'),
+    pill(`Custom Formats: ${fmtCount(cfs.length)}`, 'ok'),
+    pill(`Delay Profiles: ${fmtCount(dps.length)}`, 'warn'),
+    pill(`Release Profiles: ${fmtCount(rps.length)}`, 'violet'),
+    pill(`Quality Defs: ${fmtCount((qdefs || []).length)}`, 'muted')
    );
-   document.getElementById('qp-count').textContent = `${qps.length} profile(s)`;
+   document.getElementById('qp-count').textContent = `${fmtCount(qps.length)} profile(s)`;
    document.getElementById('rules-qp-cards').replaceChildren(...(qps.length === 0
     ? [el('div', { class: 'small muted', text: 'Built-in presets active.' })]
     : qps.map(p => {
      const pj = p.profile_json || {};
      return el('div', { class: 'subbox', style: 'background:var(--panel);padding:9px 12px;' },
-      el('div', { class: 'row' }, el('strong', { text: p.name }), pill(p.source_app || 'monarr', 'info')),
+      el('div', { class: 'row' },
+       el('strong', { text: p.name }),
+       el('div', { class: 'flex', style: 'gap:6px;' },
+        pill(p.source_app || 'monarr', 'info'),
+        el('button', { type: 'button', class: 'btn sm', text: 'Edit', onclick: () => window.openQualityProfileModal(p) })
+       )
+      ),
       el('div', { class: 'mono small muted', text: `cutoff: ${pj.cutoff ?? '-'} · minCF: ${pj.min_format_score ?? pj.minFormatScore ?? 0} · upgrade: ${pj.upgrade_allowed ?? pj.upgradeAllowed ?? true}` })
      );
     })
    ));
    renderRulesCfList();
-   document.getElementById('rules-dr-cards').replaceChildren(...[...dps, ...rps].map(x =>
-    el('div', { class: 'subbox', style: 'background:var(--panel);padding:8px 11px;' },
-     el('div', { class: 'row' }, el('strong', { class: 'small', text: x.name }), pill('order ' + (x.order_index ?? 0), 'muted')),
-     el('div', { class: 'mono small muted trunc', text: JSON.stringify(x.profile_json || {}).slice(0, 120) })
-    )
-   ));
+   document.getElementById('rules-dr-cards').replaceChildren(...[...dps, ...rps].map(x => {
+    const fields = formatDelayOrReleaseProfileDetails(x);
+    return el('div', { class: 'subbox view-stack', style: 'background:var(--panel);padding:9px 12px;gap:6px;' },
+     el('div', { class: 'row' },
+      el('strong', { class: 'small', text: x.name }),
+      pill(formatProfileOrderBadge(x.order_index), 'muted')
+     ),
+     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' }, ...fields.map(f => pill(f, 'muted')))
+    );
+   }));
    document.getElementById('naming-editor').value = JSON.stringify(nm || {}, null, 2);
    renderQualityDefinitionsTable(qdefs || [], k);
   } catch (_) {}
@@ -7799,9 +8889,9 @@
    )),
    el('tbody', {}, ...qdefs.map(row => {
     const titleIn = el('input', { type: 'text', value: row.title || row.quality?.name || '', style: 'width:150px;padding:3px 6px;' });
-    const minIn = el('input', { type: 'number', step: '0.1', min: '0', value: String(row.minSize ?? 0), style: 'width:72px;padding:3px 6px;' });
-    const prefIn = el('input', { type: 'number', step: '0.1', min: '0', value: String(row.preferredSize ?? 95), style: 'width:72px;padding:3px 6px;' });
-    const maxIn = el('input', { type: 'number', step: '0.1', min: '0', value: String(row.maxSize ?? 0), style: 'width:72px;padding:3px 6px;' });
+    const minIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.minSize ?? 0), style: 'width:76px;padding:3px 6px;' });
+    const prefIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.preferredSize ?? 95), style: 'width:76px;padding:3px 6px;' });
+    const maxIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.maxSize ?? 0), style: 'width:76px;padding:3px 6px;' });
     const estEl = el('span', { class: 'mono small muted' });
     const refreshEst = () => {
      estEl.textContent = `${fmtEst(minIn.value)} – ${fmtEst(maxIn.value)}`;
@@ -7856,9 +8946,10 @@
   document.getElementById('rules-cf-cards').replaceChildren(...list.map(c =>
    el('div', { class: 'row', style: 'padding:6px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--border);' },
     el('span', { class: 'small', text: c.name }),
-    el('div', { class: 'flex' },
+    el('div', { class: 'flex', style: 'gap:6px;' },
      c.include_when_renaming ? pill('Rename', 'info') : null,
-     pill(`${Array.isArray(c.specs_json) ? c.specs_json.length : 0} specs`, 'muted')
+     pill(`${Array.isArray(c.specs_json) ? c.specs_json.length : 0} specs`, 'muted'),
+     el('button', { type: 'button', class: 'btn sm', text: 'Edit', onclick: () => window.openCustomFormatModal(c) })
     )
    )
   ));
@@ -9194,8 +10285,8 @@
   window.showTab('config', { systemSub: 'vault', hash: '#vault' });
   setTimeout(() => {
    const target = scrollToPasskey
-    ? (document.getElementById('passkey-tracker-filter') || document.getElementById('vault-secrets-list'))
-    : document.getElementById('vault-secrets-list');
+    ? (document.getElementById('passkey-tracker-filter') || document.getElementById('vault-card'))
+    : document.getElementById('vault-card');
    if (target && typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
    }
@@ -9338,7 +10429,7 @@
    const src = (rep.sources || []).find((s) => s.source === 'btn');
    toast(`Horizon BTN sync: ${src ? src.status : 'done'} (${src ? src.items : 0} series)`, src && src.status === 'error' ? 'warn' : 'ok');
   } catch (_) {}
-  if (btn) { btn.disabled = false; btn.textContent = 'Sync Horizon BTN (3b)'; }
+  if (btn) { btn.disabled = false; btn.textContent = 'Sync Horizon BTN'; }
  };
  window.loadBtnIntelNow = async () => {
   const btn = document.getElementById('btn-intel-btn');
@@ -9496,8 +10587,20 @@
      ready: Boolean(entry.configured),
      verifyKey: testable ? entry.key : null,
      testable,
-     statusTone: entry.configured ? 'ok' : 'warn',
-     statusText: entry.configured ? (`Set ${entry.hint || ''}`).trim() : 'Not set',
+     statusTone: (() => {
+      if (entry.key === 'plex.token' && state.plex.status?.configured) {
+       if (state.plex.status?.health?.state === 'connected') return 'ok';
+       if (state.plex.status?.health?.state === 'auth_failed') return 'bad';
+      }
+      return entry.configured ? 'ok' : 'warn';
+     })(),
+     statusText: (() => {
+      if (entry.key === 'plex.token' && state.plex.status?.configured) {
+       if (state.plex.status?.health?.state === 'connected') return `Signed In ${entry.hint || ''}`.trim();
+       if (state.plex.status?.health?.state === 'auth_failed') return 'Auth Failed — Re-sign in';
+      }
+      return entry.configured ? (`Set ${entry.hint || ''}`).trim() : 'Not set';
+     })(),
     });
    }
   }
@@ -9753,7 +10856,7 @@
   if (!acct) {
    box.textContent = configured
     ? 'BTN JSON-RPC client is wired. Click "Sync Now" to fetch class, H&Rs, Bonus Points, Lumens, and recent snatchlist.'
-    : 'Store `btn.api_key` in the Secrets Vault above to enable live BTN account & H&R sync.';
+    : 'Store btn.api_key in the Secrets Vault above to enable live BTN account & H&R sync.';
    return;
   }
   const alerts = (acct.active_alerts || []);
@@ -9809,7 +10912,7 @@
    return el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, cb, el('span', { text: label }));
   };
   const txt = (label, value, onInput) => {
-   const inp = el('input', { type: 'text', value, disabled: locked, style: 'width:150px;padding:4px 8px;' });
+   const inp = el('input', { type: 'text', value, disabled: locked, style: 'min-width:210px;width:220px;flex:1;padding:4px 8px;' });
    inp.addEventListener('input', () => onInput(inp.value));
    return el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { class: 'muted', text: label }), inp);
   };
@@ -9860,6 +10963,18 @@
  };
  async function loadConfig() {
   document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
+  const isVault = state.systemSub === 'vault';
+  const banner = document.getElementById('config-view-banner');
+  const vaultCard = document.getElementById('vault-card');
+  const compatCard = document.getElementById('arr-compat-config-card');
+  if (banner) {
+   banner.classList.remove('hidden');
+   banner.textContent = isVault
+    ? 'Secrets Vault (AES-256-GCM): Seal API keys, passkeys, and tokens write-only below.'
+    : 'Config & MCP: Manage *arr v3 compatibility, domain automation, and inspect redacted runtime configuration.';
+  }
+  if (vaultCard) vaultCard.classList.toggle('section-focus-ring', isVault);
+  if (compatCard) compatCard.classList.toggle('section-focus-ring', !isVault);
   const [cfgRes, secRes, btnRes] = await Promise.allSettled([
    apiJson('/api/v1/config'),
    apiJson('/api/v1/secrets'),
@@ -10184,8 +11299,13 @@
    const postersOk = Math.max(0, total - (cov.missing_poster || 0));
    const fanartOk = Math.max(0, total - (cov.missing_fanart || 0));
    const keyTag = st.tmdb_configured ? 'TMDB ready' : 'TMDB key unset';
-   node.textContent = total > 0
-    ? `Posters ${postersOk}/${total} · Fanart ${fanartOk}/${total} · ${keyTag}`
+   const scopeLabel = cov.by_kind?.[kind] ? `${kind === 'movie' ? 'Movies' : 'Series'} Artwork` : 'Library-wide Artwork';
+   const c = cov.by_kind?.[kind] || cov;
+   const cTotal = c.total_items || total;
+   const cPosters = Math.max(0, cTotal - (c.missing_poster || 0));
+   const cFanart = Math.max(0, cTotal - (c.missing_fanart || 0));
+   node.textContent = cTotal > 0
+    ? `${scopeLabel}: Posters ${fmtCount(cPosters)}/${fmtCount(cTotal)} · Fanart ${fmtCount(cFanart)}/${fmtCount(cTotal)} · ${keyTag}`
     : keyTag;
   } catch (_) {}
  }
@@ -10601,8 +11721,8 @@
    id: id || 'ui:section',
    label: label || 'Monarr Section',
    what: `Section "${label || id}" in Monarr view "${TAB_TITLES[state.activeTab] || state.activeTab}".`,
-   why: 'Click Diagnose with AGY (Hydrogen) for source-backed guidance or Propose Code Fix (Neon) if something looks broken.',
-   tips: 'Any code fix created on the NAS sidecar opens a GitHub PR and pops a persistent nag banner on your TV until cleared.',
+   why: 'Click Diagnose with AI for source-backed guidance or Propose Code Fix if something looks broken.',
+   tips: 'Any code fix created on the assistant sidecar opens a GitHub PR and surfaces an action banner until resolved.',
    errorText,
   };
  }
@@ -10634,6 +11754,11 @@
    hbar.appendChild(makeHelpBtn('horizon_bar', 'Horizon Radar & Heat Meter'));
   }
  }
+ const TV_BANNER_DISMISS_KEY = 'monarr_tv_banner_dismissed';
+ window.dismissTvBannerSession = () => {
+  try { sessionStorage.setItem(TV_BANNER_DISMISS_KEY, '1'); } catch (_) {}
+  document.getElementById('tv-nag-banner')?.classList.add('hidden');
+ };
  async function refreshTvNagBanner() {
   try {
    const d = await apiJson('/api/v1/tv-alerts');
@@ -10646,7 +11771,9 @@
    const clearBtn = document.getElementById('help-tv-clear-btn');
    if (clearBtn) clearBtn.classList.toggle('hidden', alerts.length === 0);
    if (!banner) return;
-   if (alerts.length === 0) {
+   let dismissed = false;
+   try { dismissed = sessionStorage.getItem(TV_BANNER_DISMISS_KEY) === '1'; } catch (_) {}
+   if (alerts.length === 0 || dismissed) {
     banner.classList.add('hidden');
     return;
    }
@@ -10694,9 +11821,9 @@
    if (a.agy_installed) {
     const ghState = a.gh_authenticated ? 'GH PRs ready' : 'GH login needed for PRs';
     const repoState = a.repo_ready ? `repo @ ${a.repo_head || 'main'}` : 'repo syncing on demand';
-    statusEl.textContent = `AGY ${a.agy_version || ''} ready (${a.diagnose_model || 'hydrogen'} -> ${a.repair_model || 'neon'}) · ${ghState} · ${repoState} · TV alerts: ${tv.count ?? 0}`;
+    statusEl.textContent = `AI Assistant ${a.agy_version || ''} ready (${a.diagnose_model || 'default'} / ${a.repair_model || 'default'}) · ${ghState} · ${repoState} · Alerts: ${tv.count ?? 0}`;
    } else {
-    statusEl.textContent = `Assistant sidecar status: ${a.error || 'offline (Layer-1 instant help still works)'} · TV alerts: ${tv.count ?? 0}`;
+    statusEl.textContent = `Assistant sidecar status: ${a.error || 'offline (Layer-1 instant help still works)'} · Alerts: ${tv.count ?? 0}`;
    }
   } catch (_) {
    statusEl.textContent = 'Assistant sidecar unreachable — Layer-1 instant help is still active.';
@@ -10729,7 +11856,7 @@
   const btn = document.getElementById('help-diagnose-btn');
   state.assistant.busy = true;
   if (btn) btn.disabled = true;
-  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Asking AGY (gemini-4-hydrogen-medium) on assistant sidecar...' }));
+  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Running AI Assistant diagnosis on sidecar...' }));
   try {
    const d = await apiJson('/api/v1/assistant/diagnose', {
     method: 'POST',
@@ -10746,7 +11873,7 @@
    out.replaceChildren(
     el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
      el('div', { class: 'flex', style: 'gap:8px;' },
-      pill(d.ok ? 'AGY Hydrogen Diagnosis' : (d.auth_required ? 'OAuth Sign-In Needed' : 'Diagnosis Failed'), tone),
+      pill(d.ok ? 'AI Diagnosis' : (d.auth_required ? 'OAuth Sign-In Needed' : 'Diagnosis Failed'), tone),
       d.model ? pill(d.model, 'muted') : null
      ),
      el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.45;', text: d.answer || d.error || 'No response received.' })
@@ -10767,7 +11894,7 @@
   const btn = document.getElementById('help-repair-btn');
   state.assistant.busy = true;
   if (btn) btn.disabled = true;
-  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Running AGY Neon worktree repair + queuing TV nag...' }));
+  out.replaceChildren(el('div', { class: 'subbox small muted', text: 'Running AI worktree repair + queuing TV alert...' }));
   try {
    const d = await apiJson('/api/v1/assistant/repair', {
     method: 'POST',
@@ -10806,28 +11933,30 @@
   const ctx = state.assistant.ctx || { label: 'Monarr Check' };
   const note = document.getElementById('help-repair-note')?.value.trim() || '';
   try {
+   try { sessionStorage.removeItem(TV_BANNER_DISMISS_KEY); } catch (_) {}
    await apiJson('/api/v1/tv-alerts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
      title: `Monarr: ${ctx.label || 'Action Needed'}`,
-     message: note || 'Check Monarr on NAS — click Mark Done (Clear TV) to stop this banner!',
+     message: note || 'Check Monarr — click Mark Done to clear this alert.',
      severity: 'action_required',
     }),
    });
-   toast('Persistent nag pushed to living-room TV!', 'ok');
+   toast('TV alert queued!', 'ok');
    refreshTvNagBanner();
    refreshAssistantSidecarStatus();
   } catch (_) {}
  };
  window.clearAllTvAlerts = async () => {
   try {
+   try { sessionStorage.removeItem(TV_BANNER_DISMISS_KEY); } catch (_) {}
    await apiJson('/api/v1/tv-alerts/clear-all', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
    });
-   toast('Cleared persistent TV nag banner', 'ok');
+   toast('Cleared TV alert banner', 'ok');
    refreshTvNagBanner();
    refreshAssistantSidecarStatus();
   } catch (_) {}
@@ -10880,8 +12009,24 @@
   testingAllIndexers: false,
   confirmDeleteIndexerId: null,
   plexSyncing: false,
+  plexPinId: null,
+  plexPinCode: '',
+  plexPinAuthUrl: '',
+  plexPinTimer: null,
+  plexPinServers: [],
+  plexPinSelectedUrl: '',
+  plexPinBusy: false,
+  ircReloadBusy: false,
+  ircStatusNote: '',
   busyAction: null,
  };
+
+ function stopOnbPlexPinPoll() {
+  if (onbState.plexPinTimer) {
+   clearInterval(onbState.plexPinTimer);
+   onbState.plexPinTimer = null;
+  }
+ }
 
  function stopInstallPoll() {
   if (onbState.installPollTimer) {
@@ -10894,15 +12039,19 @@
   try {
    const cfg = await apiJson('/api/v1/assistant/config');
    onbState.aiCfg = cfg;
+   const aHealth = (onbState.status && onbState.status.assistant_health) || {};
    if (!onbState.selectedAiBackend || syncInputs) {
-    onbState.selectedAiBackend = cfg.active_backend || 'agy';
+    onbState.selectedAiBackend = cfg.active_backend || aHealth.active_backend || 'agy';
    }
+   const activeB = cfg.active_backend || aHealth.active_backend || '';
+   const diagModel = cfg.diagnose_model || cfg.active_model || aHealth.diagnose_model || aHealth.active_model || '';
+   const remModel = cfg.remediate_model || cfg.repair_model || aHealth.remediate_model || aHealth.repair_model || '';
    const b = (cfg.backends && cfg.backends[onbState.selectedAiBackend]) || {};
    if (!onbState.aiModel || syncInputs) {
-    onbState.aiModel = (onbState.selectedAiBackend === cfg.active_backend ? cfg.active_model : '') || (b.models && b.models[0]) || '';
+    onbState.aiModel = (onbState.selectedAiBackend === activeB ? diagModel : '') || (b.models && b.models[0]) || '';
    }
    if (!onbState.aiRepairModel || syncInputs) {
-    onbState.aiRepairModel = (onbState.selectedAiBackend === cfg.active_backend ? cfg.repair_model : '') || '';
+    onbState.aiRepairModel = (onbState.selectedAiBackend === activeB ? remModel : '') || '';
    }
    if (cfg.ollama_url && (!onbState.ollamaUrl || syncInputs)) {
     onbState.ollamaUrl = cfg.ollama_url;
@@ -11350,7 +12499,7 @@
   const enabledCount = idxInfo.enabled_count ?? idxItems.filter(ix => ix.enabled !== false).length;
 
   const plexConnected = Boolean(plex.connected);
-  const plexName = plex.server_name || plex.friendly_name || (plexConnected ? 'Connected Server' : 'Not connected');
+  const plexName = friendlyPlexServerName(plex);
   const sectionsCnt = plex.sections_count ?? (Array.isArray(plex.sections) ? plex.sections.length : 0);
   const syncedItems = plex.items_synced ?? plex.synced_items ?? plex.matched_items ?? plex.indexed_items ?? 0;
 
@@ -12002,10 +13151,54 @@
        : el('button', {
           class: 'btn sm primary',
           type: 'button',
-          text: 'Connect Plex (PIN OAuth)',
-          onclick: () => {
-           window.closeOnboardingWizard();
-           window.showTab('plex');
+          disabled: Boolean(onbState.plexPinBusy),
+          text: onbState.plexPinBusy ? 'Requesting Plex PIN…' : (onbState.plexPinId ? 'Restart Plex PIN OAuth' : 'Connect Plex (PIN OAuth)'),
+          onclick: async () => {
+           stopOnbPlexPinPoll();
+           onbState.plexPinBusy = true;
+           onbState.plexPinServers = [];
+           onbState.plexPinSelectedUrl = '';
+           renderOnboardingWizard();
+           try {
+            const pin = await apiJson('/api/v1/plex/auth/pin', { method: 'POST' });
+            onbState.plexPinId = pin.id;
+            onbState.plexPinCode = pin.code || '';
+            onbState.plexPinAuthUrl = pin.auth_url || '';
+            onbState.plexPinBusy = false;
+            if (pin.auth_url) window.open(pin.auth_url, '_blank', 'noopener');
+            onbState.inlineNotice = { kind: 'ok', text: `Enter PIN ${pin.code} on plex.tv/link — waiting for confirmation every 2s…` };
+            onbState.plexPinTimer = setInterval(async () => {
+             if (!onbState.plexPinId) { stopOnbPlexPinPoll(); return; }
+             try {
+              const chk = await apiJson(`/api/v1/plex/auth/pin/${onbState.plexPinId}`);
+              if (chk && chk.authenticated) {
+               stopOnbPlexPinPoll();
+               const servers = Array.isArray(chk.servers) ? chk.servers : [];
+               onbState.plexPinServers = servers;
+               const firstUrl = servers[0] && (servers[0].recommended_url || (servers[0].connections && servers[0].connections[0] && servers[0].connections[0].uri)) || '';
+               onbState.plexPinSelectedUrl = firstUrl;
+               if (servers.length <= 1) {
+                const applyQ = firstUrl ? `?apply=true&server_url=${encodeURIComponent(firstUrl)}` : '?apply=true';
+                await apiJson(`/api/v1/plex/auth/pin/${onbState.plexPinId}${applyQ}`);
+                onbState.plexPinId = null;
+                onbState.plexPinCode = '';
+                onbState.plexPinAuthUrl = '';
+                onbState.plexPinServers = [];
+                await fetchOnboardingStatus(true).catch(() => {});
+                onbState.inlineNotice = { kind: 'ok', text: `Plex connected${servers[0] && servers[0].name ? ` (${servers[0].name})` : ''}!` };
+                toast('Plex signed in & connected', 'ok');
+               } else {
+                onbState.inlineNotice = { kind: 'ok', text: 'Plex authorized! Choose your Plex Media Server below and click Apply.' };
+               }
+               renderOnboardingWizard();
+              }
+             } catch (_) {}
+            }, 2000);
+           } catch (e) {
+            onbState.plexPinBusy = false;
+            onbState.inlineNotice = { kind: 'err', text: `Plex PIN request failed: ${e.message}` };
+           }
+           renderOnboardingWizard();
           },
          }),
       plexConnected
@@ -12019,7 +13212,79 @@
           },
          })
        : null
-     )
+     ),
+     (onbState.plexPinId && (!Array.isArray(onbState.plexPinServers) || onbState.plexPinServers.length === 0))
+      ? el('div', { class: 'subbox', style: 'margin-top:10px;' },
+         el('div', { class: 'flex', style: 'justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;' },
+          el('div', {},
+           el('strong', { class: 'mono', text: `Plex PIN: ${onbState.plexPinCode}` }),
+           el('div', { class: 'small muted', text: 'Approve access at plex.tv/link in the opened tab. Polling every 2s…' })
+          ),
+          el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+           pill('Waiting for approval…', 'info'),
+           onbState.plexPinAuthUrl ? el('a', { class: 'btn sm', href: onbState.plexPinAuthUrl, target: '_blank', rel: 'noopener', text: 'Open plex.tv/link' }) : null,
+           el('button', {
+            class: 'btn sm',
+            type: 'button',
+            text: 'Cancel',
+            onclick: () => {
+             stopOnbPlexPinPoll();
+             onbState.plexPinId = null;
+             onbState.plexPinCode = '';
+             onbState.plexPinAuthUrl = '';
+             renderOnboardingWizard();
+            },
+           })
+          )
+         )
+        )
+      : null,
+     (onbState.plexPinId && Array.isArray(onbState.plexPinServers) && onbState.plexPinServers.length > 0)
+      ? (() => {
+         const formatSrv = (srv) => {
+          const url = srv.recommended_url || (srv.connections && srv.connections[0] && srv.connections[0].uri) || '';
+          let host = '';
+          try { if (url) host = new URL(url).host; } catch (_) {}
+          const label = srv.name && !isMachineIdLike(srv.name) ? srv.name : (host || 'Plex Media Server');
+          return host && label !== host ? `${label} (${host})` : label;
+         };
+         const sel = el('select', {
+          style: 'flex:1;min-width:220px;',
+          onchange: (e) => { onbState.plexPinSelectedUrl = e.target.value; },
+         }, ...onbState.plexPinServers.map(srv => {
+          const url = srv.recommended_url || (srv.connections && srv.connections[0] && srv.connections[0].uri) || '';
+          return el('option', { value: url, selected: url === onbState.plexPinSelectedUrl, text: formatSrv(srv) });
+         }));
+         return el('div', { class: 'subbox', style: 'margin-top:10px;' },
+          el('div', { class: 'small', style: 'font-weight:700;margin-bottom:6px;', text: 'Select Plex Media Server' }),
+          el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+           sel,
+           el('button', {
+            class: 'btn sm primary',
+            type: 'button',
+            text: 'Apply Server & Connect',
+            onclick: async () => {
+             const url = sel.value || onbState.plexPinSelectedUrl;
+             try {
+              const applyQ = url ? `?apply=true&server_url=${encodeURIComponent(url)}` : '?apply=true';
+              await apiJson(`/api/v1/plex/auth/pin/${onbState.plexPinId}${applyQ}`);
+              onbState.plexPinId = null;
+              onbState.plexPinCode = '';
+              onbState.plexPinAuthUrl = '';
+              onbState.plexPinServers = [];
+              await fetchOnboardingStatus(true).catch(() => {});
+              onbState.inlineNotice = { kind: 'ok', text: 'Plex server connected and saved.' };
+              toast('Plex server connected', 'ok');
+             } catch (e) {
+              onbState.inlineNotice = { kind: 'err', text: `Failed to apply Plex server: ${e.message}` };
+             }
+             renderOnboardingWizard();
+            },
+           })
+          )
+         );
+        })()
+      : null
     )
    );
   } else if (onbState.step === 4) {
@@ -12186,13 +13451,19 @@
         disabled: onbState.busyAction === 'email-provision',
         text: onbState.busyAction === 'email-provision' ? 'Provisioning…' : 'Provision Mailbox with MuddleMail',
         onclick: async () => {
+         const dom = domainInp.value.trim();
+         if (!dom) {
+          onbState.inlineNotice = { kind: 'err', text: 'Enter your email domain (e.g. example.com) before provisioning MuddleMail.' };
+          renderOnboardingWizard();
+          return;
+         }
          onbState.busyAction = 'email-provision';
          renderOnboardingWizard();
          try {
           const rawProvTok = tokenInp.value.trim();
           const provPayload = {
-           domain: domainInp.value.trim(),
-           address: `${localInp.value.trim() || 'monarr'}@${domainInp.value.trim()}`,
+           domain: dom,
+           address: `${localInp.value.trim() || 'monarr'}@${dom}`,
            notify_to: notifyInp.value.trim() ? [notifyInp.value.trim()] : [],
           };
           if (rawProvTok && rawProvTok !== '[REDACTED]') {
@@ -12310,7 +13581,33 @@
         el('strong', { text: 'Private Tracker IRC (Listen-Only Release Radar)' }),
         el('div', { class: 'small muted', text: 'Measures exact release timing for adaptive RSS windows while sending zero spam or unsolicited grabs.' })
        ),
-       pill(readiness.irc_ready ? `Connected (${ircNets.filter(n => n.connected).length} net)` : 'Not Connected', readiness.irc_ready ? 'ok' : 'warn')
+       el('div', { class: 'flex', style: 'gap:6px;align-items:center;flex-wrap:wrap;' },
+        pill(readiness.irc_ready ? `Connected (${ircNets.filter(n => n.connected).length} net)` : 'Not Connected', readiness.irc_ready ? 'ok' : 'warn'),
+        onbState.ircStatusNote ? pill(onbState.ircStatusNote, 'info') : null,
+        el('button', {
+         class: 'btn sm',
+         type: 'button',
+         disabled: Boolean(onbState.ircReloadBusy),
+         text: onbState.ircReloadBusy ? 'Reloading…' : 'Reload IRC Status',
+         onclick: async () => {
+          onbState.ircReloadBusy = true;
+          renderOnboardingWizard();
+          try {
+           await fetchOnboardingStatus(true);
+           const ts = new Date().toLocaleTimeString();
+           onbState.ircStatusNote = `Reloaded ${ts}`;
+           onbState.inlineNotice = { kind: 'ok', text: `Reloaded IRC & bridge status (${ts}).` };
+           toast('IRC configuration & connection status reloaded', 'ok');
+          } catch (e) {
+           onbState.inlineNotice = { kind: 'err', text: `IRC reload failed: ${e.message}` };
+           toast(`IRC reload failed: ${e.message}`, 'err');
+          } finally {
+           onbState.ircReloadBusy = false;
+          }
+          renderOnboardingWizard();
+         },
+        })
+       )
       ),
       ircNets.length > 0
        ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, ...ircNets.map(n => {
@@ -12419,6 +13716,12 @@
         disabled: onbState.busyAction === 'bridge-provision',
         text: onbState.busyAction === 'bridge-provision' ? 'Provisioning…' : '1-Click Provision irc@ via MuddleMail',
         onclick: async () => {
+         const dom = domainInp.value.trim();
+         if (!dom) {
+          onbState.inlineNotice = { kind: 'err', text: 'Enter your Bridge Domain (e.g. example.com) before provisioning irc@ via MuddleMail.' };
+          renderOnboardingWizard();
+          return;
+         }
          onbState.busyAction = 'bridge-provision';
          renderOnboardingWizard();
          try {
@@ -12427,7 +13730,7 @@
            method: 'POST',
            headers: { 'Content-Type': 'application/json' },
            body: JSON.stringify({
-            domain: domainInp.value.trim(),
+            domain: dom,
             localpart: localInp.value.trim() || 'irc',
             notify_to: senders,
             allowed_reply_senders: senders,
@@ -12436,9 +13739,13 @@
           await fetchOnboardingStatus(true);
           onbState.bridgeDraft = {};
           const okTest = res.test && res.test.ok;
-          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? `Provisioned ${res.config?.bridge_address} and verified IMAPS login.` : `Provisioned mailbox, IMAP check note: ${res.test?.error || 'pending'}` };
+          const msg = okTest ? `Provisioned ${res.config?.bridge_address} and verified IMAPS login.` : `Provisioned mailbox, IMAP check note: ${res.test?.error || 'pending'}`;
+          onbState.ircStatusNote = okTest ? `Saved ${new Date().toLocaleTimeString()}` : 'Saved (IMAP pending)';
+          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: msg };
+          toast(msg, okTest ? 'ok' : 'err');
          } catch (e) {
           onbState.inlineNotice = { kind: 'err', text: e.message };
+          toast(e.message, 'err');
          } finally {
           onbState.busyAction = null;
          }
@@ -12480,9 +13787,13 @@
           await fetchOnboardingStatus(true);
           onbState.bridgeDraft = {};
           const okTest = res.test && res.test.ok;
-          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: okTest ? 'Saved bridge config and verified IMAPS connection.' : `Saved config, but IMAPS test failed: ${res.test?.error || 'unknown error'}` };
+          const msg = okTest ? 'Saved bridge config and verified IMAPS connection.' : `Saved config, but IMAPS test failed: ${res.test?.error || 'unknown error'}`;
+          onbState.ircStatusNote = okTest ? `Saved ${new Date().toLocaleTimeString()}` : 'Saved (test failed)';
+          onbState.inlineNotice = { kind: okTest ? 'ok' : 'err', text: msg };
+          toast(msg, okTest ? 'ok' : 'err');
          } catch (e) {
           onbState.inlineNotice = { kind: 'err', text: e.message };
+          toast(e.message, 'err');
          } finally {
           onbState.busyAction = null;
          }
@@ -12538,8 +13849,10 @@
      onclick: () => {
       onbState.selectedAiBackend = id;
       const b = backends[id] || {};
-      onbState.aiModel = (id === activeId ? aiCfg.active_model : '') || (b.models && b.models[0]) || '';
-      onbState.aiRepairModel = (id === activeId ? aiCfg.repair_model : '') || '';
+      const actDiag = aiCfg.diagnose_model || aiCfg.active_model || aHealth.diagnose_model || aHealth.active_model || '';
+      const actRem = aiCfg.remediate_model || aiCfg.repair_model || aHealth.remediate_model || aHealth.repair_model || '';
+      onbState.aiModel = (id === activeId ? actDiag : '') || (b.models && b.models[0]) || '';
+      onbState.aiRepairModel = (id === activeId ? actRem : '') || '';
       onbState.aiApiKeyDraft = '';
       renderOnboardingWizard();
      },
@@ -12840,17 +14153,54 @@
       );
 
    const suggestedModels = Array.isArray(sel.models) ? sel.models : [];
-   const modelOptions = [...new Set([onbState.aiModel, ...suggestedModels].filter(Boolean))];
+   const activeDiagModel = aiCfg.diagnose_model || aiCfg.active_model || aHealth.diagnose_model || aHealth.active_model || '';
+   const activeRemModel = aiCfg.remediate_model || aiCfg.repair_model || aHealth.remediate_model || aHealth.repair_model || '';
+   if (!onbState.aiModel && selId === activeId && activeDiagModel) onbState.aiModel = activeDiagModel;
+   if (!onbState.aiRepairModel && selId === activeId && activeRemModel) onbState.aiRepairModel = activeRemModel;
+
+   const ensureSelectOption = (selectEl, val) => {
+    const clean = String(val || '').trim();
+    if (!clean) return;
+    if (!Array.from(selectEl.options).some(o => o.value === clean)) {
+     selectEl.appendChild(el('option', { value: clean, text: clean }));
+    }
+    selectEl.value = clean;
+   };
+
+   const modelOptions = [...new Set([onbState.aiModel, selId === activeId ? activeDiagModel : '', ...suggestedModels].filter(Boolean))];
    const modelSelect = el('select', {
     style: 'min-width:210px;',
+    'aria-label': 'Diagnose model',
     onchange: (e) => { onbState.aiModel = e.target.value; renderOnboardingWizard(); },
    }, ...modelOptions.map(m => el('option', { value: m, selected: m === onbState.aiModel, text: m })));
+   if (onbState.aiModel) ensureSelectOption(modelSelect, onbState.aiModel);
    const modelCustomInp = el('input', {
     type: 'text',
     value: onbState.aiModel || '',
-    placeholder: 'Custom model name...',
+    placeholder: 'Custom diagnose model...',
     style: 'flex:1;min-width:170px;',
-    oninput: (e) => { onbState.aiModel = e.target.value; },
+    oninput: (e) => {
+     onbState.aiModel = e.target.value;
+     ensureSelectOption(modelSelect, e.target.value);
+    },
+   });
+
+   const repairOptions = [...new Set(['', onbState.aiRepairModel, selId === activeId ? activeRemModel : '', ...suggestedModels].filter(v => v !== undefined && v !== null))];
+   const repairSelect = el('select', {
+    style: 'min-width:210px;',
+    'aria-label': 'Remediate model',
+    onchange: (e) => { onbState.aiRepairModel = e.target.value; renderOnboardingWizard(); },
+   }, ...repairOptions.map(m => el('option', { value: m, selected: m === (onbState.aiRepairModel || ''), text: m || 'Same as diagnose model' })));
+   if (onbState.aiRepairModel) ensureSelectOption(repairSelect, onbState.aiRepairModel);
+   const repairCustomInp = el('input', {
+    type: 'text',
+    value: onbState.aiRepairModel || '',
+    placeholder: 'Optional remediate model...',
+    style: 'flex:1;min-width:170px;',
+    oninput: (e) => {
+     onbState.aiRepairModel = e.target.value;
+     if (e.target.value.trim()) ensureSelectOption(repairSelect, e.target.value);
+    },
    });
 
    const activateBlock = el('div', { class: 'onb-ai-step' },
@@ -12859,9 +14209,14 @@
       el('span', { class: 'onb-ai-step-num', text: selReady ? '★' : '3' }),
       el('strong', { text: 'Choose Model, Activate & Verify Live' })
      ),
-     activeId === selId ? pill(`Active: ${aiCfg.active_model || onbState.aiModel}`, 'info') : pill('Click Activate to switch', 'muted')
+     activeId === selId ? pill(`Active: ${activeDiagModel || onbState.aiModel}`, 'info') : pill('Click Activate to switch', 'muted')
     ),
-    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, modelSelect, modelCustomInp),
+    el('div', { class: 'view-stack', style: 'gap:6px;' },
+     el('label', { class: 'small soft', text: 'Diagnose Model' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, modelSelect, modelCustomInp),
+     el('label', { class: 'small soft', text: 'Remediate Model (Optional)' }),
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' }, repairSelect, repairCustomInp)
+    ),
     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
      el('button', {
       class: 'btn sm primary',
@@ -13121,6 +14476,7 @@
  window.closeOnboardingWizard = () => {
   popModal('onboarding-modal');
   stopInstallPoll();
+  stopOnbPlexPinPoll();
   onbState.confirmDeleteIndexerId = null;
   onbState.tmdbDraft = '';
   onbState.emailDraft = {};
@@ -13131,12 +14487,17 @@
   if (m) m.classList.add('hidden');
  };
  // ---- BOOT ----
- document.getElementById('gate-unlock-btn').addEventListener('click', () => {
-  attemptUnlock(document.getElementById('gate-token-input').value, document.getElementById('gate-remember').checked);
- });
- document.getElementById('gate-token-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') attemptUnlock(e.target.value, document.getElementById('gate-remember').checked);
- });
+ const gateFormEl = document.getElementById('gate-form');
+ if (gateFormEl) {
+  gateFormEl.addEventListener('submit', (e) => {
+   e.preventDefault();
+   attemptUnlock(document.getElementById('gate-token-input').value, document.getElementById('gate-remember').checked);
+  });
+ } else {
+  document.getElementById('gate-unlock-btn').addEventListener('click', () => {
+   attemptUnlock(document.getElementById('gate-token-input').value, document.getElementById('gate-remember').checked);
+  });
+ }
  document.getElementById('gate-reveal-btn').addEventListener('click', () => {
   const inp = document.getElementById('gate-token-input');
   const btn = document.getElementById('gate-reveal-btn');
@@ -13183,7 +14544,8 @@
   const pop = document.getElementById('modules-popover');
   if (pop && !pop.classList.contains('hidden')) positionModulesPopover();
  });
- document.addEventListener('keydown', (e) => {
+  document.addEventListener('keydown', (e) => {
+  if (trapModalFocus(e)) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
    e.preventDefault();
    window.openCmdPalette();
@@ -13209,6 +14571,12 @@
   }
   if (e.key === 'Escape') {
    if (closeTopModal()) {
+    e.preventDefault();
+    return;
+   }
+   const sb = document.getElementById('sidebar');
+   if (sb && sb.classList.contains('open')) {
+    window.toggleMobileSidebar(false);
     e.preventDefault();
    }
    return;

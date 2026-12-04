@@ -1241,6 +1241,8 @@
       this._initialHomeSnapped = false;
       this._homeFarSide = null;
       this._searchDebounce = 0;
+      this._liveUiTimer = 0;
+      this._liveNeedsFullSync = false;
 
       // North-up camera state (centerLat/centerLon -> quat)
       this.centerLat = 40.71;
@@ -2252,9 +2254,7 @@
           this._pushPulses(s.pulses || []);
           this._recordReplayFrame();
           this._markDirty();
-          this._syncControls();
-          this._renderTable();
-          this._renderInspector();
+          this._scheduleLiveUiSync(true);
         } else if (msg.type === 'delta') {
           if (msg.home) this.home = msg.home;
           if (msg.backends) this.backends = msg.backends;
@@ -2270,11 +2270,7 @@
           this._recordReplayFrame();
           if (!this.livePaused) {
             this._markDirty();
-            this._syncStatsOnly();
-            this._syncBackendPills();
-            this._renderCallouts();
-            if (this.tableOpen) this._renderTable();
-            if (this.selectedKey) this._renderInspector();
+            this._scheduleLiveUiSync(false);
           }
         }
       };
@@ -2288,7 +2284,34 @@
       };
     }
 
+    _scheduleLiveUiSync(full = false) {
+      if (full) this._liveNeedsFullSync = true;
+      if (this._liveUiTimer) return;
+      this._liveUiTimer = setTimeout(() => {
+        this._liveUiTimer = 0;
+        const doFull = this._liveNeedsFullSync;
+        this._liveNeedsFullSync = false;
+        if (!this.running || (this.livePaused && !doFull)) return;
+        if (this.tableOpen || this.selectedKey) {
+          this._buildDisplayItems();
+        }
+        if (doFull) {
+          this._syncControls();
+        } else {
+          this._syncStatsOnly();
+          this._syncBackendPills();
+          this._renderCallouts();
+        }
+        if (this.tableOpen) this._renderTable();
+        if (this.selectedKey) this._renderInspector(true);
+      }, 240);
+    }
+
     _disconnectWs() {
+      if (this._liveUiTimer) {
+        clearTimeout(this._liveUiTimer);
+        this._liveUiTimer = 0;
+      }
       if (this.ws) {
         const old = this.ws;
         this.ws = null;
@@ -3010,18 +3033,33 @@
       this._renderTable();
     }
 
-    _renderInspector() {
+    _renderInspector(fromLiveSync = false) {
       const box = document.getElementById('globe-inspector');
       if (!box) return;
       if (!this.selectedKey) {
         box.classList.add('hidden');
         return;
       }
-      const it = this.renderedItems.find((x) => x.key === this.selectedKey);
+      let it = this.renderedItems.find((x) => x.key === this.selectedKey);
+      if (!it && this.livePeers.has(this.selectedKey)) {
+        const p = this.livePeers.get(this.selectedKey);
+        it = {
+          key: this.selectedKey,
+          lat: p.lat,
+          lon: p.lon,
+          area_label: p.area_label || p.country_code || 'Peer',
+          dl_bps: p.dl_bps || 0,
+          ul_bps: p.ul_bps || 0,
+          isCluster: false,
+          isHistory: false,
+          peer: p,
+        };
+      }
       if (!it) {
-        box.classList.add('hidden');
+        if (!fromLiveSync) box.classList.add('hidden');
         return;
       }
+      const prevScrollTop = box.scrollTop;
       this.settingsOpen = false;
       const pop = document.getElementById('globe-settings-popover');
       if (pop) pop.classList.add('hidden');
@@ -3109,6 +3147,7 @@
         actions.append(banBtn, filtBtn);
         body.appendChild(actions);
       }
+      box.scrollTop = prevScrollTop;
     }
 
     _renderLeaderboard() {
@@ -3178,6 +3217,8 @@
       if (!this.tableOpen) return;
       const tb = document.getElementById('globe-peer-tbody');
       if (!tb) return;
+      const wrap = tb.closest('.table-wrap');
+      const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const rows = this.renderedItems.slice(0, 120).map((it) => {
         const tr = document.createElement('tr');
         if (this.selectedKey === it.key) tr.className = 'active-row';
@@ -3211,6 +3252,7 @@
         return tr;
       });
       tb.replaceChildren(...rows);
+      if (wrap) wrap.scrollTop = prevScrollTop;
     }
 
     _syncBackendPills() {
