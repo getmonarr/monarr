@@ -360,8 +360,8 @@
       overlandHex2d: light ? 'rgba(100, 116, 139, 0.28)' : 'rgba(125, 155, 195, 0.26)',
       satBeamRgb: light ? [0.02, 0.58, 0.85] : [0.45, 0.88, 1.0],
       satBeamHex2d: light ? '#0284c7' : '#7dd3fc',
-      satDotRgb: light ? [0.24, 0.34, 0.48] : [0.80, 0.88, 0.96],
-      satActiveRgb: light ? [0.02, 0.52, 0.80] : [0.90, 0.97, 1.0],
+      satDotRgb: light ? [0.06, 0.24, 0.44] : [0.82, 0.94, 1.0],
+      satActiveRgb: light ? [0.01, 0.48, 0.78] : [0.95, 0.99, 1.0],
       inbound: light ? '#0284c7' : '#38bdf8',
       outbound: light ? '#d97706' : '#f59e0b',
       both: light ? '#7c3aed' : '#a78bfa',
@@ -1391,10 +1391,21 @@
            } else if (v_kind < 1.5) {
              float ring = exp(-pow((d - 0.72) * 7.5, 2.0));
              alpha = ring * v_col.a;
-           } else {
+           } else if (v_kind < 2.5) {
              float core = 1.0 - smoothstep(0.24, 0.42, d);
              float ring = exp(-pow((d - 0.74) * 6.5, 2.0)) * 0.78;
              alpha = (core + ring) * v_col.a;
+           } else {
+             vec2 p = abs(v_uv);
+             float bus = (1.0 - smoothstep(0.14, 0.22, p.x)) * (1.0 - smoothstep(0.20, 0.28, p.y));
+             float boom = (1.0 - smoothstep(0.86, 0.94, p.x)) * (1.0 - smoothstep(0.03, 0.08, p.y));
+             float wingX = smoothstep(0.22, 0.28, p.x) * (1.0 - smoothstep(0.88, 0.96, p.x));
+             float wingY = 1.0 - smoothstep(0.13, 0.21, p.y);
+             float wings = wingX * wingY;
+             float glow = (1.0 - smoothstep(0.15, 0.78, d)) * 0.28;
+             float shape = max(bus, max(wings * 0.92, boom * 0.75));
+             alpha = clamp(shape + glow, 0.0, 1.0) * v_col.a;
+             rgb = mix(rgb, vec3(1.0), bus * 0.45);
            }
            fragColor = vec4(rgb, alpha * v_vis);
          }`
@@ -1943,22 +1954,37 @@
         ctx.fill();
       }
 
-      // Starlink LEO satellites (2D projection)
+      // Starlink LEO satellites (2D projection — scaled solar-wing icons)
       if (scene.showSatellites && scene.starlinkSats) {
-        for (const sat of scene.starlinkSats) {
-          const sp = this.project2D(sat.lat, sat.lon, w, h);
-          const active = scene.activeSatIds && scene.activeSatIds.has(sat.id);
-          ctx.globalAlpha = active ? 0.95 : 0.48;
-          ctx.fillStyle = active ? pal.satBeamHex2d : (pal.light ? '#475569' : '#cbd5e1');
+        const drawSat2D = (sp, active) => {
+          const wingSpan = active ? 8.0 : 5.5;
+          const wingH = active ? 3.2 : 2.4;
+          const busR = active ? 3.2 : 2.2;
+          const col = active ? pal.satBeamHex2d : (pal.light ? '#0f3b66' : '#bae6fd');
+          ctx.globalAlpha = active ? 0.98 : 0.86;
+          ctx.fillStyle = col;
+          ctx.fillRect(sp.x - wingSpan, sp.y - wingH * 0.5, wingSpan - busR * 0.7, wingH);
+          ctx.fillRect(sp.x + busR * 0.7, sp.y - wingH * 0.5, wingSpan - busR * 0.7, wingH);
           ctx.beginPath();
-          ctx.arc(sp.x, sp.y, active ? 3.2 : 1.7, 0, Math.PI * 2);
+          ctx.arc(sp.x, sp.y, busR, 0, Math.PI * 2);
           ctx.fill();
           if (active) {
             ctx.beginPath();
-            ctx.arc(sp.x, sp.y, 6.0, 0, Math.PI * 2);
+            ctx.arc(sp.x, sp.y, 9.5, 0, Math.PI * 2);
             ctx.strokeStyle = pal.satBeamHex2d;
-            ctx.lineWidth = 1.2;
+            ctx.lineWidth = 1.4;
             ctx.stroke();
+          }
+        };
+        for (const sat of scene.starlinkSats) {
+          const sp = this.project2D(sat.lat, sat.lon, w, h);
+          const active = Boolean(scene.activeSatIds && scene.activeSatIds.has(sat.id));
+          drawSat2D(sp, active);
+        }
+        if (scene.activeSats) {
+          for (const sat of scene.activeSats) {
+            if (!sat.synth) continue;
+            drawSat2D(this.project2D(sat.lat, sat.lon, w, h), true);
           }
         }
       }
@@ -3687,29 +3713,33 @@
         }
       }
 
-      // Starlink LEO satellites in space (r = 1.105)
+      // Starlink LEO satellites in space (r = 1.105, DPR-scaled solar-wing icons)
       if (scene.showSatellites && scene.starlinkSats) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const ambSize = 10.5 * dpr;
+        const actSize = 15.5 * dpr;
+        const ringSize = 22.0 * dpr;
         for (const sat of scene.starlinkSats) {
           const isActive = scene.activeSatIds && scene.activeSatIds.has(sat.id);
           if (isActive) {
             nodeFloats.push(
               sat.vec[0], sat.vec[1], sat.vec[2],
-              6.2,
-              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 0.98,
-              0.0
+              actSize,
+              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 1.0,
+              3.0
             );
             nodeFloats.push(
               sat.vec[0], sat.vec[1], sat.vec[2],
-              11.5,
-              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.85,
+              ringSize,
+              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.88,
               1.0
             );
           } else {
             nodeFloats.push(
               sat.vec[0], sat.vec[1], sat.vec[2],
-              3.2,
-              pal.satDotRgb[0], pal.satDotRgb[1], pal.satDotRgb[2], 0.62,
-              0.0
+              ambSize,
+              pal.satDotRgb[0], pal.satDotRgb[1], pal.satDotRgb[2], 0.92,
+              3.0
             );
           }
         }
@@ -3718,14 +3748,14 @@
             if (!sat.synth) continue;
             nodeFloats.push(
               sat.vec[0], sat.vec[1], sat.vec[2],
-              6.2,
-              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 0.98,
-              0.0
+              actSize,
+              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 1.0,
+              3.0
             );
             nodeFloats.push(
               sat.vec[0], sat.vec[1], sat.vec[2],
-              11.5,
-              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.85,
+              ringSize,
+              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.88,
               1.0
             );
           }
