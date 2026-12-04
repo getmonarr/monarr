@@ -30,6 +30,30 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+/// Circuit-breaker backoff applied immediately when an indexer returns a
+/// permanent authentication/credential rejection (e.g. HTTP 400 malformed
+/// credentials, 401/403, or identical PTP ApiUser/ApiKey) so Monarr does not
+/// hammer private trackers on every RSS interval.
+const PERMANENT_AUTH_BACKOFF_SECS: i64 = 6 * 3600;
+
+/// Returns `true` when an indexer error indicates bad/misconfigured credentials
+/// or permanent authorization failure rather than a transient network/5xx fault.
+pub fn is_permanent_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("malformed api credentials")
+        || lower.contains("identical apiuser and apikey")
+        || lower.contains("apiuser and apikey cannot be identical")
+        || lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("http 403")
+        || lower.contains("403 forbidden")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid api credentials")
+        || lower.contains("call not authorized")
+        || lower.contains("authentication may have failed")
+        || lower.contains("requires a non-empty api_")
+}
+
 // ---- Torznab / Newznab Adapter ----
 
 pub struct TorznabAdapter {
@@ -2181,14 +2205,34 @@ impl IndexerHub {
         let res = client.test_connection().await;
         match &res {
             Ok(_) => {
-                breaker.record_success();
+                let recovered = breaker.record_success_changed();
                 let _ = self.db.record_indexer_result(id, true, None, None).await;
+                if recovered {
+                    self.events.publish(MonarrEvent::IndexerHealthChanged {
+                        indexer_id: id.to_string(),
+                        healthy: true,
+                        reason: None,
+                        at: Utc::now(),
+                    });
+                }
             }
             Err(e) => {
-                let backoff = breaker.record_failure(e.to_string());
+                let msg = e.to_string();
+                let backoff = if is_permanent_auth_error(&msg) {
+                    Some(
+                        breaker
+                            .record_permanent_failure_transition(
+                                msg.clone(),
+                                PERMANENT_AUTH_BACKOFF_SECS,
+                            )
+                            .0,
+                    )
+                } else {
+                    breaker.record_failure(msg.clone())
+                };
                 let _ = self
                     .db
-                    .record_indexer_result(id, false, Some(e.to_string()), backoff)
+                    .record_indexer_result(id, false, Some(msg), backoff)
                     .await;
             }
         }
@@ -2287,14 +2331,13 @@ impl IndexerHub {
                     return (id, Err(msg));
                 }
 
-                let was_unhealthy = breaker.snapshot().0 > 0;
                 let outcome =
                     tokio::time::timeout(Duration::from_secs(15), client.search(&q)).await;
                 match outcome {
                     Ok(Ok(items)) => {
-                        breaker.record_success();
+                        let recovered = breaker.record_success_changed();
                         let _ = db.record_indexer_result(&id, true, None, None).await;
-                        if was_unhealthy {
+                        if recovered {
                             events.publish(MonarrEvent::IndexerHealthChanged {
                                 indexer_id: id.clone(),
                                 healthy: true,
@@ -2306,30 +2349,44 @@ impl IndexerHub {
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
-                        let backoff = breaker.record_failure(msg.clone());
+                        let (backoff, became_unhealthy) = if is_permanent_auth_error(&msg) {
+                            let (until, transitioned) = breaker
+                                .record_permanent_failure_transition(
+                                    msg.clone(),
+                                    PERMANENT_AUTH_BACKOFF_SECS,
+                                );
+                            (Some(until), transitioned)
+                        } else {
+                            breaker.record_failure_transition(msg.clone())
+                        };
                         let _ = db
                             .record_indexer_result(&id, false, Some(msg.clone()), backoff)
                             .await;
-                        events.publish(MonarrEvent::IndexerHealthChanged {
-                            indexer_id: id.clone(),
-                            healthy: false,
-                            reason: Some(msg.clone()),
-                            at: Utc::now(),
-                        });
+                        if became_unhealthy {
+                            events.publish(MonarrEvent::IndexerHealthChanged {
+                                indexer_id: id.clone(),
+                                healthy: false,
+                                reason: Some(msg.clone()),
+                                at: Utc::now(),
+                            });
+                        }
                         (id, Err(msg))
                     }
                     Err(_) => {
                         let msg = "search timed out after 15s".to_string();
-                        let backoff = breaker.record_failure(msg.clone());
+                        let (backoff, became_unhealthy) =
+                            breaker.record_failure_transition(msg.clone());
                         let _ = db
                             .record_indexer_result(&id, false, Some(msg.clone()), backoff)
                             .await;
-                        events.publish(MonarrEvent::IndexerHealthChanged {
-                            indexer_id: id.clone(),
-                            healthy: false,
-                            reason: Some(msg.clone()),
-                            at: Utc::now(),
-                        });
+                        if became_unhealthy {
+                            events.publish(MonarrEvent::IndexerHealthChanged {
+                                indexer_id: id.clone(),
+                                healthy: false,
+                                reason: Some(msg.clone()),
+                                at: Utc::now(),
+                            });
+                        }
                         (id, Err(msg))
                     }
                 }
@@ -3560,5 +3617,125 @@ mod tests {
 
         assert!(hub2.remove_runtime_indexer("ptp-vault").await);
         assert!(!hub2.remove_runtime_indexer("ptp-vault").await);
+    }
+
+    #[tokio::test]
+    async fn indexer_health_changed_is_edge_triggered_and_permanent_auth_opens_circuit_immediately() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=500, 1=200, 2=400 malformed auth
+        let mode_c = Arc::clone(&mode);
+
+        let app = Router::new().route(
+            "/torrents.php",
+            get(move || {
+                let calls_c = Arc::clone(&calls_c);
+                let mode_c = Arc::clone(&mode_c);
+                async move {
+                    calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match mode_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        0 => (StatusCode::INTERNAL_SERVER_ERROR, "upstream 500".to_string()),
+                        1 => (
+                            StatusCode::OK,
+                            r#"{"AuthKey":"a","PassKey":"p","Movies":[]}"#.to_string(),
+                        ),
+                        _ => (
+                            StatusCode::BAD_REQUEST,
+                            "Malformed Api Credentials".to_string(),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = IndexerConfig {
+            id: "ptp-test".into(),
+            name: "PTP Test".into(),
+            kind: IndexerKind::Ptp,
+            url: format!("http://{addr}"),
+            api_user: Some(monarr_core::SecretString::new("user-1")),
+            api_key: Some(monarr_core::SecretString::new("key-2")),
+            burst: 20,
+            requests_per_minute: 600,
+            ..Default::default()
+        };
+        let hub = IndexerHub::from_configs(
+            &[cfg],
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
+        let mut rx = hub.events.subscribe();
+
+        // Two consecutive transient 500 failures must emit ONLY ONE unhealthy event.
+        let _ = hub.search(&SearchQuery::default()).await;
+        let _ = hub.search(&SearchQuery::default()).await;
+        let mut unhealthy_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                MonarrEvent::IndexerHealthChanged {
+                    healthy: false,
+                    ..
+                }
+            ) {
+                unhealthy_count += 1;
+            }
+        }
+        assert_eq!(unhealthy_count, 1, "repeated failures must not re-emit unhealthy");
+        assert_eq!(hub.list_status().await[0].consecutive_failures, 2);
+
+        // Recover -> emits exactly one healthy=true event.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = hub.search(&SearchQuery::default()).await;
+        let mut healthy_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MonarrEvent::IndexerHealthChanged { healthy: true, .. }) {
+                healthy_count += 1;
+            }
+        }
+        assert_eq!(healthy_count, 1);
+
+        // Permanent 400 Malformed Api Credentials -> immediately opens circuit for ~6h
+        // so subsequent searches do not hit the remote server or re-emit alerts.
+        let calls_before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let _ = hub.search(&SearchQuery::default()).await;
+        let _ = hub.search(&SearchQuery::default()).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before + 1,
+            "second search must be blocked by immediate 6h auth circuit breaker"
+        );
+        let st = hub.list_status().await;
+        let open_until = st[0]
+            .circuit_open_until
+            .expect("permanent auth failure must immediately open circuit");
+        assert!(
+            (open_until - Utc::now()).num_seconds() > 21_000,
+            "expected ~6h backoff, got {}s",
+            (open_until - Utc::now()).num_seconds()
+        );
+        let mut auth_unhealthy_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                MonarrEvent::IndexerHealthChanged {
+                    healthy: false,
+                    ..
+                }
+            ) {
+                auth_unhealthy_count += 1;
+            }
+        }
+        assert_eq!(auth_unhealthy_count, 1);
     }
 }

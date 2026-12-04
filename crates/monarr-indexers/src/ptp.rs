@@ -54,6 +54,12 @@ impl PtpAdapter {
                     self.cfg.id
                 ))
             })?;
+        if api_user == api_key {
+            return Err(MonarrError::Config(format!(
+                "PTP indexer '{}' has identical ApiUser and ApiKey — update `ptp.api_user` and `ptp.api_key` in Vault with distinct credentials from PTP Edit Profile -> Security",
+                self.cfg.id
+            )));
+        }
         Ok((api_user, api_key))
     }
 
@@ -68,6 +74,11 @@ impl PtpAdapter {
         if user.is_empty() || key.is_empty() {
             return Err(MonarrError::Config(
                 "PTP requires both ApiUser and ApiKey".to_string(),
+            ));
+        }
+        if user == key {
+            return Err(MonarrError::Config(
+                "PTP ApiUser and ApiKey cannot be identical — copy the distinct ApiUser and ApiKey from PTP Edit Profile -> Security".to_string(),
             ));
         }
         let base = base_url
@@ -877,5 +888,36 @@ mod tests {
         assert!(err.contains("HTTP 400"));
         assert!(err.contains("invalid key"));
         assert!(!err.contains("bad-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn ptp_rejects_identical_api_user_and_api_key_locally() {
+        let http = test_http();
+        let err = PtpAdapter::verify_credentials(
+            &http,
+            "duplicate-token-sSAo",
+            "duplicate-token-sSAo",
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot be identical"),
+            "unexpected error: {err}"
+        );
+
+        let mut cfg = make_cfg("http://127.0.0.1:1".into());
+        cfg.api_user = Some(SecretString::new("duplicate-token-sSAo"));
+        cfg.api_key = Some(SecretString::new("duplicate-token-sSAo"));
+        let search_err = PtpAdapter::new(cfg, http)
+            .search(&SearchQuery::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            search_err.contains("identical ApiUser and ApiKey"),
+            "unexpected search error: {search_err}"
+        );
     }
 }

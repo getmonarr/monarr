@@ -107,17 +107,32 @@ impl CircuitBreaker {
     }
 
     pub fn record_success(&self) {
+        let _ = self.record_success_changed();
+    }
+
+    /// Resets failure state and returns `true` iff this call transitioned the
+    /// breaker from unhealthy (`consecutive_failures > 0`) back to healthy (`0`).
+    pub fn record_success_changed(&self) -> bool {
         let mut st = self.inner.lock().expect("circuit lock");
+        let was_unhealthy = st.consecutive_failures > 0;
         st.consecutive_failures = 0;
         st.open_until = None;
         st.last_error = None;
+        was_unhealthy
     }
 
     pub fn record_failure(&self, err: impl Into<String>) -> Option<DateTime<Utc>> {
+        self.record_failure_transition(err).0
+    }
+
+    /// Records a failure and returns `(open_until, became_unhealthy)` where
+    /// `became_unhealthy` is `true` only on the atomic `0 -> 1` transition.
+    pub fn record_failure_transition(&self, err: impl Into<String>) -> (Option<DateTime<Utc>>, bool) {
         let mut st = self.inner.lock().expect("circuit lock");
+        let became_unhealthy = st.consecutive_failures == 0;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         st.last_error = Some(err.into());
-        if st.consecutive_failures >= st.threshold {
+        let open_until = if st.consecutive_failures >= st.threshold {
             let exp = st.consecutive_failures.saturating_sub(st.threshold).min(10);
             let secs = (st.base_backoff_secs.saturating_mul(1i64 << exp)).min(st.max_backoff_secs);
             let until = Utc::now() + ChronoDuration::seconds(secs);
@@ -125,7 +140,25 @@ impl CircuitBreaker {
             Some(until)
         } else {
             None
-        }
+        };
+        (open_until, became_unhealthy)
+    }
+
+    /// Records a permanent/configuration failure (e.g. HTTP 400/401/403 invalid credentials),
+    /// immediately opening the circuit for `backoff_secs` so Monarr does not hammer
+    /// private trackers on every RSS tick. Returns `(open_until, became_unhealthy)`.
+    pub fn record_permanent_failure_transition(
+        &self,
+        err: impl Into<String>,
+        backoff_secs: i64,
+    ) -> (DateTime<Utc>, bool) {
+        let mut st = self.inner.lock().expect("circuit lock");
+        let became_unhealthy = st.consecutive_failures == 0;
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        st.last_error = Some(err.into());
+        let until = Utc::now() + ChronoDuration::seconds(backoff_secs.max(60));
+        st.open_until = Some(until);
+        (until, became_unhealthy)
     }
 
     pub fn snapshot(&self) -> (u32, Option<DateTime<Utc>>, Option<String>) {

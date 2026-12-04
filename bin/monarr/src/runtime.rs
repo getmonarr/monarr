@@ -989,6 +989,7 @@ impl MonarrRuntime {
         let email_db = runtime.db.clone();
         tokio::spawn(async move {
             let mut rx = email_events.subscribe();
+            let mut alert_gate = EmailAlertGate::load_from_db(&email_db).await;
             loop {
                 tokio::select! {
                     _ = email_cancel.cancelled() => break,
@@ -1173,10 +1174,7 @@ impl MonarrRuntime {
                                 if !matches!(
                                     ev,
                                     monarr_core::MonarrEvent::FileImported { .. }
-                                        | monarr_core::MonarrEvent::IndexerHealthChanged {
-                                            healthy: false,
-                                            ..
-                                        }
+                                        | monarr_core::MonarrEvent::IndexerHealthChanged { .. }
                                         | monarr_core::MonarrEvent::ReleaseBlocklisted { .. }
                                         | monarr_core::MonarrEvent::GuardianAction {
                                             dry_run: false,
@@ -1188,8 +1186,21 @@ impl MonarrRuntime {
                                 }
                                 let email_cfg = email_cfg_handle.read().await.email.clone();
                                 if !email_cfg.enabled || !email_cfg.notify_on_events || email_cfg.notify_to.is_empty() {
+                                    if let monarr_core::MonarrEvent::IndexerHealthChanged {
+                                        ref indexer_id,
+                                        healthy: true,
+                                        ..
+                                    } = ev
+                                    {
+                                        alert_gate.mark_indexer_recovered(indexer_id);
+                                    }
                                     continue;
                                 }
+                                let now = chrono::Utc::now();
+                                if !alert_gate.should_send(&ev, now) {
+                                    continue;
+                                }
+                                alert_gate.persist_to_db(&email_db, now).await;
                                 let db_clone = email_db.clone();
                                 tokio::spawn(async move {
                                     let ctx = load_email_event_context(&db_clone, &ev).await;
@@ -8773,6 +8784,131 @@ async fn resolve_config_vault_placeholders(
     }
 }
 
+const EMAIL_ALERT_COOLDOWNS_KV_KEY: &str = "email_alert_cooldowns";
+const EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS: i64 = 6 * 3600;
+const EMAIL_REPEAT_EVENT_COOLDOWN_SECS: i64 = 15 * 60;
+const EMAIL_COOLDOWN_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// Defense-in-depth deduplication and cooldown gate for outbound event emails.
+///
+/// Guarantees an unhealthy or flapping indexer cannot flood the user's inbox
+/// across repeated RSS syncs or container restarts.
+#[derive(Debug, Default)]
+struct EmailAlertGate {
+    degraded_indexers: std::collections::HashSet<String>,
+    last_sent_utc: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+}
+
+impl EmailAlertGate {
+    async fn load_from_db(db: &Database) -> Self {
+        let mut gate = Self::default();
+        if let Ok(Some(Value::Object(map))) = db.get_kv(EMAIL_ALERT_COOLDOWNS_KV_KEY).await {
+            for (k, v) in map {
+                if let Some(ts) = v
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                {
+                    gate.last_sent_utc.insert(k, ts);
+                }
+            }
+        }
+        if let Ok(rows) = db.list_indexer_health().await {
+            for row in rows {
+                if row.consecutive_failures > 0 {
+                    let key = format!("indexer_degraded:{}", row.indexer_id);
+                    gate.degraded_indexers.insert(row.indexer_id);
+                    gate.last_sent_utc.entry(key).or_insert(row.updated_at);
+                }
+            }
+        }
+        gate
+    }
+
+    fn mark_indexer_recovered(&mut self, indexer_id: &str) {
+        self.degraded_indexers.remove(indexer_id);
+    }
+
+    fn should_send(
+        &mut self,
+        ev: &monarr_core::MonarrEvent,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        match ev {
+            monarr_core::MonarrEvent::IndexerHealthChanged {
+                indexer_id,
+                healthy: true,
+                ..
+            } => {
+                self.degraded_indexers.remove(indexer_id);
+                false
+            }
+            monarr_core::MonarrEvent::IndexerHealthChanged {
+                indexer_id,
+                healthy: false,
+                ..
+            } => {
+                if self.degraded_indexers.contains(indexer_id) {
+                    return false;
+                }
+                let key = format!("indexer_degraded:{indexer_id}");
+                self.degraded_indexers.insert(indexer_id.clone());
+                if let Some(prev) = self.last_sent_utc.get(&key) {
+                    if (now - *prev).num_seconds() < EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS {
+                        return false;
+                    }
+                }
+                self.last_sent_utc.insert(key, now);
+                true
+            }
+            monarr_core::MonarrEvent::ReleaseBlocklisted {
+                release_title,
+                reason,
+                ..
+            } => {
+                let key = format!("blocklist:{release_title}:{reason}");
+                if let Some(prev) = self.last_sent_utc.get(&key) {
+                    if (now - *prev).num_seconds() < EMAIL_REPEAT_EVENT_COOLDOWN_SECS {
+                        return false;
+                    }
+                }
+                self.last_sent_utc.insert(key, now);
+                true
+            }
+            monarr_core::MonarrEvent::GuardianAction {
+                info_hash,
+                action,
+                dry_run: false,
+                ..
+            } => {
+                let key = format!("guardian:{action}:{info_hash}");
+                if let Some(prev) = self.last_sent_utc.get(&key) {
+                    if (now - *prev).num_seconds() < EMAIL_REPEAT_EVENT_COOLDOWN_SECS {
+                        return false;
+                    }
+                }
+                self.last_sent_utc.insert(key, now);
+                true
+            }
+            monarr_core::MonarrEvent::FileImported { .. }
+            | monarr_core::MonarrEvent::IrcMentioned { .. } => true,
+            _ => false,
+        }
+    }
+
+    async fn persist_to_db(&mut self, db: &Database, now: chrono::DateTime<chrono::Utc>) {
+        self.last_sent_utc
+            .retain(|_, ts| (now - *ts).num_seconds() <= EMAIL_COOLDOWN_RETENTION_SECS);
+        let mut obj = serde_json::Map::with_capacity(self.last_sent_utc.len());
+        for (k, ts) in &self.last_sent_utc {
+            obj.insert(k.clone(), Value::String(ts.to_rfc3339()));
+        }
+        let _ = db
+            .set_kv(EMAIL_ALERT_COOLDOWNS_KV_KEY, &Value::Object(obj))
+            .await;
+    }
+}
+
 async fn load_email_event_context(
     db: &Database,
     ev: &monarr_core::MonarrEvent,
@@ -9527,5 +9663,61 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_tv, MonarrError::Policy(_)), "got {err_tv:?}");
+    }
+
+    #[tokio::test]
+    async fn email_alert_gate_suppresses_repeats_flaps_and_restart_spam() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let t0 = chrono::Utc::now();
+        let ev_down = monarr_core::MonarrEvent::IndexerHealthChanged {
+            indexer_id: "ptp-native".into(),
+            healthy: false,
+            reason: Some("HTTP 400 Bad Request: Malformed Api Credentials".into()),
+            at: t0,
+        };
+        let ev_up = monarr_core::MonarrEvent::IndexerHealthChanged {
+            indexer_id: "ptp-native".into(),
+            healthy: true,
+            reason: None,
+            at: t0,
+        };
+
+        let mut gate = EmailAlertGate::load_from_db(&db).await;
+        assert!(gate.should_send(&ev_down, t0), "first outage alerts once");
+        assert!(
+            !gate.should_send(&ev_down, t0 + chrono::Duration::minutes(15)),
+            "repeat outage suppressed"
+        );
+
+        // Flapping back up and down inside the 6h cooldown must not re-email.
+        assert!(!gate.should_send(&ev_up, t0 + chrono::Duration::minutes(20)));
+        assert!(
+            !gate.should_send(&ev_down, t0 + chrono::Duration::minutes(30)),
+            "flapping inside cooldown suppressed"
+        );
+        gate.persist_to_db(&db, t0).await;
+
+        // Simulate container restart while ptp-native is already unhealthy in DB:
+        // must NOT send another alert on restart.
+        db.record_indexer_result(
+            "ptp-native",
+            false,
+            Some("HTTP 400 Bad Request: Malformed Api Credentials".into()),
+            None,
+        )
+        .await
+        .expect("record indexer failure");
+        let mut reloaded = EmailAlertGate::load_from_db(&db).await;
+        assert!(
+            !reloaded.should_send(&ev_down, t0 + chrono::Duration::hours(1)),
+            "restarted instance must not resend alert for already-degraded indexer"
+        );
+
+        // Once recovered AND past cooldown, a genuine new outage alerts again.
+        assert!(!reloaded.should_send(&ev_up, t0 + chrono::Duration::hours(7)));
+        assert!(
+            reloaded.should_send(&ev_down, t0 + chrono::Duration::hours(7)),
+            "new outage after recovery + cooldown should alert"
+        );
     }
 }
