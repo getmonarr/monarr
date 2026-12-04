@@ -1332,13 +1332,41 @@ fn normalize_route_path(path: &str) -> String {
             && seg.bytes().filter(|b| *b == b'-').count() == 4
             && seg.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         let is_hex_id = seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_digits || is_uuid || is_hex_id {
+        let is_incident_id = seg.starts_with("inc-") && seg.len() > 4;
+        if is_digits || is_uuid || is_hex_id || is_incident_id {
             parts.push(":id");
         } else {
             parts.push(seg);
         }
     }
     truncate_ascii(&format!("/{}", parts.join("/")), 120)
+}
+
+fn slow_threshold_ms_for_path(norm_path: &str) -> u64 {
+    if norm_path.starts_with("/api/v1/assistant/") {
+        60_000
+    } else if norm_path == "/api/v1/guardian/btn-intel"
+        || norm_path == "/api/v1/guardian/audit"
+        || norm_path == "/api/v1/search"
+        || norm_path.ends_with("/interactive-search")
+    {
+        10_000
+    } else {
+        3_000
+    }
+}
+
+fn should_capture_http_site_error(norm_path: &str, status: u16) -> bool {
+    if norm_path == "/api/v1/assistant/auth/submit"
+        || norm_path == "/api/v1/assistant/auth/start"
+        || norm_path == "/api/v1/onboarding/test-summary"
+    {
+        return false;
+    }
+    if status < 500 && norm_path.starts_with("/api/v1/assistant/") {
+        return false;
+    }
+    true
 }
 
 fn read_linux_rss_bytes() -> Option<u64> {
@@ -1360,20 +1388,9 @@ async fn web_telemetry_middleware(
     let status = resp.status().as_u16();
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
-    let slow_threshold_ms: u64 = {
-        let norm_path = normalize_route_path(&path);
-        if norm_path == "/api/v1/guardian/btn-intel"
-            || norm_path == "/api/v1/guardian/audit"
-            || norm_path == "/api/v1/search"
-            || norm_path.ends_with("/interactive-search")
-        {
-            10_000
-        } else {
-            3_000
-        }
-    };
+    let norm_path = normalize_route_path(&path);
+    let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path);
     if status >= 500 || duration_ms >= slow_threshold_ms {
-        let norm_path = normalize_route_path(&path);
         warn!(
             method = %method,
             path = %norm_path,
@@ -1381,10 +1398,7 @@ async fn web_telemetry_middleware(
             duration_ms,
             "monarr-web flagged slow or 5xx HTTP response"
         );
-        if norm_path != "/api/v1/assistant/auth/submit"
-            && norm_path != "/api/v1/assistant/auth/start"
-            && norm_path != "/api/v1/onboarding/test-summary"
-        {
+        if should_capture_http_site_error(&norm_path, status) {
             let sev = if status >= 500 { "error" } else { "warning" };
             let msg = if status >= 500 {
                 format!("HTTP {status} on {method} {norm_path} ({duration_ms}ms)")
@@ -11692,5 +11706,41 @@ mod tests {
         ] {
             assert!(ids.contains(&expected), "missing check id {expected}");
         }
+    }
+
+    #[test]
+    fn normalize_route_path_and_assistant_telemetry_exemptions() {
+        assert_eq!(
+            normalize_route_path(
+                "/api/v1/assistant/incidents/inc-1796351322265-b82d85/verification"
+            ),
+            "/api/v1/assistant/incidents/:id/verification"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/assistant/incidents/inc-1/merge"),
+            "/api/v1/assistant/incidents/:id/merge"
+        );
+        assert_eq!(
+            slow_threshold_ms_for_path("/api/v1/assistant/incidents/:id/verification"),
+            60_000
+        );
+        assert_eq!(slow_threshold_ms_for_path("/api/v1/library"), 3_000);
+        assert!(!should_capture_http_site_error(
+            "/api/v1/assistant/incidents/:id/verification",
+            200
+        ));
+        assert!(!should_capture_http_site_error(
+            "/api/v1/assistant/incidents/:id/merge",
+            200
+        ));
+        assert!(should_capture_http_site_error(
+            "/api/v1/assistant/incidents/:id/verification",
+            502
+        ));
+        assert!(!should_capture_http_site_error(
+            "/api/v1/assistant/auth/start",
+            500
+        ));
+        assert!(should_capture_http_site_error("/api/v1/library", 200));
     }
 }
