@@ -7,12 +7,14 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const TELEMETRY_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SECURITY_EVENTS: usize = 200;
+const RESUME_PERMS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BtSecurityEvent {
@@ -459,6 +461,84 @@ pub fn check_resume_file_permissions(resume_dir: &Path) -> bool {
     {
         let _ = resume_dir;
         true
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResumePermissionsState {
+    last_ok: bool,
+    checked_at: Option<Instant>,
+    refreshing: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResumePermissionsCache {
+    state: Arc<Mutex<ResumePermissionsState>>,
+}
+
+impl ResumePermissionsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return cached resume-directory permission status, refreshing off the async executor
+    /// via `spawn_blocking` on cold start or once the TTL has elapsed (stale-while-revalidate).
+    pub async fn check(&self, resume_dir: PathBuf) -> bool {
+        let now = Instant::now();
+        enum Action {
+            Return(bool),
+            ColdStart,
+            StaleRefresh(bool),
+        }
+
+        let action = match self.state.lock() {
+            Ok(mut st) => match st.checked_at {
+                None => Action::ColdStart,
+                Some(checked_at)
+                    if now.saturating_duration_since(checked_at) < RESUME_PERMS_CACHE_TTL =>
+                {
+                    Action::Return(st.last_ok)
+                }
+                Some(_) => {
+                    if !st.refreshing {
+                        st.refreshing = true;
+                        Action::StaleRefresh(st.last_ok)
+                    } else {
+                        Action::Return(st.last_ok)
+                    }
+                }
+            },
+            Err(_) => Action::ColdStart,
+        };
+
+        match action {
+            Action::Return(ok) => ok,
+            Action::ColdStart => {
+                let ok = tokio::task::spawn_blocking(move || {
+                    check_resume_file_permissions(&resume_dir)
+                })
+                .await
+                .unwrap_or(true);
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_ok = ok;
+                    st.checked_at = Some(Instant::now());
+                    st.refreshing = false;
+                }
+                ok
+            }
+            Action::StaleRefresh(stale_ok) => {
+                let state = Arc::clone(&self.state);
+                tokio::task::spawn_blocking(move || {
+                    let ok = check_resume_file_permissions(&resume_dir);
+                    if let Ok(mut st) = state.lock() {
+                        st.last_ok = ok;
+                        st.checked_at = Some(Instant::now());
+                        st.refreshing = false;
+                    }
+                });
+                stale_ok
+            }
+        }
     }
 }
 

@@ -43,9 +43,9 @@ use std::time::{Duration, Instant};
 use storage_io::{Bitfield, DiskIoEngine, PieceMap};
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_security_event_jsonl, append_telemetry_jsonl, check_resume_file_permissions,
-    read_process_rss_bytes, BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent,
-    BtTelemetryCounters, BtTorrentTelemetry,
+    append_security_event_jsonl, append_telemetry_jsonl, read_process_rss_bytes,
+    BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent, BtTelemetryCounters,
+    BtTorrentTelemetry, ResumePermissionsCache,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,7 @@ pub struct NativeBtEngine {
     disk: DiskIoEngine,
     entries: Arc<RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
     telemetry: Arc<BtTelemetryCounters>,
+    resume_perms_cache: ResumePermissionsCache,
     dials: Arc<dials::BtTuningDials>,
     controller: Arc<controller::BtTuningController>,
     coordinator: SwarmCoordinator,
@@ -128,6 +129,7 @@ impl NativeBtEngine {
             disk,
             entries,
             telemetry,
+            resume_perms_cache: ResumePermissionsCache::new(),
             dials,
             controller,
             coordinator,
@@ -350,7 +352,10 @@ impl NativeBtEngine {
         let mut completed_fired_at_most_once = true;
         let mut min_interval_respected = true;
         let mut persistent_session_key_verified = true;
-        let file_permissions_0600 = check_resume_file_permissions(&self.cfg.resume_dir);
+        let file_permissions_0600 = self
+            .resume_perms_cache
+            .check(self.cfg.resume_dir.clone())
+            .await;
         let mut violations = Vec::new();
 
         if !dht_socket_closed_when_strict {
@@ -1398,7 +1403,11 @@ impl Module for NativeBtEngine {
                     self.coordinator.stop_dht();
                     self.flush_stopped_announces().await;
                     let final_snap = self.telemetry_snapshot().await;
-                    let _ = append_telemetry_jsonl(&self.cfg.resume_dir, &final_snap);
+                    let resume_dir = self.cfg.resume_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        append_telemetry_jsonl(&resume_dir, &final_snap)
+                    })
+                    .await;
                     break;
                 }
                 _ = ticker.tick() => {
@@ -1441,8 +1450,19 @@ impl Module for NativeBtEngine {
                 }
                 _ = telemetry_ticker.tick() => {
                     let snap = self.telemetry_snapshot().await;
-                    if let Err(e) = append_telemetry_jsonl(&self.cfg.resume_dir, &snap) {
-                        warn!(error = %e, "failed to append native_bt telemetry snapshot");
+                    let resume_dir = self.cfg.resume_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        append_telemetry_jsonl(&resume_dir, &snap)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!(error = %e, "failed to append native_bt telemetry snapshot");
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "native_bt telemetry append task failed");
+                        }
                     }
                 }
             }
