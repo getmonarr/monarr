@@ -303,10 +303,21 @@ def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api
     if not (os.path.isfile(zig_cc) and os.path.isfile(zig_ar)):
         raise RuntimeError("Missing scripts/zig-cc-x86_64-musl or scripts/zig-ar-x86_64-musl")
 
+    rc_sr, sysroot_out, _ = run_cmd(["rustc", "--print", "sysroot"], timeout=15)
+    rc_vv, vv_out, _ = run_cmd(["rustc", "-vV"], timeout=15)
+    host_triple = ""
+    for line in (vv_out or "").splitlines():
+        if line.startswith("host:"):
+            host_triple = line.split(":", 1)[1].strip()
+            break
+    rust_lld = os.path.join((sysroot_out or "").strip(), "lib", "rustlib", host_triple, "bin", "rust-lld")
+    if rc_sr != 0 or rc_vv != 0 or not os.path.isfile(rust_lld):
+        raise RuntimeError(f"Could not locate rust-lld at {rust_lld}")
+
     build_env = os.environ.copy()
     build_env["CC_x86_64_unknown_linux_musl"] = zig_cc
     build_env["AR_x86_64_unknown_linux_musl"] = zig_ar
-    build_env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", None)
+    build_env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = rust_lld
     build_env["RUSTFLAGS"] = "-C linker-flavor=ld.lld -C target-feature=+crt-static"
     build_env["CARGO_TARGET_DIR"] = os.path.join(repo_dir, "target")
     build_env["MONARR_GIT_SHA"] = target_sha[:12]
