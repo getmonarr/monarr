@@ -38,6 +38,72 @@ const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sq
 const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
 const MIGRATION_0017: &str = include_str!("../migrations/0017_burnin_indexes.sql");
 const MIGRATION_0018: &str = include_str!("../migrations/0018_burnin_wave7_indexes.sql");
+const MIGRATION_0019: &str = include_str!("../migrations/0019_recyclarr_trash_policy.sql");
+const MIGRATION_0020: &str = include_str!("../migrations/0020_import_lists_and_mediainfo.sql");
+const MIGRATION_0021: &str = include_str!("../migrations/0021_bazarr_and_postprocess_worker.sql");
+const MIGRATION_0022: &str = include_str!("../migrations/0022_seerr_auth_notifications.sql");
+const MIGRATION_0023: &str = include_str!("../migrations/0023_autobrr_parity.sql");
+const MIGRATION_0024: &str = include_str!("../migrations/0024_crossseed_state.sql");
+const MIGRATION_0025: &str = include_str!("../migrations/0025_guardian_automation.sql");
+const MIGRATION_0026: &str = include_str!("../migrations/0026_ytdl_sub_parity.sql");
+const MIGRATION_0027: &str = include_str!("../migrations/0027_kometa_collections_overlays.sql");
+const MIGRATION_0028: &str = include_str!("../migrations/0028_bt_native_ops.sql");
+const MIGRATION_0029: &str = include_str!("../migrations/0029_indexer_telemetry.sql");
+
+fn existing_table_columns(
+    conn: &Connection,
+    table: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut existing = std::collections::HashSet::new();
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    for col in rows {
+        existing.insert(col.map_err(|e| MonarrError::Database(e.to_string()))?);
+    }
+    Ok(existing)
+}
+
+fn ensure_table_columns(
+    conn: &Connection,
+    migration_label: &str,
+    table: &str,
+    cols: &[(&str, &str)],
+) -> Result<()> {
+    let existing = existing_table_columns(conn, table)?;
+    for (col, ddl) in cols {
+        if !existing.contains(*col) {
+            conn.execute(ddl, []).map_err(|e| {
+                MonarrError::Database(format!("{migration_label} {table}.{col} failed: {e}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn migration_applied(conn: &Connection, version: i64) -> Result<bool> {
+    let applied: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            params![version],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(applied.is_some())
+}
+
+fn mark_migration_applied(conn: &Connection, version: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        params![version, Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -850,6 +916,545 @@ impl Database {
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
+        if !migration_applied(conn, 19)? {
+            conn.execute_batch(MIGRATION_0019)
+                .map_err(|e| MonarrError::Database(format!("migration 0019 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0019",
+                "custom_formats",
+                &[
+                    ("trash_id", "ALTER TABLE custom_formats ADD COLUMN trash_id TEXT"),
+                    (
+                        "default_score",
+                        "ALTER TABLE custom_formats ADD COLUMN default_score INTEGER",
+                    ),
+                    (
+                        "managed_by",
+                        "ALTER TABLE custom_formats ADD COLUMN managed_by TEXT NOT NULL DEFAULT 'user'",
+                    ),
+                    (
+                        "trash_scores_json",
+                        "ALTER TABLE custom_formats ADD COLUMN trash_scores_json TEXT NOT NULL DEFAULT '{}'",
+                    ),
+                ],
+            )?;
+            ensure_table_columns(
+                conn,
+                "migration 0019",
+                "quality_profiles",
+                &[
+                    ("trash_id", "ALTER TABLE quality_profiles ADD COLUMN trash_id TEXT"),
+                    ("score_set", "ALTER TABLE quality_profiles ADD COLUMN score_set TEXT"),
+                    (
+                        "managed_by",
+                        "ALTER TABLE quality_profiles ADD COLUMN managed_by TEXT NOT NULL DEFAULT 'user'",
+                    ),
+                ],
+            )?;
+            ensure_table_columns(
+                conn,
+                "migration 0019",
+                "policy_sync_state",
+                &[
+                    ("tree_sha", "ALTER TABLE policy_sync_state ADD COLUMN tree_sha TEXT"),
+                    (
+                        "file_shas_json",
+                        "ALTER TABLE policy_sync_state ADD COLUMN file_shas_json TEXT NOT NULL DEFAULT '{}'",
+                    ),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_formats_kind_trash_id
+                     ON custom_formats(kind, trash_id) WHERE trash_id IS NOT NULL;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_quality_profiles_kind_trash_id
+                     ON quality_profiles(kind, trash_id) WHERE trash_id IS NOT NULL;",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0019 indexes failed: {e}")))?;
+            mark_migration_applied(conn, 19)?;
+        }
+
+        if !migration_applied(conn, 20)? {
+            conn.execute_batch(MIGRATION_0020)
+                .map_err(|e| MonarrError::Database(format!("migration 0020 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0020",
+                "media_file_details",
+                &[
+                    (
+                        "mediainfo_json",
+                        "ALTER TABLE media_file_details ADD COLUMN mediainfo_json TEXT",
+                    ),
+                    (
+                        "mediainfo_probed_at",
+                        "ALTER TABLE media_file_details ADD COLUMN mediainfo_probed_at TEXT",
+                    ),
+                    (
+                        "mediainfo_fingerprint",
+                        "ALTER TABLE media_file_details ADD COLUMN mediainfo_fingerprint TEXT",
+                    ),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_mfd_mediainfo_probed
+                     ON media_file_details(mediainfo_probed_at);",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0020 index failed: {e}")))?;
+            mark_migration_applied(conn, 20)?;
+        }
+
+        if !migration_applied(conn, 21)? {
+            let pp_cols = existing_table_columns(conn, "postprocess_jobs")?;
+            if !pp_cols.contains("lease_owner") {
+                conn.execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     DROP TABLE IF EXISTS postprocess_jobs_v2;
+                     CREATE TABLE postprocess_jobs_v2 (
+                         id                 TEXT PRIMARY KEY,
+                         module_id          TEXT NOT NULL,
+                         catalog_item_id    TEXT REFERENCES catalog_items(id) ON DELETE CASCADE,
+                         media_file_id      TEXT REFERENCES media_files(id) ON DELETE CASCADE,
+                         job_kind           TEXT NOT NULL,
+                         status             TEXT NOT NULL,
+                         priority           INTEGER NOT NULL DEFAULT 50,
+                         attempts           INTEGER NOT NULL DEFAULT 0,
+                         max_attempts       INTEGER NOT NULL DEFAULT 5,
+                         next_run_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                         started_at         TEXT,
+                         finished_at        TEXT,
+                         lease_owner        TEXT,
+                         lease_expires_at   TEXT,
+                         last_error         TEXT,
+                         inode_lock_checked INTEGER NOT NULL DEFAULT 1,
+                         dry_run            INTEGER NOT NULL DEFAULT 1,
+                         detail_json        TEXT NOT NULL DEFAULT '{}',
+                         result_json        TEXT NOT NULL DEFAULT '{}',
+                         created_at         TEXT NOT NULL,
+                         updated_at         TEXT NOT NULL
+                     );
+                     INSERT INTO postprocess_jobs_v2 (
+                         id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                         priority, attempts, max_attempts, next_run_at,
+                         inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     )
+                     SELECT
+                         id,
+                         module_id,
+                         CASE WHEN catalog_item_id IS NOT NULL AND EXISTS (SELECT 1 FROM catalog_items ci WHERE ci.id = postprocess_jobs.catalog_item_id)
+                              THEN catalog_item_id ELSE NULL END,
+                         CASE WHEN media_file_id IS NOT NULL AND EXISTS (SELECT 1 FROM media_files mf WHERE mf.id = postprocess_jobs.media_file_id)
+                              THEN media_file_id ELSE NULL END,
+                         job_kind,
+                         status,
+                         50,
+                         0,
+                         5,
+                         created_at,
+                         inode_lock_checked,
+                         dry_run,
+                         detail_json,
+                         '{}',
+                         created_at,
+                         updated_at
+                     FROM postprocess_jobs;
+                     DROP TABLE postprocess_jobs;
+                     ALTER TABLE postprocess_jobs_v2 RENAME TO postprocess_jobs;
+                     CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_claim
+                         ON postprocess_jobs(status, dry_run, next_run_at, priority DESC, created_at ASC);
+                     CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_module_status
+                         ON postprocess_jobs(module_id, status, updated_at DESC);
+                     CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_item
+                         ON postprocess_jobs(catalog_item_id);
+                     CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_lease
+                         ON postprocess_jobs(status, lease_expires_at);
+                     PRAGMA foreign_keys = ON;",
+                )
+                .map_err(|e| MonarrError::Database(format!("migration 0021 postprocess_jobs rebuild failed: {e}")))?;
+            }
+            conn.execute_batch(MIGRATION_0021)
+                .map_err(|e| MonarrError::Database(format!("migration 0021 failed: {e}")))?;
+            mark_migration_applied(conn, 21)?;
+        }
+
+        if !migration_applied(conn, 22)? {
+            conn.execute_batch(MIGRATION_0022)
+                .map_err(|e| MonarrError::Database(format!("migration 0022 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0022",
+                "media_requests",
+                &[
+                    ("user_id", "ALTER TABLE media_requests ADD COLUMN user_id TEXT"),
+                    (
+                        "is_4k",
+                        "ALTER TABLE media_requests ADD COLUMN is_4k INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "approved_by",
+                        "ALTER TABLE media_requests ADD COLUMN approved_by TEXT",
+                    ),
+                    (
+                        "declined_reason",
+                        "ALTER TABLE media_requests ADD COLUMN declined_reason TEXT",
+                    ),
+                    (
+                        "media_status",
+                        "ALTER TABLE media_requests ADD COLUMN media_status TEXT NOT NULL DEFAULT 'pending'",
+                    ),
+                    (
+                        "seasons_available_json",
+                        "ALTER TABLE media_requests ADD COLUMN seasons_available_json TEXT NOT NULL DEFAULT '[]'",
+                    ),
+                    (
+                        "plex_rating_key",
+                        "ALTER TABLE media_requests ADD COLUMN plex_rating_key TEXT",
+                    ),
+                    (
+                        "poster_url",
+                        "ALTER TABLE media_requests ADD COLUMN poster_url TEXT",
+                    ),
+                    ("year", "ALTER TABLE media_requests ADD COLUMN year INTEGER"),
+                ],
+            )?;
+            ensure_table_columns(
+                conn,
+                "migration 0022",
+                "notification_channels",
+                &[
+                    (
+                        "vault_secret_key",
+                        "ALTER TABLE notification_channels ADD COLUMN vault_secret_key TEXT",
+                    ),
+                    (
+                        "config_json",
+                        "ALTER TABLE notification_channels ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
+                    ),
+                    (
+                        "rate_limit_rpm",
+                        "ALTER TABLE notification_channels ADD COLUMN rate_limit_rpm INTEGER NOT NULL DEFAULT 30",
+                    ),
+                    (
+                        "min_severity",
+                        "ALTER TABLE notification_channels ADD COLUMN min_severity TEXT NOT NULL DEFAULT 'info'",
+                    ),
+                    (
+                        "include_tags_json",
+                        "ALTER TABLE notification_channels ADD COLUMN include_tags_json TEXT NOT NULL DEFAULT '[]'",
+                    ),
+                    (
+                        "last_success_at",
+                        "ALTER TABLE notification_channels ADD COLUMN last_success_at TEXT",
+                    ),
+                    (
+                        "last_error",
+                        "ALTER TABLE notification_channels ADD COLUMN last_error TEXT",
+                    ),
+                    (
+                        "consecutive_failures",
+                        "ALTER TABLE notification_channels ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "created_at",
+                        "ALTER TABLE notification_channels ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
+                    ),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_media_requests_user_kind_created
+                     ON media_requests(user_id, kind, created_at);
+                 CREATE INDEX IF NOT EXISTS idx_media_requests_tmdb_4k
+                     ON media_requests(kind, tmdb_id, is_4k);",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0022 indexes failed: {e}")))?;
+            mark_migration_applied(conn, 22)?;
+        }
+
+        if !migration_applied(conn, 23)? {
+            conn.execute_batch(MIGRATION_0023)
+                .map_err(|e| MonarrError::Database(format!("migration 0023 failed: {e}")))?;
+            mark_migration_applied(conn, 23)?;
+        }
+
+        if !migration_applied(conn, 24)? {
+            ensure_table_columns(
+                conn,
+                "migration 0024",
+                "crossseed_records",
+                &[
+                    (
+                        "candidate_name",
+                        "ALTER TABLE crossseed_records ADD COLUMN candidate_name TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "source_path",
+                        "ALTER TABLE crossseed_records ADD COLUMN source_path TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "link_type",
+                        "ALTER TABLE crossseed_records ADD COLUMN link_type TEXT NOT NULL DEFAULT 'hardlink_strict'",
+                    ),
+                    (
+                        "match_mode",
+                        "ALTER TABLE crossseed_records ADD COLUMN match_mode TEXT NOT NULL DEFAULT 'strict'",
+                    ),
+                    (
+                        "trigger_source",
+                        "ALTER TABLE crossseed_records ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual'",
+                    ),
+                    (
+                        "matched_files",
+                        "ALTER TABLE crossseed_records ADD COLUMN matched_files INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "total_files",
+                        "ALTER TABLE crossseed_records ADD COLUMN total_files INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "partial_match",
+                        "ALTER TABLE crossseed_records ADD COLUMN partial_match INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "missing_bytes",
+                        "ALTER TABLE crossseed_records ADD COLUMN missing_bytes INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "reason",
+                        "ALTER TABLE crossseed_records ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+                    ),
+                ],
+            )?;
+            conn.execute_batch(MIGRATION_0024)
+                .map_err(|e| MonarrError::Database(format!("migration 0024 failed: {e}")))?;
+            mark_migration_applied(conn, 24)?;
+        }
+
+        if !migration_applied(conn, 25)? {
+            conn.execute_batch(MIGRATION_0025)
+                .map_err(|e| MonarrError::Database(format!("migration 0025 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0025",
+                "retention_rules",
+                &[
+                    (
+                        "use_recycle_bin",
+                        "ALTER TABLE retention_rules ADD COLUMN use_recycle_bin INTEGER NOT NULL DEFAULT 1",
+                    ),
+                    (
+                        "last_evaluated_at",
+                        "ALTER TABLE retention_rules ADD COLUMN last_evaluated_at TEXT",
+                    ),
+                ],
+            )?;
+            mark_migration_applied(conn, 25)?;
+        }
+
+        if !migration_applied(conn, 26)? {
+            conn.execute_batch(MIGRATION_0026)
+                .map_err(|e| MonarrError::Database(format!("migration 0026 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0026",
+                "youtube_channels",
+                &[
+                    (
+                        "preset_id",
+                        "ALTER TABLE youtube_channels ADD COLUMN preset_id TEXT REFERENCES youtube_presets(id) ON DELETE SET NULL",
+                    ),
+                    (
+                        "source_kind",
+                        "ALTER TABLE youtube_channels ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'channel'",
+                    ),
+                    (
+                        "playlist_id",
+                        "ALTER TABLE youtube_channels ADD COLUMN playlist_id TEXT",
+                    ),
+                    (
+                        "playlist_url",
+                        "ALTER TABLE youtube_channels ADD COLUMN playlist_url TEXT",
+                    ),
+                    (
+                        "video_codec_override",
+                        "ALTER TABLE youtube_channels ADD COLUMN video_codec_override TEXT",
+                    ),
+                    (
+                        "audio_format_override",
+                        "ALTER TABLE youtube_channels ADD COLUMN audio_format_override TEXT",
+                    ),
+                    (
+                        "folder_template_override",
+                        "ALTER TABLE youtube_channels ADD COLUMN folder_template_override TEXT",
+                    ),
+                    (
+                        "season_folder_template_override",
+                        "ALTER TABLE youtube_channels ADD COLUMN season_folder_template_override TEXT",
+                    ),
+                    (
+                        "filename_template_override",
+                        "ALTER TABLE youtube_channels ADD COLUMN filename_template_override TEXT",
+                    ),
+                    (
+                        "episode_numbering_mode",
+                        "ALTER TABLE youtube_channels ADD COLUMN episode_numbering_mode TEXT",
+                    ),
+                    (
+                        "download_artwork",
+                        "ALTER TABLE youtube_channels ADD COLUMN download_artwork INTEGER",
+                    ),
+                    (
+                        "fanart_url",
+                        "ALTER TABLE youtube_channels ADD COLUMN fanart_url TEXT",
+                    ),
+                    (
+                        "plex_section_key",
+                        "ALTER TABLE youtube_channels ADD COLUMN plex_section_key TEXT",
+                    ),
+                    (
+                        "custom_format_selector",
+                        "ALTER TABLE youtube_channels ADD COLUMN custom_format_selector TEXT",
+                    ),
+                ],
+            )?;
+            ensure_table_columns(
+                conn,
+                "migration 0026",
+                "youtube_videos",
+                &[
+                    (
+                        "playlist_index",
+                        "ALTER TABLE youtube_videos ADD COLUMN playlist_index INTEGER",
+                    ),
+                    (
+                        "season_number",
+                        "ALTER TABLE youtube_videos ADD COLUMN season_number INTEGER",
+                    ),
+                    (
+                        "episode_number",
+                        "ALTER TABLE youtube_videos ADD COLUMN episode_number INTEGER",
+                    ),
+                    (
+                        "video_codec",
+                        "ALTER TABLE youtube_videos ADD COLUMN video_codec TEXT",
+                    ),
+                    (
+                        "audio_codec",
+                        "ALTER TABLE youtube_videos ADD COLUMN audio_codec TEXT",
+                    ),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_youtube_channels_preset
+                     ON youtube_channels(preset_id);
+                 CREATE INDEX IF NOT EXISTS idx_youtube_channels_source_kind
+                     ON youtube_channels(source_kind, download_enabled);
+                 CREATE INDEX IF NOT EXISTS idx_youtube_videos_channel_season
+                     ON youtube_videos(channel_id, season_number, episode_number);",
+            )
+            .map_err(|e| MonarrError::Database(format!("migration 0026 indexes failed: {e}")))?;
+            mark_migration_applied(conn, 26)?;
+        }
+
+        if !migration_applied(conn, 27)? {
+            conn.execute_batch(MIGRATION_0027)
+                .map_err(|e| MonarrError::Database(format!("migration 0027 failed: {e}")))?;
+            mark_migration_applied(conn, 27)?;
+        }
+
+        if !migration_applied(conn, 28)? {
+            conn.execute_batch(MIGRATION_0028)
+                .map_err(|e| MonarrError::Database(format!("migration 0028 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0028",
+                "transfers",
+                &[
+                    (
+                        "tags_json",
+                        "ALTER TABLE transfers ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+                    ),
+                    (
+                        "info_hash_v2",
+                        "ALTER TABLE transfers ADD COLUMN info_hash_v2 TEXT",
+                    ),
+                    (
+                        "client_state",
+                        "ALTER TABLE transfers ADD COLUMN client_state TEXT",
+                    ),
+                    (
+                        "queue_position",
+                        "ALTER TABLE transfers ADD COLUMN queue_position INTEGER",
+                    ),
+                    ("ratio_limit", "ALTER TABLE transfers ADD COLUMN ratio_limit REAL"),
+                    (
+                        "seeding_time_limit_mins",
+                        "ALTER TABLE transfers ADD COLUMN seeding_time_limit_mins INTEGER",
+                    ),
+                    (
+                        "inactive_seeding_time_limit_mins",
+                        "ALTER TABLE transfers ADD COLUMN inactive_seeding_time_limit_mins INTEGER",
+                    ),
+                    (
+                        "last_activity_at",
+                        "ALTER TABLE transfers ADD COLUMN last_activity_at TEXT",
+                    ),
+                ],
+            )?;
+            mark_migration_applied(conn, 28)?;
+        }
+
+        if !migration_applied(conn, 29)? {
+            conn.execute_batch(MIGRATION_0029)
+                .map_err(|e| MonarrError::Database(format!("migration 0029 failed: {e}")))?;
+            ensure_table_columns(
+                conn,
+                "migration 0029",
+                "indexer_health",
+                &[
+                    (
+                        "total_grabs",
+                        "ALTER TABLE indexer_health ADD COLUMN total_grabs INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "total_downloads",
+                        "ALTER TABLE indexer_health ADD COLUMN total_downloads INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "avg_response_ms",
+                        "ALTER TABLE indexer_health ADD COLUMN avg_response_ms INTEGER NOT NULL DEFAULT 0",
+                    ),
+                    (
+                        "last_response_ms",
+                        "ALTER TABLE indexer_health ADD COLUMN last_response_ms INTEGER",
+                    ),
+                    (
+                        "last_grab_at",
+                        "ALTER TABLE indexer_health ADD COLUMN last_grab_at TEXT",
+                    ),
+                ],
+            )?;
+            ensure_table_columns(
+                conn,
+                "migration 0029",
+                "native_indexers",
+                &[
+                    (
+                        "seed_ratio",
+                        "ALTER TABLE native_indexers ADD COLUMN seed_ratio REAL",
+                    ),
+                    (
+                        "seed_time_mins",
+                        "ALTER TABLE native_indexers ADD COLUMN seed_time_mins INTEGER",
+                    ),
+                    (
+                        "flaresolverr_enabled",
+                        "ALTER TABLE native_indexers ADD COLUMN flaresolverr_enabled INTEGER NOT NULL DEFAULT 0",
+                    ),
+                ],
+            )?;
+            mark_migration_applied(conn, 29)?;
         }
 
         conn.execute_batch(
@@ -1715,6 +2320,11 @@ impl Database {
                                 .ok()
                         }),
                         files: Vec::new(),
+                        last_activity_at: None,
+                        ratio_limit: None,
+                        seeding_time_limit_mins: None,
+                        inactive_seeding_time_limit_mins: None,
+                        client_state: None,
                     })
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3156,11 +3766,11 @@ impl Database {
     ) -> Result<Vec<PostprocessJobRow>> {
         self.with_conn(move |conn| {
             let sql = if item_filter.is_some() {
-                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                "SELECT id, module_id, COALESCE(catalog_item_id, ''), media_file_id, job_kind, status,
                         inode_lock_checked, dry_run, detail_json, created_at, updated_at
                  FROM postprocess_jobs WHERE catalog_item_id = ?1 ORDER BY updated_at DESC"
             } else {
-                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                "SELECT id, module_id, COALESCE(catalog_item_id, ''), media_file_id, job_kind, status,
                         inode_lock_checked, dry_run, detail_json, created_at, updated_at
                  FROM postprocess_jobs ORDER BY updated_at DESC"
             };
@@ -3269,6 +3879,21 @@ impl Database {
                         updated_at: DateTime::parse_from_rfc3339(&updated_s)
                             .map(|d| d.with_timezone(&Utc))
                             .unwrap_or_else(|_| Utc::now()),
+                        user_id: None,
+                        tmdb_id: None,
+                        tvdb_id: None,
+                        season_numbers: None,
+                        seasons_available: Vec::new(),
+                        quality_profile: None,
+                        root_path: None,
+                        is_4k: false,
+                        note: None,
+                        approved_by: None,
+                        declined_reason: None,
+                        media_status: "pending".to_string(),
+                        plex_rating_key: None,
+                        poster_url: None,
+                        year: None,
                     })
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -6381,6 +7006,21 @@ fn map_media_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaReque
         updated_at: DateTime::parse_from_rfc3339(&updated_s)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
+        user_id: None,
+        tmdb_id: None,
+        tvdb_id: None,
+        season_numbers: None,
+        seasons_available: Vec::new(),
+        quality_profile: None,
+        root_path: None,
+        is_4k: false,
+        note: None,
+        approved_by: None,
+        declined_reason: None,
+        media_status: "pending".to_string(),
+        plex_rating_key: None,
+        poster_url: None,
+        year: None,
     })
 }
 
@@ -7682,6 +8322,21 @@ mod tests {
             catalog_item_id: None,
             created_at: now,
             updated_at: now,
+            user_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            season_numbers: None,
+            seasons_available: Vec::new(),
+            quality_profile: None,
+            root_path: None,
+            is_4k: false,
+            note: None,
+            approved_by: None,
+            declined_reason: None,
+            media_status: "pending".to_string(),
+            plex_rating_key: None,
+            poster_url: None,
+            year: None,
         };
         db.upsert_media_request(&req).await.unwrap();
         assert_eq!(db.get_media_request("req-1").await.unwrap().unwrap().title, "Arrival");
@@ -8263,5 +8918,300 @@ mod tests {
             .unwrap();
         let cmap = db.list_compat_id_map("radarr", "item").await.unwrap();
         assert_eq!(cmap.get("radarr:555"), Some(&cid));
+    }
+
+    #[tokio::test]
+    async fn migrations_0019_through_0029_fresh_db_and_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        let (versions, tables, fk_violations, default_sub_profiles, presets): (
+            Vec<i64>,
+            Vec<String>,
+            usize,
+            i64,
+            i64,
+        ) = db
+            .with_conn(|conn| {
+                let mut v_stmt = conn
+                    .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let v_rows = v_stmt
+                    .query_map([], |r| r.get::<_, i64>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut versions = Vec::new();
+                for v in v_rows {
+                    versions.push(v.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+
+                let mut t_stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let t_rows = t_stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut tables = Vec::new();
+                for t in t_rows {
+                    tables.push(t.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+
+                let mut fk_stmt = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let fk_count = fk_stmt
+                    .query_map([], |_| Ok(()))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .count();
+
+                let sub_p: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM subtitle_language_profiles WHERE id = 'default-en'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let yt_p: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM youtube_presets", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((versions, tables, fk_count, sub_p, yt_p))
+            })
+            .await
+            .unwrap();
+
+        for ver in 19..=29 {
+            assert!(versions.contains(&ver), "missing migration version {ver}");
+        }
+        assert_eq!(fk_violations, 0);
+        assert_eq!(default_sub_profiles, 1);
+        assert_eq!(yt_p_count_ok(presets), 3);
+
+        for tbl in [
+            "policy_sync_configs",
+            "import_lists",
+            "import_list_items",
+            "import_list_runs",
+            "subtitle_language_profiles",
+            "item_subtitle_profiles",
+            "subtitle_tracks",
+            "subtitle_blacklist",
+            "subtitle_history",
+            "subtitle_provider_state",
+            "users",
+            "user_sessions",
+            "user_invites",
+            "user_invite_redemptions",
+            "media_issues",
+            "media_issue_comments",
+            "notification_deliveries",
+            "racer_networks",
+            "racer_actions",
+            "racer_announces",
+            "crossseed_search_state",
+            "crossseed_rss_seen",
+            "guardian_tracker_rules",
+            "guardian_share_limit_rules",
+            "guardian_automation_rules",
+            "guardian_orphan_recycle",
+            "cleanuperr_audit_log",
+            "youtube_presets",
+            "rss_feeds",
+            "rss_feed_items",
+            "kometa_rules",
+            "kometa_collection_members",
+            "kometa_overlay_state",
+            "bt_categories",
+            "bt_tags",
+        ] {
+            assert!(tables.contains(&tbl.to_string()), "missing table {tbl}");
+        }
+
+        // Re-running migrations must be 100% idempotent.
+        db.run_migrations().unwrap();
+    }
+
+    fn yt_p_count_ok(c: i64) -> i64 {
+        c
+    }
+
+    #[tokio::test]
+    async fn upgrades_existing_v18_nas_db_to_v29_preserving_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nas_v18.db");
+
+        // Build a synthetic v18 database before migrations 0019..0029 existed.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for sql in [
+                MIGRATION_0001,
+                MIGRATION_0002,
+                MIGRATION_0003,
+                MIGRATION_0004,
+                MIGRATION_0005,
+                MIGRATION_0006,
+                MIGRATION_0007,
+                MIGRATION_0008,
+                MIGRATION_0009,
+                MIGRATION_0010,
+                MIGRATION_0011,
+                MIGRATION_0012,
+                MIGRATION_0013,
+                MIGRATION_0014,
+                MIGRATION_0015,
+                MIGRATION_0017,
+                MIGRATION_0018,
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            for ver in [1i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18] {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2026-01-01T00:00:00Z')",
+                    params![ver],
+                )
+                .unwrap();
+            }
+            // Also simulate the 0015 ALTER TABLE columns that v18 NAS DBs already carry.
+            ensure_table_columns(
+                &conn,
+                "v18_setup",
+                "media_requests",
+                &[
+                    ("tmdb_id", "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER"),
+                    ("tvdb_id", "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER"),
+                    (
+                        "season_numbers_json",
+                        "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
+                    ),
+                    (
+                        "quality_profile",
+                        "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
+                    ),
+                    ("root_path", "ALTER TABLE media_requests ADD COLUMN root_path TEXT"),
+                    ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
+                ],
+            )
+            .unwrap();
+            ensure_table_columns(
+                &conn,
+                "v18_setup",
+                "retention_rules",
+                &[
+                    (
+                        "grace_days",
+                        "ALTER TABLE retention_rules ADD COLUMN grace_days INTEGER NOT NULL DEFAULT 7",
+                    ),
+                    (
+                        "enabled",
+                        "ALTER TABLE retention_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+                    ),
+                ],
+            )
+            .unwrap();
+
+            // Seed pre-existing rows across tables that 0019..0029 alter or rebuild.
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES ('item-1', 'tv', 'Legacy Show', 2024, '12345', 1, 'HD-1080p', '/tv/legacy', 'wanted', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO postprocess_jobs (id, module_id, catalog_item_id, media_file_id, job_kind, status, inode_lock_checked, dry_run, detail_json, created_at, updated_at)
+                 VALUES ('pp-1', 'integrity', 'item-1', 'dangling-mf', 'integrity_check', 'healthy', 1, 1, '{\"ok\":true}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_requests (id, kind, title, requested_by, status, created_at, updated_at)
+                 VALUES ('req-1', 'movie', 'Dune', 'alice', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transfers (info_hash, name, backend, state, is_private, save_path, total_bytes, added_at, updated_at)
+                 VALUES ('abcd', 'Legacy.Torrent', 'qbittorrent', 'seeding', 1, '/dl', 1024, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO indexer_health (indexer_id, consecutive_failures, total_requests, total_errors, updated_at)
+                 VALUES ('btn', 0, 10, 0, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO youtube_channels (channel_id, title, channel_url, created_at, updated_at)
+                 VALUES ('ch-1', 'PBS', 'https://youtube.com/@pbs', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Now open with Monarr's Database::open() -> upgrades v18 -> v29 cleanly.
+        let db = Database::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            let (status, mf_id, next_run): (String, Option<String>, String) = conn
+                .query_row(
+                    "SELECT status, media_file_id, next_run_at FROM postprocess_jobs WHERE id = 'pp-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(status, "healthy");
+            assert_eq!(mf_id, None); // dangling FK nulled safely
+            assert!(!next_run.is_empty());
+
+            let req_status: String = conn
+                .query_row(
+                    "SELECT media_status FROM media_requests WHERE id = 'req-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(req_status, "pending");
+
+            let yt_kind: String = conn
+                .query_row(
+                    "SELECT source_kind FROM youtube_channels WHERE channel_id = 'ch-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(yt_kind, "channel");
+
+            let tx_tags: String = conn
+                .query_row(
+                    "SELECT tags_json FROM transfers WHERE info_hash = 'abcd'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(tx_tags, "[]");
+
+            let grabs: i64 = conn
+                .query_row(
+                    "SELECT total_grabs FROM indexer_health WHERE indexer_id = 'btn'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(grabs, 0);
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(
+                fk_stmt
+                    .query_map([], |_| Ok(()))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .count(),
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        db.run_migrations().unwrap();
     }
 }

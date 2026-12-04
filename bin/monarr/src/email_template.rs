@@ -1357,6 +1357,13 @@ mod tests {
                 "/media/tv/Abbott Elementary/Season 06/Abbott Elementary - S06E07 - One Hundred WEBDL-720p.mkv",
             ),
             hardlinked: true,
+            media_file_id: None,
+            is_upgrade: false,
+            quality_label: None,
+            release_group: None,
+            custom_format_score: None,
+            season: None,
+            episode: None,
             at: Utc::now(),
         };
 

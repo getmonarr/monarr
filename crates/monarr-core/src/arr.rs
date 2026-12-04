@@ -1,4 +1,4 @@
-use crate::types::{CatalogItem, MediaKind, ModuleId, TransferInfo};
+use crate::types::{CatalogItem, GuardianClassification, MediaKind, ModuleId, TransferInfo};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -379,6 +379,7 @@ pub enum IndexerSearchIntent {
     RacerAnnounce,
     RssSync,
     BacklogHunt,
+    CrossSeed,
 }
 
 impl IndexerSearchIntent {
@@ -388,6 +389,7 @@ impl IndexerSearchIntent {
             Self::RacerAnnounce => "racer_announce",
             Self::RssSync => "rss_sync",
             Self::BacklogHunt => "backlog_hunt",
+            Self::CrossSeed => "cross_seed",
         }
     }
 }
@@ -430,6 +432,19 @@ pub struct SafetyVerdict {
     pub hnr_locked: bool,
     pub reasons: Vec<String>,
 }
+
+/// Shared transfer safety assessment returned by `GuardianEngine::evaluate_transfer_safety`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferSafetyAssessment {
+    pub classification: GuardianClassification,
+    pub safety: SafetyVerdict,
+    pub hnr_satisfied: bool,
+    pub remaining_seed_secs: u64,
+    pub shared_hardlinks: u32,
+    pub matched_rule: Option<String>,
+}
+
+pub type SafetyAssessment = TransferSafetyAssessment;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceTransferSummary {
@@ -494,6 +509,22 @@ pub struct SubtitleTrackState {
     pub hearing_impaired: bool,
     pub synced: bool,
     pub provider: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub score: Option<i32>,
+    #[serde(default)]
+    pub hash_matched: bool,
+    #[serde(default)]
+    pub sync_engine: Option<String>,
+    #[serde(default)]
+    pub sync_offset_ms: Option<i64>,
+    #[serde(default)]
+    pub sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +567,10 @@ pub struct PolicyBundleSpec {
     pub revision: String,
 }
 
+fn default_media_status_pending() -> String {
+    "pending".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaRequestRecord {
     pub id: String,
@@ -547,6 +582,188 @@ pub struct MediaRequestRecord {
     pub catalog_item_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub tvdb_id: Option<u64>,
+    #[serde(default)]
+    pub season_numbers: Option<Vec<i32>>,
+    #[serde(default)]
+    pub seasons_available: Vec<i32>,
+    #[serde(default)]
+    pub quality_profile: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
+    #[serde(default)]
+    pub is_4k: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub declined_reason: Option<String>,
+    #[serde(default = "default_media_status_pending")]
+    pub media_status: String,
+    #[serde(default)]
+    pub plex_rating_key: Option<String>,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub year: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    Admin,
+    AutoApprove,
+    #[default]
+    Requester,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::AutoApprove => "auto_approve",
+            Self::Requester => "requester",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" => Self::Admin,
+            "auto_approve" | "auto-approve" => Self::AutoApprove,
+            _ => Self::Requester,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserRecord {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub role: UserRole,
+    pub auth_provider: String,
+    pub plex_user_id: Option<String>,
+    pub plex_username: Option<String>,
+    pub plex_thumb_url: Option<String>,
+    pub movie_quota_limit: Option<u32>,
+    pub movie_quota_days: u32,
+    pub tv_quota_limit: Option<u32>,
+    pub tv_quota_days: u32,
+    pub auto_approve_movies: bool,
+    pub auto_approve_tv: bool,
+    pub auto_approve_4k: bool,
+    pub allow_4k_requests: bool,
+    pub notify_prefs_json: serde_json::Value,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSeverity {
+    Debug,
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
+impl NotificationSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "debug" => Self::Debug,
+            "warning" | "warn" => Self::Warning,
+            "error" | "critical" => Self::Error,
+            _ => Self::Info,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaIssueRecord {
+    pub id: String,
+    pub catalog_item_id: Option<String>,
+    pub kind: MediaKind,
+    pub title: String,
+    pub tmdb_id: Option<u64>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub issue_type: String,
+    pub status: String,
+    pub message: String,
+    pub reported_by_user_id: Option<String>,
+    pub reported_by_name: String,
+    pub resolved_by_user_id: Option<String>,
+    pub resolution_note: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaIssueComment {
+    pub id: String,
+    pub issue_id: String,
+    pub user_id: Option<String>,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannelRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    pub enabled: bool,
+    pub events: Vec<String>,
+    pub vault_secret_key: Option<String>,
+    pub config_json: serde_json::Value,
+    pub rate_limit_rpm: u32,
+    pub min_severity: NotificationSeverity,
+    pub include_tags: Vec<String>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationDeliveryRecord {
+    pub id: String,
+    pub channel_id: Option<String>,
+    pub channel_name: String,
+    pub channel_kind: String,
+    pub event_kind: String,
+    pub severity: NotificationSeverity,
+    pub title: String,
+    pub message: String,
+    pub status: String,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
+    pub error_detail: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub delivered_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

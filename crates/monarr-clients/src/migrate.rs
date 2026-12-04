@@ -241,6 +241,12 @@ pub async fn migrate_transfers(
             skip_hash_check: req.skip_hash_check,
             preferred_backend: Some(req.target_backend),
             tracker_hint: resolved_domain.clone(),
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         };
         let stats = MigratedSeedStats {
             downloaded_bytes: candidate.downloaded_bytes,

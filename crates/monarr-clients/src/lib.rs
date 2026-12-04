@@ -507,6 +507,7 @@ impl QbittorrentBackend {
                 path: PathBuf::from(&q.content_path),
                 size_bytes: q.size,
                 progress: q.progress,
+                priority: Default::default(),
             }]
         };
         TransferInfo {
@@ -544,6 +545,11 @@ impl QbittorrentBackend {
                 None
             },
             files,
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: Some(q.state),
         }
     }
 
@@ -574,6 +580,7 @@ impl QbittorrentBackend {
                 path: save_path.join(&f.name),
                 size_bytes: f.size,
                 progress: f.progress,
+                priority: Default::default(),
             })
             .collect();
         if progress >= 1.0 && !files.is_empty() {
@@ -948,6 +955,11 @@ impl TransferBackend for QbittorrentBackend {
             added_at: Utc::now(),
             completed_at: None,
             files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit_mins: req.seeding_time_limit_mins,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         })
     }
 
@@ -1440,6 +1452,11 @@ impl TransferBackend for TransmissionBackend {
                         .filter(|&v| v > 0)
                         .and_then(|v| DateTime::from_timestamp(v, 0)),
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 });
             }
         }
@@ -1525,6 +1542,11 @@ impl TransferBackend for TransmissionBackend {
             added_at: Utc::now(),
             completed_at: None,
             files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit_mins: req.seeding_time_limit_mins,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         })
     }
 
@@ -2562,6 +2584,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -2793,6 +2821,12 @@ mod tests {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: Some("please.passthepopcorn.me".into()),
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         };
         assert_eq!(
             router.select_backend_kind(&req_ptp),
@@ -3439,6 +3473,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3810,6 +3850,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3827,6 +3873,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3852,6 +3904,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -3906,6 +3964,11 @@ mod tests {
                     added_at: Utc::now(),
                     completed_at: None,
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 }))
             } else {
                 Ok(None)
@@ -3936,6 +3999,11 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: None,
                 files: Vec::new(),
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
             })
         }
         async fn control_transfer(
@@ -4008,6 +4076,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: Some(TransferBackendKind::NativeBt),
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -4027,6 +4101,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -4043,6 +4123,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -4405,6 +4491,11 @@ mod tests {
                     added_at: Utc::now(),
                     completed_at: None,
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 }])
             }
             async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {

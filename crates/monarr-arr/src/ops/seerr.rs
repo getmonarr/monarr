@@ -148,6 +148,21 @@ impl RequestsEngine {
             catalog_item_id: existing_item.map(|c| c.id),
             created_at: now,
             updated_at: now,
+            user_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            season_numbers: None,
+            seasons_available: Vec::new(),
+            quality_profile: None,
+            root_path: None,
+            is_4k: false,
+            note: None,
+            approved_by: None,
+            declined_reason: None,
+            media_status: "pending".to_string(),
+            plex_rating_key: None,
+            poster_url: None,
+            year: None,
         };
 
         if rec.status == "approved" && rec.catalog_item_id.is_none() {

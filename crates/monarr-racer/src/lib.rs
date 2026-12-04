@@ -1850,6 +1850,10 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: None,
+                filter_id: None,
+                target_catalog: None,
+                category_override: None,
                 at: Utc::now(),
             });
             return None;
@@ -1864,6 +1868,10 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: None,
+                filter_id: None,
+                target_catalog: None,
+                category_override: None,
                 at: Utc::now(),
             });
             return Some(FilterMatch {
@@ -1899,6 +1907,8 @@ impl RacerEngine {
         }
 
         let source = format!("racer:{}", matched.filter_name);
+        let filter_id = Some(matched.filter_name.clone());
+        let category_override = matched.category.clone();
         if matched.delay_secs > 0 {
             let eng = self.clone();
             let delay = Duration::from_secs(matched.delay_secs);
@@ -1913,6 +1923,10 @@ impl RacerEngine {
                             download_url: announce.download_url,
                             size_bytes: announce.size_bytes,
                             is_freeleech: announce.is_freeleech,
+                            announce_id: None,
+                            filter_id,
+                            target_catalog: None,
+                            category_override,
                             at: Utc::now(),
                         });
                     }
@@ -1926,6 +1940,10 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: None,
+                filter_id,
+                target_catalog: None,
+                category_override,
                 at: Utc::now(),
             });
         }

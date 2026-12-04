@@ -647,6 +647,12 @@ impl CrossSeedEngine {
                 skip_hash_check,
                 preferred_backend: None,
                 tracker_hint: Some(tracker.clone()),
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await?;
 
@@ -1258,6 +1264,10 @@ mod tests {
             download_url: format!("http://{addr}/dl/1.torrent"),
             size_bytes: payload.len() as u64,
             is_freeleech: true,
+            announce_id: None,
+            filter_id: None,
+            target_catalog: None,
+            category_override: None,
             at: Utc::now(),
         });
 
@@ -1372,7 +1382,13 @@ mod tests {
                 path: dir.path().join("ep1.mkv"),
                 size_bytes: 1024,
                 progress: 1.0,
+                priority: Default::default(),
             }],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         };
         let mut hnr_ep = satisfied_ep.clone();
         hnr_ep.info_hash = "ep2".into();
@@ -1589,6 +1605,11 @@ mod tests {
             added_at: Utc::now(),
             completed_at: None,
             files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         };
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router
@@ -1703,6 +1724,10 @@ mod tests {
             download_url: "IRC://ptp/announce".into(),
             size_bytes: 1_000_000,
             is_freeleech: false,
+            announce_id: None,
+            filter_id: None,
+            target_catalog: None,
+            category_override: None,
             at: Utc::now(),
         });
         tokio::time::sleep(Duration::from_millis(30)).await;

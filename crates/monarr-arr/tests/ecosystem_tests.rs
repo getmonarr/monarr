@@ -451,7 +451,13 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
             path: PathBuf::from("payload.exe"),
             size_bytes: 100,
             progress: 1.0,
+            priority: Default::default(),
         }],
+        last_activity_at: None,
+        ratio_limit: None,
+        seeding_time_limit_mins: None,
+        inactive_seeding_time_limit_mins: None,
+        client_state: None,
     };
     let hygiene = cleanuperr.evaluate(&[bad_tr], &[], true);
     assert_eq!(hygiene.flagged, 1);
@@ -531,6 +537,7 @@ async fn seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner() {
         RequestsModuleConfig {
             auto_approve_default: false,
             default_weekly_quota: 1,
+            ..Default::default()
         },
         db.clone(),
         events,
@@ -577,6 +584,7 @@ async fn seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner() {
     eng.update_config(RequestsModuleConfig {
         auto_approve_default: false,
         default_weekly_quota: 5,
+        ..Default::default()
     });
     let r2 = eng
         .submit_request(SubmitRequestInput {
@@ -833,6 +841,7 @@ async fn maintainerr_rules_grace_queue_and_safety_fail_closed() {
             default_unwatched_days: 30,
             respect_hnr_lock: true,
             respect_hardlinks: true,
+            ..Default::default()
         },
         db.clone(),
         events,
@@ -1453,6 +1462,11 @@ fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
         added_at: old,
         completed_at: None,
         files: vec![],
+        last_activity_at: None,
+        ratio_limit: None,
+        seeding_time_limit_mins: None,
+        inactive_seeding_time_limit_mins: None,
+        client_state: None,
     };
 
     // 1. HnR-protected malware transfer (even in allowed category) -> MUST refuse removal.
@@ -1461,6 +1475,7 @@ fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
         path: PathBuf::from("setup.exe"),
         size_bytes: 10,
         progress: 1.0,
+        priority: Default::default(),
     });
 
     // 2. Non-HnR malware in allowed category -> BlocklistAndRemove (destructive=true).
@@ -1469,6 +1484,7 @@ fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
         path: PathBuf::from("crack.bat"),
         size_bytes: 10,
         progress: 1.0,
+        priority: Default::default(),
     });
 
     // 3. Non-HnR unregistered in allowed category -> ReannounceOrPrune (destructive=true).
@@ -1486,6 +1502,7 @@ fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
         path: PathBuf::from("bad.ps1"),
         size_bytes: 10,
         progress: 1.0,
+        priority: Default::default(),
     });
 
     let transfers = [hnr_malware, pub_malware, pub_unreg, disallowed_cat];

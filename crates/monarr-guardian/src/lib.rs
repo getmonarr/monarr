@@ -1145,6 +1145,11 @@ mod tests {
             added_at: Utc::now(),
             completed_at: Some(Utc::now()),
             files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         }
     }
 
@@ -1301,11 +1306,13 @@ mod tests {
                 path: orig,
                 size_bytes: 11,
                 progress: 1.0,
+                priority: Default::default(),
             },
             TransferFile {
                 path: dir.path().join("ghost_missing.srt"),
                 size_bytes: 100,
                 progress: 1.0,
+                priority: Default::default(),
             },
         ];
         let hl_entry = g.classify_transfer(&hardlinked);

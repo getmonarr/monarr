@@ -139,6 +139,12 @@ impl McpServer {
                             .get("tracker_hint")
                             .and_then(|v| v.as_str())
                             .map(ToOwned::to_owned),
+                        auto_tmm: None,
+                        content_layout: None,
+                        preferred_backend_name: None,
+                        initial_file_priorities: None,
+                        ratio_limit: None,
+                        seeding_time_limit_mins: None,
                     })
                     .await
                 {

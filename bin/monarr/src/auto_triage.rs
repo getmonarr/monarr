@@ -860,6 +860,13 @@ mod tests {
             source_path: PathBuf::from("/a"),
             dest_path: PathBuf::from("/b"),
             hardlinked: true,
+            media_file_id: None,
+            is_upgrade: false,
+            quality_label: None,
+            release_group: None,
+            custom_format_score: None,
+            season: None,
+            episode: None,
             at: now,
         })
         .is_none());
@@ -871,6 +878,10 @@ mod tests {
             download_url: "https://example.invalid/1".into(),
             size_bytes: 123,
             is_freeleech: true,
+            announce_id: None,
+            filter_id: None,
+            target_catalog: None,
+            category_override: None,
             at: now,
         })
         .is_none());

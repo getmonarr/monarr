@@ -418,6 +418,7 @@ impl JobRecord {
                     path: save_path.join(name),
                     size_bytes: fs.expected_size,
                     progress,
+                    priority: Default::default(),
                 });
             }
         }
@@ -575,6 +576,11 @@ impl TransferBackend for UsenetEngine {
             added_at: Utc::now(),
             completed_at: None,
             files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit_mins: req.seeding_time_limit_mins,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         };
 
         let record = JobRecord {
@@ -1328,6 +1334,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1411,6 +1423,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1480,6 +1498,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1502,6 +1526,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1624,6 +1654,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1784,6 +1820,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1936,6 +1978,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1969,6 +2017,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -2043,6 +2097,12 @@ mod tests {
                     skip_hash_check: false,
                     preferred_backend: None,
                     tracker_hint: None,
+                    auto_tmm: None,
+                    content_layout: None,
+                    preferred_backend_name: None,
+                    initial_file_priorities: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
                 })
                 .await
                 .unwrap_err();
@@ -2060,6 +2120,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();

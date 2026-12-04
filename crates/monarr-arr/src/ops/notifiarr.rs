@@ -598,6 +598,7 @@ mod tests {
                     allow_local: true,
                 },
             ],
+            ..Default::default()
         };
         let db = Database::open_in_memory().unwrap();
         let engine = NotificationsEngine::new(cfg, db.clone(), EventBus::default());
@@ -657,6 +658,7 @@ mod tests {
                 enabled: true,
                 allow_local: true,
             }],
+            ..Default::default()
         };
         let err_engine = NotificationsEngine::new(err_cfg, db.clone(), EventBus::default());
         let err_res = err_engine
@@ -678,6 +680,7 @@ mod tests {
             dry_run: true,
             dedup_window_secs: 60,
             channels: Vec::new(),
+            ..Default::default()
         };
         let db = Database::open_in_memory().unwrap();
         let engine = NotificationsEngine::new(cfg, db, EventBus::default());

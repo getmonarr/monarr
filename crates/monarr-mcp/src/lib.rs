@@ -1127,6 +1127,11 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: Some(Utc::now()),
                 files: vec![],
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
             });
         }
 

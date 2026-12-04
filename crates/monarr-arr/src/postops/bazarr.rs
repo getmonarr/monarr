@@ -180,6 +180,14 @@ impl BazarrEngine {
                 hearing_impaired: sdh,
                 synced: true,
                 provider: Some("sidecar".to_string()),
+                id: None,
+                path: None,
+                format: None,
+                score: None,
+                hash_matched: false,
+                sync_engine: None,
+                sync_offset_ms: None,
+                sync_error: None,
             });
         }
         tracks
@@ -651,6 +659,14 @@ fn probe_mkv_subtitles(media_file_id: &str, data: &[u8]) -> Vec<SubtitleTrackSta
                             hearing_impaired: false,
                             synced: true,
                             provider: Some("embedded".to_string()),
+                            id: None,
+                            path: None,
+                            format: None,
+                            score: None,
+                            hash_matched: false,
+                            sync_engine: None,
+                            sync_offset_ms: None,
+                            sync_error: None,
                         });
                         i = end;
                         continue;
@@ -805,6 +821,14 @@ fn collect_mp4_trak_subtitle(
                     hearing_impaired: false,
                     synced: true,
                     provider: Some("embedded".to_string()),
+                    id: None,
+                    path: None,
+                    format: None,
+                    score: None,
+                    hash_matched: false,
+                    sync_engine: None,
+                    sync_offset_ms: None,
+                    sync_error: None,
                 });
             }
         }

@@ -1775,6 +1775,13 @@ impl YouTubeEngine {
             source_path: src_file,
             dest_path,
             hardlinked: false,
+            media_file_id: Some(media_file_id),
+            is_upgrade: false,
+            quality_label: Some(quality),
+            release_group: None,
+            custom_format_score: None,
+            season: None,
+            episode: None,
             at: Utc::now(),
         });
 

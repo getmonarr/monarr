@@ -307,6 +307,7 @@ impl NativeBtEngine {
                 path,
                 size_bytes,
                 progress,
+                priority: Default::default(),
             })
             .collect();
 
@@ -333,6 +334,11 @@ impl NativeBtEngine {
             added_at: entry.added_at,
             completed_at: entry.completed_at.lock().ok().and_then(|g| *g),
             files,
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         }
     }
 
@@ -1146,6 +1152,12 @@ impl TransferBackend for NativeBtEngine {
             first_last_piece_prio: false,
             super_seeding: false,
             auto_tmm: false,
+            inactive_seeding_time_limit_mins: None,
+            inactive_seeding_secs: 0,
+            last_activity_at: None,
+            queue_position: None,
+            content_path: None,
+            info_hash_v2: None,
         })
     }
 
@@ -1808,6 +1820,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -1943,6 +1961,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -2049,6 +2073,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();

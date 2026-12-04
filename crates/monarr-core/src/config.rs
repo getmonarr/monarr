@@ -1,6 +1,9 @@
 use crate::error::{MonarrError, Result};
 use crate::secret::SecretString;
-use crate::types::{DeletePolicy, ImportMode, MediaKind, ModuleId, TransferBackendKind};
+use crate::types::{
+    CrossSeedLinkType, CrossSeedMatchMode, DeletePolicy, ImportMode, MediaKind, ModuleId,
+    SeasonPackMigrationMode, TransferBackendKind,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +19,7 @@ pub struct MonarrConfig {
     pub bt_native: BtNativeConfig,
     pub clients: ExternalClientsConfig,
     pub indexers: Vec<IndexerConfig>,
+    pub indexers_proxy: IndexersProxyConfig,
     pub arr_sync: Vec<ArrSourceConfig>,
     pub media: MediaConfig,
     pub crossseed: CrossSeedConfig,
@@ -139,6 +143,11 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     keep_if_redacted(
         &mut updated.web.radarr_compat_api_key,
         &prev.web.radarr_compat_api_key,
+    );
+    keep_if_redacted(&mut updated.web.torznab_api_key, &prev.web.torznab_api_key);
+    keep_if_redacted(
+        &mut updated.crossseed.webhook_secret,
+        &prev.crossseed.webhook_secret,
     );
     keep_if_redacted(&mut updated.mcp.auth_token, &prev.mcp.auth_token);
     keep_if_redacted(&mut updated.media.tmdb_api_key, &prev.media.tmdb_api_key);
@@ -287,6 +296,24 @@ impl MutationPolicy {
             )));
         }
         Ok(())
+    }
+
+    /// Option B Shadow Read-Only gate: DB-only catalog untrack/exclusion is always permitted.
+    pub fn allows_catalog_untrack_only(&self) -> bool {
+        true
+    }
+
+    /// Destructive deletes that touch disk or download clients must pass `allows_kind`.
+    pub fn allows_destructive_delete(
+        &self,
+        kind: MediaKind,
+        touches_disk_or_transfers: bool,
+    ) -> bool {
+        if !touches_disk_or_transfers {
+            true
+        } else {
+            self.allows_kind(kind)
+        }
     }
 }
 
@@ -541,6 +568,25 @@ pub struct WebConfig {
     /// Fail-closed gate for UI-initiated GitHub PR squash merges (never deploys to NAS).
     #[serde(default)]
     pub assistant_allow_ui_merge: bool,
+    /// Opt-in Torznab `/torznab` proxy API endpoint.
+    #[serde(default)]
+    pub enable_torznab_proxy: bool,
+    /// Optional dedicated API key for `/torznab/*` (falls back to `web.auth_token`).
+    #[serde(default)]
+    pub torznab_api_key: Option<SecretString>,
+    /// Multi-user session cookie TTL in days.
+    #[serde(default = "default_web_session_ttl_days")]
+    pub session_ttl_days: u32,
+    /// Force `Secure` cookie attribute (auto-upgrades behind `X-Forwarded-Proto: https`).
+    #[serde(default)]
+    pub cookie_secure: bool,
+    /// Expose the isolated `/requests` portal UI.
+    #[serde(default = "default_true")]
+    pub enable_requests_portal: bool,
+}
+
+fn default_web_session_ttl_days() -> u32 {
+    30
 }
 
 fn default_assistant_triage_cooldown_secs() -> u64 {
@@ -572,6 +618,11 @@ impl Default for WebConfig {
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
             assistant_allow_ui_merge: false,
+            enable_torznab_proxy: false,
+            torznab_api_key: None,
+            session_ttl_days: default_web_session_ttl_days(),
+            cookie_secure: false,
+            enable_requests_portal: true,
         }
     }
 }
@@ -647,6 +698,16 @@ pub enum PrivateTrackerMode {
     PublicAllowed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptionMode {
+    #[default]
+    Prefer,
+    Require,
+    Allow,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BtNativeConfig {
@@ -683,6 +744,15 @@ pub struct BtNativeConfig {
     /// Minimum interval in seconds between slow-peer turnover evictions.
     #[serde(default = "default_bt_peer_turnover_interval_secs")]
     pub peer_turnover_interval_secs: u64,
+    /// Enable uTP (BEP-29) peer transport alongside TCP.
+    #[serde(default = "default_true")]
+    pub enable_utp: bool,
+    /// MSE/PE protocol encryption policy.
+    #[serde(default)]
+    pub encryption_mode: EncryptionMode,
+    /// Whether global default share limits are enabled.
+    #[serde(default)]
+    pub default_share_limits_enabled: bool,
 }
 
 fn default_bt_telemetry_interval_secs() -> u64 {
@@ -715,6 +785,9 @@ impl Default for BtNativeConfig {
             max_half_open_connections: 0,
             dht_upload_rate_limit_bps: 0,
             peer_turnover_interval_secs: default_bt_peer_turnover_interval_secs(),
+            enable_utp: true,
+            encryption_mode: EncryptionMode::Prefer,
+            default_share_limits_enabled: false,
         }
     }
 }
@@ -874,6 +947,36 @@ pub struct IndexerConfig {
     /// Optional egress group tag for static-IP accountability.
     #[serde(default)]
     pub egress_group: Option<String>,
+    /// Optional per-indexer seed ratio goal synced to transfers.
+    #[serde(default)]
+    pub seed_ratio: Option<f64>,
+    /// Optional per-indexer seed time goal (minutes) synced to transfers.
+    #[serde(default)]
+    pub seed_time_mins: Option<u64>,
+    /// Opt-in FlareSolverr / Byparr fallback for Cloudflare-challenged public indexers.
+    #[serde(default)]
+    pub flaresolverr_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexersProxyConfig {
+    pub flaresolverr_url: Option<String>,
+    #[serde(default = "default_flaresolverr_timeout_secs")]
+    pub flaresolverr_timeout_secs: u64,
+}
+
+fn default_flaresolverr_timeout_secs() -> u64 {
+    45
+}
+
+impl Default for IndexersProxyConfig {
+    fn default() -> Self {
+        Self {
+            flaresolverr_url: None,
+            flaresolverr_timeout_secs: default_flaresolverr_timeout_secs(),
+        }
+    }
 }
 
 impl Default for IndexerConfig {
@@ -900,6 +1003,9 @@ impl Default for IndexerConfig {
             proxy_url: None,
             ignore_env_proxy: None,
             egress_group: None,
+            seed_ratio: None,
+            seed_time_mins: None,
+            flaresolverr_enabled: false,
         }
     }
 }
@@ -1027,6 +1133,25 @@ pub struct MediaConfig {
     /// Optional TMDB API v3 base URL override (defaults to `https://api.themoviedb.org/3`).
     #[serde(default)]
     pub tmdb_base_url: Option<String>,
+    /// Path or binary name for `ffprobe` used by the shared MediaInfo probe cache.
+    #[serde(default = "default_ffprobe_bin")]
+    pub ffprobe_bin: String,
+    /// Concurrent `ffprobe` child processes permitted (clamped `1..=4`).
+    #[serde(default = "default_mediainfo_probe_concurrency")]
+    pub mediainfo_probe_concurrency: usize,
+    /// Number of TV shows refreshed per incremental metadata cycle (clamped `5..=100`).
+    #[serde(default = "default_tv_metadata_batch_size")]
+    pub tv_metadata_batch_size: usize,
+}
+
+fn default_ffprobe_bin() -> String {
+    "ffprobe".to_string()
+}
+fn default_mediainfo_probe_concurrency() -> usize {
+    2
+}
+fn default_tv_metadata_batch_size() -> usize {
+    20
 }
 
 fn default_rss_quiet_interval_secs() -> u64 {
@@ -1146,6 +1271,9 @@ impl Default for MediaConfig {
             metadata_backfill_enabled: true,
             metadata_refresh_interval_secs: 86400,
             tmdb_base_url: None,
+            ffprobe_bin: default_ffprobe_bin(),
+            mediainfo_probe_concurrency: default_mediainfo_probe_concurrency(),
+            tv_metadata_batch_size: default_tv_metadata_batch_size(),
         }
     }
 }
@@ -1163,6 +1291,29 @@ pub struct CrossSeedConfig {
     pub link_dir: PathBuf,
     pub category: String,
     pub max_size_diff_bytes: u64,
+    pub dry_run: bool,
+    pub link_type: CrossSeedLinkType,
+    pub match_mode: CrossSeedMatchMode,
+    pub category_suffix: Option<String>,
+    pub duplicate_categories: bool,
+    pub search_enabled: bool,
+    pub search_interval_secs: u64,
+    pub search_cadence_secs: u64,
+    pub max_searches_per_cycle: usize,
+    pub exclude_older_secs: Option<u64>,
+    pub exclude_recent_search_secs: u64,
+    pub rss_enabled: bool,
+    pub rss_check_interval_secs: u64,
+    pub data_based_search: bool,
+    pub data_dirs: Vec<PathBuf>,
+    pub indexer_ids: Vec<String>,
+    pub exclude_same_tracker: bool,
+    pub include_single_episodes: bool,
+    pub season_pack_migration_mode: SeasonPackMigrationMode,
+    pub strict_tracker_auto_resume_verified: bool,
+    pub separate_client_backend_name: Option<String>,
+    pub max_concurrent_verifications: usize,
+    pub webhook_secret: Option<SecretString>,
 }
 
 impl Default for CrossSeedConfig {
@@ -1177,6 +1328,63 @@ impl Default for CrossSeedConfig {
             link_dir: PathBuf::from("./monarr-data/cross-seeds"),
             category: "cross-seed".to_string(),
             max_size_diff_bytes: 5 * 1024 * 1024,
+            dry_run: true,
+            link_type: CrossSeedLinkType::HardlinkStrict,
+            match_mode: CrossSeedMatchMode::Flexible,
+            category_suffix: Some(".cross-seed".to_string()),
+            duplicate_categories: false,
+            search_enabled: false,
+            search_interval_secs: 86400,
+            search_cadence_secs: 60,
+            max_searches_per_cycle: 20,
+            exclude_older_secs: Some(14 * 86400),
+            exclude_recent_search_secs: 3 * 86400,
+            rss_enabled: true,
+            rss_check_interval_secs: 300,
+            data_based_search: true,
+            data_dirs: Vec::new(),
+            indexer_ids: Vec::new(),
+            exclude_same_tracker: true,
+            include_single_episodes: false,
+            season_pack_migration_mode: SeasonPackMigrationMode::PlanOnly,
+            strict_tracker_auto_resume_verified: false,
+            separate_client_backend_name: None,
+            max_concurrent_verifications: 1,
+            webhook_secret: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanuperrConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub check_interval_secs: u64,
+    pub stalled_threshold_minutes: u64,
+    pub unregistered_grace_minutes: u64,
+    pub quarantine_malware: bool,
+    pub quarantine_dir: Option<PathBuf>,
+    pub blocklist_on_remove: bool,
+    pub auto_retry_on_remove: bool,
+    pub allowed_categories: Vec<String>,
+    pub max_removals_per_pass: usize,
+}
+
+impl Default for CleanuperrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: true,
+            check_interval_secs: 900,
+            stalled_threshold_minutes: 60,
+            unregistered_grace_minutes: 60,
+            quarantine_malware: true,
+            quarantine_dir: None,
+            blocklist_on_remove: true,
+            auto_retry_on_remove: true,
+            allowed_categories: vec!["tv-sonarr".to_string(), "radarr".to_string()],
+            max_removals_per_pass: 10,
         }
     }
 }
@@ -1196,7 +1404,9 @@ pub struct GuardianConfig {
     pub prune_unregistered: bool,
     /// Grace period after `added_at` before unregistered tracker status is eligible for prune.
     pub unregistered_grace_secs: u64,
-    /// Tags whose torrents are protected from pruning (e.g. `["cross-seed", "keep"]`).
+    /// Maximum unregistered prunes executed in a single pass.
+    pub max_unregistered_per_pass: usize,
+    /// Tags whose torrents are protected from pruning (e.g. `["cross-seed", "cross-seed-partial", "keep"]`).
     pub protected_tags: Vec<String>,
     /// Categories whose torrents are protected from pruning.
     pub protected_categories: Vec<String>,
@@ -1206,6 +1416,17 @@ pub struct GuardianConfig {
     pub audit_retention_days: u32,
     pub unregistered_patterns: Vec<String>,
     pub tracker_rules: Vec<TrackerGuardianRule>,
+    pub disable_qbt_default_share_limits: bool,
+    pub automation_enabled: bool,
+    pub tag_nohardlinks_enabled: bool,
+    pub nohardlinks_tag: String,
+    pub nohardlinks_categories: Vec<String>,
+    pub orphan_cleanup_enabled: bool,
+    pub orphan_recycle_dir: Option<PathBuf>,
+    pub orphan_grace_hours: u32,
+    pub orphan_recycle_ttl_days: u32,
+    pub max_orphans_per_pass: usize,
+    pub cleanuperr: CleanuperrConfig,
 }
 
 impl Default for GuardianConfig {
@@ -1219,8 +1440,13 @@ impl Default for GuardianConfig {
             default_min_ratio: 1.0,
             default_delete_policy: DeletePolicy::SafeHardlink,
             prune_unregistered: true,
-            unregistered_grace_secs: 300,
-            protected_tags: vec!["cross-seed".to_string(), "keep".to_string()],
+            unregistered_grace_secs: 3600,
+            max_unregistered_per_pass: 20,
+            protected_tags: vec![
+                "cross-seed".to_string(),
+                "cross-seed-partial".to_string(),
+                "keep".to_string(),
+            ],
             protected_categories: Vec::new(),
             exhaustive_client_audit: false,
             audit_retention_days: 14,
@@ -1232,6 +1458,17 @@ impl Default for GuardianConfig {
                 "nuked".to_string(),
             ],
             tracker_rules: Vec::new(),
+            disable_qbt_default_share_limits: false,
+            automation_enabled: true,
+            tag_nohardlinks_enabled: false,
+            nohardlinks_tag: "noHL".to_string(),
+            nohardlinks_categories: vec!["tv-sonarr".to_string()],
+            orphan_cleanup_enabled: false,
+            orphan_recycle_dir: Some(PathBuf::from("/data/.RecycleBin/.monarr-orphans")),
+            orphan_grace_hours: 24,
+            orphan_recycle_ttl_days: 7,
+            max_orphans_per_pass: 50,
+            cleanuperr: CleanuperrConfig::default(),
         }
     }
 }
@@ -1609,6 +1846,80 @@ pub struct ArrEcosystemConfig {
     pub comics: ComicsDomainConfig,
     pub manga: MangaDomainConfig,
     pub feeds: FeedsDomainConfig,
+    pub postprocess: PostProcessWorkerConfig,
+    pub subtitles: SubtitlesModuleConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostProcessWorkerConfig {
+    pub max_concurrent_jobs: usize,
+    pub max_heavy_subprocesses: usize,
+    pub poll_interval_secs: u64,
+    pub job_retention_days: u32,
+}
+
+impl Default for PostProcessWorkerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_jobs: 3,
+            max_heavy_subprocesses: 1,
+            poll_interval_secs: 5,
+            job_retention_days: 14,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleProviderConfig {
+    pub id: String,
+    pub enabled: bool,
+    pub priority: i32,
+}
+
+impl Default for SubtitleProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            priority: 50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitlesModuleConfig {
+    pub enabled: bool,
+    pub live_enabled: bool,
+    pub scan_interval_minutes: u64,
+    pub upgrade_interval_hours: u64,
+    pub providers: Vec<SubtitleProviderConfig>,
+    pub sync_mode: String,
+    pub alass_bin: Option<String>,
+    pub allow_ffsubsync: bool,
+    pub sync_timeout_secs: u64,
+    pub sync_max_offset_secs: i64,
+    pub plex_refresh_on_download: bool,
+}
+
+impl Default for SubtitlesModuleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            live_enabled: false,
+            scan_interval_minutes: 360,
+            upgrade_interval_hours: 24,
+            providers: Vec::new(),
+            sync_mode: "auto".to_string(),
+            alass_bin: None,
+            allow_ffsubsync: false,
+            sync_timeout_secs: 120,
+            sync_max_offset_secs: 60,
+            plex_refresh_on_download: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1670,6 +1981,14 @@ impl Default for IntegrityModuleConfig {
 pub struct CollectionsModuleConfig {
     pub apply_overlays: bool,
     pub dry_run: bool,
+    pub schedule_cron: String,
+    pub debounce_import_secs: u64,
+    pub max_overlay_width: u32,
+    pub max_overlay_height: u32,
+    pub overlay_jpeg_quality: u8,
+    pub originals_max_mb: u64,
+    pub overlay_canvas_preset: String,
+    pub sync_on_plex_library_sync: bool,
 }
 
 impl Default for CollectionsModuleConfig {
@@ -1677,6 +1996,14 @@ impl Default for CollectionsModuleConfig {
         Self {
             apply_overlays: false,
             dry_run: true,
+            schedule_cron: "0 4 * * *".to_string(),
+            debounce_import_secs: 120,
+            max_overlay_width: 1000,
+            max_overlay_height: 1500,
+            overlay_jpeg_quality: 90,
+            originals_max_mb: 512,
+            overlay_canvas_preset: "monarr_clean".to_string(),
+            sync_on_plex_library_sync: true,
         }
     }
 }
@@ -1686,15 +2013,19 @@ impl Default for CollectionsModuleConfig {
 pub struct PolicySyncModuleConfig {
     pub dry_run: bool,
     pub source_repo: String,
+    pub source_branch: String,
     pub auto_apply_drift: bool,
+    pub sync_interval_secs: u64,
 }
 
 impl Default for PolicySyncModuleConfig {
     fn default() -> Self {
         Self {
             dry_run: true,
-            source_repo: "TRaSH-Guides".to_string(),
+            source_repo: "TRaSH-Guides/Guides".to_string(),
+            source_branch: "master".to_string(),
             auto_apply_drift: false,
+            sync_interval_secs: 21600,
         }
     }
 }
@@ -1704,6 +2035,21 @@ impl Default for PolicySyncModuleConfig {
 pub struct RequestsModuleConfig {
     pub auto_approve_default: bool,
     pub default_weekly_quota: u32,
+    pub default_movie_weekly_quota: u32,
+    pub default_tv_weekly_quota: u32,
+    pub auto_approve_movies: bool,
+    pub auto_approve_tv: bool,
+    pub auto_approve_4k: bool,
+    pub default_movie_profile: String,
+    pub default_tv_profile: String,
+    pub default_4k_movie_profile: Option<String>,
+    pub default_4k_tv_profile: Option<String>,
+    pub default_4k_movie_root: Option<PathBuf>,
+    pub default_4k_tv_root: Option<PathBuf>,
+    pub search_on_approve: bool,
+    pub allow_plex_shared_user_login: bool,
+    pub require_invite_for_plex_login: bool,
+    pub show_other_users_requests: bool,
 }
 
 impl Default for RequestsModuleConfig {
@@ -1711,6 +2057,21 @@ impl Default for RequestsModuleConfig {
         Self {
             auto_approve_default: false,
             default_weekly_quota: 10,
+            default_movie_weekly_quota: 5,
+            default_tv_weekly_quota: 5,
+            auto_approve_movies: false,
+            auto_approve_tv: false,
+            auto_approve_4k: false,
+            default_movie_profile: "HD-1080p".to_string(),
+            default_tv_profile: "HD-1080p".to_string(),
+            default_4k_movie_profile: None,
+            default_4k_tv_profile: None,
+            default_4k_movie_root: None,
+            default_4k_tv_root: None,
+            search_on_approve: true,
+            allow_plex_shared_user_login: true,
+            require_invite_for_plex_login: false,
+            show_other_users_requests: true,
         }
     }
 }
@@ -1722,6 +2083,10 @@ pub struct RetentionModuleConfig {
     pub default_unwatched_days: u32,
     pub respect_hnr_lock: bool,
     pub respect_hardlinks: bool,
+    pub check_interval_secs: u64,
+    pub auto_execute_due: bool,
+    pub recycle_dir: Option<PathBuf>,
+    pub defer_during_active_streams: bool,
 }
 
 impl Default for RetentionModuleConfig {
@@ -1731,6 +2096,10 @@ impl Default for RetentionModuleConfig {
             default_unwatched_days: 365,
             respect_hnr_lock: true,
             respect_hardlinks: true,
+            check_interval_secs: 3600,
+            auto_execute_due: false,
+            recycle_dir: Some(PathBuf::from("/data/.RecycleBin/.monarr-retention")),
+            defer_during_active_streams: true,
         }
     }
 }
@@ -1777,6 +2146,9 @@ impl Default for NotificationChannelConfig {
 pub struct NotificationsModuleConfig {
     pub dry_run: bool,
     pub dedup_window_secs: u64,
+    pub max_retries: u8,
+    pub request_timeout_secs: u64,
+    pub allow_private_targets: bool,
     pub channels: Vec<NotificationChannelConfig>,
 }
 
@@ -1785,6 +2157,9 @@ impl Default for NotificationsModuleConfig {
         Self {
             dry_run: true,
             dedup_window_secs: 60,
+            max_retries: 3,
+            request_timeout_secs: 10,
+            allow_private_targets: false,
             channels: Vec::new(),
         }
     }
@@ -1906,6 +2281,14 @@ pub struct FeedsDomainConfig {
     pub sleep_between_downloads_secs: u64,
     pub cookies_file: Option<PathBuf>,
     pub oauth: YouTubeOAuthConfig,
+    pub default_preset_id: Option<String>,
+    pub default_video_codec: String,
+    pub default_audio_format: String,
+    pub download_artwork_default: bool,
+    pub download_timeout_secs: u64,
+    pub allowed_output_roots: Vec<PathBuf>,
+    pub rss_poll_interval_secs: u64,
+    pub rss_max_enclosure_bytes: u64,
 }
 
 impl Default for FeedsDomainConfig {
@@ -1932,6 +2315,14 @@ impl Default for FeedsDomainConfig {
             sleep_between_downloads_secs: 5,
             cookies_file: None,
             oauth: YouTubeOAuthConfig::default(),
+            default_preset_id: None,
+            default_video_codec: "any".to_string(),
+            default_audio_format: "m4a".to_string(),
+            download_artwork_default: true,
+            download_timeout_secs: 1800,
+            allowed_output_roots: Vec::new(),
+            rss_poll_interval_secs: 3600,
+            rss_max_enclosure_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }

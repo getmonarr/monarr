@@ -2157,6 +2157,7 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
 fn transfer_state_str(s: TransferState) -> &'static str {
     match s {
         TransferState::Queued => "queued",
+        TransferState::FetchingMetadata => "fetching_metadata",
         TransferState::Checking => "checking",
         TransferState::Downloading => "downloading",
         TransferState::Seeding => "seeding",
@@ -3194,6 +3195,12 @@ async fn api_transfer_add(
             skip_hash_check: false,
             preferred_backend: body.preferred_backend,
             tracker_hint: body.tracker_hint,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
     {
@@ -15180,6 +15187,7 @@ mod tests {
             path: dl_root.join("ubuntu.iso"),
             size_bytes: 1024,
             progress: 1.0,
+            priority: Default::default(),
         }];
         *tc.transfers.write().await = vec![t];
 

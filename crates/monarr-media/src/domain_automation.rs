@@ -3350,6 +3350,11 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: None,
                 files: Vec::new(),
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
             };
             self.transfers.lock().unwrap().push(info.clone());
             Ok(info)
@@ -3676,6 +3681,11 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: Some(Utc::now()),
                 files: Vec::new(),
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
             }]),
             save_root: dl_v1.clone(),
         });

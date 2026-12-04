@@ -247,6 +247,7 @@ impl QbittorrentBackend {
                         path: info.save_path.join(&f.name),
                         size_bytes: f.size,
                         progress: f.progress,
+                        priority: Default::default(),
                     })
                     .collect();
                 if !files.is_empty() {
@@ -346,6 +347,12 @@ impl QbittorrentBackend {
             first_last_piece_prio: flags.f_l_piece_prio,
             super_seeding: flags.super_seeding,
             auto_tmm: flags.auto_tmm,
+            inactive_seeding_time_limit_mins: None,
+            inactive_seeding_secs: 0,
+            last_activity_at: None,
+            queue_position: None,
+            content_path: None,
+            info_hash_v2: None,
         })
     }
 

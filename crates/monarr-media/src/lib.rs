@@ -525,6 +525,12 @@ impl MediaManager {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await?;
 
@@ -707,6 +713,13 @@ impl MediaManager {
             source_path: source_path.to_path_buf(),
             dest_path: dest_path.clone(),
             hardlinked: outcome.hardlinked,
+            media_file_id: Some(mf_id.clone()),
+            is_upgrade: false,
+            quality_label: Some(eval.parsed.quality_label.clone()),
+            release_group: eval.parsed.release_group.clone(),
+            custom_format_score: Some(eval.total_score),
+            season: None,
+            episode: None,
             at: Utc::now(),
         });
 
@@ -2625,6 +2638,7 @@ macro_rules! define_media_module {
                                             size_bytes,
                                             is_freeleech,
                                             at,
+                                            ..
                                         } = ev
                                         else {
                                             continue;
@@ -2765,6 +2779,7 @@ macro_rules! define_media_module {
                                             size_bytes,
                                             is_freeleech,
                                             at,
+                                            ..
                                         } = ev
                                         else {
                                             continue;
@@ -3457,6 +3472,11 @@ mod tests {
                     added_at: Utc::now(),
                     completed_at: None,
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 };
                 self.transfers.lock().unwrap().push(info.clone());
                 Ok(info)

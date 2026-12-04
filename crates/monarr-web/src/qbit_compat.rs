@@ -192,6 +192,7 @@ async fn qbit_webapi_version(
 fn map_qbit_state(state: TransferState) -> &'static str {
     match state {
         TransferState::Downloading => "downloading",
+        TransferState::FetchingMetadata => "metaDL",
         TransferState::Seeding | TransferState::Completed => "uploading",
         TransferState::Paused => "pausedUP",
         TransferState::Checking => "checkingDL",
@@ -796,6 +797,12 @@ async fn qbit_torrents_add(
                 skip_hash_check: parsed.skip_hash_check,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
         {
@@ -815,6 +822,12 @@ async fn qbit_torrents_add(
                 skip_hash_check: parsed.skip_hash_check,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
         {

@@ -227,6 +227,31 @@ impl StorageEngine {
                             moved = true;
                         }
                     },
+                    ImportMode::Reflink => {
+                        reflink_copy::reflink(&src_owned, &tmp_dest).map_err(|e| {
+                            MonarrError::Storage(format!(
+                                "reflink '{}' -> '{}' failed: {e}",
+                                src_owned.display(),
+                                dst_owned.display()
+                            ))
+                        })?;
+                        fs::rename(&tmp_dest, &dst_owned)?;
+                        copied = true;
+                    }
+                    ImportMode::Symlink => {
+                        #[cfg(unix)]
+                        {
+                            std::os::unix::fs::symlink(&src_owned, &tmp_dest)?;
+                            fs::rename(&tmp_dest, &dst_owned)?;
+                            hardlinked = false;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            return Err(MonarrError::Storage(
+                                "symlink import mode is only supported on unix".into(),
+                            ));
+                        }
+                    }
                 }
 
                 let identity = Self::inspect_file(&dst_owned)?;
