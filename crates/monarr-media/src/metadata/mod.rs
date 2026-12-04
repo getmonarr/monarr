@@ -1753,28 +1753,41 @@ impl MediaManager {
                         resp.status()
                     )));
                 }
-                if let Some(len) = resp.content_length() {
-                    if len as usize > MAX_ARTWORK_BYTES {
-                        return Err(MonarrError::Parse("remote artwork exceeds 2 MiB limit".into()));
-                    }
-                }
                 let ct = resp
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("image/jpeg")
                     .to_string();
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| MonarrError::Network(format!("artwork body read failed: {e}")))?;
-                if bytes.len() > MAX_ARTWORK_BYTES {
-                    return Err(MonarrError::Parse("remote artwork exceeds 2 MiB limit".into()));
-                }
-                Ok((bytes.to_vec(), ct))
+                let bytes = read_bounded_remote_artwork(resp).await?;
+                Ok((bytes, ct))
             })
             .await
     }
+}
+
+async fn read_bounded_remote_artwork(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ARTWORK_BYTES as u64 {
+            return Err(MonarrError::Parse("remote artwork exceeds 10 MiB limit".into()));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(MAX_ARTWORK_BYTES))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(format!("artwork body read failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+            return Err(MonarrError::Parse("remote artwork exceeds 10 MiB limit".into()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub(crate) fn strip_html_tags(input: &str) -> String {
@@ -2071,5 +2084,71 @@ mod tests {
         let st = db.get_metadata_sync_state(&bad.id).await.unwrap().unwrap();
         assert_eq!(st.failure_count, 1);
         assert!(st.next_retry_at.unwrap() > Utc::now());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_remote_artwork_streams_3_mib_and_aborts_over_10_mib() {
+        use axum::http::header;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ok_len = 3 * 1024 * 1024;
+        let over_len = MAX_ARTWORK_BYTES + 4096;
+
+        let app = Router::new().route(
+            "/poster-3mib.jpg",
+            get(move || async move {
+                let mut payload = vec![0u8; ok_len];
+                payload[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+                ([(header::CONTENT_TYPE, "image/jpeg")], payload)
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp_ok = http
+            .get(format!("http://{addr}/poster-3mib.jpg"))
+            .send()
+            .await
+            .unwrap();
+        let got = read_bounded_remote_artwork(resp_ok).await.unwrap();
+        assert_eq!(got.len(), ok_len);
+
+        // Chunked stream without Content-Length to exercise incremental streaming cap.
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunked_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let half1 = over_len / 2;
+                let half2 = over_len - half1;
+                let _ = sock.write_all(format!("{half1:x}\r\n").as_bytes()).await;
+                let _ = sock.write_all(&vec![0xFFu8; half1]).await;
+                let _ = sock.write_all(b"\r\n").await;
+                let _ = sock.write_all(format!("{half2:x}\r\n").as_bytes()).await;
+                let _ = sock.write_all(&vec![0x00u8; half2]).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+
+        let resp_over = http
+            .get(format!("http://{chunked_addr}/poster-over-10mib.jpg"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_remote_artwork(resp_over).await.unwrap_err();
+        assert!(err.to_string().contains("10 MiB limit"), "unexpected err: {err}");
     }
 }

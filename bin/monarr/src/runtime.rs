@@ -385,7 +385,7 @@ impl MonarrRuntime {
                 }
             }
         }
-        match crate::email::load_email_config_from_db(&db).await {
+        match crate::email::load_email_config_from_db_with_vault(&db, &vault).await {
             Ok(Some(saved_email)) => {
                 cfg.email = saved_email;
             }
@@ -5769,7 +5769,17 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "media-movies")]
     async fn movie_exclusions_list(&self) -> Result<Value> {
         let rows = self.media.list_movie_exclusions().await?;
-        serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tmdb_val = parse_exclusion_tmdb_id(&row.external_id);
+            let mut val =
+                serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("tmdb_id".to_string(), tmdb_val);
+            }
+            out.push(val);
+        }
+        Ok(Value::Array(out))
     }
 
     #[cfg(feature = "media-movies")]
@@ -6079,7 +6089,7 @@ impl ControlPlane for MonarrRuntime {
             let guard = self.config.read().await;
             crate::email::merge_email_config(&guard.email, &body)?
         };
-        crate::email::save_email_config_to_db(&self.db, &next).await?;
+        crate::email::save_email_config_to_db_with_vault(&self.db, &self.vault, &next).await?;
         let status = crate::email::redacted_email_status(&next);
         self.config.write().await.email = next;
         Ok(status)
@@ -6090,7 +6100,8 @@ impl ControlPlane for MonarrRuntime {
             .await?;
         let prev = self.config.read().await.email.clone();
         let report = crate::email::provision_with_muddlemail(&prev, &body).await?;
-        crate::email::save_email_config_to_db(&self.db, &report.config).await?;
+        crate::email::save_email_config_to_db_with_vault(&self.db, &self.vault, &report.config)
+            .await?;
         self.config.write().await.email = report.config;
         Ok(report.details)
     }
@@ -6970,6 +6981,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn secrets_list(&self) -> Result<Value> {
+        let cfg = self.config.read().await.clone();
         let stored = self.db.list_vault_secrets_meta().await?;
         let mut by_key: std::collections::HashMap<String, monarr_db::VaultSecretMeta> =
             stored.into_iter().map(|m| (m.key.clone(), m)).collect();
@@ -6977,6 +6989,16 @@ impl ControlPlane for MonarrRuntime {
         let mut entries = Vec::new();
         for spec in KNOWN_SECRETS {
             let meta = by_key.remove(spec.key);
+            let runtime_fallback = if meta.is_none() {
+                runtime_secret_fallback(&cfg, spec.key)
+            } else {
+                None
+            };
+            let configured = meta.is_some() || runtime_fallback.is_some();
+            let hint = meta
+                .as_ref()
+                .map(|m| m.hint.clone())
+                .or_else(|| runtime_fallback.as_deref().map(mask_secret_hint));
             entries.push(SecretCatalogEntry {
                 key: spec.key.to_string(),
                 label: meta
@@ -6986,8 +7008,8 @@ impl ControlPlane for MonarrRuntime {
                     .unwrap_or_else(|| spec.label.to_string()),
                 description: spec.description.to_string(),
                 setup_hint: spec.setup_hint.to_string(),
-                configured: meta.is_some(),
-                hint: meta.as_ref().map(|m| m.hint.clone()),
+                configured,
+                hint,
                 updated_at: meta.map(|m| m.updated_at.to_rfc3339()),
                 verifies_live: spec.verifies_live,
                 known: true,
@@ -7484,11 +7506,7 @@ impl ControlPlane for MonarrRuntime {
         backend: Option<&str>,
     ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
-        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
-            && !self.globe.has_auto_home()
-        {
-            let _ = self.globe.detect_wan_home(false).await;
-        }
+        trigger_wan_home_if_needed(&self.globe, &cfg);
         #[cfg(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -7521,11 +7539,7 @@ impl ControlPlane for MonarrRuntime {
 
     async fn globe_status(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
-        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
-            && !self.globe.has_auto_home()
-        {
-            let _ = self.globe.detect_wan_home(false).await;
-        }
+        trigger_wan_home_if_needed(&self.globe, &cfg);
         let home = self.globe.home_anchor(&cfg);
         let atlas = self.globe.atlas_status();
         Ok(json!({
@@ -7545,11 +7559,7 @@ impl ControlPlane for MonarrRuntime {
         backend: Option<&str>,
     ) -> Result<Value> {
         let cfg = self.config.read().await.clone();
-        if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
-            && !self.globe.has_auto_home()
-        {
-            let _ = self.globe.detect_wan_home(false).await;
-        }
+        trigger_wan_home_if_needed(&self.globe, &cfg);
         let home = self.globe.home_anchor(&cfg);
         let hash_opt = info_hash.map(|s| s.to_string());
         let backend_opt = crate::globe::parse_backend_filter(backend)
@@ -8287,7 +8297,28 @@ impl MonarrRuntime {
     async fn build_library_artwork_enrichment(&self) -> Result<Value> {
         let plex_cfg = self.config.read().await.effective_plex_config();
         let plex_mode = plex_cfg.artwork_mode.to_ascii_lowercase();
-        let catalog_items = self.db.list_catalog_items(None).await.unwrap_or_default();
+        let catalog_items = {
+            #[cfg(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            ))]
+            {
+                self.media.list_items(None).await.unwrap_or_default()
+            }
+            #[cfg(not(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-music",
+                feature = "media-books",
+                feature = "media-subtitles"
+            )))]
+            {
+                self.db.list_catalog_items(None).await.unwrap_or_default()
+            }
+        };
         let artwork_rows = self.db.list_all_catalog_artwork().await.unwrap_or_default();
         let plex_items = self.db.list_plex_items(None).await.unwrap_or_default();
 
@@ -9606,6 +9637,60 @@ fn canonical_slots_for_indexer(
     slots
 }
 
+fn trigger_wan_home_if_needed(globe: &Arc<crate::globe::GlobeService>, cfg: &MonarrConfig) {
+    if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()) && !globe.has_auto_home() {
+        let globe_wan = Arc::clone(globe);
+        tokio::spawn(async move {
+            let _ = globe_wan.detect_wan_home(false).await;
+        });
+    }
+}
+
+fn parse_exclusion_tmdb_id(external_id: &str) -> Value {
+    let trimmed = external_id.trim();
+    let raw = trimmed.strip_prefix("tmdb:").unwrap_or(trimmed).trim();
+    if let Ok(n) = raw.parse::<u64>() {
+        Value::Number(n.into())
+    } else if let Ok(n) = raw.parse::<i64>() {
+        Value::Number(n.into())
+    } else {
+        Value::String(trimmed.to_string())
+    }
+}
+
+fn non_template_secret(secret: Option<&SecretString>) -> Option<String> {
+    secret
+        .map(|s| s.expose_secret().trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with("${secret:"))
+}
+
+fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<String> {
+    match key {
+        "plex.token" => non_template_secret(cfg.effective_plex_config().token.as_ref()),
+        "media.tmdb_api_key" => non_template_secret(cfg.media.tmdb_api_key.as_ref()),
+        "media.tvdb_api_key" => non_template_secret(cfg.media.tvdb_api_key.as_ref()),
+        "qbit.password" => cfg
+            .clients
+            .qbittorrent
+            .as_ref()
+            .and_then(|q| non_template_secret(Some(&q.password)))
+            .or_else(|| {
+                cfg.clients
+                    .qbittorrent_instances
+                    .iter()
+                    .find_map(|q| non_template_secret(Some(&q.password)))
+            }),
+        "irc.nickserv_password" => cfg
+            .racer
+            .irc_networks
+            .iter()
+            .find_map(|n| non_template_secret(n.nickserv_password.as_ref())),
+        "web.auth_token" => non_template_secret(cfg.web.auth_token.as_ref()),
+        "mcp.auth_token" => non_template_secret(cfg.mcp.auth_token.as_ref()),
+        _ => None,
+    }
+}
+
 fn wanted_source_priority(catalog_item_id: &str) -> u8 {
     let lower = catalog_item_id.trim().to_ascii_lowercase();
     if lower.starts_with("sonarr:")
@@ -10533,5 +10618,127 @@ mod tests {
             .unwrap();
         assert_eq!(ser_del["deleted"], true);
         assert_eq!(ser_del["exclusion_added"], true);
+    }
+
+    #[tokio::test]
+    async fn movie_exclusions_list_emits_tmdb_id_alongside_external_id() {
+        let tmp = TempDirGuard::new("monarr-exclusions-tmdb");
+        let rt = build_test_runtime(&tmp.0).await;
+        let now = chrono::Utc::now();
+
+        rt.db
+            .upsert_import_exclusion(&monarr_db::ImportExclusionRow {
+                id: "monarr:ex:movie:950387".into(),
+                kind: MediaKind::Movie,
+                external_id: "950387".into(),
+                title: "A Minecraft Movie".into(),
+                year: Some(2025),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        rt.db
+            .upsert_import_exclusion(&monarr_db::ImportExclusionRow {
+                id: "monarr:ex:movie:tt1234567".into(),
+                kind: MediaKind::Movie,
+                external_id: "tt1234567".into(),
+                title: "Legacy IMDb Exclusion".into(),
+                year: Some(2020),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let listed = rt.movie_exclusions_list().await.unwrap();
+        let arr = listed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+
+        let num_row = arr
+            .iter()
+            .find(|r| r["external_id"] == "950387")
+            .expect("numeric exclusion");
+        assert_eq!(num_row["tmdb_id"], json!(950387));
+
+        let str_row = arr
+            .iter()
+            .find(|r| r["external_id"] == "tt1234567")
+            .expect("string exclusion");
+        assert_eq!(str_row["tmdb_id"], json!("tt1234567"));
+    }
+
+    #[tokio::test]
+    async fn secrets_list_falls_back_to_runtime_config_without_exposing_plaintext() {
+        let tmp = TempDirGuard::new("monarr-secrets-fallback");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.media.plex_token = Some(SecretString::new("plex-fallback-secret-1234"));
+            cfg.media.tmdb_api_key = Some(SecretString::new("tmdb-fallback-secret-5678"));
+            cfg.media.tvdb_api_key = Some(SecretString::new("tvdb-fallback-secret-9012"));
+            cfg.web.auth_token = Some(SecretString::new("web-fallback-secret-abcd"));
+            cfg.mcp.auth_token = Some(SecretString::new("mcp-fallback-secret-efgh"));
+            cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+                id: None,
+                url: "http://127.0.0.1:8080".into(),
+                username: "admin".into(),
+                password: SecretString::new("qbit-fallback-secret-ijkl"),
+                default_category: None,
+                read_only: false,
+                allowed_write_categories: Vec::new(),
+                audit_concurrency: 4,
+            });
+            cfg.racer.irc_networks.push(monarr_core::config::IrcNetworkConfig {
+                nickserv_password: Some(SecretString::new("irc-fallback-secret-mnop")),
+                ..Default::default()
+            });
+        }
+
+        let listed = rt.secrets_list().await.unwrap();
+        let dumped = listed.to_string();
+        for raw in [
+            "plex-fallback-secret-1234",
+            "tmdb-fallback-secret-5678",
+            "tvdb-fallback-secret-9012",
+            "web-fallback-secret-abcd",
+            "mcp-fallback-secret-efgh",
+            "qbit-fallback-secret-ijkl",
+            "irc-fallback-secret-mnop",
+        ] {
+            assert!(!dumped.contains(raw), "plaintext secret '{raw}' leaked");
+        }
+
+        let entries = listed["secrets"].as_array().unwrap();
+        for (key, expected_hint) in [
+            ("plex.token", "••••1234"),
+            ("media.tmdb_api_key", "••••5678"),
+            ("media.tvdb_api_key", "••••9012"),
+            ("web.auth_token", "••••abcd"),
+            ("mcp.auth_token", "••••efgh"),
+            ("qbit.password", "••••ijkl"),
+            ("irc.nickserv_password", "••••mnop"),
+        ] {
+            let entry = entries
+                .iter()
+                .find(|e| e["key"] == key)
+                .unwrap_or_else(|| panic!("missing secret entry {key}"));
+            assert_eq!(entry["configured"], true, "key {key} should be configured");
+            assert_eq!(entry["hint"], expected_hint, "wrong hint for {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn globe_snapshot_cold_start_does_not_block_on_wan_detection() {
+        let tmp = TempDirGuard::new("monarr-globe-cold");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let started = std::time::Instant::now();
+        let snap = rt.globe_snapshot(None, None).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "globe_snapshot blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(snap.get("home").is_some());
     }
 }
