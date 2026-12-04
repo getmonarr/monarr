@@ -5,11 +5,13 @@ use reqwest::redirect::Policy;
 use reqwest::Client;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
 
 const MAX_HOST_BUCKETS: usize = 256;
+
+static SHARED_HTTP_POOL: OnceLock<HttpClientPool> = OnceLock::new();
 
 /// Pooled `reqwest::Client` instances shared across crates to avoid duplicate TLS/connection pools
 /// inside `--memory=256m` containers (~4-5 MiB RSS savings).
@@ -53,6 +55,10 @@ impl HttpClientPool {
         })
     }
 
+    pub fn shared() -> &'static Self {
+        SHARED_HTTP_POOL.get_or_init(|| Self::new().expect("default reqwest::Client pool"))
+    }
+
     pub fn standard(&self) -> &Client {
         &self.standard
     }
@@ -68,7 +74,7 @@ impl HttpClientPool {
 
 impl Default for HttpClientPool {
     fn default() -> Self {
-        Self::new().expect("default reqwest::Client pool")
+        Self::shared().clone()
     }
 }
 

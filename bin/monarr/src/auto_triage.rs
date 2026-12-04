@@ -490,16 +490,7 @@ pub fn spawn_auto_triage_watcher(
             Duration::from_secs(initial_web.assistant_triage_cooldown_secs.max(10)),
             initial_web.assistant_triage_max_per_hour,
         );
-        let http = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(error = %e, "failed to build auto-triage HTTP client");
-                return;
-            }
-        };
+        let http = monarr_kernel::HttpClientPool::default().standard().clone();
 
         loop {
             tokio::select! {

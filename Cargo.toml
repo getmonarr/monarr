@@ -125,3 +125,24 @@ clap = { version = "4", features = ["derive", "env"] }
 
 # Testing
 tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.monarr-bt]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3

@@ -1,4 +1,4 @@
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use monarr_core::{MonarrError, Result};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -342,106 +342,120 @@ impl PeerMessage {
             )));
         }
         if scratch.capacity() < len {
-            scratch.reserve(len.max(256 * 1024));
+            scratch.reserve(len.max(32 * 1024));
         }
         scratch.resize(len, 0);
         reader.read_exact(&mut scratch[..len]).await?;
-        let mut frame = scratch.split_to(len);
-        let msg_id = frame[0];
-        if msg_id == 7 && len >= 9 {
-            let index = u32::from_be_bytes(frame[1..5].try_into().unwrap_or([0; 4]));
-            let begin = u32::from_be_bytes(frame[5..9].try_into().unwrap_or([0; 4]));
-            frame.advance(9);
-            return Ok(Self::Piece {
+        let msg_id = scratch[0];
+        let parsed = if msg_id == 7 && len >= 9 {
+            let index = u32::from_be_bytes(scratch[1..5].try_into().unwrap_or([0; 4]));
+            let begin = u32::from_be_bytes(scratch[5..9].try_into().unwrap_or([0; 4]));
+            // Copy just the block payload (typically 16 KiB) into an exact-sized Bytes so
+            // queued Piece messages never pin the reusable reader scratch slab.
+            let block = Bytes::copy_from_slice(&scratch[9..len]);
+            Ok(Self::Piece {
                 index,
                 begin,
-                block: frame.freeze(),
-            });
-        }
-        let body = &frame[1..];
-        match msg_id {
-            0 => Ok(Self::Choke),
-            1 => Ok(Self::Unchoke),
-            2 => Ok(Self::Interested),
-            3 => Ok(Self::NotInterested),
-            4 if body.len() == 4 => Ok(Self::Have(u32::from_be_bytes(
-                body.try_into().unwrap_or([0; 4]),
-            ))),
-            5 => Ok(Self::Bitfield(body.to_vec())),
-            6 if body.len() == 12 => Ok(Self::Request {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
-            }),
-            8 if body.len() == 12 => Ok(Self::Cancel {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
-            }),
-            9 if body.len() == 2 => Ok(Self::Port(u16::from_be_bytes(
-                body.try_into().unwrap_or([0; 2]),
-            ))),
-            13 if body.len() == 4 => Ok(Self::SuggestPiece(u32::from_be_bytes(
-                body.try_into().unwrap_or([0; 4]),
-            ))),
-            14 if body.is_empty() => Ok(Self::HaveAll),
-            15 if body.is_empty() => Ok(Self::HaveNone),
-            16 if body.len() == 12 => Ok(Self::RejectRequest {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
-            }),
-            17 if body.len() == 4 => Ok(Self::AllowedFast(u32::from_be_bytes(
-                body.try_into().unwrap_or([0; 4]),
-            ))),
-            20 if !body.is_empty() => Ok(Self::Extended {
-                ext_id: body[0],
-                payload: body[1..].to_vec(),
-            }),
-            21 if body.len() == 48 => {
-                let mut pieces_root = [0u8; 32];
-                pieces_root.copy_from_slice(&body[..32]);
-                Ok(Self::HashRequest {
-                    pieces_root,
-                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
-                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
-                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
-                })
-            }
-            22 if body.len() >= 48 && (body.len() - 48) % 32 == 0 => {
-                let mut pieces_root = [0u8; 32];
-                pieces_root.copy_from_slice(&body[..32]);
-                let mut hashes = Vec::with_capacity((body.len() - 48) / 32);
-                for chunk in body[48..].chunks_exact(32) {
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(chunk);
-                    hashes.push(h);
+                block,
+            })
+        } else {
+            let body = &scratch[1..len];
+            match msg_id {
+                0 => Ok(Self::Choke),
+                1 => Ok(Self::Unchoke),
+                2 => Ok(Self::Interested),
+                3 => Ok(Self::NotInterested),
+                4 if body.len() == 4 => Ok(Self::Have(u32::from_be_bytes(
+                    body.try_into().unwrap_or([0; 4]),
+                ))),
+                5 => Ok(Self::Bitfield(body.to_vec())),
+                6 if body.len() == 12 => Ok(Self::Request {
+                    index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
+                    begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
+                }),
+                8 if body.len() == 12 => Ok(Self::Cancel {
+                    index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
+                    begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
+                }),
+                9 if body.len() == 2 => Ok(Self::Port(u16::from_be_bytes(
+                    body.try_into().unwrap_or([0; 2]),
+                ))),
+                13 if body.len() == 4 => Ok(Self::SuggestPiece(u32::from_be_bytes(
+                    body.try_into().unwrap_or([0; 4]),
+                ))),
+                14 if body.is_empty() => Ok(Self::HaveAll),
+                15 if body.is_empty() => Ok(Self::HaveNone),
+                16 if body.len() == 12 => Ok(Self::RejectRequest {
+                    index: u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4])),
+                    begin: u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[8..12].try_into().unwrap_or([0; 4])),
+                }),
+                17 if body.len() == 4 => Ok(Self::AllowedFast(u32::from_be_bytes(
+                    body.try_into().unwrap_or([0; 4]),
+                ))),
+                20 if !body.is_empty() => Ok(Self::Extended {
+                    ext_id: body[0],
+                    payload: body[1..].to_vec(),
+                }),
+                21 if body.len() == 48 => {
+                    let mut pieces_root = [0u8; 32];
+                    pieces_root.copy_from_slice(&body[..32]);
+                    Ok(Self::HashRequest {
+                        pieces_root,
+                        base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                        index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                        length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                        proof_layers: u32::from_be_bytes(
+                            body[44..48].try_into().unwrap_or([0; 4]),
+                        ),
+                    })
                 }
-                Ok(Self::Hashes {
-                    pieces_root,
-                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
-                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
-                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
-                    hashes,
-                })
+                22 if body.len() >= 48 && (body.len() - 48) % 32 == 0 => {
+                    let mut pieces_root = [0u8; 32];
+                    pieces_root.copy_from_slice(&body[..32]);
+                    let mut hashes = Vec::with_capacity((body.len() - 48) / 32);
+                    for chunk in body[48..].chunks_exact(32) {
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(chunk);
+                        hashes.push(h);
+                    }
+                    Ok(Self::Hashes {
+                        pieces_root,
+                        base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                        index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                        length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                        proof_layers: u32::from_be_bytes(
+                            body[44..48].try_into().unwrap_or([0; 4]),
+                        ),
+                        hashes,
+                    })
+                }
+                23 if body.len() == 48 => {
+                    let mut pieces_root = [0u8; 32];
+                    pieces_root.copy_from_slice(&body[..32]);
+                    Ok(Self::HashReject {
+                        pieces_root,
+                        base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                        index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                        length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                        proof_layers: u32::from_be_bytes(
+                            body[44..48].try_into().unwrap_or([0; 4]),
+                        ),
+                    })
+                }
+                other => Err(MonarrError::Parse(format!(
+                    "unsupported/malformed peer message id {other}"
+                ))),
             }
-            23 if body.len() == 48 => {
-                let mut pieces_root = [0u8; 32];
-                pieces_root.copy_from_slice(&body[..32]);
-                Ok(Self::HashReject {
-                    pieces_root,
-                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
-                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
-                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
-                })
-            }
-            other => Err(MonarrError::Parse(format!(
-                "unsupported/malformed peer message id {other}"
-            ))),
+        };
+        if scratch.capacity() > 64 * 1024 {
+            *scratch = BytesMut::with_capacity(32 * 1024);
+        } else {
+            scratch.clear();
         }
+        parsed
     }
 }
 
@@ -602,6 +616,53 @@ mod tests {
                 begin: BLOCK_SIZE,
                 block: Bytes::from(b2),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn read_from_buf_caps_scratch_and_shrinks_after_large_frame() {
+        let mut wire = Vec::new();
+        // Large 128 KiB Bitfield frame followed by a normal 16 KiB Piece frame.
+        PeerMessage::Bitfield(vec![0xAAu8; 128 * 1024])
+            .write_no_flush(&mut wire)
+            .await
+            .unwrap();
+        let block = vec![0x33u8; BLOCK_SIZE as usize];
+        PeerMessage::Piece {
+            index: 1,
+            begin: 0,
+            block: Bytes::from(block.clone()),
+        }
+        .write_no_flush(&mut wire)
+        .await
+        .unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let mut scratch = BytesMut::with_capacity(24 * 1024);
+        let m1 = PeerMessage::read_from_buf(&mut reader, &mut scratch)
+            .await
+            .unwrap();
+        assert!(matches!(m1, PeerMessage::Bitfield(ref b) if b.len() == 128 * 1024));
+        assert!(
+            scratch.capacity() <= 64 * 1024,
+            "scratch should shrink back after oversized frame, got {}",
+            scratch.capacity()
+        );
+        let m2 = PeerMessage::read_from_buf(&mut reader, &mut scratch)
+            .await
+            .unwrap();
+        assert_eq!(
+            m2,
+            PeerMessage::Piece {
+                index: 1,
+                begin: 0,
+                block: Bytes::from(block),
+            }
+        );
+        assert!(
+            scratch.capacity() <= 64 * 1024,
+            "scratch must not inflate to 256 KiB on 16 KiB blocks, got {}",
+            scratch.capacity()
         );
     }
 }

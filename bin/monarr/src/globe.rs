@@ -231,18 +231,7 @@ impl GlobeService {
             *guard = Some(Instant::now());
         }
 
-        let http = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(6))
-            .user_agent("Monarr/0.1.0")
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(error = %e, "failed constructing HTTP client for WAN home detection");
-                return None;
-            }
-        };
+        let http = monarr_kernel::HttpClientPool::default().standard().clone();
 
         // Prefer local offline City MMDB when loaded so no geo coordinates are queried externally.
         if self.resolver.info().city_loaded {

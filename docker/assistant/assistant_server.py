@@ -2291,9 +2291,26 @@ def handle_install_backend(req):
                 text=True,
                 bufsize=1,
             )
-            for line in iter(proc.stdout.readline, ""):
-                _append_install_log(line)
-            rc = proc.wait(timeout=300)
+            try:
+                if proc.stdout is not None:
+                    for line in iter(proc.stdout.readline, ""):
+                        _append_install_log(line)
+                rc = proc.wait(timeout=300)
+            finally:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.SubprocessError:
+                        pass
             with _INSTALL_LOCK:
                 _INSTALL_JOB["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 if rc == 0:

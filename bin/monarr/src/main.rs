@@ -544,23 +544,26 @@ fn init_logging(level: &str, json: bool, stderr_only: bool) {
     }
 }
 
-fn configured_worker_threads() -> usize {
+fn configured_worker_threads(constrained_256m: bool) -> usize {
     if let Ok(raw) = std::env::var("TOKIO_WORKER_THREADS") {
         if let Ok(parsed) = raw.trim().parse::<usize>() {
             return parsed.clamp(1, 32);
         }
     }
+    let default_cap = if constrained_256m { 2 } else { 4 };
     std::thread::available_parallelism()
-        .map(|n| n.get().min(4))
-        .unwrap_or(4)
+        .map(|n| n.get().min(default_cap))
+        .unwrap_or(default_cap)
         .clamp(1, 32)
 }
 
 fn main() -> Result<()> {
-    let workers = configured_worker_threads();
+    let budget = monarr_kernel::ContainerMemoryBudget::detect();
+    let workers = configured_worker_threads(budget.constrained_256m);
+    let max_blocking = if budget.constrained_256m { 6 } else { 8 };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(8)
+        .max_blocking_threads(max_blocking)
         .enable_all()
         .build()?;
     rt.block_on(async_main())

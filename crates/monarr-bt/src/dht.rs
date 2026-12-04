@@ -286,6 +286,7 @@ async fn launch_missing_lookups(
     bootstrap_addrs: &[SocketAddr],
     routing: &HashMap<SocketAddr, CompactNode>,
     lookups: &mut HashMap<[u8; 20], ActiveLookup>,
+    last_lookup_at: &mut HashMap<[u8; 20], Instant>,
     pending: &mut HashMap<Vec<u8>, PendingDhtQuery>,
     entries: &RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>,
     telemetry: &BtTelemetryCounters,
@@ -295,11 +296,12 @@ async fn launch_missing_lookups(
     rate_limiter: &mut DhtRateLimiter,
 ) {
     let now = Instant::now();
-    let targets_snapshot: Vec<Arc<TorrentRuntimeEntry>> = entries
+    last_lookup_at.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+    let targets_snapshot: Vec<(Arc<TorrentRuntimeEntry>, usize, usize)> = entries
         .read()
         .await
         .values()
-        .filter(|e| {
+        .filter_map(|e| {
             let policy = e.policy();
             let state = e.current_state();
             if !policy.dht_enabled
@@ -309,7 +311,7 @@ async fn launch_missing_lookups(
                     TransferState::Downloading | TransferState::FetchingMetadata
                 )
             {
-                return false;
+                return None;
             }
             let unchoked_active = e
                 .peers
@@ -321,12 +323,15 @@ async fn launch_missing_lookups(
                 })
                 .unwrap_or(0);
             let cand_count = e.peer_candidates.lock().map(|q| q.len()).unwrap_or(0);
-            unchoked_active < 20 && cand_count < 120
+            if unchoked_active < 20 && cand_count < 120 {
+                Some((Arc::clone(e), unchoked_active, cand_count))
+            } else {
+                None
+            }
         })
-        .cloned()
         .collect();
 
-    for entry in targets_snapshot {
+    for (entry, unchoked_active, cand_count) in targets_snapshot {
         if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
             break;
         }
@@ -335,6 +340,18 @@ async fn launch_missing_lookups(
         if lookups.contains_key(&ih) {
             continue;
         }
+        let cooldown = if unchoked_active >= 4 || cand_count >= 20 {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(8)
+        };
+        if last_lookup_at
+            .get(&ih)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < cooldown)
+        {
+            continue;
+        }
+        last_lookup_at.insert(ih, now);
         let mut candidates: Vec<([u8; 20], SocketAddr)> = routing
             .values()
             .map(|node| (xor_distance(&node.id, &ih), node.addr))
@@ -405,6 +422,7 @@ pub fn spawn_dht_loop(
         let mut routing: HashMap<SocketAddr, CompactNode> = HashMap::new();
         let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
         let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
+        let mut last_lookup_at: HashMap<[u8; 20], Instant> = HashMap::new();
         let mut tx_seq: u32 = 1;
         let mut bootstrap_sent: usize = 0;
         let mut rate_limiter = DhtRateLimiter::new(dht_upload_rate_limit_bps);
@@ -488,7 +506,7 @@ pub fn spawn_dht_loop(
         }
 
         let mut buf = vec![0u8; 4096];
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pump_tick = tokio::time::interval(Duration::from_millis(250));
         pump_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -510,6 +528,7 @@ pub fn spawn_dht_loop(
                         &bootstrap_addrs,
                         &routing,
                         &mut lookups,
+                        &mut last_lookup_at,
                         &mut pending,
                         &entries,
                         &telemetry,
@@ -520,7 +539,7 @@ pub fn spawn_dht_loop(
                     )
                     .await;
                 }
-                _ = pump_tick.tick() => {
+                _ = pump_tick.tick(), if !lookups.is_empty() => {
                     if strict_private_mode.load(Ordering::SeqCst) {
                         break;
                     }
@@ -671,6 +690,7 @@ pub fn spawn_dht_loop(
                         &bootstrap_addrs,
                         &routing,
                         &mut lookups,
+                        &mut last_lookup_at,
                         &mut pending,
                         &entries,
                         &telemetry,

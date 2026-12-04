@@ -446,7 +446,7 @@ impl MonarrRuntime {
         }
         let memory_budget = ContainerMemoryBudget::detect();
         let admission = SharedAdmissionController::new(&memory_budget);
-        let http_pool = HttpClientPool::new()?;
+        let http_pool = HttpClientPool::default();
         let events = EventBus::default();
         let cancel = CancellationToken::new();
         let root_cancel = cancel.clone();
@@ -1293,15 +1293,8 @@ impl MonarrRuntime {
         };
 
         let irc_bridge_telemetry = Arc::new(std::sync::Mutex::new(IrcBridgeTelemetry::default()));
-        let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| MonarrError::Internal(format!("http client init failed: {e}")))?;
-        let http_client_no_proxy = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .map_err(|e| MonarrError::Internal(format!("no-proxy http client init failed: {e}")))?;
+        let http_client = http_pool.standard().clone();
+        let http_client_no_proxy = http_pool.no_proxy().clone();
         let artwork_enrichment_cache = Arc::new(ArtworkEnrichmentCache::new());
         let runtime = Arc::new(Self {
             config: shared_cfg,

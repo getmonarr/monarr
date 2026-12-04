@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     openssh-client \
     python3 \
+    tini \
     unzip \
     && mkdir -p -m 755 /etc/apt/keyrings \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
@@ -50,4 +51,5 @@ COPY --chown=agent:agent assistant_server.py /app/assistant_server.py
 WORKDIR /home/agent
 EXPOSE 8788
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python3", "-u", "/app/assistant_server.py"]
