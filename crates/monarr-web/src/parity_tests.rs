@@ -1484,3 +1484,706 @@ async fn websocket_forwards_all_11_parity_events() {
 
     srv.abort();
 }
+
+struct Fix01MockControl;
+
+#[async_trait]
+impl ControlPlane for Fix01MockControl {
+    async fn status_json(&self) -> Result<Value> {
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+        vec![]
+    }
+
+    async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+        Ok(ModuleDescriptor {
+            id,
+            display_name: "mock".to_string(),
+            description: "mock".to_string(),
+            compiled: true,
+            enabled,
+            state: ModuleState::Running,
+            last_error: None,
+        })
+    }
+
+    async fn get_redacted_config(&self) -> Result<Value> {
+        Ok(json!({
+            "crossseed": { "enabled": true, "webhook_secret": "***" },
+            "subtitles": { "providers": { "gestdown": { "enabled": true } } }
+        }))
+    }
+
+    async fn patch_config(&self, patch: Value) -> Result<Value> {
+        Ok(patch)
+    }
+
+    async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<monarr_core::CatalogItem>> {
+        Ok(vec![monarr_core::CatalogItem {
+            id: "lib-dune".into(),
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: Some("438631".into()),
+            monitored: true,
+            quality_profile: "UHD".into(),
+            root_path: std::path::PathBuf::from("/movies/Dune (2021)"),
+            status: "released".into(),
+            metadata_json: json!({ "tmdb_id": 438631 }),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }])
+    }
+
+    async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
+        let items = match kind {
+            MediaKind::Movie => json!([
+                { "id": "mv-a", "title": "The Matrix", "kind": "movie" },
+                { "id": "mv-b", "title": "A Quiet Place", "kind": "movie" },
+            ]),
+            MediaKind::Tv => json!([
+                { "id": "tv-z", "title": "Zebra Show", "kind": "tv" },
+            ]),
+            MediaKind::Manga => json!([
+                { "id": "mg-1", "title": "Berserk", "kind": "manga" },
+            ]),
+            _ => json!([]),
+        };
+        Ok(json!({ "kind": kind.as_str(), "items": items }))
+    }
+
+    async fn movie_update_patch(&self, id: &str, patch: Value) -> Result<Value> {
+        Ok(json!({ "id": id, "patched": patch }))
+    }
+
+    async fn sync_policy_bundle(&self, bundle_id: &str, dry_run: Option<bool>) -> Result<Value> {
+        Ok(json!({ "synced": bundle_id, "dry_run": dry_run }))
+    }
+
+    async fn racer_list_actions(&self) -> Result<Value> {
+        Ok(json!({ "actions": [{ "id": "act-live", "name": "qbit", "action_type": "qbittorrent" }] }))
+    }
+
+    async fn racer_upsert_action(&self, req: Value) -> Result<Value> {
+        Ok(req)
+    }
+
+    async fn racer_test_filter(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "probed": true, "req": req }))
+    }
+
+    async fn crossseed_scan(&self, torrent_bytes: Vec<u8>, dry_run: bool) -> Result<Value> {
+        Ok(json!({ "bytes": torrent_bytes.len(), "dry_run": dry_run }))
+    }
+
+    async fn crossseed_webhook(&self, payload: Value) -> Result<Value> {
+        if payload.get("_auth_token").and_then(Value::as_str) == Some("wrong-secret") {
+            return Err(MonarrError::Policy("unauthorized webhook secret".into()));
+        }
+        Ok(json!({ "webhook_ok": true, "payload": payload }))
+    }
+
+    async fn crossseed_plan_season_pack(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "migrated": true, "req": req }))
+    }
+
+    async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
+        if item_id.starts_with("__wanted__") {
+            Ok(json!({
+                "total": 2,
+                "items": [
+                    { "item_id": "mv-1", "lang": "en" },
+                    { "item_id": "tv-1", "lang": "es" },
+                ]
+            }))
+        } else {
+            Ok(json!({ "item_id": item_id, "tracks": [] }))
+        }
+    }
+
+    async fn subtitles_set_item_profile(&self, item_id: &str, profile_id: &str) -> Result<Value> {
+        Ok(json!({ "item_id": item_id, "profile_id": profile_id }))
+    }
+
+    async fn subtitles_search_item(&self, item_id: &str, file_id: Option<&str>) -> Result<Value> {
+        Ok(json!({ "item_id": item_id, "file_id": file_id, "candidates": [] }))
+    }
+
+    async fn subtitles_download(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "ok": true, "req": req }))
+    }
+
+    async fn subtitles_sync(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "synced": true, "req": req }))
+    }
+
+    async fn secrets_set(&self, key: &str, _req: Value) -> Result<Value> {
+        Ok(json!({ "key": key, "saved": true }))
+    }
+
+    async fn secrets_list(&self) -> Result<Value> {
+        Ok(json!({ "secrets": [{ "key": "media.opensubtitles_api_key", "configured": true }] }))
+    }
+
+    async fn kometa_overlay_preview(&self, item_id: &str, req: Value) -> Result<Value> {
+        if req.get("__fetch_original").and_then(Value::as_bool) == Some(true) {
+            use base64::Engine as _;
+            return Ok(json!({
+                "item_id": item_id,
+                "bytes_base64": base64::engine::general_purpose::STANDARD.encode(b"ORIG_JPEG"),
+                "content_type": "image/jpeg",
+            }));
+        }
+        Ok(json!({ "item_id": item_id }))
+    }
+
+    async fn quality_profiles_list(&self, kind: Option<MediaKind>) -> Result<Value> {
+        match kind {
+            Some(MediaKind::Movie) => Ok(json!([
+                { "id": "monarr:movie:uhd", "name": "UHD-2160p", "kind": "movie" }
+            ])),
+            _ => Ok(json!([
+                { "id": "monarr:tv:hd", "name": "HD-1080p", "kind": "tv" }
+            ])),
+        }
+    }
+
+    async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
+        Ok(json!({
+            "id": req.get("id").cloned().unwrap_or_else(|| json!("monarr:movie:uhd")),
+            "name": req.get("name").cloned().unwrap_or_else(|| json!("UHD-2160p")),
+            "kind": req.get("kind").cloned().unwrap_or_else(|| json!("movie")),
+            "profile_json": req.get("profile_json").cloned().unwrap_or(req),
+        }))
+    }
+
+    async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
+        Ok(json!([{ "id": 1, "name": "HD-1080p" }]))
+    }
+
+    async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+        Ok(json!([{ "id": 1, "name": "UHD-2160p" }]))
+    }
+
+    async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Ok(json!([
+            { "id": "monarr:cf:movie:7", "name": "x265-HD", "specifications": [] }
+        ]))
+    }
+
+    async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
+        Ok(json!([
+            { "id": 7, "name": "x265-HD", "includeCustomFormatWhenRenaming": false, "specifications": [] }
+        ]))
+    }
+
+    async fn custom_format_upsert(&self, req: Value) -> Result<Value> {
+        Ok(req)
+    }
+
+    async fn seerr_auth_check(&self) -> Result<Value> {
+        Ok(json!({ "users_total": 2, "admins_total": 1, "setup_required": false }))
+    }
+
+    async fn seerr_authenticate_local(&self, username: &str, password: &str) -> Result<Value> {
+        if username == "__plex_pin__" {
+            return Ok(json!({
+                "session_id": "sess-plex-1",
+                "token": format!("plex-sess-{password}"),
+                "user": { "id": "u-plex", "username": "plexuser", "role": "requester" },
+            }));
+        }
+        Err(MonarrError::Policy("invalid credentials".into()))
+    }
+
+    async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+        if token == "tok-req-a" {
+            Ok(json!({
+                "valid": true,
+                "user": { "id": "u-a", "username": "alice", "role": "requester" }
+            }))
+        } else if token == "tok-mgr" {
+            Ok(json!({
+                "valid": true,
+                "user": { "id": "u-m", "username": "mgr", "role": "manager" }
+            }))
+        } else {
+            Ok(json!({ "valid": false }))
+        }
+    }
+
+    async fn seerr_create_user(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "imported_count": 3, "req": req }))
+    }
+
+    async fn seerr_redeem_invite(&self, req: Value) -> Result<Value> {
+        Ok(json!({
+            "user": { "id": "u-inv", "username": req["username"], "role": "requester" },
+            "token": "tok-invited-1",
+        }))
+    }
+
+    async fn plex_auth_pin_check(&self, pin_id: u64, _apply: bool, _server_url: Option<String>) -> Result<Value> {
+        Ok(json!({
+            "authenticated": true,
+            "pin_id": pin_id,
+            "servers": [],
+        }))
+    }
+
+    async fn plex_library_enrichment(&self) -> Result<Value> {
+        Ok(json!({ "items": [{ "tmdb_id": 157336, "title": "Interstellar" }] }))
+    }
+
+    async fn list_requests(&self) -> Result<Value> {
+        Ok(json!([
+            { "id": "req-own-pending", "user_id": "u-a", "requested_by": "alice", "status": "pending", "tmdb_id": 999, "title": "Arrival" },
+            { "id": "req-own-approved", "user_id": "u-a", "requested_by": "alice", "status": "approved", "tmdb_id": 157336, "title": "Interstellar" },
+            { "id": "req-other-pending", "user_id": "u-b", "requested_by": "bob", "status": "pending", "tmdb_id": 27205, "title": "Inception" },
+        ]))
+    }
+
+    async fn submit_request(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "handled": true, "req": req }))
+    }
+
+    async fn decline_request(&self, request_id: &str) -> Result<Value> {
+        Ok(json!({ "id": request_id, "status": "declined" }))
+    }
+
+    async fn delete_request(&self, request_id: &str) -> Result<Value> {
+        Ok(json!({ "deleted": true, "id": request_id }))
+    }
+
+    async fn movie_discover_recommendations(&self) -> Result<Value> {
+        Ok(json!({
+            "results": [
+                { "id": 438631, "tmdb_id": 438631, "title": "Dune", "year": 2021, "genres": ["Science Fiction"] },
+                { "id": 157336, "tmdb_id": 157336, "title": "Interstellar", "year": 2014, "genres": ["Science Fiction"] },
+                { "id": 27205, "tmdb_id": 27205, "title": "Inception", "year": 2010, "genres": ["Action"] },
+            ]
+        }))
+    }
+}
+
+fn fix01_state(token: Option<&str>, sonarr_key: Option<&str>, radarr_key: Option<&str>) -> WebAppState {
+    let mut cfg = WebConfig::default();
+    cfg.auth_token = token.map(|s| SecretString::new(s.to_string()));
+    cfg.auth_bypass_local_lan = false;
+    cfg.enable_sonarr_compat = true;
+    cfg.enable_radarr_compat = true;
+    cfg.sonarr_compat_api_key = sonarr_key.map(|s| SecretString::new(s.to_string()));
+    cfg.radarr_compat_api_key = radarr_key.map(|s| SecretString::new(s.to_string()));
+    cfg.enable_requests_portal = true;
+    WebAppState {
+        cfg,
+        control: Arc::new(Fix01MockControl),
+        events: EventBus::default(),
+        mcp: None,
+    }
+}
+
+#[tokio::test]
+async fn fix01_web_api_parity_fixes_verified() {
+    let app = build_router(fix01_state(Some("adm-tok"), Some("sk-1"), Some("rk-1")), None);
+
+    // 1. All-media catalog wall merges all 11 MediaKinds and strips leading articles
+    let (s, v) = send(&app, "GET", "/api/v1/library/wall", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["kind"], "all");
+    assert_eq!(v["total"], 4);
+    let titles: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["Berserk", "The Matrix", "A Quiet Place", "Zebra Show"]);
+
+    // 2. Policy config sync route delegates cleanly
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/configs/cfg-1/sync",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "dry_run": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["synced"], "cfg-1");
+    assert_eq!(v["dry_run"], true);
+
+    // 3. Bazarr fixes: delete track, upload multipart, blacklist, sync, file search, item profile null/disabled, wanted, providers
+    let (s, v) = send(&app, "DELETE", "/api/v1/subtitles/tracks/trk-9", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["action"], "delete_track");
+    assert_eq!(v["req"]["track_id"], "trk-9");
+
+    let boundary = "----monarrsub";
+    let mp_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"lang\"\r\n\r\nfr\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"forced\"\r\n\r\ntrue\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"movie.fr.srt\"\r\nContent-Type: text/plain\r\n\r\n1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\r\n--{boundary}--\r\n"
+    );
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/subtitles/files/mf-1/upload")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_v: Value = serde_json::from_slice(&to_bytes(upload_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(upload_v["req"]["action"], "manual_upload");
+    assert_eq!(upload_v["req"]["lang"], "fr");
+    assert_eq!(upload_v["req"]["forced"], true);
+    assert_eq!(upload_v["req"]["filename"], "movie.fr.srt");
+    assert!(!upload_v["req"]["content_base64"].as_str().unwrap().is_empty());
+
+    let (s, v) = send(&app, "POST", "/api/v1/subtitles/tracks/trk-2/blacklist", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["action"], "blacklist_track");
+    assert_eq!(v["req"]["track_id"], "trk-2");
+
+    let (s, v) = send(&app, "POST", "/api/v1/subtitles/tracks/trk-2/sync", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["synced"], true);
+    assert_eq!(v["req"]["track_id"], "trk-2");
+
+    let (s, v) = send(&app, "POST", "/api/v1/subtitles/files/mf-42/search", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["item_id"], "");
+    assert_eq!(v["file_id"], "mf-42");
+
+    let (s, v) = send(
+        &app,
+        "PUT",
+        "/api/v1/subtitles/items/mv-1/profile",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "profile_id": null, "disabled": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let encoded_arg: Value = serde_json::from_str(v["profile_id"].as_str().unwrap()).unwrap();
+    assert_eq!(encoded_arg["profile_id"], Value::Null);
+    assert_eq!(encoded_arg["disabled"], true);
+
+    let (s, v) = send(&app, "GET", "/api/v1/subtitles/wanted?offset=1&limit=1", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["lang"], "es");
+
+    let (s, v) = send(&app, "GET", "/api/v1/subtitles/providers", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["providers"].as_array().unwrap().iter().any(|p| p["provider"] == "gestdown" && p["enabled"] == true));
+    let (s, _) = send(&app, "PUT", "/api/v1/subtitles/providers/opensubtitles", Some("adm-tok"), None, Some(json!({"api_key": "os-key"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = send(&app, "POST", "/api/v1/subtitles/providers/gestdown/test", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["action"], "test_provider");
+    let (s, _) = send(&app, "POST", "/api/v1/subtitles/providers/unknown/test", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // 4. Cross-Seed upload ?dry_run=false, multipart, webhook secret delegation, season-pack migrate
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/crossseed/upload?dry_run=false")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .body(Body::from(b"d4:infode".to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_v: Value = serde_json::from_slice(&to_bytes(up_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(up_v["dry_run"], false);
+
+    let (s, _) = send(&app, "POST", "/api/v1/crossseed/webhook?apikey=wrong-secret", None, None, Some(json!({"name": "R"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = send(&app, "POST", "/api/v1/crossseed/webhook?apikey=wh-secret-ok", None, None, Some(json!({"name": "R"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["payload"]["_auth_token"], "wh-secret-ok");
+    assert_eq!(v["payload"]["payload"]["name"], "R");
+
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/season-packs/migrate",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "hash": "abc123" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["info_hash"], "abc123");
+    assert_eq!(v["req"]["dry_run"], false);
+
+    // 5. Racer action normalization & live test probe
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/racer/actions",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "filter_id": "f1", "action_type": "qbittorrent", "category": "tv", "max_ratio": 2.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["config_json"]["category"], "tv");
+    assert_eq!(v["config_json"]["max_ratio"], 2.0);
+
+    let (s, v) = send(&app, "POST", "/api/v1/racer/actions/act-live/test", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["probed"], true);
+    assert_eq!(v["req"]["__probe_action_id"], "act-live");
+    let (s, _) = send(&app, "POST", "/api/v1/racer/actions/missing/test", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // 6. ytdl-sub body limit (>1 MiB rejected) & Kometa original poster
+    let oversized = vec![b'a'; 1024 * 1024 + 64];
+    let yt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/youtube/import-ytdl-sub")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(yt_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let poster_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/posters/mv-1?original=1")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poster_resp.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(poster_resp.into_body(), 1024).await.unwrap().as_ref(),
+        b"ORIG_JPEG"
+    );
+
+    // 7. Movie update forwards full MovieUpdatePatch fields
+    let (s, v) = send(
+        &app,
+        "PATCH",
+        "/api/v1/movies/mv-1",
+        Some("adm-tok"),
+        None,
+        Some(json!({
+            "qualityProfile": "UHD",
+            "qualityProfileId": "radarr:4",
+            "rootPath": "/movies/mv-1",
+            "moveFiles": true,
+            "availabilityDelayDays": 7,
+            "edition": "Director's Cut",
+            "allowHardcodedSubs": true,
+            "tags": [1, "4k"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["patched"]["quality_profile"], "UHD");
+    assert_eq!(v["patched"]["quality_profile_id"], "radarr:4");
+    assert_eq!(v["patched"]["root_path"], "/movies/mv-1");
+    assert_eq!(v["patched"]["move_files"], true);
+    assert_eq!(v["patched"]["availability_delay_days"], 7);
+    assert_eq!(v["patched"]["edition"], "Director's Cut");
+    assert_eq!(v["patched"]["allow_hardcoded_subs"], true);
+    assert_eq!(v["patched"]["tags"], json!(["1", "4k"]));
+
+    // 8. Sonarr & Radarr v3 qualityprofile & customformat normalization and ID resolution
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sonarr/api/v3/qualityprofile")
+                .header("x-api-key", "sk-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let qps: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(qps[0]["cutoff"].is_number());
+    assert!(qps[0]["formatItems"].is_array());
+
+    let cf_put_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/radarr/api/v3/customformat/999")
+                .header("x-api-key", "rk-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"MissingCF","specifications":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cf_put_missing.status(), StatusCode::NOT_FOUND);
+
+    let cf_put_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/radarr/api/v3/customformat/7")
+                .header("x-api-key", "rk-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"x265-HD","includeCustomFormatWhenRenaming":true,"specifications":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cf_put_ok.status(), StatusCode::OK);
+    let cf_v3: Value = serde_json::from_slice(&to_bytes(cf_put_ok.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(cf_v3["id"], 7);
+    assert_eq!(cf_v3["includeCustomFormatWhenRenaming"], true);
+
+    // 9. Unauthenticated invite redeem sets session cookie; Plex PIN sets session cookie; Plex import friends
+    let inv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/invites/redeem")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"code":"INV-1","username":"newuser"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), StatusCode::OK);
+    assert!(inv_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("monarr_session=tok-invited-1"));
+
+    let pin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/plex/pin/777")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pin_resp.status(), StatusCode::OK);
+    assert!(pin_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("monarr_session=plex-sess-777"));
+
+    let (s, v) = send(&app, "POST", "/api/v1/auth/plex/import-friends", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["imported_count"], 3);
+
+    // 10. Request delete owner/pending RBAC, decline reason, sync-availability, discover enrichment, scoring explain
+    let req_cookie = "monarr_session=tok-req-a";
+    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-other-pending", None, Some(req_cookie), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-own-approved", None, Some(req_cookie), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-own-pending", None, Some(req_cookie), None).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/requests/req-other-pending/decline",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "reason": "Already exists in 4K" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["reason"], "Already exists in 4K");
+
+    let (s, v) = send(&app, "POST", "/api/v1/requests/sync-availability", Some("adm-tok"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["req"]["__action"], "sync_availability");
+
+    let (s, g) = send(&app, "GET", "/api/v1/discover/genres?kind=movie", None, Some(req_cookie), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!g["genres"].as_array().unwrap().is_empty());
+
+    let (s, d) = send(
+        &app,
+        "GET",
+        "/api/v1/discover/trending?genre=Science%20Fiction&sort=year",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let disc = d["results"].as_array().unwrap();
+    assert_eq!(disc.len(), 2);
+    assert_eq!(disc[0]["title"], "Dune");
+    assert_eq!(disc[0]["in_library"], true);
+    assert_eq!(disc[0]["availability_status"], "available");
+    assert_eq!(disc[1]["title"], "Interstellar");
+    assert_eq!(disc[1]["available_on_plex"], true);
+    assert_eq!(disc[1]["request_status"], "approved");
+
+    let (s, exp) = send(
+        &app,
+        "GET",
+        "/api/v1/scoring/explain?title=Dune.2021.2160p.WEB-DL.H.265-NTb&profile=UHD-2160p&kind=movie",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(exp["canonical"], true);
+    assert_eq!(exp["profile"], "UHD-2160p");
+    assert!(exp["decision"].is_object());
+
+    // 11. RBAC bypass closed when auth_token is None, auth_bypass_local_lan=false, and users exist
+    let app_no_token = build_router(fix01_state(None, None, None), None);
+    let (s, _) = send(&app_no_token, "GET", "/api/v1/config", None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(&app_no_token, "GET", "/api/v1/requests", None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(&app_no_token, "GET", "/sonarr/api/v3/system/status", None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, me) = send(&app_no_token, "GET", "/api/v1/auth/me", None, None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["authenticated"], false);
+    let (s, _) = send(&app_no_token, "GET", "/api/v1/requests", None, Some(req_cookie), None).await;
+    assert_eq!(s, StatusCode::OK);
+}

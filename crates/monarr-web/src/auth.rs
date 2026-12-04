@@ -321,11 +321,59 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     false
 }
 
+fn is_public_unauth_route(method: &Method, path: &str) -> bool {
+    if *method == Method::GET
+        && (path == "/"
+            || path == "/requests"
+            || path == "/healthz"
+            || path == "/favicon.ico"
+            || path == "/api/v1/health"
+            || path == "/api/v1/auth/me"
+            || path.starts_with("/assets/")
+            || path.starts_with("/api/v1/auth/plex/pin/"))
+    {
+        return true;
+    }
+    *method == Method::POST
+        && (path == "/api/v1/auth/login"
+            || path == "/api/v1/auth/logout"
+            || path == "/api/v1/auth/plex/pin"
+            || path == "/api/v1/auth/invite/redeem"
+            || path == "/api/v1/invites/redeem")
+}
+
+fn is_self_authed_external_route(cfg: &crate::WebConfig, path: &str) -> bool {
+    if path.starts_with("/torznab/")
+        || path == "/api/v1/crossseed/webhook"
+        || path == "/api/v1/crossseed/announce"
+    {
+        return true;
+    }
+    if path.starts_with("/sonarr/")
+        && cfg
+            .sonarr_compat_api_key
+            .as_ref()
+            .is_some_and(|k| !k.is_empty())
+    {
+        return true;
+    }
+    if path.starts_with("/radarr/")
+        && cfg
+            .radarr_compat_api_key
+            .as_ref()
+            .is_some_and(|k| !k.is_empty())
+    {
+        return true;
+    }
+    false
+}
+
 /// Session + RBAC middleware layered inside `local_lan_auth_middleware`.
 ///
 /// - Strips any client-supplied internal session header.
 /// - Validates `monarr_session` cookie or Bearer session token via `ControlPlane::seerr_validate_session`.
 /// - Attaches `AuthPrincipal` extension for downstream handlers.
+/// - Enforces fail-closed `401 Unauthorized` when users exist in DB and no session/token/LAN bypass is valid.
 /// - Enforces fail-closed `403 Forbidden` when a non-admin session calls an admin/compat/MCP route.
 pub(crate) async fn session_rbac_middleware(
     State(st): State<WebAppState>,
@@ -362,12 +410,31 @@ pub(crate) async fn session_rbac_middleware(
         }
     }
 
-    if principal.is_none() && (has_lan_bypass || !has_configured_token) {
-        principal = Some(if has_lan_bypass {
-            AuthPrincipal::lan_bypass()
+    if principal.is_none() && has_lan_bypass {
+        principal = Some(AuthPrincipal::lan_bypass());
+    } else if principal.is_none() && !has_configured_token {
+        let has_users = st
+            .control
+            .seerr_auth_check()
+            .await
+            .ok()
+            .is_some_and(|v| {
+                v.get("users_total")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                    || v.get("setup_required").and_then(Value::as_bool) == Some(false)
+            });
+        if !has_users {
+            principal = Some(AuthPrincipal::admin_token());
         } else {
-            AuthPrincipal::admin_token()
-        });
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            if !is_public_unauth_route(&method, &path)
+                && !is_self_authed_external_route(&st.cfg, &path)
+            {
+                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
+        }
     }
 
     if let Some(ref p) = principal {
@@ -390,7 +457,7 @@ pub(crate) async fn session_rbac_middleware(
     next.run(req).await
 }
 
-fn require_admin(
+pub(crate) fn require_admin(
     st: &WebAppState,
     headers: &HeaderMap,
     principal: Option<&AuthPrincipal>,
@@ -402,11 +469,34 @@ fn require_admin(
                 "forbidden: admin role required",
             ));
         }
+        if check_auth(&st.cfg, headers) || p.kind == "session" {
+            return Ok(());
+        }
+    } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
+        return Ok(());
     }
-    if !check_auth(&st.cfg, headers) {
-        return Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"));
+    Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+pub(crate) fn require_admin_or_manager(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    principal: Option<&AuthPrincipal>,
+) -> std::result::Result<(), Response> {
+    if let Some(p) = principal {
+        if !p.is_admin && !p.role.eq_ignore_ascii_case("manager") {
+            return Err(json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin or manager role required",
+            ));
+        }
+        if check_auth(&st.cfg, headers) || p.kind == "session" {
+            return Ok(());
+        }
+    } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
+        return Ok(());
     }
-    Ok(())
+    Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
 fn require_authenticated(
@@ -414,10 +504,11 @@ fn require_authenticated(
     headers: &HeaderMap,
     principal: Option<&AuthPrincipal>,
 ) -> std::result::Result<(), Response> {
-    if principal.is_some() && check_auth(&st.cfg, headers) {
-        return Ok(());
-    }
-    if check_auth(&st.cfg, headers) {
+    if let Some(p) = principal {
+        if check_auth(&st.cfg, headers) || p.kind == "session" {
+            return Ok(());
+        }
+    } else if st.cfg.auth_token.is_some() && check_auth(&st.cfg, headers) {
         return Ok(());
     }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
@@ -460,6 +551,15 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v1/auth/invite/redeem", post(api_auth_invite_redeem))
         .route("/api/v1/requests/quota", get(api_requests_quota))
         .route("/api/v1/requests/discover", get(api_requests_discover))
+        .route(
+            "/api/v1/requests/sync-availability",
+            post(api_seerr_requests_sync_availability),
+        )
+        .route(
+            "/api/v1/request/sync-availability",
+            post(api_seerr_requests_sync_availability),
+        )
+        .route("/api/v1/discover/genres", get(api_discover_genres))
         .route("/api/v1/discover/search", get(api_discover_search))
         .route("/api/v1/discover/{category}", get(api_discover_category))
         .route("/api/v1/discover/{kind}/{id}", get(api_discover_detail))
@@ -554,7 +654,7 @@ struct LocalLoginBody {
     password: String,
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+pub(crate) fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff.split(',').next().map(str::trim) {
             if let Ok(ip) = first.parse::<IpAddr>() {
@@ -566,6 +666,22 @@ fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
+}
+
+fn attach_session_cookie_from_value(
+    resp_headers: &mut HeaderMap,
+    st: &WebAppState,
+    req_headers: &HeaderMap,
+    val: &Value,
+) {
+    if let Some(tok) = val.get("token").and_then(Value::as_str) {
+        let ttl_secs = u64::from(st.cfg.session_ttl_days.max(1)) * 86_400;
+        let cookie_val =
+            build_session_cookie_header(tok, ttl_secs, is_request_secure(req_headers, st));
+        if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+            resp_headers.insert(header::SET_COOKIE, hv);
+        }
+    }
 }
 
 async fn api_auth_login(
@@ -591,14 +707,7 @@ async fn api_auth_login(
     {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            if let Some(tok) = v.get("token").and_then(Value::as_str) {
-                let ttl_secs = u64::from(st.cfg.session_ttl_days.max(1)) * 86_400;
-                let cookie_val =
-                    build_session_cookie_header(tok, ttl_secs, is_request_secure(&headers, &st));
-                if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-                    resp_headers.insert(header::SET_COOKIE, hv);
-                }
-            }
+            attach_session_cookie_from_value(&mut resp_headers, &st, &headers, &v);
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
         Err(MonarrError::Policy(msg)) => json_err(StatusCode::UNAUTHORIZED, msg),
@@ -645,11 +754,65 @@ async fn api_auth_plex_pin_create(
     json_control_result(st.control.plex_auth_pin_create().await)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PlexPinCheckQuery {
+    apply: Option<bool>,
+}
+
 async fn api_auth_plex_pin_check(
     State(st): State<WebAppState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
+    Query(q): Query<PlexPinCheckQuery>,
 ) -> Response {
-    json_control_result(st.control.plex_auth_pin_check(id, false, None).await)
+    let mut pin_val = match st
+        .control
+        .plex_auth_pin_check(id, q.apply.unwrap_or(false), None)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let pin_authed = pin_val
+        .get("authenticated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !pin_authed {
+        return Json(pin_val).into_response();
+    }
+    let pin_token_or_id = pin_val
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| id.to_string());
+    if let Some(obj) = pin_val.as_object_mut() {
+        obj.remove("auth_token");
+    }
+    match st
+        .control
+        .seerr_authenticate_local("__plex_pin__", &pin_token_or_id)
+        .await
+    {
+        Ok(sess_val) => {
+            let mut resp_headers = HeaderMap::new();
+            attach_session_cookie_from_value(&mut resp_headers, &st, &headers, &sess_val);
+            if let Some(obj) = pin_val.as_object_mut() {
+                obj.insert("session_authenticated".to_string(), json!(true));
+                if let Some(u) = sess_val.get("user").cloned() {
+                    obj.insert("user".to_string(), u);
+                }
+                if let Some(sid) = sess_val.get("session_id").cloned() {
+                    obj.insert("session_id".to_string(), sid);
+                }
+            }
+            (StatusCode::OK, resp_headers, Json(pin_val)).into_response()
+        }
+        Err(MonarrError::ModuleUnavailable(_)) => Json(pin_val).into_response(),
+        Err(MonarrError::Policy(msg)) => json_err(StatusCode::UNAUTHORIZED, msg),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 async fn api_auth_plex_import_friends(
@@ -660,15 +823,34 @@ async fn api_auth_plex_import_friends(
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
         return r;
     }
-    match st.control.plex_sync().await {
+    match st
+        .control
+        .seerr_create_user(json!({ "__action": "import_plex_friends" }))
+        .await
+    {
         Ok(v) => {
             let count = v
-                .get("friends_imported")
-                .or_else(|| v.get("imported_count"))
+                .get("imported_count")
+                .or_else(|| v.get("friends_imported"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
-            Json(json!({ "ok": true, "imported_count": count, "sync": v })).into_response()
+                .unwrap_or_else(|| {
+                    v.get("users")
+                        .and_then(Value::as_array)
+                        .map_or(0, |a| a.len() as u64)
+                });
+            Json(json!({ "ok": true, "imported_count": count, "result": v })).into_response()
         }
+        Err(MonarrError::ModuleUnavailable(_)) => match st.control.plex_sync().await {
+            Ok(v) => {
+                let count = v
+                    .get("friends_imported")
+                    .or_else(|| v.get("imported_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Json(json!({ "ok": true, "imported_count": count, "sync": v })).into_response()
+            }
+            Err(e) => json_err(err_status(&e), e.to_string()),
+        },
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -808,14 +990,7 @@ pub(crate) async fn redeem_invite_with_cookie(
     match st.control.seerr_redeem_invite(body.clone()).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            if let Some(tok) = v.get("token").and_then(Value::as_str) {
-                let ttl_secs = u64::from(st.cfg.session_ttl_days.max(1)) * 86_400;
-                let cookie_val =
-                    build_session_cookie_header(tok, ttl_secs, is_request_secure(headers, st));
-                if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-                    resp_headers.insert(header::SET_COOKIE, hv);
-                }
-            }
+            attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
         Err(MonarrError::ModuleUnavailable(_)) => {
@@ -824,11 +999,18 @@ pub(crate) async fn redeem_invite_with_cookie(
             };
             let username = body.get("username").and_then(Value::as_str);
             let email = body.get("email").and_then(Value::as_str);
-            json_control_result(
-                st.control
-                    .redeem_invite_with_user(code, username, email)
-                    .await,
-            )
+            match st
+                .control
+                .redeem_invite_with_user(code, username, email)
+                .await
+            {
+                Ok(v) => {
+                    let mut resp_headers = HeaderMap::new();
+                    attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
+                    (StatusCode::OK, resp_headers, Json(v)).into_response()
+                }
+                Err(e) => json_err(err_status(&e), e.to_string()),
+            }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -872,6 +1054,313 @@ async fn api_requests_quota(
 struct DiscoverQuery {
     q: Option<String>,
     kind: Option<String>,
+    genre: Option<String>,
+    year: Option<i32>,
+    page: Option<u32>,
+    sort: Option<String>,
+}
+
+fn item_matches_genre(item: &Value, genre_filter: &str) -> bool {
+    let target = genre_filter.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return true;
+    }
+    if let Some(genres) = item.get("genres").and_then(Value::as_array) {
+        if genres.iter().any(|g| {
+            g.as_str()
+                .is_some_and(|s| s.to_ascii_lowercase() == target)
+                || g.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase() == target)
+                || g.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n.to_string() == target)
+        }) {
+            return true;
+        }
+    }
+    if let Some(gids) = item.get("genre_ids").and_then(Value::as_array) {
+        if gids
+            .iter()
+            .any(|g| g.as_u64().is_some_and(|n| n.to_string() == target))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn item_year(item: &Value) -> Option<i32> {
+    item.get("year")
+        .and_then(Value::as_i64)
+        .and_then(|y| i32::try_from(y).ok())
+        .or_else(|| {
+            item.get("release_date")
+                .or_else(|| item.get("first_air_date"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.get(..4))
+                .and_then(|y| y.parse::<i32>().ok())
+        })
+}
+
+fn extract_ext_ids(item: &Value) -> (Option<u64>, Option<u64>, Option<String>) {
+    let tmdb = item
+        .get("tmdb_id")
+        .or_else(|| item.get("tmdbId"))
+        .or_else(|| item.pointer("/external_ids/tmdb"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let tvdb = item
+        .get("tvdb_id")
+        .or_else(|| item.get("tvdbId"))
+        .or_else(|| item.pointer("/external_ids/tvdb"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let imdb = item
+        .get("imdb_id")
+        .or_else(|| item.get("imdbId"))
+        .or_else(|| item.pointer("/external_ids/imdb"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    (tmdb, tvdb, imdb)
+}
+
+async fn enrich_discover_value(
+    st: &WebAppState,
+    mut val: Value,
+    q: &DiscoverQuery,
+    apply_filter_sort_page: bool,
+) -> Value {
+    let (lib_res, req_res, plex_res) = tokio::join!(
+        st.control.list_library(None),
+        st.control.list_requests(),
+        st.control.plex_library_enrichment(),
+    );
+    let lib_items = lib_res.unwrap_or_default();
+    let req_items: Vec<Value> = match req_res {
+        Ok(Value::Array(arr)) => arr,
+        Ok(v) => v
+            .get("requests")
+            .or_else(|| v.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let plex_items: Vec<Value> = match plex_res {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let enrich_one = |item: &mut Value| {
+        let Some(obj) = item.as_object_mut() else {
+            return;
+        };
+        let obj_val = Value::Object(obj.clone());
+        let (tmdb, tvdb, imdb) = extract_ext_ids(&obj_val);
+        let title_lc = obj_val
+            .get("title")
+            .or_else(|| obj_val.get("name"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let yr = item_year(&obj_val);
+
+        let in_library = lib_items.iter().any(|c| {
+            let (ctmdb, ctvdb, cimdb) = extract_ext_ids(&c.metadata_json);
+            (tmdb.is_some() && tmdb == ctmdb)
+                || (tvdb.is_some() && tvdb == ctvdb)
+                || (imdb.is_some() && imdb == cimdb)
+                || (!title_lc.is_empty()
+                    && c.title.trim().to_ascii_lowercase() == title_lc
+                    && (yr.is_none() || c.year.is_none() || yr == c.year.map(i32::from)))
+        });
+
+        let available_on_plex = plex_items.iter().any(|p| {
+            let (ptmdb, ptvdb, pimdb) = extract_ext_ids(p);
+            (tmdb.is_some() && tmdb == ptmdb)
+                || (tvdb.is_some() && tvdb == ptvdb)
+                || (imdb.is_some() && imdb == pimdb)
+                || (!title_lc.is_empty()
+                    && p.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim().to_ascii_lowercase() == title_lc))
+        });
+
+        let tmdb_str = tmdb.map(|id| id.to_string());
+        let tvdb_str = tvdb.map(|id| id.to_string());
+        let matched_req = req_items.iter().find(|r| {
+            let (rtmdb, rtvdb, rimdb) = extract_ext_ids(r);
+            let rext = r.get("external_id").and_then(Value::as_str);
+            (tmdb.is_some() && (tmdb == rtmdb || (rext.is_some() && rext == tmdb_str.as_deref())))
+                || (tvdb.is_some()
+                    && (tvdb == rtvdb || (rext.is_some() && rext == tvdb_str.as_deref())))
+                || (imdb.is_some() && imdb == rimdb)
+                || (!title_lc.is_empty()
+                    && r.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim().to_ascii_lowercase() == title_lc))
+        });
+
+        let req_status = matched_req
+            .and_then(|r| r.get("status").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let req_id = matched_req
+            .and_then(|r| r.get("id").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let availability_status = if in_library || available_on_plex {
+            "available"
+        } else if let Some(ref rs) = req_status {
+            rs.as_str()
+        } else {
+            "not_requested"
+        };
+
+        obj.insert("in_library".to_string(), json!(in_library));
+        obj.insert("available_on_plex".to_string(), json!(available_on_plex));
+        obj.insert("request_status".to_string(), json!(req_status));
+        obj.insert("request_id".to_string(), json!(req_id));
+        obj.insert(
+            "availability_status".to_string(),
+            json!(availability_status),
+        );
+    };
+
+    let list_key = if val.get("results").and_then(Value::as_array).is_some() {
+        Some("results")
+    } else if val.get("items").and_then(Value::as_array).is_some() {
+        Some("items")
+    } else if val
+        .get("recommendations")
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        Some("recommendations")
+    } else {
+        None
+    };
+
+    if let Some(key) = list_key {
+        if let Some(mut arr) = val.get(key).and_then(Value::as_array).cloned() {
+            if apply_filter_sort_page {
+                if let Some(ref genre) = q.genre.as_deref().filter(|s| !s.trim().is_empty()) {
+                    arr.retain(|it| item_matches_genre(it, genre));
+                }
+                if let Some(year) = q.year {
+                    arr.retain(|it| item_year(it) == Some(year));
+                }
+                if let Some(ref sort) = q.sort.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                    match sort.as_str() {
+                        "title" | "title_asc" => arr.sort_by(|a, b| {
+                            let ta = a.get("title").and_then(Value::as_str).unwrap_or("");
+                            let tb = b.get("title").and_then(Value::as_str).unwrap_or("");
+                            ta.to_ascii_lowercase().cmp(&tb.to_ascii_lowercase())
+                        }),
+                        "year" | "release_date" | "newest" => arr.sort_by(|a, b| {
+                            item_year(b).unwrap_or(0).cmp(&item_year(a).unwrap_or(0))
+                        }),
+                        "rating" | "vote_average" => arr.sort_by(|a, b| {
+                            let ra = a.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
+                            let rb = b.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
+                            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+                        }),
+                        _ => {}
+                    }
+                }
+            }
+            for item in &mut arr {
+                enrich_one(item);
+            }
+            let total = arr.len();
+            let page = q.page.unwrap_or(1).max(1);
+            let page_size = 20usize;
+            if apply_filter_sort_page && q.page.is_some() {
+                let skip = (page as usize - 1) * page_size;
+                arr = arr.into_iter().skip(skip).take(page_size).collect();
+            }
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(key.to_string(), Value::Array(arr));
+                obj.entry("page".to_string()).or_insert_with(|| json!(page));
+                obj.entry("total_results".to_string())
+                    .or_insert_with(|| json!(total));
+            }
+        }
+    } else if val.is_object() {
+        enrich_one(&mut val);
+    }
+    val
+}
+
+async fn api_discover_genres(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Query(q): Query<DiscoverQuery>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let kind = match q.kind.as_deref().and_then(MediaKind::parse) {
+        Some(MediaKind::Tv) => "tv",
+        _ => "movie",
+    };
+    if let Ok(v) = st.control.metadata_lookup("genres", kind, None).await {
+        if v.get("genres").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            return Json(v).into_response();
+        }
+    }
+    let movie_genres = json!([
+        {"id": 28, "name": "Action"},
+        {"id": 12, "name": "Adventure"},
+        {"id": 16, "name": "Animation"},
+        {"id": 35, "name": "Comedy"},
+        {"id": 80, "name": "Crime"},
+        {"id": 99, "name": "Documentary"},
+        {"id": 18, "name": "Drama"},
+        {"id": 10751, "name": "Family"},
+        {"id": 14, "name": "Fantasy"},
+        {"id": 36, "name": "History"},
+        {"id": 27, "name": "Horror"},
+        {"id": 10402, "name": "Music"},
+        {"id": 9648, "name": "Mystery"},
+        {"id": 10749, "name": "Romance"},
+        {"id": 878, "name": "Science Fiction"},
+        {"id": 53, "name": "Thriller"},
+        {"id": 10752, "name": "War"},
+        {"id": 37, "name": "Western"}
+    ]);
+    let tv_genres = json!([
+        {"id": 10759, "name": "Action & Adventure"},
+        {"id": 16, "name": "Animation"},
+        {"id": 35, "name": "Comedy"},
+        {"id": 80, "name": "Crime"},
+        {"id": 99, "name": "Documentary"},
+        {"id": 18, "name": "Drama"},
+        {"id": 10751, "name": "Family"},
+        {"id": 10762, "name": "Kids"},
+        {"id": 9648, "name": "Mystery"},
+        {"id": 10763, "name": "News"},
+        {"id": 10764, "name": "Reality"},
+        {"id": 10765, "name": "Sci-Fi & Fantasy"},
+        {"id": 10766, "name": "Soap"},
+        {"id": 10767, "name": "Talk"},
+        {"id": 10768, "name": "War & Politics"},
+        {"id": 37, "name": "Western"}
+    ]);
+    let genres = if kind == "tv" {
+        tv_genres.clone()
+    } else {
+        movie_genres.clone()
+    };
+    Json(json!({
+        "kind": kind,
+        "genres": genres,
+        "movie": movie_genres,
+        "tv": tv_genres,
+    }))
+    .into_response()
 }
 
 async fn api_requests_discover(
@@ -888,12 +1377,45 @@ async fn api_requests_discover(
             Some(MediaKind::Tv) => "tv",
             _ => "movie",
         };
-        return json_control_result(st.control.metadata_lookup(kind, query, None).await);
+        return match st.control.metadata_lookup(kind, query, q.year).await {
+            Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
+            Err(e) => json_err(err_status(&e), e.to_string()),
+        };
+    }
+    if q.genre.is_some() || q.year.is_some() || q.page.is_some() || q.sort.is_some() {
+        let filter_query = json!({
+            "__discover": true,
+            "kind": q.kind,
+            "genre": q.genre,
+            "year": q.year,
+            "page": q.page.unwrap_or(1),
+            "sort": q.sort,
+        })
+        .to_string();
+        if let Ok(v) = st
+            .control
+            .metadata_lookup(
+                q.kind.as_deref().unwrap_or("movie"),
+                &filter_query,
+                q.year,
+            )
+            .await
+        {
+            if v.get("results")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
+            }
+        }
     }
     match st.control.movie_discover_recommendations().await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
         Err(MonarrError::ModuleUnavailable(_)) => {
-            json_control_result(st.control.horizon_recent(json!({ "limit": 30 })).await)
+            match st.control.horizon_recent(json!({ "limit": 30 })).await {
+                Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
+                Err(e) => json_err(err_status(&e), e.to_string()),
+            }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -918,19 +1440,54 @@ async fn api_discover_category(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    match category.trim().to_ascii_lowercase().as_str() {
-        "trending" | "popular" | "movies" => {
-            match st.control.movie_discover_recommendations().await {
-                Ok(v) => Json(v).into_response(),
-                Err(MonarrError::ModuleUnavailable(_)) => {
-                    json_control_result(st.control.horizon_recent(json!({ "limit": 30 })).await)
-                }
-                Err(e) => json_err(err_status(&e), e.to_string()),
+    let cat = category.trim().to_ascii_lowercase();
+    if q.genre.is_some() || q.year.is_some() || q.page.is_some() || q.sort.is_some() {
+        let filter_query = json!({
+            "__discover": true,
+            "category": cat,
+            "kind": q.kind,
+            "genre": q.genre,
+            "year": q.year,
+            "page": q.page.unwrap_or(1),
+            "sort": q.sort,
+        })
+        .to_string();
+        if let Ok(v) = st
+            .control
+            .metadata_lookup(
+                if cat == "tv" { "tv" } else { q.kind.as_deref().unwrap_or("movie") },
+                &filter_query,
+                q.year,
+            )
+            .await
+        {
+            if v.get("results")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
             }
         }
-        "upcoming" => json_control_result(st.control.horizon_premieres(json!({ "limit": 30 })).await),
-        "tv" => json_control_result(st.control.horizon_recent(json!({ "kind": "tv", "limit": 30 })).await),
-        _ => api_requests_discover(State(st), Extension(principal), headers, Query(q)).await,
+    }
+    let res = match cat.as_str() {
+        "trending" | "popular" | "movies" => match st.control.movie_discover_recommendations().await {
+            Ok(v) => Ok(v),
+            Err(MonarrError::ModuleUnavailable(_)) => {
+                st.control.horizon_recent(json!({ "limit": 30 })).await
+            }
+            Err(e) => Err(e),
+        },
+        "upcoming" => st.control.horizon_premieres(json!({ "limit": 30 })).await,
+        "tv" => {
+            st.control
+                .horizon_recent(json!({ "kind": "tv", "limit": 30 }))
+                .await
+        }
+        _ => return api_requests_discover(State(st), Extension(principal), headers, Query(q)).await,
+    };
+    match res {
+        Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
@@ -950,7 +1507,11 @@ async fn api_discover_detail(
         );
     }
     let kind = kind_raw.trim().to_ascii_lowercase();
-    json_control_result(st.control.metadata_lookup(&kind, &id, None).await)
+    match st.control.metadata_lookup(&kind, &id, None).await {
+        Ok(v) => Json(enrich_discover_value(&st, v, &DiscoverQuery::default(), false).await)
+            .into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 pub(crate) async fn submit_request_normalized(
@@ -997,6 +1558,94 @@ pub(crate) async fn approve_request_normalized(
     }
 }
 
+pub(crate) async fn decline_request_normalized(
+    st: &WebAppState,
+    id: &str,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let reason = payload
+        .get("reason")
+        .or_else(|| payload.get("decline_reason"))
+        .or_else(|| payload.get("note"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(reason_str) = reason {
+        match st
+            .control
+            .submit_request(json!({
+                "__action": "decline_request",
+                "request_id": id,
+                "reason": reason_str,
+            }))
+            .await
+        {
+            Ok(v) => return Json(v).into_response(),
+            Err(MonarrError::ModuleUnavailable(_)) | Err(MonarrError::Parse(_)) => {}
+            Err(e) => return json_err(err_status(&e), e.to_string()),
+        }
+    }
+    json_control_result(st.control.decline_request(id).await)
+}
+
+pub(crate) async fn delete_request_normalized(
+    st: &WebAppState,
+    principal: Option<&AuthPrincipal>,
+    id: &str,
+) -> Response {
+    if let Some(p) = principal {
+        if !p.is_admin && !p.role.eq_ignore_ascii_case("manager") {
+            if let Ok(v) = st.control.list_requests().await {
+                let items: Vec<Value> = match v {
+                    Value::Array(arr) => arr,
+                    other => other
+                        .get("requests")
+                        .or_else(|| other.get("items"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                if let Some(req_item) = items
+                    .iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                {
+                    let owner_uid = req_item
+                        .get("user_id")
+                        .or_else(|| req_item.get("requested_by_user_id"))
+                        .and_then(Value::as_str);
+                    let owner_name = req_item.get("requested_by").and_then(Value::as_str);
+                    let is_owner = match (owner_uid, p.user_id.as_deref()) {
+                        (Some(ouid), Some(puid)) => ouid == puid,
+                        _ => owner_name.is_some_and(|oname| oname == p.username),
+                    };
+                    if !is_owner {
+                        return json_err(
+                            StatusCode::FORBIDDEN,
+                            "forbidden: cannot delete another user's request",
+                        );
+                    }
+                    let status = req_item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_ascii_lowercase();
+                    if status != "pending" {
+                        return json_err(
+                            StatusCode::FORBIDDEN,
+                            "forbidden: only pending requests can be deleted by requester",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    json_control_result(st.control.delete_request(id).await)
+}
+
 async fn api_seerr_requests_list(
     State(st): State<WebAppState>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
@@ -1027,7 +1676,7 @@ async fn api_seerr_request_approve(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
         return r;
     }
     let opts = match parse_optional_json_body(&body) {
@@ -1042,11 +1691,12 @@ async fn api_seerr_request_decline(
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
-    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
         return r;
     }
-    json_control_result(st.control.decline_request(&id).await)
+    decline_request_normalized(&st, &id, body).await
 }
 
 async fn api_seerr_request_delete(
@@ -1058,7 +1708,36 @@ async fn api_seerr_request_delete(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    json_control_result(st.control.delete_request(&id).await)
+    delete_request_normalized(&st, principal.as_ref(), &id).await
+}
+
+async fn api_seerr_requests_sync_availability(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    match st
+        .control
+        .submit_request(json!({ "__action": "sync_availability" }))
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(MonarrError::ModuleUnavailable(_)) | Err(MonarrError::Parse(_)) => {
+            let plex = st.control.plex_sync().await.ok();
+            let reqs = st.control.list_requests().await.ok();
+            Json(json!({
+                "ok": true,
+                "synced": true,
+                "plex": plex,
+                "requests": reqs,
+            }))
+            .into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

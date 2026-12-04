@@ -105,11 +105,27 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/rootFolder", get(root_folders))
         .route("/api/v3/diskspace", get(diskspace_list))
         .route("/api/v3/diskSpace", get(diskspace_list))
-        .route("/api/v3/qualityprofile", get(quality_profiles))
-        .route("/api/v3/qualityProfile", get(quality_profiles))
+        .route(
+            "/api/v3/qualityprofile",
+            get(quality_profiles).post(quality_profile_create),
+        )
+        .route(
+            "/api/v3/qualityProfile",
+            get(quality_profiles).post(quality_profile_create),
+        )
         .route("/api/v3/profile", get(quality_profiles))
-        .route("/api/v3/qualityprofile/{id}", put(quality_profile_update))
-        .route("/api/v3/qualityProfile/{id}", put(quality_profile_update))
+        .route(
+            "/api/v3/qualityprofile/{id}",
+            get(quality_profile_get)
+                .put(quality_profile_update)
+                .delete(quality_profile_delete),
+        )
+        .route(
+            "/api/v3/qualityProfile/{id}",
+            get(quality_profile_get)
+                .put(quality_profile_update)
+                .delete(quality_profile_delete),
+        )
         .route("/api/v3/qualitydefinition", get(quality_definitions))
         .route("/api/v3/qualityDefinition", get(quality_definitions))
         .route("/api/v3/qualitydefinition/{id}", put(quality_definition_update))
@@ -124,11 +140,15 @@ pub fn router() -> Router<WebAppState> {
         )
         .route(
             "/api/v3/customformat/{id}",
-            put(custom_format_update).delete(custom_format_delete),
+            get(custom_format_get)
+                .put(custom_format_update)
+                .delete(custom_format_delete),
         )
         .route(
             "/api/v3/customFormat/{id}",
-            put(custom_format_update).delete(custom_format_delete),
+            get(custom_format_get)
+                .put(custom_format_update)
+                .delete(custom_format_delete),
         )
         .route("/api/v3/tag", get(tags_list).post(tags_create))
         .route("/api/v3/tag/{id}", put(tags_update).delete(tags_delete))
@@ -290,13 +310,7 @@ async fn quality_profiles(
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    match st.control.radarr_compat_quality_profiles().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::quality_profiles_list(st, DOMAIN, headers, q).await
 }
 
 async fn quality_definitions(
@@ -949,6 +963,117 @@ async fn diskspace_list(
     Json(Value::Array(out)).into_response()
 }
 
+async fn quality_profile_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let cfs = crate::sonarr_compat::load_parsed_cfs(&st, MediaKind::Movie).await;
+    let cf_refs: Vec<(u64, &monarr_scoring::CustomFormat)> =
+        cfs.iter().map(|(cid, cf)| (*cid, cf)).collect();
+    match st.control.radarr_compat_quality_profiles().await {
+        Ok(v) => {
+            let found = v.as_array().and_then(|arr| {
+                arr.iter().enumerate().find_map(|(idx, p)| {
+                    let norm = arr_compat::normalize_quality_profile_v3(
+                        p,
+                        idx as u64 + 1,
+                        MediaKind::Movie,
+                        &cf_refs,
+                    );
+                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
+                        Some(norm)
+                    } else {
+                        None
+                    }
+                })
+            });
+            match found {
+                Some(p) => Json(p).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("qualityprofile {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn quality_profile_create(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".to_string(), json!("movie"));
+        obj.entry("source_app".to_string())
+            .or_insert_with(|| json!("radarr-compat"));
+    }
+    match st.control.quality_profile_upsert(body).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            let dto = crate::sonarr_compat::hydrate_and_normalize_quality_profile_v3(
+                &st,
+                MediaKind::Movie,
+                &v,
+                1,
+            )
+            .await;
+            (StatusCode::CREATED, Json(dto)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn resolve_radarr_qp_id(
+    st: &WebAppState,
+    id: u64,
+    fallback_prefix: bool,
+) -> std::result::Result<String, Response> {
+    match st
+        .control
+        .quality_profiles_list(Some(MediaKind::Movie))
+        .await
+    {
+        Ok(Value::Array(arr)) => {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .strip_prefix("radarr:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| {
+                        monarr_scoring::compat_quality_profile_id(rid, "radarr:", idx)
+                    });
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                Ok(matched)
+            } else {
+                Err(json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("qualityprofile {id} not found"),
+                ))
+            }
+        }
+        Ok(_) | Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Ok(if fallback_prefix {
+            format!("radarr:{id}")
+        } else {
+            id.to_string()
+        }),
+        Err(e) => Err(json_err(err_status(&e), e.to_string())),
+    }
+}
+
 async fn quality_profile_update(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -960,6 +1085,10 @@ async fn quality_profile_update(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
+    let resolved_id = match resolve_radarr_qp_id(&st, id, true).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -969,7 +1098,7 @@ async fn quality_profile_update(
         obj.insert("id".to_string(), json!(id));
     }
     let req = json!({
-        "id": format!("radarr:{id}"),
+        "id": resolved_id,
         "kind": "movie",
         "name": name,
         "source_app": "radarr-compat",
@@ -978,14 +1107,69 @@ async fn quality_profile_update(
     match st.control.quality_profile_upsert(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            Json(json!({
-                "id": id,
-                "name": v.get("name").cloned().unwrap_or_else(|| json!(name)),
-                "profile": v,
-            }))
-            .into_response()
+            let dto = crate::sonarr_compat::hydrate_and_normalize_quality_profile_v3(
+                &st,
+                MediaKind::Movie,
+                &v,
+                id,
+            )
+            .await;
+            Json(dto).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QualityProfileDeleteQuery {
+    apikey: Option<String>,
+    #[serde(alias = "reassignTo")]
+    reassign_to: Option<String>,
+}
+
+async fn quality_profile_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<QualityProfileDeleteQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let target_id = match resolve_radarr_qp_id(&st, id, false).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
+    let reassign_target = match q
+        .reassign_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if let Ok(num) = raw.parse::<u64>() {
+                Some(
+                    resolve_radarr_qp_id(&st, num, false)
+                        .await
+                        .unwrap_or_else(|_| raw.to_string()),
+                )
+            } else {
+                Some(raw.to_string())
+            }
+        }
+        None => None,
+    };
+    match st
+        .control
+        .delete_quality_profile(&target_id, reassign_target.as_deref())
+        .await
+    {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(crate::parity_routes::policy_conflict_status(&e), e.to_string()),
     }
 }
 
@@ -1008,6 +1192,40 @@ async fn quality_definition_update(
         Ok(v) => {
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn custom_format_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.arr_compat_custom_formats(MediaKind::Movie).await {
+        Ok(v) => {
+            let found = v.as_array().and_then(|arr| {
+                arr.iter().enumerate().find_map(|(idx, cf)| {
+                    let norm = crate::sonarr_compat::normalize_custom_format_dto(
+                        cf,
+                        idx as u64 + 1,
+                        MediaKind::Movie,
+                    );
+                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
+                        Some(norm)
+                    } else {
+                        None
+                    }
+                })
+            });
+            match found {
+                Some(cf) => Json(cf).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("customformat {id} not found")),
+            }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1044,7 +1262,9 @@ async fn custom_format_create(
     match st.control.custom_format_upsert(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            (StatusCode::CREATED, Json(v)).into_response()
+            let dto =
+                crate::sonarr_compat::normalize_custom_format_dto(&v, 1, MediaKind::Movie);
+            (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1069,8 +1289,12 @@ async fn custom_format_update(
     else {
         return json_err(StatusCode::BAD_REQUEST, "custom format missing 'name'");
     };
+    let resolved_id = match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     let req = json!({
-        "id": format!("radarr:{id}"),
+        "id": resolved_id,
         "kind": "movie",
         "name": name,
         "include_when_renaming": body
@@ -1083,7 +1307,9 @@ async fn custom_format_update(
     match st.control.custom_format_upsert(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            Json(v).into_response()
+            let dto =
+                crate::sonarr_compat::normalize_custom_format_dto(&v, id, MediaKind::Movie);
+            Json(dto).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1099,26 +1325,10 @@ async fn custom_format_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let mut target_id = format!("radarr:{id}");
-    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Movie)).await {
-        if let Some(arr) = rows.as_array() {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .rsplit(':')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(idx as u64 + 1);
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                target_id = matched;
-            }
-        }
-    }
+    let target_id = match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     match st.control.delete_custom_format(&target_id).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;

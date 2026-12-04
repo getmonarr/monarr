@@ -383,13 +383,7 @@ async fn quality_profiles(
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    match st.control.sonarr_compat_quality_profiles().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    arr_compat::quality_profiles_list(st, DOMAIN, headers, q).await
 }
 
 async fn language_profiles(
@@ -1144,6 +1138,139 @@ async fn disk_space(
     }
 }
 
+pub(crate) async fn load_parsed_cfs(
+    st: &WebAppState,
+    kind: MediaKind,
+) -> Vec<(u64, monarr_scoring::CustomFormat)> {
+    st.control
+        .arr_compat_custom_formats(kind)
+        .await
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            let cid = v
+                .get("id")
+                .and_then(Value::as_u64)
+                .unwrap_or(idx as u64 + 1);
+            monarr_scoring::CustomFormat::from_canonical_or_arr_json(v, kind)
+                .ok()
+                .map(|ccf| (cid, ccf.format))
+        })
+        .collect()
+}
+
+pub(crate) async fn hydrate_and_normalize_quality_profile_v3(
+    st: &WebAppState,
+    kind: MediaKind,
+    raw: &Value,
+    fallback_id: u64,
+) -> Value {
+    let mut inner = raw
+        .get("profile_json")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| raw.clone());
+    if let Some(obj) = inner.as_object_mut() {
+        if !obj.contains_key("id") {
+            if let Some(id_v) = raw.get("id") {
+                obj.insert("id".to_string(), id_v.clone());
+            }
+        }
+        if !obj.contains_key("name") {
+            if let Some(name_v) = raw.get("name") {
+                obj.insert("name".to_string(), name_v.clone());
+            }
+        }
+    }
+    let cfs = load_parsed_cfs(st, kind).await;
+    let cf_refs: Vec<(u64, &monarr_scoring::CustomFormat)> =
+        cfs.iter().map(|(id, cf)| (*id, cf)).collect();
+    arr_compat::normalize_quality_profile_v3(&inner, fallback_id, kind, &cf_refs)
+}
+
+pub(crate) fn normalize_custom_format_dto(val: &Value, fallback_id: u64, kind: MediaKind) -> Value {
+    let mut prepared = val.clone();
+    if let Some(obj) = prepared.as_object_mut() {
+        if !obj.contains_key("specifications") {
+            if let Some(sj) = obj.get("specs_json").cloned() {
+                obj.insert("specifications".to_string(), sj);
+            }
+        }
+    }
+    let compat_id = prepared
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            prepared
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit(':').next())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(fallback_id);
+    let norm = arr_compat::normalize_custom_format_v3(&prepared, compat_id, kind);
+    if norm.get("id").and_then(Value::as_u64).is_some()
+        && norm.get("includeCustomFormatWhenRenaming").is_some()
+    {
+        return norm;
+    }
+    let name = prepared
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Custom Format");
+    let include_when_renaming = prepared
+        .get("includeCustomFormatWhenRenaming")
+        .or_else(|| prepared.get("include_when_renaming"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let specs = prepared
+        .get("specifications")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "id": compat_id,
+        "name": name,
+        "includeCustomFormatWhenRenaming": include_when_renaming,
+        "specifications": specs,
+    })
+}
+
+pub(crate) async fn resolve_custom_format_id(
+    st: &WebAppState,
+    kind: MediaKind,
+    id: u64,
+) -> std::result::Result<String, Response> {
+    match st.control.custom_formats_list(Some(kind)).await {
+        Ok(Value::Array(arr)) => {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(idx as u64 + 1);
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                Ok(matched)
+            } else {
+                Err(json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("customformat {id} not found"),
+                ))
+            }
+        }
+        Ok(_) | Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Ok(id.to_string()),
+        Err(e) => Err(json_err(err_status(&e), e.to_string())),
+    }
+}
+
 async fn quality_profile_get(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -1153,15 +1280,26 @@ async fn quality_profile_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
+    let cfs = load_parsed_cfs(&st, MediaKind::Tv).await;
+    let cf_refs: Vec<(u64, &monarr_scoring::CustomFormat)> =
+        cfs.iter().map(|(cid, cf)| (*cid, cf)).collect();
     match st.control.sonarr_compat_quality_profiles().await {
         Ok(v) => {
-            let found = v
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|p| p.get("id").and_then(Value::as_u64) == Some(id))
+            let found = v.as_array().and_then(|arr| {
+                arr.iter().enumerate().find_map(|(idx, p)| {
+                    let norm = arr_compat::normalize_quality_profile_v3(
+                        p,
+                        idx as u64 + 1,
+                        MediaKind::Tv,
+                        &cf_refs,
+                    );
+                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
+                        Some(norm)
+                    } else {
+                        None
+                    }
                 })
-                .cloned();
+            });
             match found {
                 Some(p) => Json(p).into_response(),
                 None => json_err(StatusCode::NOT_FOUND, format!("qualityprofile {id} not found")),
@@ -1187,7 +1325,8 @@ async fn quality_profile_create(
     match st.control.quality_profile_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            (StatusCode::CREATED, Json(v)).into_response()
+            let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, 1).await;
+            (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1230,7 +1369,8 @@ async fn quality_profile_update(
     match st.control.quality_profile_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            Json(v).into_response()
+            let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, id).await;
+            Json(dto).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1309,13 +1449,16 @@ async fn custom_format_get(
     }
     match st.control.arr_compat_custom_formats(MediaKind::Tv).await {
         Ok(v) => {
-            let found = v
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|cf| cf.get("id").and_then(Value::as_u64) == Some(id))
+            let found = v.as_array().and_then(|arr| {
+                arr.iter().enumerate().find_map(|(idx, cf)| {
+                    let norm = normalize_custom_format_dto(cf, idx as u64 + 1, MediaKind::Tv);
+                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
+                        Some(norm)
+                    } else {
+                        None
+                    }
                 })
-                .cloned();
+            });
             match found {
                 Some(cf) => Json(cf).into_response(),
                 None => json_err(StatusCode::NOT_FOUND, format!("customformat {id} not found")),
@@ -1346,7 +1489,8 @@ async fn custom_format_create(
     match st.control.custom_format_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            (StatusCode::CREATED, Json(v)).into_response()
+            let dto = normalize_custom_format_dto(&v, 1, MediaKind::Tv);
+            (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -1363,28 +1507,12 @@ async fn custom_format_update(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Tv)).await {
-        if let Some(arr) = rows.as_array() {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .rsplit(':')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(idx as u64 + 1);
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("id".to_string(), json!(matched));
-                }
-            }
-        }
-    }
+    let resolved_id = match resolve_custom_format_id(&st, MediaKind::Tv, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".to_string(), json!(resolved_id));
         obj.insert("kind".to_string(), json!("tv"));
         if !obj.contains_key("include_when_renaming") {
             if let Some(v) = obj.get("includeCustomFormatWhenRenaming").cloned() {
@@ -1395,7 +1523,8 @@ async fn custom_format_update(
     match st.control.custom_format_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            Json(v).into_response()
+            let dto = normalize_custom_format_dto(&v, id, MediaKind::Tv);
+            Json(dto).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }

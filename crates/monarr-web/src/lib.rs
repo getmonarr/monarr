@@ -25,7 +25,7 @@ use monarr_core::{
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
-use monarr_scoring::{evaluate_release, parse_episode_title, parse_movie_title, QualityProfile};
+use monarr_scoring::{parse_episode_title, parse_movie_title};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1740,6 +1740,9 @@ struct LibraryParams {
 struct ExplainParams {
     title: Option<String>,
     profile: Option<String>,
+    kind: Option<String>,
+    item_id: Option<String>,
+    size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3830,17 +3833,192 @@ async fn api_scoring_explain(
             "missing required query parameter 'title'",
         );
     };
-    let profile = QualityProfile::preset(p.profile.as_deref().unwrap_or("default"));
-    let mut base = serde_json::to_value(evaluate_release(title, &profile)).unwrap_or_default();
+    let ep_parsed = parse_episode_title(title);
+    let mv_parsed = parse_movie_title(title);
+    if let Ok(mut v) = st
+        .control
+        .interactive_search(
+            p.item_id.as_deref().unwrap_or("__explain__"),
+            json!({
+                "__explain_only": true,
+                "title": title,
+                "profile": p.profile,
+                "kind": p.kind,
+                "size_bytes": p.size_bytes.unwrap_or(0),
+            }),
+        )
+        .await
+    {
+        if v.get("total_score").is_some()
+            || v.get("explanation").is_some()
+            || v.get("decision").is_some()
+            || v.get("canonical").and_then(Value::as_bool) == Some(true)
+        {
+            if let Some(obj) = v.as_object_mut() {
+                obj.entry("sonarr_parse".to_string())
+                    .or_insert_with(|| serde_json::to_value(&ep_parsed).unwrap_or_default());
+                obj.entry("radarr_parse".to_string())
+                    .or_insert_with(|| serde_json::to_value(&mv_parsed).unwrap_or_default());
+            }
+            return Json(v).into_response();
+        }
+    }
+
+    let kind = p.kind.as_deref().and_then(MediaKind::parse).unwrap_or_else(|| {
+        if !ep_parsed.season_numbers.is_empty()
+            || !ep_parsed.episode_numbers.is_empty()
+            || !ep_parsed.absolute_episode_numbers.is_empty()
+        {
+            MediaKind::Tv
+        } else {
+            MediaKind::Movie
+        }
+    });
+    let profile_ident = p.profile.as_deref().unwrap_or("default");
+    let (qps_res, cfs_res, qds_res, rps_res, dps_res) = tokio::join!(
+        st.control.quality_profiles_list(Some(kind)),
+        st.control.custom_formats_list(Some(kind)),
+        st.control.quality_definitions_list(Some(kind)),
+        st.control.release_profiles_list(Some(kind)),
+        st.control.delay_profiles_list(Some(kind)),
+    );
+
+    let mut profile = qps_res
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .and_then(|arr| {
+            let needle = profile_ident.trim().to_ascii_lowercase();
+            let chosen = arr
+                .iter()
+                .find(|row| {
+                    let rid = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    let rname = row.get("name").and_then(Value::as_str).unwrap_or("");
+                    rid.eq_ignore_ascii_case(&needle) || rname.eq_ignore_ascii_case(&needle)
+                })
+                .or_else(|| arr.first())?;
+            let raw_id = chosen
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(profile_ident);
+            let name = chosen
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(profile_ident);
+            let inner = chosen.get("profile_json").unwrap_or(chosen);
+            monarr_scoring::ArrQualityProfile::from_canonical_or_legacy_json(
+                inner, raw_id, name, kind,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| monarr_scoring::ArrQualityProfile::preset(profile_ident, kind));
+
+    let q_defs: Vec<monarr_scoring::QualityDefinition> = qds_res
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| serde_json::from_value(row).ok())
+        .collect();
+    if !q_defs.is_empty() {
+        profile.apply_quality_definitions(&q_defs);
+    }
+
+    let custom_formats: Vec<monarr_scoring::CustomFormat> = cfs_res
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            monarr_scoring::CustomFormat::from_canonical_or_arr_json(row, kind)
+                .ok()
+                .map(|ccf| ccf.format)
+        })
+        .collect();
+
+    let release_profiles: Vec<monarr_scoring::ReleaseProfile> = rps_res
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            let inner = row.get("profile_json").cloned().unwrap_or(row);
+            serde_json::from_value(inner).ok()
+        })
+        .collect();
+
+    let delay_profile: monarr_scoring::DelayProfile = dps_res
+        .ok()
+        .and_then(|v| v.as_array().and_then(|a| a.first()).cloned())
+        .and_then(|row| {
+            let inner = row.get("profile_json").cloned().unwrap_or(row);
+            serde_json::from_value(inner).ok()
+        })
+        .unwrap_or_default();
+
+    let domain = if kind == MediaKind::Movie {
+        monarr_scoring::DomainDecisionContext::Movie {
+            parsed: &mv_parsed,
+            runtime_mins: 120,
+            movie_is_available: true,
+            availability_label: "released",
+            allow_hardcoded_subs: false,
+            whitelisted_hardcoded_subs: Vec::new(),
+            original_language: None,
+        }
+    } else {
+        monarr_scoring::DomainDecisionContext::Tv {
+            parsed: &ep_parsed,
+            is_anime: false,
+            episode_runtimes_mins: vec![45],
+            episode_air_dates: Vec::new(),
+            allow_multi_season: true,
+            allow_split_episode: true,
+            season_pack_only: false,
+            original_language: None,
+        }
+    };
+
+    let eval_input = monarr_scoring::DecisionEvaluationInput {
+        release_title: title.to_string(),
+        protocol: "torrent".to_string(),
+        size_bytes: p.size_bytes.unwrap_or(0),
+        seeders: Some(10),
+        peers: Some(10),
+        min_seeders: 1,
+        age_minutes: 0.0,
+        indexer_id: "explain".to_string(),
+        indexer_priority: 25,
+        indexer_flags: monarr_scoring::IndexerFlags::default(),
+        blocklisted: false,
+        user_invoked_search: true,
+        proper_preference: monarr_scoring::ProperDownloadTypes::PreferAndUpgrade,
+        profile: &profile,
+        custom_formats: &custom_formats,
+        delay_profile: &delay_profile,
+        release_profiles: &release_profiles,
+        item_tags: &[],
+        existing_disk: Vec::new(),
+        existing_queue: Vec::new(),
+        domain,
+    };
+    let decision = monarr_scoring::evaluate_download_decision(&eval_input);
+    let explanation =
+        monarr_scoring::score_explanation_from_decision_with_profile(&decision, &profile, title);
+    let mut base = serde_json::to_value(&explanation).unwrap_or_default();
     if let Some(obj) = base.as_object_mut() {
         obj.insert(
             "sonarr_parse".into(),
-            serde_json::to_value(parse_episode_title(title)).unwrap_or_default(),
+            serde_json::to_value(&ep_parsed).unwrap_or_default(),
         );
         obj.insert(
             "radarr_parse".into(),
-            serde_json::to_value(parse_movie_title(title)).unwrap_or_default(),
+            serde_json::to_value(&mv_parsed).unwrap_or_default(),
         );
+        obj.insert(
+            "decision".into(),
+            serde_json::to_value(&decision).unwrap_or_default(),
+        );
+        obj.insert("canonical".into(), json!(true));
     }
     Json(base).into_response()
 }
@@ -3917,49 +4095,81 @@ async fn api_movie_update(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let monitored = body.get("monitored").and_then(Value::as_bool);
-    let quality_profile_id = body
-        .get("quality_profile_id")
-        .or_else(|| body.get("qualityProfileId"))
-        .and_then(Value::as_i64);
-    let minimum_availability = body
-        .get("minimum_availability")
-        .or_else(|| body.get("minimumAvailability"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let tags = body.get("tags").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect::<Vec<_>>()
-    });
-    if monitored.is_none()
-        && quality_profile_id.is_none()
-        && minimum_availability.is_none()
-        && tags.is_none()
-    {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "monitored or quality_profile_id is required",
-        );
-    }
+    let Some(obj) = body.as_object() else {
+        return json_err(StatusCode::BAD_REQUEST, "movie update body must be a JSON object");
+    };
     let mut patch = serde_json::Map::new();
+    let monitored = obj.get("monitored").and_then(Value::as_bool);
     if let Some(m) = monitored {
         patch.insert("monitored".to_string(), json!(m));
     }
-    if let Some(qp) = quality_profile_id {
-        patch.insert("quality_profile_id".to_string(), json!(qp));
+    if let Some(qp_str) = obj
+        .get("quality_profile")
+        .or_else(|| obj.get("qualityProfile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        patch.insert("quality_profile".to_string(), json!(qp_str));
     }
-    if let Some(ref ma) = minimum_availability {
-        patch.insert("minimum_availability".to_string(), json!(ma));
+    let qp_id_val = obj
+        .get("quality_profile_id")
+        .or_else(|| obj.get("qualityProfileId"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let qp_i64 = qp_id_val.as_ref().and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    if let Some(qp_val) = qp_id_val {
+        patch.insert("quality_profile_id".to_string(), qp_val);
     }
-    if let Some(ref t) = tags {
-        patch.insert("tags".to_string(), json!(t));
+    for (snake, camel, alt) in [
+        ("minimum_availability", "minimumAvailability", None),
+        ("availability_delay_days", "availabilityDelayDays", None),
+        ("root_path", "rootPath", Some("path")),
+        ("move_files", "moveFiles", None),
+        ("allow_hardcoded_subs", "allowHardcodedSubs", None),
+        ("whitelisted_hardcoded_subs", "whitelistedHardcodedSubs", None),
+        ("edition", "edition", None),
+        ("release_group", "releaseGroup", None),
+        ("certification", "certification", None),
+        ("runtime_mins", "runtimeMins", None),
+        ("in_cinemas", "inCinemas", None),
+        ("digital_release", "digitalRelease", None),
+        ("physical_release", "physicalRelease", None),
+        ("collection_tmdb_id", "collectionTmdbId", None),
+    ] {
+        if let Some(v) = obj
+            .get(snake)
+            .or_else(|| obj.get(camel))
+            .or_else(|| alt.and_then(|k| obj.get(k)))
+            .filter(|v| !v.is_null())
+        {
+            patch.insert(snake.to_string(), v.clone());
+        }
+    }
+    if let Some(tags_arr) = obj.get("tags").and_then(Value::as_array) {
+        let tags: Vec<String> = tags_arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .collect();
+        patch.insert("tags".to_string(), json!(tags));
+    }
+    if patch.is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "at least one movie update field is required",
+        );
     }
     let res = match st.control.movie_update_patch(&id, Value::Object(patch)).await {
         Err(MonarrError::ModuleUnavailable(_)) => {
-            st.control
-                .movie_update(&id, monitored, quality_profile_id)
-                .await
+            st.control.movie_update(&id, monitored, qp_i64).await
         }
         other => other,
     };
@@ -5368,12 +5578,13 @@ async fn api_requests_submit(
 
 async fn api_request_approve(
     State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(r) = auth::require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
     }
     let opts = match parse_optional_json_body(&body) {
         Ok(v) => v,
@@ -5384,30 +5595,27 @@ async fn api_request_approve(
 
 async fn api_request_decline(
     State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(r) = auth::require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
     }
-    match st.control.decline_request(&id).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    auth::decline_request_normalized(&st, &id, body).await
 }
 
 async fn api_request_delete(
     State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.delete_request(&id).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    auth::delete_request_normalized(&st, principal.as_ref(), &id).await
 }
 
 async fn api_retention_evaluate(
@@ -5580,23 +5788,8 @@ async fn api_invites_redeem(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let Some(code) = body.get("code").and_then(|v| v.as_str()) else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
-    };
-    let username = body.get("username").and_then(|v| v.as_str());
-    let email = body.get("email").and_then(|v| v.as_str());
-    match st.control.seerr_redeem_invite(body.clone()).await {
-        Ok(v) => Json(v).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => json_control_result(
-            st.control
-                .redeem_invite_with_user(code, username, email)
-                .await,
-        ),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    let peer_ip = auth::extract_client_ip(&headers);
+    auth::redeem_invite_with_cookie(&st, peer_ip, &headers, body).await
 }
 
 async fn api_livetv_import_m3u(
