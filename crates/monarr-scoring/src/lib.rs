@@ -5,6 +5,7 @@ pub mod organizer;
 pub mod parser;
 pub mod profiles;
 pub mod quality;
+pub mod trash_sync;
 
 pub use btn_taxonomy::{
     canonical_btn_group, canonical_btn_web_source, check_btn_forbidden_group, classify_btn_group,
@@ -14,18 +15,22 @@ pub use btn_taxonomy::{
 };
 
 pub use custom_formats::{
-    calculate_matching_custom_formats, CustomFormat, CustomFormatInput, CustomFormatSpecKind,
-    CustomFormatSpecification,
+    calculate_matching_custom_formats, custom_format_names_for_renaming, regex_cache_len,
+    CanonicalCustomFormat, CustomFormat, CustomFormatInput, CustomFormatSpecKind,
+    CustomFormatSpecification, MAX_REGEX_CACHE_ENTRIES, MAX_REGEX_COMPILED_SIZE_BYTES,
+    MAX_REGEX_PATTERN_BYTES,
 };
 pub use decision::{
-    compare_decisions_descending, evaluate_download_decision, ComparableDecision,
-    DecisionEvaluationInput, DomainDecisionContext, DownloadDecision, DownloadRejection,
-    DownloadRejectionReason, ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
+    compare_decisions_descending, evaluate_download_decision, score_explanation_from_decision,
+    score_explanation_from_decision_with_profile, ComparableDecision, DecisionEvaluationInput,
+    DomainDecisionContext, DownloadDecision, DownloadRejection, DownloadRejectionReason,
+    ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
 };
 pub use organizer::{
-    build_radarr_movie_path, build_sonarr_episode_path, clean_filename_segment,
-    ColonReplacementFormat, MultiEpisodeStyle, RadarrNamingConfig, RadarrRenameContext,
-    SonarrNamingConfig, SonarrRenameContext,
+    build_radarr_movie_path, build_radarr_movie_path_with_mediainfo, build_sonarr_episode_path,
+    build_sonarr_episode_path_with_mediainfo, clean_filename_segment, ColonReplacementFormat,
+    MediaInfoTokens, MultiEpisodeStyle, RadarrNamingConfig, RadarrRenameContext,
+    SonarrNamingConfig, SonarrRenameContext, TrashRadarrNamingPreset, TrashSonarrNamingPreset,
 };
 pub use parser::{
     canonical_title_matches, has_token, is_hashed_or_obfuscated_title, is_sample_filename,
@@ -40,6 +45,21 @@ pub use profiles::{
 pub use quality::{
     ArrQuality, IndexerFlags, Language, ProperDownloadTypes, QualityDefinition, QualityModel,
     QualityModifier, QualitySource, Revision,
+};
+pub use trash_sync::{
+    apply_policy_sync_tx, builtin_trash_custom_formats, builtin_trash_naming_json,
+    builtin_trash_quality_definitions, check_quality_profile_in_use, compat_quality_profile_id,
+    delete_custom_format_tx, delete_policy_sync_config, delete_quality_profile_tx,
+    evaluate_candidate_canonical, find_custom_format_by_trash_id,
+    find_quality_profile_by_trash_id, get_canonical_policy_sync_state, get_policy_sync_config,
+    list_canonical_custom_formats, list_canonical_policy_sync_states,
+    list_canonical_quality_profiles, list_policy_sync_configs, parse_trash_quality_sizes_json,
+    repair_canonical_scoring_rows, resolve_quality_profile_identifier,
+    upsert_canonical_custom_format, upsert_canonical_policy_sync_state,
+    upsert_canonical_quality_profile, upsert_policy_sync_config, CanonicalCustomFormatRow,
+    CanonicalPolicySyncStateRow, CanonicalQualityProfileRow, CustomFormatDeleteResult,
+    PolicySyncApplyBatch, PolicySyncApplyStats, PolicySyncConfigRow, QualityProfileDeleteResult,
+    QualityProfileUsage, ScoringRepairReport,
 };
 
 use regex::Regex;

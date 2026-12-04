@@ -345,14 +345,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     let mut matched_custom_formats = Vec::with_capacity(matched.len());
     let mut cf_score = 0i32;
     for cf in &matched {
-        let s = input
-            .profile
-            .format_scores
-            .get(&cf.id)
-            .or_else(|| input.profile.format_scores.get(&cf.name))
-            .copied()
-            .or(cf.default_score)
-            .unwrap_or(0);
+        let s = input.profile.score_for_custom_format(cf, None);
         cf_score += s;
         matched_custom_formats.push((cf.name.clone(), s));
     }
@@ -745,6 +738,64 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
         indexer_flags: input.indexer_flags.0,
         rejections,
     }
+}
+
+/// Convert a canonical `DownloadDecision` into a `ScoreExplanation` without re-evaluating via legacy rules.
+pub fn score_explanation_from_decision(
+    decision: &DownloadDecision,
+    title: &str,
+) -> crate::ScoreExplanation {
+    let effective_title = if title.trim().is_empty() {
+        decision.release_title.as_str()
+    } else {
+        title
+    };
+    let parsed = crate::parse_release(effective_title);
+    let base_quality_score = decision.quality.quality.legacy_weight_score();
+    let hits = decision
+        .matched_custom_formats
+        .iter()
+        .map(|(name, score)| crate::CustomFormatHit {
+            name: name.clone(),
+            score: *score,
+        })
+        .collect();
+    let reject_reasons = decision
+        .rejections
+        .iter()
+        .map(|r| r.message.clone())
+        .collect();
+
+    crate::ScoreExplanation {
+        parsed,
+        profile: "canonical".to_string(),
+        accepted: decision.approved,
+        meets_cutoff: decision.approved,
+        base_quality_score,
+        custom_format_score: decision.custom_format_score,
+        total_score: decision.custom_format_score,
+        hits,
+        reject_reasons,
+    }
+}
+
+/// Convert a canonical `DownloadDecision` + `ArrQualityProfile` into a `ScoreExplanation`
+/// with exact profile name and cutoff evaluation.
+pub fn score_explanation_from_decision_with_profile(
+    decision: &DownloadDecision,
+    profile: &ArrQualityProfile,
+    title: &str,
+) -> crate::ScoreExplanation {
+    let mut explanation = score_explanation_from_decision(decision, title);
+    explanation.profile = profile.name.clone();
+    explanation.meets_cutoff = decision.approved
+        && !UpgradableSpecification::cutoff_not_met(
+            profile,
+            &decision.quality,
+            decision.custom_format_score,
+            None,
+        );
+    explanation
 }
 
 fn check_size_bounds(
