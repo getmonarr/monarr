@@ -2,22 +2,86 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery,
+    candidate_extra, redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate,
+    ResolvedDownloadSpec, Result, SearchQuery, SecretString,
 };
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use tokio::sync::RwLock;
 
 const PTP_DEFAULT_BASE_URL: &str = "https://passthepopcorn.me";
 
 pub struct PtpAdapter {
     cfg: IndexerConfig,
     http: Client,
+    auth_cache: RwLock<Option<(SecretString, SecretString)>>,
 }
 
 impl PtpAdapter {
     pub fn new(cfg: IndexerConfig, http: Client) -> Self {
-        Self { cfg, http }
+        Self {
+            cfg,
+            http,
+            auth_cache: RwLock::new(None),
+        }
+    }
+
+    async fn cache_auth_keys_from_json(&self, val: &Value) {
+        let auth_key = val
+            .get("AuthKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pass_key = val
+            .get("PassKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(ak), Some(pk)) = (auth_key, pass_key) {
+            *self.auth_cache.write().await =
+                Some((SecretString::new(ak), SecretString::new(pk)));
+        }
+    }
+
+    async fn ensure_auth_keys(&self) -> Result<(SecretString, SecretString)> {
+        if let Some(cached) = self.auth_cache.read().await.clone() {
+            return Ok(cached);
+        }
+        let (api_user, api_key) = self.credentials()?;
+        let base = self.base_url();
+        let url = format!("{base}/torrents.php?action=advanced&json=noredirect&page=1");
+        let resp = self
+            .http
+            .get(&url)
+            .header("ApiUser", api_user)
+            .header("ApiKey", api_key)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("PTP authkey refresh failed: {e}"),
+                    &[api_user, api_key],
+                ),
+            })?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("PTP authkey refresh failed with HTTP {}", resp.status()),
+            });
+        }
+        let json: Value = resp.json().await.map_err(|_e| MonarrError::Indexer {
+            indexer: self.cfg.id.clone(),
+            message: "PTP authkey refresh returned invalid JSON".to_string(),
+        })?;
+        self.cache_auth_keys_from_json(&json).await;
+        self.auth_cache.read().await.clone().ok_or_else(|| {
+            MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: "PTP response missing AuthKey/PassKey".to_string(),
+            }
+        })
     }
 
     fn base_url(&self) -> &str {
@@ -258,8 +322,12 @@ impl PtpAdapter {
                     .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
                 if let Some(ref fl) = freeleech_type {
                     if is_freeleech {
+                        extra.insert(candidate_extra::FREELEECH.to_string(), "true".to_string());
                         extra.insert("freeleech_type".to_string(), fl.clone());
                     }
+                }
+                if let Some(remaster) = str_field(t, "RemasterTitle") {
+                    extra.insert(candidate_extra::EDITION.to_string(), remaster);
                 }
                 let upload_volume_factor = if freeleech_type
                     .as_deref()
@@ -425,6 +493,8 @@ impl IndexerClient for PtpAdapter {
                 .to_string(),
         })?;
 
+        self.cache_auth_keys_from_json(&json).await;
+
         Ok(Self::parse_ptp_json(
             &self.cfg.id,
             &self.cfg.name,
@@ -447,6 +517,40 @@ impl IndexerClient for PtpAdapter {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         Ok(format!("PTP OK ({count} movies on page 1)"))
+    }
+
+    fn download_auth_headers(&self) -> Vec<(String, SecretString)> {
+        match self.credentials() {
+            Ok((u, k)) => vec![
+                ("ApiUser".to_string(), SecretString::new(u)),
+                ("ApiKey".to_string(), SecretString::new(k)),
+            ],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn resolve_torrent_download(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let tid = torrent_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("invalid PTP torrent_id '{torrent_id}'"),
+            })?;
+        let (auth_key, pass_key) = self.ensure_auth_keys().await?;
+        let base = self.base_url();
+        let url = format!(
+            "{base}/torrents.php?action=download&id={tid}&authkey={}&torrent_pass={}",
+            auth_key.expose_secret(),
+            pass_key.expose_secret()
+        );
+        Ok(ResolvedDownloadSpec {
+            url: SecretString::new(url),
+            headers: self.download_auth_headers(),
+            no_proxy: true,
+        })
     }
 }
 

@@ -612,6 +612,259 @@ pub fn parse_human_size(raw: &str) -> Option<u64> {
     Some((val * mult).round() as u64)
 }
 
+// ---- Bounded Shared RSS Ring Cache & 32-byte Authkey Rotation Detector ----
+
+pub const MAX_RSS_RING_INDEXERS: usize = 64;
+pub const MAX_RSS_ITEMS_PER_INDEXER: usize = 100;
+pub const RSS_RING_TTL_HOURS: i64 = 2;
+
+#[derive(Debug, Clone)]
+pub struct CachedRssEntry {
+    pub dedup_key: String,
+    pub candidate: ReleaseCandidate,
+    pub cached_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexerRssRing {
+    items: std::collections::VecDeque<CachedRssEntry>,
+    last_polled_at: DateTime<Utc>,
+    authkey_fingerprint: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+struct RssRingStore {
+    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, IndexerRssRing>,
+}
+
+/// Bounded shared RSS cache (`64` indexers × `100` items, 2h TTL) preventing
+/// double-polling across Sonarr RSS, Radarr RSS, CrossSeed, and Torznab proxy.
+#[derive(Clone)]
+pub struct RssRingCache {
+    inner: std::sync::Arc<std::sync::Mutex<RssRingStore>>,
+}
+
+impl Default for RssRingCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RssRingCache {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(RssRingStore {
+                order: std::collections::VecDeque::with_capacity(MAX_RSS_RING_INDEXERS),
+                map: std::collections::HashMap::with_capacity(MAX_RSS_RING_INDEXERS),
+            })),
+        }
+    }
+
+    fn touch_lru(order: &mut std::collections::VecDeque<String>, id: &str) {
+        order.retain(|k| k != id);
+        order.push_back(id.to_string());
+    }
+
+    /// Record a freshly polled RSS batch for `indexer_id`.
+    /// Returns `(new_items_count, authkey_rotated)`.
+    pub fn record_poll(
+        &self,
+        indexer_id: &str,
+        items: &[ReleaseCandidate],
+    ) -> (usize, bool) {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(RSS_RING_TTL_HOURS);
+        let new_fp = items
+            .iter()
+            .find_map(|c| extract_authkey_fingerprint(&c.download_url));
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = guard
+            .map
+            .remove(indexer_id)
+            .unwrap_or_else(|| IndexerRssRing {
+                items: std::collections::VecDeque::with_capacity(MAX_RSS_ITEMS_PER_INDEXER),
+                last_polled_at: now,
+                authkey_fingerprint: None,
+            });
+
+        while let Some(front) = ring.items.front() {
+            if front.cached_at < cutoff {
+                ring.items.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let authkey_rotated = match (ring.authkey_fingerprint, new_fp) {
+            (Some(old_fp), Some(cur_fp)) => old_fp != cur_fp,
+            _ => false,
+        };
+        if let Some(cur_fp) = new_fp {
+            ring.authkey_fingerprint = Some(cur_fp);
+        }
+
+        let mut new_count = 0usize;
+        for cand in items {
+            let dedup_key = cand
+                .info_hash
+                .as_deref()
+                .map(|h| format!("{}:{}", cand.indexer_id, h.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("{}:{}", cand.indexer_id, cand.id));
+            if ring.items.iter().any(|e| e.dedup_key == dedup_key) {
+                continue;
+            }
+            if ring.items.len() >= MAX_RSS_ITEMS_PER_INDEXER {
+                ring.items.pop_front();
+            }
+            ring.items.push_back(CachedRssEntry {
+                dedup_key,
+                candidate: cand.clone(),
+                cached_at: now,
+            });
+            new_count += 1;
+        }
+        ring.last_polled_at = now;
+
+        while guard.map.len() >= MAX_RSS_RING_INDEXERS {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        Self::touch_lru(&mut guard.order, indexer_id);
+        guard.map.insert(indexer_id.to_string(), ring);
+        (new_count, authkey_rotated)
+    }
+
+    pub fn last_polled_at(&self, indexer_id: &str) -> Option<DateTime<Utc>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map.get(indexer_id).map(|r| r.last_polled_at)
+    }
+
+    /// Return recent non-expired RSS candidates since `since`, optionally filtered to `indexer_id`.
+    pub fn recent_items(
+        &self,
+        indexer_id: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> Vec<ReleaseCandidate> {
+        let now = Utc::now();
+        let ttl_cutoff = now - chrono::Duration::hours(RSS_RING_TTL_HOURS);
+        let eff_since = since.max(ttl_cutoff);
+
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(id) = indexer_id {
+            if let Some(ring) = guard.map.get(id) {
+                for entry in ring.items.iter().rev() {
+                    if entry.cached_at >= eff_since {
+                        out.push(entry.candidate.clone());
+                    }
+                }
+            }
+        } else {
+            for ring in guard.map.values() {
+                for entry in ring.items.iter().rev() {
+                    if entry.cached_at >= eff_since {
+                        out.push(entry.candidate.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Extract a 32-byte SHA-256 fingerprint of any `authkey` query parameter from an RSS download URL
+/// so secret rotation can be detected without storing plaintext credentials in memory.
+pub fn extract_authkey_fingerprint(raw_url: &str) -> Option<[u8; 32]> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let authkey = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authkey"))
+        .map(|(_, v)| v.into_owned())?;
+    if authkey.trim().is_empty() {
+        return None;
+    }
+    Some(sha256_bytes(authkey.trim().as_bytes()))
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

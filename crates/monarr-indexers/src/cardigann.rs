@@ -1,0 +1,2447 @@
+//! Cardigann YAML definition engine (`serde_yaml_ng` + `fancy-regex`).
+//!
+//! Supports Cardigann YAML parsing (capped at 256 KiB / YAML depth 16),
+//! login/cookie/form auth, template rendering, CSS/JSONPath/XML row & field extraction,
+//! field filters (`re_replace`, `prepend`, `append`, `dateparse`, `size`, `querystring`,
+//! `urldecode`, `regexp`, `split`, `replace`, `trim`, `lowercase`, `uppercase`),
+//! pagination (bounded), and built-in/custom definition sync (`CardigannRegistry`).
+//!
+//! Strictly refuses any definition targeting BTN (`broadcasthe.net` / `landof.tv`).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
+use fancy_regex::Regex;
+use monarr_core::config::IndexerConfig;
+use monarr_core::{
+    redact_url_secrets, IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery,
+    SecretString,
+};
+use quick_xml::events::Event as XmlEvent;
+use quick_xml::Reader as XmlReader;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use url::Url;
+use uuid::Uuid;
+
+pub const MAX_CARDIGANN_YAML_BYTES: usize = 256 * 1024;
+pub const MAX_CARDIGANN_YAML_DEPTH: usize = 16;
+const MAX_CARDIGANN_PAGES: usize = 3;
+
+// ---- YAML Schema Models ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannDefinition {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(rename = "type", default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub links: Vec<String>,
+    #[serde(default)]
+    pub legacylinks: Vec<String>,
+    #[serde(default)]
+    pub settings: Vec<CardigannSetting>,
+    #[serde(default)]
+    pub caps: CardigannCaps,
+    #[serde(default)]
+    pub login: Option<CardigannLogin>,
+    pub search: CardigannSearch,
+    #[serde(default)]
+    pub download: Option<CardigannDownload>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannSetting {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub default: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannCaps {
+    #[serde(default)]
+    pub categorymappings: Vec<CardigannCategoryMapping>,
+    #[serde(default)]
+    pub modes: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannCategoryMapping {
+    pub id: String,
+    pub cat: String,
+    #[serde(default)]
+    pub desc: Option<String>,
+    #[serde(default)]
+    pub default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannLogin {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default, deserialize_with = "de_string_map_lenient")]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub error: Vec<CardigannLoginError>,
+    #[serde(default)]
+    pub test: Option<CardigannLoginTest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannLoginError {
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub message: Option<CardigannFieldSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannLoginTest {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannSearch {
+    #[serde(default)]
+    pub paths: Vec<CardigannSearchPath>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "de_string_map_lenient")]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub keywordsfilters: Vec<CardigannFilter>,
+    pub rows: CardigannRows,
+    #[serde(default)]
+    pub fields: BTreeMap<String, CardigannField>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannSearchPath {
+    pub path: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default, deserialize_with = "de_string_map_lenient")]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub response: Option<CardigannResponseType>,
+    #[serde(default)]
+    pub inheritinputs: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannResponseType {
+    #[serde(rename = "type", default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub no_results_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannRows {
+    pub selector: String,
+    #[serde(default)]
+    pub attribute: Option<String>,
+    #[serde(default)]
+    pub after: Option<usize>,
+    #[serde(default)]
+    pub remove: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<CardigannFilter>,
+    #[serde(default)]
+    pub next: Option<CardigannFieldSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CardigannField {
+    Shorthand(String),
+    Spec(CardigannFieldSpec),
+}
+
+impl CardigannField {
+    pub fn as_spec(&self) -> CardigannFieldSpec {
+        match self {
+            Self::Shorthand(s) => CardigannFieldSpec {
+                selector: Some(s.clone()),
+                ..Default::default()
+            },
+            Self::Spec(spec) => spec.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannFieldSpec {
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub attribute: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub optional: Option<bool>,
+    #[serde(default)]
+    pub remove: Option<String>,
+    #[serde(default)]
+    pub case: BTreeMap<String, String>,
+    #[serde(default)]
+    pub filters: Vec<CardigannFilter>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannFilter {
+    pub name: String,
+    #[serde(default)]
+    pub args: Option<CardigannFilterArgs>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CardigannFilterArgs {
+    Many(Vec<Value>),
+    Single(Value),
+}
+
+fn de_string_map_lenient<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k, value_to_string(&v)))
+        .collect())
+}
+
+impl CardigannFilterArgs {
+    pub fn as_strings(&self) -> Vec<String> {
+        match self {
+            Self::Single(v) => vec![value_to_string(v)],
+            Self::Many(vs) => vs.iter().map(value_to_string).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardigannDownload {
+    #[serde(default)]
+    pub selectors: Vec<CardigannFieldSpec>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub infohash: Option<CardigannFieldSpec>,
+}
+
+fn value_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+// ---- YAML Parsing & Safety Guards ----
+
+fn yaml_depth(val: &serde_yaml_ng::Value, current: usize) -> usize {
+    if current > MAX_CARDIGANN_YAML_DEPTH {
+        return current;
+    }
+    match val {
+        serde_yaml_ng::Value::Sequence(seq) => seq
+            .iter()
+            .map(|v| yaml_depth(v, current + 1))
+            .max()
+            .unwrap_or(current),
+        serde_yaml_ng::Value::Mapping(map) => map
+            .values()
+            .map(|v| yaml_depth(v, current + 1))
+            .max()
+            .unwrap_or(current),
+        _ => current,
+    }
+}
+
+/// Parse a Cardigann YAML definition enforcing 256 KiB size, depth-16, and BTN prohibition.
+pub fn parse_cardigann_yaml(yaml_str: &str) -> Result<CardigannDefinition> {
+    if yaml_str.len() > MAX_CARDIGANN_YAML_BYTES {
+        return Err(MonarrError::Policy(format!(
+            "Cardigann YAML size ({} bytes) exceeds {} byte limit",
+            yaml_str.len(),
+            MAX_CARDIGANN_YAML_BYTES
+        )));
+    }
+    let raw_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml_str)
+        .map_err(|e| MonarrError::Config(format!("invalid Cardigann YAML: {e}")))?;
+    if yaml_depth(&raw_val, 0) > MAX_CARDIGANN_YAML_DEPTH {
+        return Err(MonarrError::Policy(format!(
+            "Cardigann YAML nesting exceeds depth {MAX_CARDIGANN_YAML_DEPTH}"
+        )));
+    }
+    let def: CardigannDefinition = serde_yaml_ng::from_value(raw_val)
+        .map_err(|e| MonarrError::Config(format!("invalid Cardigann schema: {e}")))?;
+
+    let id_l = def.id.trim().to_ascii_lowercase();
+    let name_l = def.name.trim().to_ascii_lowercase();
+    let targets_btn = id_l == "btn"
+        || id_l == "broadcasthenet"
+        || name_l.contains("broadcasthenet")
+        || def.links.iter().chain(def.legacylinks.iter()).any(|l| {
+            let ll = l.to_ascii_lowercase();
+            ll.contains("broadcasthe.net") || ll.contains("landof.tv")
+        });
+    if targets_btn {
+        return Err(MonarrError::Policy(
+            "Cardigann definitions targeting BTN are strictly forbidden (JSON-RPC only)".into(),
+        ));
+    }
+    Ok(def)
+}
+
+// ---- Definition Registry + Sync ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannDefinitionSummary {
+    pub id: String,
+    pub name: String,
+    pub privacy: String,
+    pub description: Option<String>,
+    pub default_url: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannSyncReport {
+    pub loaded_count: usize,
+    pub skipped_count: usize,
+    pub errors: Vec<String>,
+}
+
+/// Thread-safe registry of built-in + custom synced Cardigann YAML definitions.
+#[derive(Clone, Default)]
+pub struct CardigannRegistry {
+    defs: Arc<RwLock<HashMap<String, (CardigannDefinition, String)>>>,
+}
+
+impl CardigannRegistry {
+    pub fn new() -> Self {
+        let reg = Self::default();
+        reg.load_builtins();
+        reg
+    }
+
+    fn load_builtins(&self) {
+        for yaml in BUILTIN_CARDIGANN_YAMLS {
+            if let Ok(def) = parse_cardigann_yaml(yaml) {
+                let mut guard = self.defs.write().unwrap_or_else(|e| e.into_inner());
+                guard.insert(def.id.to_ascii_lowercase(), (def, "builtin".to_string()));
+            }
+        }
+    }
+
+    pub fn register_yaml(&self, yaml_str: &str, source: &str) -> Result<String> {
+        let def = parse_cardigann_yaml(yaml_str)?;
+        let id = def.id.to_ascii_lowercase();
+        let mut guard = self.defs.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id.clone(), (def, source.to_string()));
+        Ok(id)
+    }
+
+    pub fn get(&self, id: &str) -> Option<CardigannDefinition> {
+        let guard = self.defs.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&id.trim().to_ascii_lowercase()).map(|(d, _)| d.clone())
+    }
+
+    pub fn list(&self) -> Vec<CardigannDefinitionSummary> {
+        let guard = self.defs.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = guard
+            .values()
+            .map(|(d, src)| CardigannDefinitionSummary {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                privacy: d.privacy.clone().unwrap_or_else(|| "public".to_string()),
+                description: d.description.clone(),
+                default_url: d.links.first().cloned(),
+                source: src.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Load/sync custom Cardigann `.yml` / `.yaml` definitions from a local directory.
+    pub fn sync_from_directory(&self, dir: &Path) -> Result<CardigannSyncReport> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| MonarrError::Config(format!("read cardigann dir '{}': {e}", dir.display())))?;
+        let mut loaded_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut errors = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("yml" | "yaml")) {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => match self.register_yaml(&raw, "custom_dir") {
+                    Ok(_) => loaded_count += 1,
+                    Err(e) => {
+                        skipped_count += 1;
+                        errors.push(format!("{}: {e}", path.display()));
+                    }
+                },
+                Err(e) => {
+                    skipped_count += 1;
+                    errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+        Ok(CardigannSyncReport {
+            loaded_count,
+            skipped_count,
+            errors,
+        })
+    }
+
+    /// Sync raw YAML definition strings (e.g. fetched from a remote definition index or custom store).
+    pub fn sync_cardigann_definitions(
+        &self,
+        definitions: &[(&str, &str)],
+    ) -> CardigannSyncReport {
+        let mut loaded_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut errors = Vec::new();
+        for (source, yaml) in definitions {
+            match self.register_yaml(yaml, source) {
+                Ok(_) => loaded_count += 1,
+                Err(e) => {
+                    skipped_count += 1;
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        CardigannSyncReport {
+            loaded_count,
+            skipped_count,
+            errors,
+        }
+    }
+}
+
+const BUILTIN_CARDIGANN_YAMLS: &[&str] = &[
+    r#"
+id: yts-api
+name: YTS (Cardigann JSON)
+description: Built-in YTS JSON API definition
+type: public
+links:
+  - https://yts.mx/
+caps:
+  categorymappings:
+    - { id: movies, cat: Movies, desc: Movies }
+search:
+  paths:
+    - path: api/v2/list_movies.json
+      response:
+        type: json
+  inputs:
+    query_term: "{{ .Keywords }}"
+    limit: 50
+  rows:
+    selector: data.movies
+  fields:
+    title:
+      selector: title_long
+    details:
+      selector: url
+    download:
+      selector: torrents[0].url
+    size:
+      selector: torrents[0].size_bytes
+    seeders:
+      selector: torrents[0].seeds
+    leechers:
+      selector: torrents[0].peers
+    infohash:
+      selector: torrents[0].hash
+    imdbid:
+      selector: imdb_code
+    category:
+      text: movies
+"#,
+    r#"
+id: eztv-rss
+name: EZTV (Cardigann XML)
+description: Built-in EZTV RSS/XML definition
+type: public
+links:
+  - https://eztvx.to/
+caps:
+  categorymappings:
+    - { id: tv, cat: TV, desc: TV }
+search:
+  paths:
+    - path: ezrss.xml
+      response:
+        type: xml
+  rows:
+    selector: item
+  fields:
+    title:
+      selector: title
+    download:
+      selector: enclosure
+      attribute: url
+    size:
+      selector: contentLength
+    date:
+      selector: pubDate
+    category:
+      text: tv
+"#,
+];
+
+// ---- Category Mapping ----
+
+fn parse_newznab_cat_label(cat: &str) -> Vec<u32> {
+    let trimmed = cat.trim();
+    if let Ok(id) = trimmed.parse::<u32>() {
+        return vec![id];
+    }
+    let low = trimmed.to_ascii_lowercase();
+    match low.as_str() {
+        "movies" => vec![2000],
+        "movies/sd" => vec![2030],
+        "movies/hd" => vec![2040],
+        "movies/uhd" => vec![2045],
+        "movies/bluray" => vec![2050],
+        "movies/3d" => vec![2060],
+        "movies/foreign" => vec![2080],
+        "audio" => vec![3000],
+        "audio/mp3" => vec![3010],
+        "audio/audiobook" => vec![3030],
+        "audio/lossless" => vec![3040],
+        "pc" => vec![4000],
+        "pc/games" => vec![4050],
+        "tv" => vec![5000],
+        "tv/foreign" => vec![5020],
+        "tv/sd" => vec![5030],
+        "tv/hd" => vec![5040],
+        "tv/uhd" => vec![5045],
+        "tv/sport" => vec![5060],
+        "tv/anime" => vec![5070],
+        "tv/documentary" => vec![5080],
+        "xxx" => vec![6000],
+        "books" => vec![7000],
+        "books/ebook" => vec![7020],
+        "books/comics" => vec![7030],
+        "other" => vec![8000],
+        _ if low.starts_with("movies") => vec![2000],
+        _ if low.starts_with("tv") => vec![5000],
+        _ if low.starts_with("audio") => vec![3000],
+        _ if low.starts_with("books") => vec![7000],
+        _ if low.starts_with("pc") => vec![4000],
+        _ if low.starts_with("xxx") => vec![6000],
+        _ => Vec::new(),
+    }
+}
+
+pub fn map_newznab_to_cardigann_ids(def: &CardigannDefinition, cats: &[u32]) -> Vec<String> {
+    let mut out = Vec::new();
+    for mapping in &def.caps.categorymappings {
+        let mapped_newznab = parse_newznab_cat_label(&mapping.cat);
+        let matches = if cats.is_empty() {
+            mapping.default.unwrap_or(false)
+        } else {
+            cats.iter().any(|&c| {
+                mapped_newznab.iter().any(|&mc| {
+                    mc == c || (c % 1000 == 0 && mc / 1000 == c / 1000) || (mc % 1000 == 0 && c / 1000 == mc / 1000)
+                })
+            })
+        };
+        if matches && !out.contains(&mapping.id) {
+            out.push(mapping.id.clone());
+        }
+    }
+    out
+}
+
+pub fn map_cardigann_id_to_newznab(def: &CardigannDefinition, tracker_cat_id: &str) -> Vec<u32> {
+    let target = tracker_cat_id.trim();
+    for m in &def.caps.categorymappings {
+        if m.id.eq_ignore_ascii_case(target) {
+            return parse_newznab_cat_label(&m.cat);
+        }
+    }
+    parse_newznab_cat_label(target)
+}
+
+// ---- Template Rendering ----
+
+#[derive(Debug, Clone, Default)]
+pub struct TemplateContext {
+    pub keywords: String,
+    pub imdb_id: String,
+    pub imdb_short: String,
+    pub tmdb_id: String,
+    pub tvdb_id: String,
+    pub season: String,
+    pub ep: String,
+    pub categories: Vec<String>,
+    pub config: BTreeMap<String, String>,
+    pub result: BTreeMap<String, String>,
+}
+
+impl TemplateContext {
+    pub fn from_query(
+        def: &CardigannDefinition,
+        cfg: &IndexerConfig,
+        query: &SearchQuery,
+    ) -> Self {
+        let mut config_map = cfg.extra_params.clone();
+        if let Some(k) = &cfg.api_key {
+            config_map.insert("apikey".to_string(), k.expose_secret().to_string());
+        }
+        if let Some(u) = &cfg.api_user {
+            config_map.insert("username".to_string(), u.expose_secret().to_string());
+        }
+        if let Some(p) = &cfg.passkey {
+            config_map.insert("passkey".to_string(), p.expose_secret().to_string());
+        }
+        if let Some(c) = &cfg.cookie {
+            config_map.insert("cookie".to_string(), c.expose_secret().to_string());
+        }
+
+        let imdb_full = query
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("tt") {
+                    s.to_string()
+                } else {
+                    format!("tt{s}")
+                }
+            })
+            .unwrap_or_default();
+        let imdb_short = imdb_full.trim_start_matches("tt").to_string();
+
+        let eff_cats = if !query.categories.is_empty() {
+            &query.categories
+        } else {
+            &cfg.categories
+        };
+        let categories = map_newznab_to_cardigann_ids(def, eff_cats);
+
+        let mut keywords = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if !def.search.keywordsfilters.is_empty() {
+            keywords = apply_filters(&keywords, &def.search.keywordsfilters, &Self::default());
+        }
+
+        Self {
+            keywords,
+            imdb_id: imdb_full,
+            imdb_short,
+            tmdb_id: query.tmdb_id.map(|v| v.to_string()).unwrap_or_default(),
+            tvdb_id: query.tvdb_id.map(|v| v.to_string()).unwrap_or_default(),
+            season: query.season.map(|v| v.to_string()).unwrap_or_default(),
+            ep: query.episode.map(|v| v.to_string()).unwrap_or_default(),
+            categories,
+            config: config_map,
+            result: BTreeMap::new(),
+        }
+    }
+
+    fn lookup_var(&self, expr: &str) -> String {
+        let e = expr.trim();
+        match e {
+            ".Keywords" => self.keywords.clone(),
+            ".Query.Q" | ".Query.Keywords" => self.keywords.clone(),
+            ".Query.IMDBID" => self.imdb_id.clone(),
+            ".Query.IMDBIDShort" => self.imdb_short.clone(),
+            ".Query.TMDBID" => self.tmdb_id.clone(),
+            ".Query.TVDBID" => self.tvdb_id.clone(),
+            ".Query.Season" => self.season.clone(),
+            ".Query.Ep" => self.ep.clone(),
+            ".Categories" => self.categories.join(","),
+            ".Today.Year" => Utc::now().format("%Y").to_string(),
+            _ if e.starts_with(".Config.") => self
+                .config
+                .get(e.trim_start_matches(".Config."))
+                .cloned()
+                .unwrap_or_default(),
+            _ if e.starts_with(".Result.") => self
+                .result
+                .get(e.trim_start_matches(".Result."))
+                .cloned()
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Expand lightweight Go-style Cardigann template expressions (`{{ .Keywords }}`, `{{ if ... }}`).
+pub fn render_template(tmpl: &str, ctx: &TemplateContext) -> String {
+    let mut out = String::with_capacity(tmpl.len());
+    let mut rest = tmpl;
+
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = after_open[..end].trim();
+        rest = &after_open[end + 2..];
+
+        if let Some(cond_var) = expr.strip_prefix("if ") {
+            let Some(end_idx) = rest.find("{{ end }}") else {
+                continue;
+            };
+            let block = &rest[..end_idx];
+            rest = &rest[end_idx + "{{ end }}".len()..];
+            let (then_part, else_part) = match block.split_once("{{ else }}") {
+                Some((t, e)) => (t, e),
+                None => (block, ""),
+            };
+            let truthy = !ctx.lookup_var(cond_var.trim()).is_empty();
+            out.push_str(&render_template(
+                if truthy { then_part } else { else_part },
+                ctx,
+            ));
+        } else if let Some(join_args) = expr.strip_prefix("join ") {
+            let parts: Vec<&str> = join_args.split_whitespace().collect();
+            if parts.len() >= 2 && parts[0].trim() == ".Categories" {
+                let sep = parts[1].trim().trim_matches('"');
+                out.push_str(&ctx.categories.join(sep));
+            }
+        } else {
+            out.push_str(&ctx.lookup_var(expr));
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// ---- Field Filters ----
+
+pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateContext) -> String {
+    let mut val = input.to_string();
+    for f in filters {
+        let args = f
+            .args
+            .as_ref()
+            .map(CardigannFilterArgs::as_strings)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| render_template(&a, ctx))
+            .collect::<Vec<_>>();
+        match f.name.to_ascii_lowercase().as_str() {
+            "re_replace" => {
+                if args.len() >= 2 {
+                    if let Ok(re) = Regex::new(&args[0]) {
+                        val = re.replace_all(&val, args[1].as_str()).into_owned();
+                    }
+                }
+            }
+            "replace" => {
+                if args.len() >= 2 {
+                    val = val.replace(&args[0], &args[1]);
+                }
+            }
+            "prepend" => {
+                if let Some(prefix) = args.first() {
+                    val = format!("{prefix}{val}");
+                }
+            }
+            "append" => {
+                if let Some(suffix) = args.first() {
+                    val = format!("{val}{suffix}");
+                }
+            }
+            "trim" => {
+                val = if let Some(chars) = args.first() {
+                    let pat: Vec<char> = chars.chars().collect();
+                    val.trim_matches(pat.as_slice()).to_string()
+                } else {
+                    val.trim().to_string()
+                };
+            }
+            "lowercase" | "tolower" => val = val.to_ascii_lowercase(),
+            "uppercase" | "toupper" => val = val.to_ascii_uppercase(),
+            "urldecode" => {
+                val = url::form_urlencoded::parse(val.as_bytes())
+                    .map(|(k, v)| {
+                        if v.is_empty() {
+                            k.into_owned()
+                        } else {
+                            format!("{k}={v}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+            }
+            "urlencode" => {
+                val = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
+            }
+            "querystring" => {
+                if let Some(param) = args.first() {
+                    let parsed = Url::parse(&val).or_else(|_| {
+                        Url::parse(&format!("https://placeholder.local/{}", val.trim_start_matches('/')))
+                    });
+                    if let Ok(u) = parsed {
+                        val = u
+                            .query_pairs()
+                            .find(|(k, _)| k == param)
+                            .map(|(_, v)| v.into_owned())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            "split" => {
+                if args.len() >= 2 {
+                    let sep = &args[0];
+                    if let Ok(idx) = args[1].parse::<isize>() {
+                        let parts: Vec<&str> = val.split(sep.as_str()).collect();
+                        let resolved = if idx < 0 {
+                            parts.len().checked_sub(idx.unsigned_abs())
+                        } else {
+                            Some(idx as usize)
+                        };
+                        val = resolved
+                            .and_then(|i| parts.get(i))
+                            .copied()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                }
+            }
+            "regexp" => {
+                if let Some(pat) = args.first() {
+                    if let Ok(re) = Regex::new(pat) {
+                        if let Ok(Some(caps)) = re.captures(&val) {
+                            val = caps
+                                .get(1)
+                                .or_else(|| caps.get(0))
+                                .map(|m| m.as_str().to_string())
+                                .unwrap_or_default();
+                        } else {
+                            val.clear();
+                        }
+                    }
+                }
+            }
+            "dateparse" => {
+                let fmt = args.first().map(String::as_str);
+                if let Some(dt) = parse_cardigann_date(&val, fmt) {
+                    val = dt.to_rfc3339();
+                }
+            }
+            "size" => {
+                if let Some(bytes) = parse_human_size(&val) {
+                    val = bytes.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    val
+}
+
+pub fn parse_human_size(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim().replace(',', "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Ok(v) = cleaned.parse::<u64>() {
+        return Some(v);
+    }
+    let mut num_end = 0usize;
+    for (i, ch) in cleaned.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num_end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return None;
+    }
+    let num: f64 = cleaned[..num_end].parse().ok()?;
+    let unit = cleaned[num_end..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" | "bytes" => 1.0,
+        "kb" => 1000.0,
+        "kib" | "k" => 1024.0,
+        "mb" => 1000.0 * 1000.0,
+        "mib" | "m" => 1024.0 * 1024.0,
+        "gb" => 1000.0 * 1000.0 * 1000.0,
+        "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+        "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).max(0.0) as u64)
+}
+
+pub fn parse_cardigann_date(raw: &str, custom_fmt: Option<&str>) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Some(fmt) = custom_fmt.filter(|s| !s.trim().is_empty()) {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+        }
+        if let Ok(nd) = NaiveDate::parse_from_str(trimmed, fmt) {
+            if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+                return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+            }
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+        "%d/%m/%Y %H:%M",
+        "%b %d %Y %H:%M",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+    if low == "just now" || low == "now" {
+        return Some(Utc::now());
+    }
+    if let Some(num) = low
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        if low.contains("sec") {
+            return Some(Utc::now() - ChronoDuration::seconds(num));
+        }
+        if low.contains("min") {
+            return Some(Utc::now() - ChronoDuration::minutes(num));
+        }
+        if low.contains("hour") || low.contains("hr") {
+            return Some(Utc::now() - ChronoDuration::hours(num));
+        }
+        if low.contains("day") {
+            return Some(Utc::now() - ChronoDuration::days(num));
+        }
+        if low.contains("week") {
+            return Some(Utc::now() - ChronoDuration::weeks(num));
+        }
+    }
+    None
+}
+
+// ---- Lightweight Pure-Rust HTML DOM & CSS Selector Engine ----
+
+#[derive(Debug, Clone)]
+struct HtmlNode {
+    tag: String,
+    attrs: BTreeMap<String, String>,
+    text: String,
+    children: Vec<HtmlNode>,
+}
+
+impl HtmlNode {
+    fn id_attr(&self) -> Option<&str> {
+        self.attrs.get("id").map(String::as_str)
+    }
+
+    fn has_class(&self, cls: &str) -> bool {
+        self.attrs
+            .get("class")
+            .is_some_and(|c| c.split_whitespace().any(|tok| tok == cls))
+    }
+
+    fn text_content(&self) -> String {
+        let mut out = String::new();
+        self.collect_text(&mut out);
+        decode_html_entities(out.trim())
+    }
+
+    fn collect_text(&self, buf: &mut String) {
+        if !self.text.is_empty() {
+            if !buf.is_empty() && !buf.ends_with(' ') {
+                buf.push(' ');
+            }
+            buf.push_str(self.text.trim());
+        }
+        for child in &self.children {
+            child.collect_text(buf);
+        }
+    }
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+    )
+}
+
+fn parse_html_attrs(raw: &str) -> (BTreeMap<String, String>, bool) {
+    let mut attrs = BTreeMap::new();
+    let trimmed = raw.trim();
+    let self_closing = trimmed.ends_with('/');
+    let body = trimmed.trim_end_matches('/').trim();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = body[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &body[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                decode_html_entities(v)
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                decode_html_entities(&body[v_start..i])
+            };
+            if !name.is_empty() {
+                attrs.insert(name, val);
+            }
+        } else if !name.is_empty() {
+            attrs.insert(name, String::new());
+        }
+    }
+    (attrs, self_closing)
+}
+
+fn parse_html_tree(html: &str) -> HtmlNode {
+    let mut stack = vec![HtmlNode {
+        tag: "root".to_string(),
+        attrs: BTreeMap::new(),
+        text: String::new(),
+        children: Vec::new(),
+    }];
+
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        let text_chunk = &rest[..lt];
+        if !text_chunk.trim().is_empty() {
+            if let Some(top) = stack.last_mut() {
+                if !top.text.is_empty() {
+                    top.text.push(' ');
+                }
+                top.text.push_str(text_chunk.trim());
+            }
+        }
+        rest = &rest[lt + 1..];
+
+        if rest.starts_with("!--") {
+            if let Some(end_c) = rest.find("-->") {
+                rest = &rest[end_c + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with('!') || rest.starts_with('?') {
+            if let Some(gt) = rest.find('>') {
+                rest = &rest[gt + 1..];
+                continue;
+            }
+            break;
+        }
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag_inner = &rest[..gt];
+        rest = &rest[gt + 1..];
+
+        let trimmed = tag_inner.trim();
+        if let Some(close_name) = trimmed.strip_prefix('/') {
+            let tag = close_name.trim().to_ascii_lowercase();
+            if let Some(pos) = stack.iter().rposition(|n| n.tag == tag) {
+                if pos > 0 {
+                    while stack.len() > pos {
+                        let finished = stack.pop().expect("stack non-empty");
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(finished);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut split_idx = trimmed.len();
+            for (idx, ch) in trimmed.char_indices() {
+                if ch.is_ascii_whitespace() || ch == '/' {
+                    split_idx = idx;
+                    break;
+                }
+            }
+            let tag = trimmed[..split_idx].to_ascii_lowercase();
+            if tag.is_empty() {
+                continue;
+            }
+            let (attrs, self_closing) = parse_html_attrs(&trimmed[split_idx..]);
+            let node = HtmlNode {
+                tag: tag.clone(),
+                attrs,
+                text: String::new(),
+                children: Vec::new(),
+            };
+            if self_closing || is_void_html_tag(&tag) {
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                }
+            } else {
+                stack.push(node);
+            }
+        }
+    }
+    if !rest.trim().is_empty() {
+        if let Some(top) = stack.last_mut() {
+            if !top.text.is_empty() {
+                top.text.push(' ');
+            }
+            top.text.push_str(rest.trim());
+        }
+    }
+    while stack.len() > 1 {
+        let finished = stack.pop().expect("stack > 1");
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(finished);
+        }
+    }
+    stack.pop().unwrap()
+}
+
+#[derive(Debug, Clone)]
+struct SimpleSelector {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: Vec<AttrMatch>,
+    nth_child: Option<usize>,
+    first_child: bool,
+    last_child: bool,
+    contains: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AttrMatch {
+    name: String,
+    op: Option<String>,
+    val: Option<String>,
+}
+
+fn parse_simple_selector(raw: &str) -> SimpleSelector {
+    let mut sel = SimpleSelector {
+        tag: None,
+        id: None,
+        classes: Vec::new(),
+        attrs: Vec::new(),
+        nth_child: None,
+        first_child: false,
+        last_child: false,
+        contains: None,
+    };
+    let s = raw.trim();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+
+    let read_ident = |i: &mut usize| -> String {
+        let start = *i;
+        while *i < chars.len()
+            && !matches!(chars[*i], '.' | '#' | '[' | ':' | ' ' | '>')
+        {
+            *i += 1;
+        }
+        chars[start..*i].iter().collect()
+    };
+
+    if i < chars.len() && !matches!(chars[i], '.' | '#' | '[' | ':') {
+        let t = read_ident(&mut i).to_ascii_lowercase();
+        if !t.is_empty() && t != "*" {
+            sel.tag = Some(t);
+        }
+    }
+
+    while i < chars.len() {
+        match chars[i] {
+            '#' => {
+                i += 1;
+                let id = read_ident(&mut i);
+                if !id.is_empty() {
+                    sel.id = Some(id);
+                }
+            }
+            '.' => {
+                i += 1;
+                let cls = read_ident(&mut i);
+                if !cls.is_empty() {
+                    sel.classes.push(cls);
+                }
+            }
+            '[' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                let inner: String = chars[start..i].iter().collect();
+                if i < chars.len() {
+                    i += 1;
+                }
+                if let Some((left, right)) = inner.split_once('=') {
+                    let op = ["*=", "^=", "$="]
+                        .iter()
+                        .find_map(|prefix_op| {
+                            let ch = prefix_op.chars().next()?;
+                            left.ends_with(ch).then_some((*prefix_op).to_string())
+                        })
+                        .unwrap_or_else(|| "=".to_string());
+                    let name = left
+                        .trim_end_matches(['*', '^', '$'])
+                        .trim()
+                        .to_ascii_lowercase();
+                    let val = right.trim().trim_matches(['"', '\'']).to_string();
+                    sel.attrs.push(AttrMatch {
+                        name,
+                        op: Some(op),
+                        val: Some(val),
+                    });
+                } else {
+                    sel.attrs.push(AttrMatch {
+                        name: inner.trim().to_ascii_lowercase(),
+                        op: None,
+                        val: None,
+                    });
+                }
+            }
+            ':' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && !matches!(chars[i], '.' | '#' | '[' | ':') {
+                    if chars[i] == '(' {
+                        while i < chars.len() && chars[i] != ')' {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                let pseudo: String = chars[start..i].iter().collect();
+                if pseudo == "first-child" {
+                    sel.first_child = true;
+                } else if pseudo == "last-child" {
+                    sel.last_child = true;
+                } else if let Some(rest) = pseudo.strip_prefix("nth-child(") {
+                    if let Ok(n) = rest.trim_end_matches(')').trim().parse::<usize>() {
+                        sel.nth_child = Some(n);
+                    }
+                } else if let Some(rest) = pseudo.strip_prefix("contains(") {
+                    let inner = rest
+                        .trim_end_matches(')')
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_string();
+                    sel.contains = Some(inner);
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    sel
+}
+
+fn matches_simple(node: &HtmlNode, sel: &SimpleSelector, child_idx: usize, sibling_count: usize) -> bool {
+    if let Some(ref tag) = sel.tag {
+        if &node.tag != tag {
+            return false;
+        }
+    }
+    if let Some(ref id) = sel.id {
+        if node.id_attr() != Some(id.as_str()) {
+            return false;
+        }
+    }
+    for cls in &sel.classes {
+        if !node.has_class(cls) {
+            return false;
+        }
+    }
+    for attr in &sel.attrs {
+        let Some(actual) = node.attrs.get(&attr.name) else {
+            return false;
+        };
+        if let (Some(op), Some(expected)) = (&attr.op, &attr.val) {
+            let matched = match op.as_str() {
+                "=" => actual == expected,
+                "*=" => actual.contains(expected.as_str()),
+                "^=" => actual.starts_with(expected.as_str()),
+                "$=" => actual.ends_with(expected.as_str()),
+                _ => false,
+            };
+            if !matched {
+                return false;
+            }
+        }
+    }
+    if sel.first_child && child_idx != 0 {
+        return false;
+    }
+    if sel.last_child && child_idx + 1 != sibling_count {
+        return false;
+    }
+    if let Some(nth) = sel.nth_child {
+        if child_idx + 1 != nth {
+            return false;
+        }
+    }
+    if let Some(ref sub) = sel.contains {
+        if !node
+            .text_content()
+            .to_ascii_lowercase()
+            .contains(&sub.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+}
+
+fn parse_selector_chain(raw: &str) -> Vec<(Option<Combinator>, SimpleSelector)> {
+    let normalized = raw.replace('>', " > ");
+    let mut chain = Vec::new();
+    let mut next_comb: Option<Combinator> = None;
+    for tok in normalized.split_whitespace() {
+        if tok == ">" {
+            next_comb = Some(Combinator::Child);
+            continue;
+        }
+        let comb = if chain.is_empty() {
+            None
+        } else {
+            Some(next_comb.unwrap_or(Combinator::Descendant))
+        };
+        chain.push((comb, parse_simple_selector(tok)));
+        next_comb = None;
+    }
+    chain
+}
+
+fn select_nodes<'a>(root: &'a HtmlNode, selector: &str) -> Vec<&'a HtmlNode> {
+    let mut out = Vec::new();
+    for part in selector.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let chain = parse_selector_chain(part);
+        if chain.is_empty() {
+            continue;
+        }
+        let mut current: Vec<&'a HtmlNode> = vec![root];
+        for (idx, (comb, simple)) in chain.iter().enumerate() {
+            let mut next_matches = Vec::new();
+            for base in current {
+                if idx == 0 || *comb == Some(Combinator::Descendant) {
+                    collect_descendant_matches(base, simple, &mut next_matches);
+                } else {
+                    let count = base.children.len();
+                    for (ci, child) in base.children.iter().enumerate() {
+                        if matches_simple(child, simple, ci, count) {
+                            next_matches.push(child);
+                        }
+                    }
+                }
+            }
+            current = next_matches;
+        }
+        out.extend(current);
+    }
+    out
+}
+
+fn collect_descendant_matches<'a>(
+    node: &'a HtmlNode,
+    sel: &SimpleSelector,
+    out: &mut Vec<&'a HtmlNode>,
+) {
+    let count = node.children.len();
+    for (ci, child) in node.children.iter().enumerate() {
+        if matches_simple(child, sel, ci, count) {
+            out.push(child);
+        }
+        collect_descendant_matches(child, sel, out);
+    }
+}
+
+fn extract_html_field(row: &HtmlNode, spec: &CardigannFieldSpec, ctx: &TemplateContext) -> String {
+    if let Some(ref fixed) = spec.text {
+        return apply_filters(&render_template(fixed, ctx), &spec.filters, ctx);
+    }
+    let target = if let Some(ref sel) = spec.selector {
+        let trimmed = sel.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            Some(row)
+        } else {
+            select_nodes(row, trimmed).into_iter().next()
+        }
+    } else {
+        Some(row)
+    };
+    let raw = match target {
+        Some(node) => match spec.attribute.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(attr) => node
+                .attrs
+                .get(&attr.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default(),
+            None => node.text_content(),
+        },
+        None => spec.default.clone().unwrap_or_default(),
+    };
+    let resolved = if raw.is_empty() {
+        spec.default.clone().unwrap_or_default()
+    } else {
+        raw
+    };
+    let filtered = apply_filters(&resolved, &spec.filters, ctx);
+    if !spec.case.is_empty() {
+        if let Some(mapped) = spec.case.get(&filtered).or_else(|| spec.case.get("*")) {
+            return render_template(mapped, ctx);
+        }
+    }
+    filtered
+}
+
+// ---- JSONPath Extractor ----
+
+fn select_json_values<'a>(root: &'a Value, path: &str) -> Vec<&'a Value> {
+    let cleaned = path.trim().trim_start_matches('$').trim_start_matches('.');
+    if cleaned.is_empty() {
+        return vec![root];
+    }
+    let mut current = vec![root];
+    for seg in cleaned.split('.') {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut next = Vec::new();
+        // Support `torrents[0]` or `items[*]`
+        if let Some(open) = seg.find('[') {
+            let key = &seg[..open];
+            let idx_part = seg[open + 1..].trim_end_matches(']');
+            for val in current {
+                let target = if key.is_empty() {
+                    Some(val)
+                } else {
+                    val.get(key)
+                };
+                if let Some(t) = target {
+                    if idx_part == "*" || idx_part.is_empty() {
+                        if let Some(arr) = t.as_array() {
+                            next.extend(arr.iter());
+                        }
+                    } else if let Ok(idx) = idx_part.parse::<usize>() {
+                        if let Some(arr) = t.as_array() {
+                            if let Some(elem) = arr.get(idx) {
+                                next.push(elem);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for val in current {
+                if let Some(child) = val.get(seg) {
+                    next.push(child);
+                }
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+fn extract_json_field(row: &Value, spec: &CardigannFieldSpec, ctx: &TemplateContext) -> String {
+    if let Some(ref fixed) = spec.text {
+        return apply_filters(&render_template(fixed, ctx), &spec.filters, ctx);
+    }
+    let raw = if let Some(ref sel) = spec.selector {
+        select_json_values(row, sel)
+            .into_iter()
+            .next()
+            .map(value_to_string)
+            .unwrap_or_default()
+    } else {
+        value_to_string(row)
+    };
+    let resolved = if raw.is_empty() {
+        spec.default.clone().unwrap_or_default()
+    } else {
+        raw
+    };
+    let filtered = apply_filters(&resolved, &spec.filters, ctx);
+    if !spec.case.is_empty() {
+        if let Some(mapped) = spec.case.get(&filtered).or_else(|| spec.case.get("*")) {
+            return render_template(mapped, ctx);
+        }
+    }
+    filtered
+}
+
+// ---- XML Row Extractor ----
+
+fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack = vec![HtmlNode {
+        tag: "root".to_string(),
+        attrs: BTreeMap::new(),
+        text: String::new(),
+        children: Vec::new(),
+    }];
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref())
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                    attrs.insert(k, v);
+                }
+                stack.push(HtmlNode {
+                    tag: name,
+                    attrs,
+                    text: String::new(),
+                    children: Vec::new(),
+                });
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref())
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                    attrs.insert(k, v);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(HtmlNode {
+                        tag: name,
+                        attrs,
+                        text: String::new(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+            Ok(XmlEvent::Text(ref e)) => {
+                let txt = String::from_utf8_lossy(e.as_ref()).to_string();
+                if !txt.trim().is_empty() {
+                    if let Some(top) = stack.last_mut() {
+                        top.text.push_str(txt.trim());
+                    }
+                }
+            }
+            Ok(XmlEvent::CData(ref e)) => {
+                let txt = String::from_utf8_lossy(e.as_ref()).to_string();
+                if !txt.trim().is_empty() {
+                    if let Some(top) = stack.last_mut() {
+                        top.text.push_str(txt.trim());
+                    }
+                }
+            }
+            Ok(XmlEvent::End(_)) => {
+                if stack.len() > 1 {
+                    let node = stack.pop().expect("stack > 1");
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(node);
+                    }
+                }
+            }
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    stack.into_iter().next().map(|r| r.children).unwrap_or_default()
+}
+
+// ---- Cardigann Execution & Adapter ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardigannResponseFormat {
+    Html,
+    Json,
+    Xml,
+}
+
+#[derive(Debug, Clone)]
+pub struct CardigannExecutionOutput {
+    pub candidates: Vec<ReleaseCandidate>,
+    pub next_page_url: Option<String>,
+}
+
+/// Pure function executing a Cardigann definition's rows + fields extraction against a fetched body.
+pub fn execute_cardigann_response(
+    def: &CardigannDefinition,
+    indexer_id: &str,
+    indexer_name: &str,
+    base_url: &str,
+    format: CardigannResponseFormat,
+    body: &str,
+    ctx: &TemplateContext,
+) -> Result<CardigannExecutionOutput> {
+    let base = base_url.trim_end_matches('/');
+    let resolve_url = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("magnet:")
+        {
+            trimmed.to_string()
+        } else if let Ok(base_parsed) = Url::parse(&format!("{base}/")) {
+            base_parsed
+                .join(trimmed)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut candidates = Vec::new();
+    let mut next_page_url = None;
+
+    match format {
+        CardigannResponseFormat::Json => {
+            let val: Value = serde_json::from_str(body).map_err(|e| MonarrError::Indexer {
+                indexer: indexer_id.to_string(),
+                message: format!("Cardigann JSON parse failed: {e}"),
+            })?;
+            let row_vals = select_json_values(&val, &def.search.rows.selector);
+            let mut rows = Vec::new();
+            for rv in row_vals {
+                if let Some(arr) = rv.as_array() {
+                    rows.extend(arr.iter());
+                } else {
+                    rows.push(rv);
+                }
+            }
+            for row in rows.into_iter().skip(def.search.rows.after.unwrap_or(0)) {
+                let mut row_ctx = ctx.clone();
+                let mut extracted = BTreeMap::new();
+                for (name, field) in &def.search.fields {
+                    let spec = field.as_spec();
+                    let val_str = extract_json_field(row, &spec, &row_ctx);
+                    row_ctx.result.insert(name.clone(), val_str.clone());
+                    extracted.insert(name.clone(), val_str);
+                }
+                if let Some(cand) =
+                    build_candidate_from_fields(def, indexer_id, indexer_name, &extracted, &resolve_url)
+                {
+                    candidates.push(cand);
+                }
+            }
+            if let Some(ref next_spec) = def.search.rows.next {
+                let n = extract_json_field(&val, next_spec, ctx);
+                if !n.is_empty() {
+                    next_page_url = Some(resolve_url(&n));
+                }
+            }
+        }
+        CardigannResponseFormat::Html | CardigannResponseFormat::Xml => {
+            let root = if format == CardigannResponseFormat::Html {
+                parse_html_tree(body)
+            } else {
+                HtmlNode {
+                    tag: "root".to_string(),
+                    attrs: BTreeMap::new(),
+                    text: String::new(),
+                    children: parse_xml_nodes(body),
+                }
+            };
+            let rows = select_nodes(&root, &def.search.rows.selector);
+            for row in rows.into_iter().skip(def.search.rows.after.unwrap_or(0)) {
+                let mut row_ctx = ctx.clone();
+                let mut extracted = BTreeMap::new();
+                for (name, field) in &def.search.fields {
+                    let spec = field.as_spec();
+                    let val_str = extract_html_field(row, &spec, &row_ctx);
+                    row_ctx.result.insert(name.clone(), val_str.clone());
+                    extracted.insert(name.clone(), val_str);
+                }
+                if let Some(cand) =
+                    build_candidate_from_fields(def, indexer_id, indexer_name, &extracted, &resolve_url)
+                {
+                    candidates.push(cand);
+                }
+            }
+            if let Some(ref next_spec) = def.search.rows.next {
+                let n = extract_html_field(&root, next_spec, ctx);
+                if !n.is_empty() {
+                    next_page_url = Some(resolve_url(&n));
+                }
+            }
+        }
+    }
+
+    Ok(CardigannExecutionOutput {
+        candidates,
+        next_page_url,
+    })
+}
+
+fn build_candidate_from_fields(
+    def: &CardigannDefinition,
+    indexer_id: &str,
+    indexer_name: &str,
+    fields: &BTreeMap<String, String>,
+    resolve_url: &dyn Fn(&str) -> String,
+) -> Option<ReleaseCandidate> {
+    let title = fields.get("title").map(|s| s.trim()).unwrap_or_default();
+    let dl_raw = fields
+        .get("download")
+        .or_else(|| fields.get("magnet"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    if title.is_empty() || dl_raw.is_empty() {
+        return None;
+    }
+    let download_url = resolve_url(dl_raw);
+    let size_bytes = fields
+        .get("size")
+        .and_then(|s| parse_human_size(s))
+        .unwrap_or(0);
+    let seeders = fields
+        .get("seeders")
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let leechers = fields
+        .get("leechers")
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let dl_factor = fields
+        .get("downloadvolumefactor")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let ul_factor = fields
+        .get("uploadvolumefactor")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let is_freeleech = dl_factor == 0.0;
+    let info_hash = fields
+        .get("infohash")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 40);
+    let published_at = fields
+        .get("date")
+        .and_then(|s| parse_cardigann_date(s, None));
+    let imdb_id = fields.get("imdbid").and_then(|s| {
+        let d = s.trim().trim_start_matches("tt");
+        if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) {
+            Some(format!("tt{d}"))
+        } else {
+            None
+        }
+    });
+    let tmdb_id = fields
+        .get("tmdbid")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let tvdb_id = fields
+        .get("tvdbid")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let categories = fields
+        .get("category")
+        .map(|c| map_cardigann_id_to_newznab(def, c))
+        .unwrap_or_default();
+
+    Some(ReleaseCandidate {
+        id: Uuid::new_v4().to_string(),
+        indexer_id: indexer_id.to_string(),
+        indexer_name: indexer_name.to_string(),
+        title: title.to_string(),
+        download_url,
+        info_hash,
+        size_bytes,
+        seeders,
+        leechers,
+        is_freeleech,
+        download_volume_factor: dl_factor,
+        upload_volume_factor: ul_factor,
+        published_at,
+        categories,
+        imdb_id,
+        tmdb_id,
+        tvdb_id,
+        protocol: "torrent".to_string(),
+        extra: BTreeMap::new(),
+    })
+}
+
+pub struct CardigannAdapter {
+    cfg: IndexerConfig,
+    def: CardigannDefinition,
+    http: Client,
+    session_cookie: RwLock<Option<SecretString>>,
+}
+
+impl CardigannAdapter {
+    pub fn new(cfg: IndexerConfig, def: CardigannDefinition, http: Client) -> Self {
+        let initial_cookie = cfg.cookie.clone();
+        Self {
+            cfg,
+            def,
+            http,
+            session_cookie: RwLock::new(initial_cookie),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        let u = self.cfg.url.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            u
+        } else {
+            self.def
+                .links
+                .first()
+                .map(|s| s.trim_end_matches('/'))
+                .unwrap_or("")
+        }
+    }
+
+    async fn ensure_login(&self, ctx: &TemplateContext) -> Result<()> {
+        let Some(ref login) = self.def.login else {
+            return Ok(());
+        };
+        if self
+            .session_cookie
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let method = login
+            .method
+            .as_deref()
+            .unwrap_or("post")
+            .to_ascii_lowercase();
+        if method == "cookie" {
+            if let Some(c) = ctx.config.get("cookie").filter(|s| !s.is_empty()) {
+                *self.session_cookie.write().unwrap_or_else(|e| e.into_inner()) =
+                    Some(SecretString::new(c.clone()));
+            }
+            return Ok(());
+        }
+
+        let base = self.base_url();
+        let path = login.path.as_deref().unwrap_or("login.php");
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let form: Vec<(String, String)> = login
+            .inputs
+            .iter()
+            .map(|(k, v)| (k.clone(), render_template(v, ctx)))
+            .collect();
+
+        let mut req = if method == "get" {
+            self.http.get(&url).query(&form)
+        } else {
+            self.http.post(&url).form(&form)
+        };
+        for (hk, hv) in &login.headers {
+            for v in hv {
+                req = req.header(hk.as_str(), render_template(v, ctx));
+            }
+        }
+
+        let resp = req.send().await.map_err(|e| MonarrError::Indexer {
+            indexer: self.cfg.id.clone(),
+            message: format!("Cardigann login failed ({}): {e}", redact_url_secrets(&url)),
+        })?;
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|raw| raw.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !cookies.is_empty() {
+            *self.session_cookie.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(SecretString::new(cookies.join("; ")));
+        }
+        Ok(())
+    }
+
+    fn detect_response_format(path_spec: &CardigannSearchPath, content_type: Option<&str>, body: &str) -> CardigannResponseFormat {
+        if let Some(ref rt) = path_spec.response {
+            if let Some(ref fmt) = rt.format {
+                match fmt.to_ascii_lowercase().as_str() {
+                    "json" => return CardigannResponseFormat::Json,
+                    "xml" => return CardigannResponseFormat::Xml,
+                    "html" => return CardigannResponseFormat::Html,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ct) = content_type {
+            let l = ct.to_ascii_lowercase();
+            if l.contains("json") {
+                return CardigannResponseFormat::Json;
+            }
+            if l.contains("xml") || l.contains("rss") {
+                return CardigannResponseFormat::Xml;
+            }
+        }
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            CardigannResponseFormat::Json
+        } else if trimmed.starts_with("<?xml") || trimmed.starts_with("<rss") {
+            CardigannResponseFormat::Xml
+        } else {
+            CardigannResponseFormat::Html
+        }
+    }
+}
+
+#[async_trait]
+impl IndexerClient for CardigannAdapter {
+    fn id(&self) -> &str {
+        &self.cfg.id
+    }
+
+    fn name(&self) -> &str {
+        &self.cfg.name
+    }
+
+    fn kind_label(&self) -> &'static str {
+        "cardigann"
+    }
+
+    fn download_auth_headers(&self) -> Vec<(String, SecretString)> {
+        let mut headers = Vec::new();
+        if let Some(cookie) = self
+            .session_cookie
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            headers.push(("Cookie".to_string(), cookie));
+        }
+        if let Some(dl) = &self.def.download {
+            let ctx = TemplateContext::default();
+            for (k, vals) in &dl.headers {
+                for v in vals {
+                    headers.push((k.clone(), SecretString::new(render_template(v, &ctx))));
+                }
+            }
+        }
+        headers
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
+        let ctx = TemplateContext::from_query(&self.def, &self.cfg, query);
+        self.ensure_login(&ctx).await?;
+
+        let base = self.base_url();
+        let default_path = CardigannSearchPath {
+            path: "/".to_string(),
+            ..Default::default()
+        };
+        let path_spec = self.def.search.paths.first().unwrap_or(&default_path);
+        let rendered_path = render_template(&path_spec.path, &ctx);
+        let mut url = if rendered_path.starts_with("http://") || rendered_path.starts_with("https://") {
+            rendered_path
+        } else {
+            format!("{base}/{}", rendered_path.trim_start_matches('/'))
+        };
+
+        let mut inputs: BTreeMap<String, String> = if path_spec.inheritinputs.unwrap_or(true) {
+            self.def.search.inputs.clone()
+        } else {
+            BTreeMap::new()
+        };
+        for (k, v) in &path_spec.inputs {
+            inputs.insert(k.clone(), v.clone());
+        }
+        let rendered_inputs: Vec<(String, String)> = inputs
+            .iter()
+            .map(|(k, v)| (k.clone(), render_template(v, &ctx)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+
+        let method = path_spec
+            .method
+            .as_deref()
+            .unwrap_or("get")
+            .to_ascii_lowercase();
+        let mut all_results = Vec::new();
+
+        for page in 0..MAX_CARDIGANN_PAGES {
+            let mut req = if method == "post" {
+                self.http.post(&url).form(&rendered_inputs)
+            } else if page == 0 {
+                self.http.get(&url).query(&rendered_inputs)
+            } else {
+                self.http.get(&url)
+            };
+            if let Some(cookie) = self
+                .session_cookie
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                req = req.header("Cookie", cookie.expose_secret());
+            }
+            for (hk, hv) in &self.def.search.headers {
+                for v in hv {
+                    req = req.header(hk.as_str(), render_template(v, &ctx));
+                }
+            }
+
+            let resp = req.send().await.map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("Cardigann search failed ({}): {e}", redact_url_secrets(&url)),
+            })?;
+            if !resp.status().is_success() {
+                return Err(MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("Cardigann search HTTP {}", resp.status()),
+                });
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let body = resp.text().await.map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: e.to_string(),
+            })?;
+
+            let fmt = Self::detect_response_format(path_spec, ct.as_deref(), &body);
+            let out = execute_cardigann_response(
+                &self.def,
+                &self.cfg.id,
+                &self.cfg.name,
+                base,
+                fmt,
+                &body,
+                &ctx,
+            )?;
+            all_results.extend(out.candidates);
+            if let Some(limit) = query.limit {
+                if all_results.len() >= limit {
+                    all_results.truncate(limit);
+                    break;
+                }
+            }
+            match out.next_page_url {
+                Some(next) if next != url => url = next,
+                _ => break,
+            }
+        }
+
+        Ok(all_results)
+    }
+
+    async fn test_connection(&self) -> Result<String> {
+        let items = self
+            .search(&SearchQuery {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await?;
+        Ok(format!(
+            "cardigann '{}' ok ({} sample results)",
+            self.def.id,
+            items.len()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Query,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+        Router,
+    };
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn rejects_oversized_deep_or_btn_cardigann_yaml() {
+        let big = format!("id: big\nname: Big\nsearch:\n  rows:\n    selector: tr\n# {}", "a".repeat(MAX_CARDIGANN_YAML_BYTES + 1));
+        assert!(parse_cardigann_yaml(&big).is_err());
+
+        let btn_yaml = r#"
+id: btn
+name: BroadcastheNet
+links:
+  - https://broadcasthe.net/
+search:
+  rows:
+    selector: tr
+"#;
+        assert!(parse_cardigann_yaml(btn_yaml).is_err());
+    }
+
+    #[test]
+    fn executes_html_css_selectors_and_filters() {
+        let yaml = r#"
+id: mock-html
+name: Mock HTML Tracker
+type: private
+links:
+  - https://tracker.example/
+caps:
+  categorymappings:
+    - { id: "1", cat: Movies/HD, desc: HD Movies }
+search:
+  paths:
+    - path: browse.php
+  rows:
+    selector: table.torrents > tbody > tr.torrent-row
+  fields:
+    title:
+      selector: a.title
+    download:
+      selector: a[href*="download.php"]
+      attribute: href
+    size:
+      selector: td.size
+      filters:
+        - name: size
+    seeders:
+      selector: td:nth-child(4)
+      filters:
+        - name: re_replace
+          args: ["[^0-9]", ""]
+    category:
+      selector: a[href*="cat="]
+      attribute: href
+      filters:
+        - name: querystring
+          args: cat
+    date:
+      selector: td.date
+      filters:
+        - name: dateparse
+          args: "%Y-%m-%d %H:%M"
+    infohash:
+      selector: td.hash
+      filters:
+        - name: trim
+        - name: lowercase
+"#;
+        let def = parse_cardigann_yaml(yaml).unwrap();
+        let html = r#"
+<html><body>
+<table class="torrents"><tbody>
+  <tr class="torrent-row">
+    <td><a href="browse.php?cat=1">Movies</a></td>
+    <td><a class="title" href="/details/42">Dune.Part.Two.2024.1080p.BluRay</a></td>
+    <td class="size">12.5 GiB</td>
+    <td>42 seeds</td>
+    <td class="date">2025-03-10 14:30</td>
+    <td class="hash"> ABCDEF0123456789ABCDEF0123456789ABCDEF01 </td>
+    <td><a href="/download.php?id=42&amp;token=xyz">DL</a></td>
+  </tr>
+</tbody></table>
+</body></html>
+"#;
+        let ctx = TemplateContext::default();
+        let out = execute_cardigann_response(
+            &def,
+            "mock-html",
+            "Mock HTML Tracker",
+            "https://tracker.example",
+            CardigannResponseFormat::Html,
+            html,
+            &ctx,
+        )
+        .unwrap();
+
+        assert_eq!(out.candidates.len(), 1);
+        let c = &out.candidates[0];
+        assert_eq!(c.title, "Dune.Part.Two.2024.1080p.BluRay");
+        assert_eq!(c.download_url, "https://tracker.example/download.php?id=42&token=xyz");
+        assert_eq!(c.size_bytes, (12.5 * 1024.0 * 1024.0 * 1024.0) as u64);
+        assert_eq!(c.seeders, Some(42));
+        assert_eq!(c.categories, vec![2040]);
+        assert_eq!(
+            c.info_hash.as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef01")
+        );
+        assert!(c.published_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn cardigann_adapter_performs_form_login_search_and_pagination() {
+        let yaml = r#"
+id: mock-login-json
+name: Mock Login JSON
+type: private
+caps:
+  categorymappings:
+    - { id: tv, cat: TV, desc: TV }
+login:
+  path: login.php
+  method: post
+  inputs:
+    username: "{{ .Config.username }}"
+    password: "{{ .Config.password }}"
+search:
+  paths:
+    - path: api/search
+      response:
+        type: json
+  inputs:
+    q: "{{ .Keywords }}"
+  rows:
+    selector: results
+    next:
+      selector: next_url
+  fields:
+    title:
+      selector: name
+    download:
+      selector: dl
+      filters:
+        - name: prepend
+          args: "/torrents/"
+    size:
+      selector: bytes
+    seeders:
+      selector: seeders
+    category:
+      text: tv
+"#;
+        let def = parse_cardigann_yaml(yaml).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_p1 = base.clone();
+
+        let app = Router::new()
+            .route(
+                "/login.php",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [("set-cookie", "sid=cardigann_session_999; Path=/; HttpOnly")],
+                        "ok",
+                    )
+                }),
+            )
+            .route(
+                "/api/search",
+                get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                    let b = base_p1.clone();
+                    async move {
+                        let cookie = headers
+                            .get("cookie")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !cookie.contains("sid=cardigann_session_999") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({"error": "login required"})),
+                            );
+                        }
+                        if q.get("page").map(String::as_str) == Some("2") {
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "results": [
+                                        { "name": "Show.S01E02.1080p", "dl": "2.torrent", "bytes": 2000, "seeders": 8 }
+                                    ]
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "results": [
+                                    { "name": "Show.S01E01.1080p", "dl": "1.torrent", "bytes": 1000, "seeders": 12 }
+                                ],
+                                "next_url": format!("{b}/api/search?page=2")
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = IndexerConfig {
+            id: "mock-login-json".into(),
+            name: "Mock Login".into(),
+            url: base.clone(),
+            api_user: Some(SecretString::new("alice")),
+            ..Default::default()
+        };
+        cfg.extra_params
+            .insert("password".into(), "hunter2".into());
+
+        let adapter = CardigannAdapter::new(cfg, def, Client::builder().no_proxy().build().unwrap());
+        let results = adapter
+            .search(&SearchQuery {
+                text: Some("Show".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].download_url, format!("{base}/torrents/1.torrent"));
+        assert_eq!(results[1].title, "Show.S01E02.1080p");
+        assert_eq!(results[0].categories, vec![5000]);
+
+        let auth_headers = adapter.download_auth_headers();
+        assert!(auth_headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v.expose_secret().contains("sid=cardigann_session_999")));
+    }
+
+    #[test]
+    fn registry_loads_builtins_and_syncs_definitions() {
+        let reg = CardigannRegistry::new();
+        let list = reg.list();
+        assert!(list.iter().any(|d| d.id == "yts-api"));
+        assert!(list.iter().any(|d| d.id == "eztv-rss"));
+
+        let custom = r#"
+id: custom-test
+name: Custom Test
+search:
+  rows:
+    selector: item
+  fields:
+    title: title
+    download: link
+"#;
+        let rep = reg.sync_cardigann_definitions(&[("remote", custom)]);
+        assert_eq!(rep.loaded_count, 1);
+        assert_eq!(rep.skipped_count, 0);
+        assert!(reg.get("custom-test").is_some());
+    }
+}
