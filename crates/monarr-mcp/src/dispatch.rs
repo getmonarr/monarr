@@ -1,10 +1,16 @@
 use crate::McpServer;
 use base64::Engine as _;
 use monarr_core::{
-    AddTransferRequest, DeletePolicy, MediaKind, ModuleId, MonarrError, Result, SearchQuery,
-    TransferAction, TransferSource, TransferState,
+    AddTransferRequest, CatalogItem, DeletePolicy, MediaKind, ModuleId, MonarrError, Result,
+    SearchQuery, TransferAction, TransferSource, TransferState,
 };
-use monarr_scoring::{evaluate_release, QualityProfile};
+use monarr_scoring::{
+    builtin_trash_custom_formats, evaluate_candidate_canonical, evaluate_download_decision,
+    list_canonical_custom_formats, parse_episode_title, parse_movie_title,
+    score_explanation_from_decision_with_profile, ArrQualityProfile, CustomFormat,
+    DecisionEvaluationInput, DelayProfile, DomainDecisionContext, DownloadDecision,
+    IndexerFlags, Language, ProperDownloadTypes, ScoreExplanation,
+};
 use serde_json::{json, Value};
 
 impl McpServer {
@@ -405,19 +411,7 @@ impl McpServer {
                     }
                 }
             }
-            "monarr_scoring_explain" => {
-                let title = args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| MonarrError::Parse("missing 'title'".into()))?;
-                let profile_name = args
-                    .get("profile")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("default");
-                let profile = QualityProfile::preset(profile_name);
-                let explanation = evaluate_release(title, &profile);
-                Ok(serde_json::to_value(explanation).unwrap_or_default())
-            }
+            "monarr_scoring_explain" => self.scoring_explain(&args).await,
             "monarr_guardian_audit" => {
                 let res = self.control.guardian_audit().await?;
                 Ok(self.fence_payload(res))
@@ -840,8 +834,12 @@ impl McpServer {
             "monarr_policy_sync" => {
                 let bundle_id = args
                     .get("bundle_id")
+                    .or_else(|| args.get("config_id"))
+                    .or_else(|| args.get("id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| MonarrError::Parse("missing 'bundle_id'".into()))?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MonarrError::Parse("missing 'bundle_id' (or 'config_id')".into()))?;
                 let dry = args.get("dry_run").and_then(|v| v.as_bool());
                 if dry == Some(false) {
                     self.check_read_only(name, "policy_sync_apply").await?;
@@ -2014,6 +2012,252 @@ impl McpServer {
             }
         }
     }
+
+    async fn scoring_explain(&self, args: &Value) -> Result<Value> {
+        let title = req_str(args, "title")?;
+        let size_bytes = args.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let item_id = opt_str(args, "item_id").or_else(|| opt_str(args, "catalog_item_id"));
+        let explicit_kind = parse_opt_media_kind(args, "kind")?;
+
+        let db_item = if let (Some(db), Some(cid)) = (self.db.as_ref(), item_id) {
+            Some(
+                db.get_catalog_item(cid)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{cid}' not found")))?,
+            )
+        } else {
+            None
+        };
+
+        let kind = explicit_kind
+            .or_else(|| db_item.as_ref().map(|it| it.kind))
+            .unwrap_or_else(|| {
+                let ep = parse_episode_title(title);
+                if !ep.season_numbers.is_empty() || !ep.episode_numbers.is_empty() {
+                    MediaKind::Tv
+                } else {
+                    MediaKind::Movie
+                }
+            });
+
+        let inline_profile_val: Option<Value> = args
+            .get("profile_json")
+            .cloned()
+            .or_else(|| args.get("profile").filter(|v| v.is_object()).cloned())
+            .or_else(|| {
+                opt_str(args, "profile")
+                    .filter(|s| s.starts_with('{'))
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            });
+
+        let profile_name = opt_str(args, "profile")
+            .filter(|s| !s.starts_with('{'))
+            .or_else(|| db_item.as_ref().map(|i| i.quality_profile.as_str()))
+            .unwrap_or("default")
+            .to_string();
+
+        let (decision, explanation) = if let Some(raw_profile) = inline_profile_val {
+            let profile =
+                ArrQualityProfile::from_canonical_or_legacy_json(&raw_profile, "", &profile_name, kind)
+                    .map_err(MonarrError::Parse)?;
+            let cfs: Vec<CustomFormat> = if let Some(db) = self.db.as_ref() {
+                list_canonical_custom_formats(db, Some(kind))
+                    .await?
+                    .into_iter()
+                    .map(|r| r.to_custom_format())
+                    .collect()
+            } else {
+                builtin_trash_custom_formats(kind)
+                    .into_iter()
+                    .map(|c| c.format)
+                    .collect()
+            };
+            evaluate_canonical_with_profile(
+                title,
+                kind,
+                size_bytes,
+                &profile,
+                &cfs,
+                db_item.as_ref(),
+            )
+        } else if let Some(db) = self.db.as_ref() {
+            let mut item =
+                db_item.unwrap_or_else(|| synthetic_catalog_item(title, kind, &profile_name));
+            if let Some(explicit_profile) = opt_str(args, "profile").filter(|s| !s.starts_with('{')) {
+                item.quality_profile = explicit_profile.to_string();
+            }
+            item.kind = kind;
+            evaluate_candidate_canonical(db, &item, title, size_bytes).await?
+        } else {
+            let profile = ArrQualityProfile::preset(&profile_name, kind);
+            let cfs: Vec<CustomFormat> = builtin_trash_custom_formats(kind)
+                .into_iter()
+                .map(|c| c.format)
+                .collect();
+            evaluate_canonical_with_profile(title, kind, size_bytes, &profile, &cfs, None)
+        };
+
+        Ok(format_scoring_explain_output(kind, &decision, &explanation))
+    }
+}
+
+fn synthetic_catalog_item(title: &str, kind: MediaKind, quality_profile: &str) -> CatalogItem {
+    let now = chrono::Utc::now();
+    CatalogItem {
+        id: format!("mcp-explain-{}", kind.as_str()),
+        kind,
+        title: title.to_string(),
+        year: None,
+        external_id: None,
+        monitored: true,
+        quality_profile: quality_profile.to_string(),
+        root_path: std::path::PathBuf::new(),
+        status: "wanted".to_string(),
+        metadata_json: Value::Null,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn evaluate_canonical_with_profile(
+    release_title: &str,
+    kind: MediaKind,
+    size_bytes: u64,
+    profile: &ArrQualityProfile,
+    custom_formats: &[CustomFormat],
+    item: Option<&CatalogItem>,
+) -> (DownloadDecision, ScoreExplanation) {
+    let item_tags: Vec<String> = item
+        .and_then(|i| i.metadata_json.get("tags"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let original_language = item
+        .and_then(|i| i.metadata_json.get("original_language"))
+        .and_then(Value::as_str)
+        .map(Language::from_name);
+    let runtime_mins = item
+        .and_then(|i| {
+            i.metadata_json
+                .get("runtime_mins")
+                .or_else(|| i.metadata_json.get("runtime"))
+        })
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let delay_profile = DelayProfile::default();
+
+    let decision = if kind == MediaKind::Movie {
+        let parsed = parse_movie_title(release_title);
+        evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: release_title.to_string(),
+            protocol: "torrent".to_string(),
+            size_bytes,
+            seeders: None,
+            peers: None,
+            min_seeders: 0,
+            age_minutes: 9999.0,
+            indexer_id: String::new(),
+            indexer_priority: 25,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: true,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            profile,
+            custom_formats,
+            delay_profile: &delay_profile,
+            release_profiles: &[],
+            item_tags: &item_tags,
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Movie {
+                parsed: &parsed,
+                runtime_mins,
+                movie_is_available: true,
+                availability_label: "released",
+                allow_hardcoded_subs: true,
+                whitelisted_hardcoded_subs: Vec::new(),
+                original_language,
+            },
+        })
+    } else {
+        let parsed = parse_episode_title(release_title);
+        let ep_runtimes = if runtime_mins > 0 {
+            vec![runtime_mins]
+        } else {
+            Vec::new()
+        };
+        evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: release_title.to_string(),
+            protocol: "torrent".to_string(),
+            size_bytes,
+            seeders: None,
+            peers: None,
+            min_seeders: 0,
+            age_minutes: 9999.0,
+            indexer_id: String::new(),
+            indexer_priority: 25,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: true,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            profile,
+            custom_formats,
+            delay_profile: &delay_profile,
+            release_profiles: &[],
+            item_tags: &item_tags,
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Tv {
+                parsed: &parsed,
+                is_anime: item
+                    .and_then(|i| i.metadata_json.get("series_type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("anime")),
+                episode_runtimes_mins: ep_runtimes,
+                episode_air_dates: Vec::new(),
+                allow_multi_season: true,
+                allow_split_episode: false,
+                season_pack_only: false,
+                original_language,
+            },
+        })
+    };
+
+    let explanation = score_explanation_from_decision_with_profile(&decision, profile, release_title);
+    (decision, explanation)
+}
+
+fn format_scoring_explain_output(
+    kind: MediaKind,
+    decision: &DownloadDecision,
+    explanation: &ScoreExplanation,
+) -> Value {
+    let mut out = serde_json::to_value(explanation).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("kind".to_string(), json!(kind.as_str()));
+        obj.insert(
+            "quality".to_string(),
+            serde_json::to_value(&decision.quality).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "matched_custom_formats".to_string(),
+            serde_json::to_value(&decision.matched_custom_formats).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "rejections".to_string(),
+            serde_json::to_value(&decision.rejections).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "canonical_decision".to_string(),
+            serde_json::to_value(decision).unwrap_or(Value::Null),
+        );
+    }
+    out
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -2276,6 +2520,15 @@ mod parity_tests {
         async fn kometa_overlay_reset(&self, item_id: Option<&str>) -> Result<Value> {
             self.live_mutations.fetch_add(1, Ordering::SeqCst);
             Ok(json!({ "reverted": 1, "item_id": item_id }))
+        }
+        async fn sync_policy_bundle(&self, bundle_id: &str, dry_run: Option<bool>) -> Result<Value> {
+            let dry = dry_run.unwrap_or(true);
+            if dry {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "bundle_id": bundle_id, "dry_run": dry }))
         }
     }
 
@@ -2632,6 +2885,113 @@ mod parity_tests {
         assert_eq!(
             escalated["result"]["isError"], true,
             "token for delete_files=false must not authorize delete_files=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoring_explain_uses_canonical_profile_and_db_evaluation() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+        let mcp = McpServer::with_config_and_db(ctrl.clone(), McpConfig::default(), db.clone());
+
+        // 1. Canonical DB-backed evaluation against an explicit profile_json (high min_format_score rejects)
+        let rej_resp = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 8001,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_scoring_explain",
+                    "arguments": {
+                        "title": "Dune.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR",
+                        "kind": "movie",
+                        "profile_json": {
+                            "name": "Strict UHD",
+                            "cutoff": "Remux-2160p",
+                            "min_format_score": 5000
+                        }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rej_resp["result"]["isError"], false, "{rej_resp}");
+        let sc_rej = &rej_resp["result"]["structuredContent"];
+        assert_eq!(sc_rej["accepted"], false);
+        assert_eq!(sc_rej["kind"], "movie");
+        assert!(sc_rej["canonical_decision"].is_object());
+        assert!(!sc_rej["rejections"].as_array().unwrap().is_empty());
+
+        // 2. DB-backed catalog item evaluation via evaluate_candidate_canonical
+        let item = CatalogItem {
+            id: "mv-explain-1".into(),
+            kind: MediaKind::Movie,
+            title: "Interstellar".into(),
+            year: Some(2014),
+            external_id: Some("tmdb:157336".into()),
+            monitored: true,
+            quality_profile: "uhd-remux".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "wanted".into(),
+            metadata_json: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+        let db_resp = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 8002,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_scoring_explain",
+                    "arguments": {
+                        "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-GRP",
+                        "item_id": "mv-explain-1"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(db_resp["result"]["isError"], false, "{db_resp}");
+        assert_eq!(db_resp["result"]["structuredContent"]["accepted"], true);
+        assert_eq!(db_resp["result"]["structuredContent"]["profile"], "uhd-remux");
+
+        // 3. monarr_policy_sync accepts both bundle_id and config_id
+        let ps1 = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 8003,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_policy_sync",
+                    "arguments": { "bundle_id": "trash-uhd-bluray-web", "dry_run": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ps1["result"]["isError"], false, "{ps1}");
+        assert_eq!(
+            ps1["result"]["structuredContent"]["bundle_id"],
+            "trash-uhd-bluray-web"
+        );
+
+        let ps2 = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 8004,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_policy_sync",
+                    "arguments": { "config_id": "cfg-recyclarr-1", "dry_run": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ps2["result"]["isError"], false, "{ps2}");
+        assert_eq!(
+            ps2["result"]["structuredContent"]["bundle_id"],
+            "cfg-recyclarr-1"
         );
     }
 }

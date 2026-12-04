@@ -401,13 +401,17 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_scoring_explain",
-            "description": "Parse and score a release name against a quality profile, explaining every custom-format hit and rejection reason.",
+            "description": "Parse and score a release name using canonical Sonarr/Radarr quality profiles, custom formats, delay/release profiles, and size definitions.",
             "inputSchema": {
                 "type": "object",
                 "required": ["title"],
                 "properties": {
                     "title": { "type": "string" },
-                    "profile": { "type": "string", "description": "Profile preset: default, uhd-remux, lossless-flac" }
+                    "profile": { "type": "string", "description": "Canonical quality profile ID/name, preset (default, uhd-remux, hd-bluray-web), or JSON profile string" },
+                    "profile_json": { "type": "object", "description": "Optional inline canonical, ARR v3, or legacy quality profile JSON" },
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
+                    "item_id": { "type": "string", "description": "Optional catalog item ID to load profile, tags, runtime, and original language from DB" },
+                    "size_bytes": { "type": "integer", "minimum": 0 }
                 }
             }
         },
@@ -841,12 +845,12 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_policy_sync",
-            "description": "Diff or apply a TRaSH/Dictionarry policy bundle (defaults to dry_run=true).",
+            "description": "Diff or apply a TRaSH/Dictionarry policy bundle or declarative policy_sync_configs ID (defaults to dry_run=true).",
             "inputSchema": {
                 "type": "object",
-                "required": ["bundle_id"],
                 "properties": {
-                    "bundle_id": { "type": "string" },
+                    "bundle_id": { "type": "string", "description": "Policy bundle ID or policy_sync_configs ID" },
+                    "config_id": { "type": "string", "description": "Alias for policy_sync_configs ID" },
                     "dry_run": { "type": "boolean", "default": true }
                 }
             }

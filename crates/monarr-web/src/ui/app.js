@@ -4683,16 +4683,17 @@
    return pill(label, tone);
   }));
  }
- async function openSubtitleSearchModal(mediaFileId, titleHint = '') {
+ async function openSubtitleSearchModal(mediaFileId, titleHint = '', catalogItemId = '') {
   openAddModalCard(`Subtitle Search${titleHint ? ' · ' + titleHint : ''}`, true);
   const body = document.getElementById('add-modal-body');
   if (!body) return;
   body.replaceChildren(el('div', { class: 'small muted', text: 'Searching subtitle providers (OpenSubtitles, Subdl, Podnapisi, Gestdown)...' }));
   try {
+   const searchPayload = catalogItemId ? { catalog_item_id: catalogItemId } : {};
    const res = await apiJson(`/api/v1/subtitles/files/${encodeURIComponent(mediaFileId)}/search`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify(searchPayload),
    });
    const cands = Array.isArray(res) ? res : (res?.candidates || []);
    if (!cands.length) {
@@ -4720,10 +4721,12 @@
           class: 'btn sm primary',
           text: 'Download',
           onclick: async (ev) => withBusyButton(ev.currentTarget, 'Downloading...', async () => {
+           const dlPayload = { candidate: c, candidate_id: c.id };
+           if (catalogItemId) dlPayload.catalog_item_id = catalogItemId;
            await apiJson(`/api/v1/subtitles/files/${encodeURIComponent(mediaFileId)}/download`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ candidate: c, candidate_id: c.id }),
+            body: JSON.stringify(dlPayload),
            });
            toast('Downloaded subtitle', 'ok');
            window.closeAddModal();
@@ -4747,7 +4750,7 @@
     apiJson('/api/v1/subtitles/profiles').catch(() => []),
    ]);
    const profList = Array.isArray(profiles) ? profiles : (profiles?.profiles || []);
-   const curProfId = subData.profile_id || '';
+   const curProfId = subData.profile_id || subData.profile?.id || '';
    const disabled = Boolean(subData.disabled);
    const profSel = el('select', {},
     el('option', { value: '', text: 'Default Language Profile' }),
@@ -4758,7 +4761,7 @@
     await apiJson(`/api/v1/subtitles/items/${encodeURIComponent(itemId)}/profile`, {
      method: 'PUT',
      headers: { 'Content-Type': 'application/json' },
-     body: JSON.stringify({ profile_id: profSel.value || null, disabled: disCb.checked }),
+     body: JSON.stringify({ profile_id: profSel.value ? profSel.value : null, disabled: Boolean(disCb.checked) }),
     });
     toast('Updated subtitle profile assignment', 'ok');
     renderSubtitlesTab(container, itemId, mediaKind);
@@ -4792,24 +4795,37 @@
      : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...files.map(f => {
       const fid = f.media_file_id || f.id;
       const emb = Array.isArray(f.embedded_tracks) ? f.embedded_tracks : [];
-      const sides = Array.isArray(f.sidecar_tracks) ? f.sidecar_tracks : [];
+      const sides = Array.isArray(f.sidecar_tracks) ? f.sidecar_tracks : (Array.isArray(f.tracks) ? f.tracks : (Array.isArray(f.sidecars) ? f.sidecars : []));
       const missing = Array.isArray(f.missing_slots) ? f.missing_slots : [];
+      const defaultLang = missing[0]?.language || 'en';
+      const langOpts = Array.from(new Set([defaultLang, 'en', 'es', 'fr', 'de', 'ja', 'zh', 'pt', 'it'].filter(Boolean)));
+      const upLangSel = el('select', { style: 'width:auto;min-width:68px;' },
+       ...langOpts.map(l => el('option', { value: l, selected: l === defaultLang, text: String(l).toUpperCase() }))
+      );
       const upInput = el('input', { type: 'file', accept: '.srt,.ass,.ssa,.vtt', class: 'hidden' });
       upInput.addEventListener('change', async () => {
        const file = upInput.files?.[0];
        if (!file) return;
+       const uploadLang = upLangSel.value || defaultLang;
        const fd = new FormData();
        fd.append('file', file);
-       fd.append('language', missing[0]?.language || 'en');
-       await apiJson(`/api/v1/subtitles/files/${encodeURIComponent(fid)}/upload`, { method: 'POST', body: fd });
-       toast('Uploaded subtitle sidecar', 'ok');
+       fd.append('language', uploadLang);
+       fd.append('catalog_item_id', itemId);
+       fd.append('filename', file.name);
+       await apiJson(`/api/v1/subtitles/files/${encodeURIComponent(fid)}/upload`, {
+        method: 'POST',
+        headers: { 'X-Subtitle-Language': uploadLang, 'X-Subtitle-Filename': file.name },
+        body: fd,
+       });
+       upInput.value = '';
+       toast(`Uploaded subtitle sidecar (${uploadLang.toUpperCase()})`, 'ok');
        renderSubtitlesTab(container, itemId, mediaKind);
       });
       return el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
        el('div', { class: 'row', style: 'flex-wrap:wrap;gap:6px;' },
         el('strong', { class: 'small mono trunc', text: f.label || f.path || fid }),
-        el('div', { class: 'flex', style: 'gap:6px;' },
-         el('button', { type: 'button', class: 'btn sm', text: 'Manual Search', onclick: () => openSubtitleSearchModal(fid, f.label || '') }),
+        el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;align-items:center;' },
+         el('button', { type: 'button', class: 'btn sm', text: 'Manual Search', onclick: () => openSubtitleSearchModal(fid, f.label || f.path || '', itemId) }),
          el('button', {
           type: 'button',
           class: 'btn sm primary',
@@ -4818,12 +4834,13 @@
            await apiJson(`/api/v1/subtitles/files/${encodeURIComponent(fid)}/download`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ auto: true }),
+            body: JSON.stringify({ auto: true, catalog_item_id: itemId }),
            });
            toast('Fetched best subtitle', 'ok');
            renderSubtitlesTab(container, itemId, mediaKind);
           }),
          }),
+         upLangSel,
          upInput,
          el('button', { type: 'button', class: 'btn sm', text: 'Upload .srt', onclick: () => upInput.click() })
         )
@@ -7109,18 +7126,24 @@
    el('option', { value: '', text: 'None (Manual / Global Default)' }),
    ...presets.map(p => el('option', { value: p.id, selected: p.id === ch.preset_id, text: p.name || p.id }))
   );
-  const outRootIn = el('input', { type: 'text', value: ch.output_root || '', placeholder: 'Inherited / default output root' });
+  const outRootIn = el('input', { type: 'text', value: ch.root_path_override || ch.output_root || '', placeholder: 'Inherited / default output root' });
+  const curVcodec = ch.video_codec_override || ch.video_codec || '';
+  const vcodecOpts = Array.from(new Set(['h264', 'avc1', 'vp9', 'av1', 'hevc', 'any', curVcodec].filter(Boolean)));
   const vcodecSel = el('select', {},
    el('option', { value: '', text: 'Any Video Codec' }),
-   ...['h264', 'vp9', 'av1', 'hevc'].map(v => el('option', { value: v, selected: ch.video_codec === v, text: v.toUpperCase() }))
+   ...vcodecOpts.map(v => el('option', { value: v, selected: curVcodec === v, text: v.toUpperCase() }))
   );
+  const curAfmt = ch.audio_format_override || ch.audio_format || '';
+  const afmtOpts = Array.from(new Set(['m4a', 'opus', 'flac', 'mp3', curAfmt].filter(Boolean)));
   const afmtSel = el('select', {},
    el('option', { value: '', text: 'Default Audio Format' }),
-   ...['m4a', 'opus', 'flac', 'mp3'].map(v => el('option', { value: v, selected: ch.audio_format === v, text: v.toUpperCase() }))
+   ...afmtOpts.map(v => el('option', { value: v, selected: curAfmt === v, text: v.toUpperCase() }))
   );
-  const tplIn = el('input', { type: 'text', value: ch.filename_template || '', placeholder: '{channel}/Season {upload_year}/s{upload_year}.e{upload_month}{upload_day} - {title} [{id}]' });
+  const tplIn = el('input', { type: 'text', value: ch.filename_template_override || ch.filename_template || '', placeholder: '{channel}/Season {upload_year}/s{upload_year}.e{upload_month}{upload_day} - {title} [{id}]' });
+  const curEpMode = ch.episode_numbering_mode === 'date' ? 'date_mmdd' : (ch.episode_numbering_mode || 'date_mmdd');
+  const epModes = Array.from(new Set(['date_mmdd', 'playlist_index', 'sequential', curEpMode].filter(Boolean)));
   const epModeSel = el('select', {},
-   ...['date', 'playlist_index', 'sequential'].map(v => el('option', { value: v, selected: (ch.episode_numbering_mode || 'date') === v, text: v }))
+   ...epModes.map(v => el('option', { value: v, selected: curEpMode === v, text: v }))
   );
   const artCb = el('input', { type: 'checkbox', checked: ch.download_artwork !== false });
   const qSel = el('select', {},
@@ -7191,14 +7214,14 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
        preset_id: presetSel.value || null,
-       output_root: outRootIn.value.trim() || null,
-       filename_template: tplIn.value.trim() || null,
-       video_codec: vcodecSel.value || null,
-       audio_format: afmtSel.value || null,
-       channel_title: ch.title || 'Sample Channel',
+       root_path_override: outRootIn.value.trim() || null,
+       filename_template_override: tplIn.value.trim() || null,
+       video_codec_override: vcodecSel.value || null,
+       audio_format_override: afmtSel.value || null,
+       sample_channel: ch.title || 'Sample Channel',
       }),
      });
-     tplPreviewBadge.textContent = res.resolved_path || res.path || JSON.stringify(res);
+     tplPreviewBadge.textContent = res.output_path || res.resolved_path || res.path || JSON.stringify(res);
     } catch (_) {}
    },
   });
@@ -7214,11 +7237,11 @@
     }
     const patch = {
      preset_id: presetSel.value || null,
-     output_root: outRootIn.value.trim() || null,
-     video_codec: vcodecSel.value || null,
-     audio_format: afmtSel.value || null,
-     filename_template: tplIn.value.trim() || null,
-     episode_numbering_mode: epModeSel.value,
+     root_path_override: outRootIn.value.trim() || null,
+     video_codec_override: vcodecSel.value || null,
+     audio_format_override: afmtSel.value || null,
+     filename_template_override: tplIn.value.trim() || null,
+     episode_numbering_mode: epModeSel.value || null,
      download_artwork: artCb.checked,
      quality_override: qSel.value ? qSel.value : null,
      container_override: cSel.value ? cSel.value : null,
@@ -7563,9 +7586,10 @@
    openAddModalCard(existing ? `Edit Preset · ${existing.name}` : 'Create ytdl-sub Preset', true);
    const body = document.getElementById('add-modal-body');
    const nameIn = el('input', { type: 'text', value: existing?.name || '', placeholder: 'e.g. Kids TV 720p H.264' });
+   const curParentId = existing?.parent_preset_id || existing?.parent_id || '';
    const parentSel = el('select', {},
     el('option', { value: '', text: 'None (Root Preset)' }),
-    ...presets.filter(p => p.id !== existing?.id).map(p => el('option', { value: p.id, selected: p.id === existing?.parent_id, text: p.name || p.id }))
+    ...presets.filter(p => p.id !== existing?.id).map(p => el('option', { value: p.id, selected: p.id === curParentId, text: p.name || p.id }))
    );
    const rootIn = el('input', { type: 'text', value: existing?.output_root || '', placeholder: '/data/Library/kids/tv' });
    const tplIn = el('input', { type: 'text', value: existing?.filename_template || '{channel}/Season {upload_year}/s{upload_year}.e{upload_month}{upload_day} - {title} [{id}]' });
@@ -7595,7 +7619,7 @@
        const res = await apiJson('/api/v1/youtube/presets/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nameIn.value.trim(), parent_id: parentSel.value || null, output_root: rootIn.value.trim() || null, filename_template: tplIn.value.trim(), video_codec: vcodecIn.value.trim() || null, audio_format: afmtIn.value.trim() || null }),
+        body: JSON.stringify({ preset_id: existing?.id || parentSel.value || null, name: nameIn.value.trim(), parent_preset_id: parentSel.value || null, output_root: rootIn.value.trim() || null, filename_template: tplIn.value.trim(), video_codec: vcodecIn.value.trim() || null, audio_format: afmtIn.value.trim() || null }),
        });
        previewOut.textContent = JSON.stringify(res, null, 2);
       },
@@ -7608,7 +7632,7 @@
        await apiJson('/api/v1/youtube/presets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: existing?.id || undefined, name: nameIn.value.trim(), parent_id: parentSel.value || null, output_root: rootIn.value.trim() || null, filename_template: tplIn.value.trim(), video_codec: vcodecIn.value.trim() || null, audio_format: afmtIn.value.trim() || null }),
+        body: JSON.stringify({ id: existing?.id || '', name: nameIn.value.trim(), parent_preset_id: parentSel.value || null, output_root: rootIn.value.trim() || null, filename_template: tplIn.value.trim(), video_codec: vcodecIn.value.trim() || null, audio_format: afmtIn.value.trim() || null }),
        });
        toast('Saved preset', 'ok');
        window.closeAddModal();
@@ -7748,7 +7772,7 @@
    const res = await apiJson('/api/v1/youtube/import-ytdl-sub', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ config_yaml: cfgTa.value, subscriptions_yaml: subTa.value, scan_existing: scanIn.value.trim() || null, dry_run: dryRun }),
+    body: JSON.stringify({ config_yaml: cfgTa.value, subscriptions_yaml: subTa.value, scan_existing_root: scanIn.value.trim() || null, dry_run: dryRun }),
    });
    out.textContent = JSON.stringify(res, null, 2);
    if (!dryRun) {
@@ -9092,7 +9116,7 @@
         el('td', {}, el('div', { class: 'flex', style: 'gap:4px;' }, ...(it.missing_langs || [it.lang || 'en']).map(l => pill(String(l).toUpperCase(), 'warn')))),
         el('td', {},
          el('div', { class: 'flex', style: 'gap:6px;' },
-          it.media_file_id ? el('button', { type: 'button', class: 'btn sm primary', text: 'Search', onclick: () => openSubtitleSearchModal(it.media_file_id, it.title || '') }) : null,
+          it.media_file_id ? el('button', { type: 'button', class: 'btn sm primary', text: 'Search', onclick: () => openSubtitleSearchModal(it.media_file_id, it.title || '', it.catalog_item_id || it.id || '') }) : null,
           it.catalog_item_id ? el('button', { type: 'button', class: 'btn sm', text: 'Details', onclick: () => openItemDrawer(it.kind || 'movie', it.catalog_item_id) }) : null
          )
         )
@@ -10965,7 +10989,7 @@
   const nameIn = el('input', { type: 'text', value: existing?.name || '', placeholder: 'e.g. BTN / PTP / Redacted' });
   const serverIn = el('input', { type: 'text', value: existing?.server || '', placeholder: 'irc.example.org' });
   const portIn = el('input', { type: 'number', value: String(existing?.port || 6697), style: 'width:90px;' });
-  const tlsCb = el('input', { type: 'checkbox', checked: existing?.tls !== false });
+  const tlsCb = el('input', { type: 'checkbox', checked: (existing?.use_tls ?? existing?.tls) !== false });
   const nickIn = el('input', { type: 'text', value: existing?.nick || '', placeholder: 'Your registered IRC nick' });
   const chansIn = el('input', { type: 'text', value: Array.isArray(existing?.channels) ? existing.channels.join(', ') : (existing?.channels || ''), placeholder: '#announce (NEVER #BTN-Support)' });
   const passIn = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'NickServ / SASL password (leave blank to keep Vault secret)' });
@@ -11018,11 +11042,11 @@
       await withBusyButton(ev.currentTarget, 'Saving...', async () => {
        const payload = {
         id: existing?.id || undefined,
-        definition_id: defSel.value || null,
+        definition_id: defSel.value || 'generic',
         name: nameIn.value.trim(),
         server: serverIn.value.trim(),
         port: Number(portIn.value) || 6697,
-        tls: tlsCb.checked,
+        use_tls: tlsCb.checked,
         nick: nickIn.value.trim(),
         channels: chansIn.value.split(',').map(s => s.trim()).filter(Boolean),
        };
@@ -11712,15 +11736,18 @@
       ? el('div', { class: 'small muted', text: 'No active or recent PostProcess worker jobs.' })
       : el('div', { class: 'view-stack', style: 'gap:6px;' }, ...ppArr.slice(0, 15).map(j => {
          const st = String(j.status || 'queued').toLowerCase();
-         const tone = st === 'completed' ? 'ok' : (st === 'failed' ? 'bad' : (st === 'running' ? 'info' : 'warn'));
+         const isDone = st === 'succeeded' || st === 'completed';
+         const isFailed = st === 'failed' || st === 'dead_letter' || st === 'blocked';
+         const tone = isDone ? 'ok' : (isFailed ? 'bad' : (st === 'running' ? 'info' : (st === 'cancelled' ? 'muted' : 'warn')));
+         const errMsg = j.last_error || j.error;
          return el('div', { class: 'subbox row', style: 'padding:7px 9px;gap:8px;flex-wrap:wrap;' },
           el('div', { style: 'flex:1;min-width:140px;' },
-           el('strong', { class: 'small', text: `${j.job_type || j.kind || 'postprocess'} · ${j.title || j.file_path || j.id}` }),
-           j.error ? el('div', { class: 'small muted', style: 'color:var(--bad);', text: j.error }) : null
+           el('strong', { class: 'small', text: `${j.job_kind || j.job_type || j.kind || 'postprocess'} · ${j.title || j.file_path || j.catalog_item_id || j.media_file_id || j.id}` }),
+           errMsg ? el('div', { class: 'small muted', style: 'color:var(--bad);', text: errMsg }) : null
           ),
           el('div', { class: 'flex', style: 'gap:6px;align-items:center;' },
            pill(j.status || 'queued', tone),
-           st === 'failed' ? el('button', {
+           isFailed ? el('button', {
             type: 'button',
             class: 'btn sm',
             text: 'Retry',
@@ -11730,7 +11757,7 @@
              loadOpsTab();
             },
            }) : null,
-           (st === 'queued' || st === 'running') ? el('button', {
+           (st === 'queued' || st === 'running' || st === 'retry_wait' || st === 'planned') ? el('button', {
             type: 'button',
             class: 'btn sm',
             text: 'Cancel',
@@ -17763,6 +17790,16 @@
        el('label', { class: 'small soft', text: 'IRC Nick' }),
        el('input', { type: 'text', value: effectiveNick, oninput: (e) => { onbState.ircNick = e.target.value; } })
       ),
+      el('div', { class: 'view-stack', style: 'gap:4px;' },
+       el('label', { class: 'small soft', text: 'NickServ / SASL Password (Vault Write-Only, optional)' }),
+       el('input', {
+        type: 'password',
+        autocomplete: 'new-password',
+        value: onbState.ircPassword || '',
+        placeholder: 'NickServ or SASL password',
+        oninput: (e) => { onbState.ircPassword = e.target.value; },
+       })
+      ),
       el('div', { class: 'hint-box', text: 'Checklist: In BTN Edit Profile -> IRC, make sure #BTN and #BTN-Announce are checked so NickServ auto-permits entry.' }),
       el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
        el('button', {
@@ -17774,22 +17811,26 @@
          onbState.busyAction = 'irc-save';
          renderOnboardingWizard();
          try {
+          const netPayload = {
+           name: onbState.trackerPreset,
+           definition_id: onbState.trackerPreset === 'custom' ? 'generic' : onbState.trackerPreset,
+           server: onbState.trackerPreset === 'ptp' ? 'irc.passthepopcorn.me' : (onbState.trackerPreset === 'btn' ? 'irc.broadcasthe.net' : 'irc.example.net'),
+           port: onbState.trackerPreset === 'ptp' ? 7000 : 6697,
+           use_tls: true,
+           nick: effectiveNick,
+           channels: chansList,
+           announce_bots: [activePreset.bot],
+           enabled: true,
+          };
+          if (onbState.ircPassword && onbState.ircPassword.trim()) {
+           netPayload.password = onbState.ircPassword.trim();
+          }
           await apiJson('/api/v1/racer/networks', {
            method: 'POST',
            headers: { 'Content-Type': 'application/json' },
-           body: JSON.stringify({
-            name: onbState.trackerPreset,
-            tracker_preset: onbState.trackerPreset,
-            server: onbState.trackerPreset === 'ptp' ? 'irc.passthepopcorn.me' : (onbState.trackerPreset === 'btn' ? 'irc.broadcasthe.net' : 'irc.example.net'),
-            port: onbState.trackerPreset === 'ptp' ? 7000 : 6697,
-            use_tls: true,
-            nick: effectiveNick,
-            channels: chansList,
-            announce_bots: [activePreset.bot],
-            listen_only: true,
-            enabled: true,
-           }),
+           body: JSON.stringify(netPayload),
           });
+          onbState.ircPassword = '';
           await fetchOnboardingStatus(true);
           onbState.inlineNotice = { kind: 'ok', text: `Saved ${activePreset.title} IRC network directly into Monarr DB.` };
           toast(`IRC network ${activePreset.title} saved cleanly`, 'ok');
@@ -17805,7 +17846,7 @@
         class: 'btn sm',
         type: 'button',
         text: 'Open Advanced Racer Config',
-        onclick: () => { window.closeOnboarding(); window.switchTab('irc'); },
+        onclick: () => { window.closeOnboardingWizard(); window.showTab('irc'); },
        })
       ),
       el('details', {},
@@ -18907,7 +18948,7 @@
     const h = String(window.location.hash || '').replace(/^#\/?/, '').trim();
     if (h) routeFromHash(h, s);
     else if (portalPreferred) {
-     window.switchTab('requests');
+     window.showTab('requests');
      syncNavTree(true);
     } else {
      loadOverview({ initialStatus: s, syncBadges: true });
@@ -18920,7 +18961,7 @@
    }
    if (me) {
     showApp();
-    window.switchTab('requests');
+    window.showTab('requests');
     syncLayoutMetrics();
     return;
    }
@@ -19525,11 +19566,24 @@
    state.crossseed.config = cfg;
    const liveBtn = document.getElementById('xseed-live-scan-btn');
    if (liveBtn) liveBtn.disabled = state.mutationsLocked;
+   const rt = status.runtime || status;
+   const counts = status.counts || status;
+   const cursor = status.search_cursor || status;
+   const cursorVal = cursor.matched_targets != null
+    ? `${cursor.matched_targets}/${cursor.total_targets ?? '-'}`
+    : (status.cursor_index != null ? `${status.cursor_index}/${status.total_items ?? '-'}` : (status.cursor || 'Ready'));
+   const cursorSub = cursor.last_searched_at || rt.last_search_at || status.last_run_at || (cursor.pending_targets != null ? `Pending: ${cursor.pending_targets}` : 'Daemon cursor');
+   const totalMatched = counts.total_matched ?? ((status.strict_matches ?? 0) + (status.flexible_matches ?? 0));
+   const partialCount = counts.partial_count ?? status.flexible_matches ?? 0;
+   const injectedCount = counts.injected_count ?? rt.matches_injected ?? status.injected_count ?? 0;
+   const savedSub = counts.saved_bytes != null
+    ? `Saved ${fmtBytes(counts.saved_bytes)}`
+    : `Skipped: ${fmtCount(status.skipped_count ?? 0)}`;
    kpiBox.replaceChildren(
-    statCard('Search Cursor', status.cursor_index != null ? `${status.cursor_index}/${status.total_items ?? '-'}` : (status.cursor || 'Ready'), status.last_run_at || 'Daemon cursor'),
-    statCard('Strict Matches', fmtCount(status.strict_matches ?? 0), 'Infohash / exact tree', 'ok'),
-    statCard('Flexible Matches', fmtCount(status.flexible_matches ?? 0), 'Content-size / fuzzy', 'info'),
-    statCard('Injected', fmtCount(status.injected_count ?? 0), `Skipped: ${fmtCount(status.skipped_count ?? 0)}`, 'ok')
+    statCard('Search Cursor', cursorVal, cursorSub),
+    statCard('Total Matches', fmtCount(totalMatched), `${fmtCount(rt.matches_verified ?? totalMatched)} verified · ${fmtCount(counts.unique_trackers ?? 0)} trackers`, 'ok'),
+    statCard('Partial / Flexible', fmtCount(partialCount), `${fmtCount(rt.announces_evaluated ?? 0)} announces evaluated`, 'info'),
+    statCard('Injected', fmtCount(injectedCount), savedSub, 'ok')
    );
    if (safetyBox) {
     const devSame = diag.same_filesystem !== false;
@@ -19548,7 +19602,25 @@
  async function loadCrossSeedMatches() {
   const box = document.getElementById('xseed-matches-body');
   if (!box) return;
+  const chipsBox = document.getElementById('xseed-filter-chips');
   const f = state.crossseed.filter || 'all';
+  if (chipsBox && chipsBox.childElementCount === 0) {
+   const filters = [
+    { id: 'all', label: 'All' },
+    { id: 'strict', label: 'Strict' },
+    { id: 'flexible', label: 'Flexible' },
+    { id: 'partial', label: 'Partial' },
+    { id: 'injected', label: 'Injected' },
+    { id: 'pending', label: 'Pending' },
+   ];
+   chipsBox.replaceChildren(...filters.map(opt => el('button', {
+    type: 'button',
+    class: 'chip' + (opt.id === f ? ' active' : ''),
+    'data-xfilter': opt.id,
+    text: opt.label,
+    onclick: () => { state.crossseed.filter = opt.id; loadCrossSeedMatches(); },
+   })));
+  }
   const q = (document.getElementById('xseed-search')?.value || '').trim().toLowerCase();
   document.querySelectorAll('#xseed-filter-chips .chip').forEach(c => {
    c.classList.toggle('active', c.dataset.xfilter === f);
@@ -19558,10 +19630,11 @@
    const arr = Array.isArray(raw) ? raw : (raw?.matches || []);
    state.crossseed.matches = arr;
    const filtered = arr.filter(m => {
-    const kind = String(m.match_type || m.status || '').toLowerCase();
-    if (f !== 'all' && kind !== f && String(m.status || '').toLowerCase() !== f) return false;
+    const mode = String(m.match_mode || m.match_type || (m.partial_match ? 'partial' : 'strict')).toLowerCase();
+    const stLabel = m.injected ? 'injected' : (m.status ? String(m.status).toLowerCase() : 'pending');
+    if (f !== 'all' && mode !== f && stLabel !== f) return false;
     if (q) {
-     const hay = `${m.release_name || ''} ${m.title || ''} ${m.tracker || ''} ${m.infohash || ''}`.toLowerCase();
+     const hay = `${m.candidate_name || m.release_name || m.title || ''} ${m.tracker_domain || m.tracker || ''} ${m.candidate_info_hash || m.source_info_hash || m.info_hash || m.infohash || ''}`.toLowerCase();
      if (!hay.includes(q)) return false;
     }
     return true;
@@ -19574,30 +19647,48 @@
     el('table', { class: 'data-table' },
      el('thead', {}, el('tr', {},
       el('th', { text: 'Release / Item' }), el('th', { text: 'Tracker' }),
-      el('th', { text: 'Match Type' }), el('th', { text: 'Status' }), el('th', { text: 'Action' })
+      el('th', { text: 'Match Mode' }), el('th', { text: 'Status' }), el('th', { text: 'Action' })
      )),
-     el('tbody', {}, ...filtered.slice(0, 120).map(m => el('tr', {},
-      el('td', {}, el('strong', { class: 'small', text: m.release_name || m.title || '-' }), m.infohash ? el('div', { class: 'small muted mono', text: String(m.infohash).slice(0, 14) }) : null),
-      el('td', {}, pill(m.tracker || m.indexer || '-', 'info')),
-      el('td', {}, pill(m.match_type || 'strict', m.match_type === 'flexible' ? 'warn' : 'ok')),
-      el('td', {}, pill(m.status || 'pending', m.status === 'injected' ? 'ok' : (m.status === 'skipped' ? 'muted' : 'info'))),
-      el('td', {},
-       m.status !== 'injected' ? el('button', {
-        type: 'button',
-        class: 'btn sm primary',
-        text: 'Inject',
-        onclick: async () => {
-         await apiJson('/api/v1/crossseed/inject', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ match_id: m.id, infohash: m.infohash, dry_run: false }),
-         });
-         toast(`Cross-seed injected: ${m.release_name || m.id}`, 'ok');
-         loadCrossSeedTab();
-        },
-       }) : pill('Injected', 'ok')
-      )
-     )))
+     el('tbody', {}, ...filtered.slice(0, 120).map(m => {
+      const name = m.candidate_name || m.release_name || m.title || '-';
+      const infoHash = m.candidate_info_hash || m.source_info_hash || m.info_hash || m.infohash || '';
+      const tracker = m.tracker_domain || m.tracker || m.indexer || '-';
+      const mode = m.match_mode || m.match_type || (m.partial_match ? 'partial' : 'strict');
+      const isInjected = Boolean(m.injected) || m.status === 'injected';
+      const stLabel = isInjected ? 'injected' : (m.verified ? 'verified' : (m.status || 'pending'));
+      return el('tr', {},
+       el('td', {},
+        el('strong', { class: 'small', text: name }),
+        infoHash ? el('div', { class: 'small muted mono', text: String(infoHash).slice(0, 14) }) : null
+       ),
+       el('td', {}, pill(tracker, 'info')),
+       el('td', {}, pill(mode, mode === 'strict' ? 'ok' : 'warn')),
+       el('td', {}, pill(stLabel, isInjected ? 'ok' : (stLabel === 'skipped' ? 'muted' : 'info'))),
+       el('td', {},
+        !isInjected ? el('button', {
+         type: 'button',
+         class: 'btn sm primary',
+         text: 'Inject',
+         onclick: async () => {
+          await apiJson('/api/v1/crossseed/inject', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+            match_id: m.id,
+            info_hash: infoHash || undefined,
+            name,
+            tracker: tracker !== '-' ? tracker : undefined,
+            path: m.source_path || m.link_path || undefined,
+            dry_run: false,
+           }),
+          });
+          toast(`Cross-seed injected: ${name}`, 'ok');
+          loadCrossSeedTab();
+         },
+        }) : pill('Injected', 'ok')
+       )
+      );
+     }))
     )
    ));
   } catch (_) {}
@@ -19638,14 +19729,18 @@
       const buf = await f.arrayBuffer();
       const bytes = new Uint8Array(buf);
       let bin = '';
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      const res = await apiJson('/api/v1/crossseed/upload', {
+      for (let i = 0; i < bytes.length; i += 8192) {
+       bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      const isDry = Boolean(dryCb.checked);
+      const res = await apiJson(`/api/v1/crossseed/upload?dry_run=${isDry}`, {
        method: 'POST',
        headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ filename: f.name, torrent_b64: btoa(bin), dry_run: dryCb.checked }),
+       body: JSON.stringify({ filename: f.name, torrent_b64: btoa(bin), dry_run: isDry }),
       });
       window.closeAddModal();
-      toast(`Cross-seed upload: ${res.status || (res.matched ? 'Matched' : 'No match')}`, res.matched ? 'ok' : 'info');
+      const matched = Boolean(res.matched || res.injected || res.verified);
+      toast(`Cross-seed upload: ${res.status || res.reason || (matched ? 'Matched' : 'No match')}`, matched ? 'ok' : 'info');
       loadCrossSeedTab();
      },
     })
@@ -19659,29 +19754,54 @@
   try {
    const plan = await apiJson('/api/v1/crossseed/season-packs').catch(() => ({ candidates: [] }));
    const cands = Array.isArray(plan) ? plan : (plan?.candidates || []);
+   const dryCb = el('input', { type: 'checkbox', checked: true });
+   const hashIn = el('input', { type: 'text', placeholder: 'Season-pack info_hash (optional manual check)', style: 'flex:1;' });
+   const outPre = el('pre', { class: 'code-out hidden', style: 'max-height:180px;' });
+   const runPlan = async (reqBody) => {
+    const res = await apiJson('/api/v1/crossseed/season-packs/migrate', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(reqBody),
+    });
+    outPre.classList.remove('hidden');
+    outPre.textContent = JSON.stringify(res, null, 2);
+    toast(`Season pack ${res.dry_run ? 'plan' : 'migration'}: ${res.covered_episodes ?? 0} episodes covered, ${res.tagged_count ?? 0} tagged`, 'ok');
+    loadCrossSeedTab();
+   };
    body.replaceChildren(
+    el('label', { class: 'check-label' }, dryCb, el('span', { text: 'Dry-run plan only (do not tag superseded episodes yet)' })),
+    el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
+     hashIn,
+     el('button', {
+      type: 'button',
+      class: 'btn sm',
+      text: 'Plan by Infohash',
+      onclick: async () => {
+       const ih = hashIn.value.trim();
+       if (!ih) { toast('Enter an info_hash first', 'warn'); return; }
+       await runPlan({ info_hash: ih, dry_run: Boolean(dryCb.checked) });
+      },
+     })
+    ),
     cands.length === 0
      ? el('div', { class: 'empty-state', text: 'No multi-episode torrents eligible for Season-Pack consolidation.' })
-     : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...cands.map(c => el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
-        el('div', {},
-         el('strong', { class: 'small', text: `${c.series_title || c.title || '-'} · S${String(c.season ?? 1).padStart(2, '0')}` }),
-         el('div', { class: 'small muted', text: `${c.loose_episodes ?? 0} loose episodes -> ${c.pack_release || 'Season Pack candidate'}` })
-        ),
-        el('button', {
-         type: 'button',
-         class: 'btn sm primary',
-         text: 'Consolidate',
-         onclick: async () => {
-          await apiJson('/api/v1/crossseed/season-packs/migrate', {
-           method: 'POST',
-           headers: { 'Content-Type': 'application/json' },
-           body: JSON.stringify({ id: c.id, series_id: c.series_id, season: c.season, dry_run: false }),
-          });
-          toast('Season pack migration started', 'ok');
-          loadCrossSeedTab();
-         },
-        })
-       )))
+     : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...cands.map(c => {
+        const title = c.candidate_name || c.pack_name || c.series_title || c.title || '-';
+        const ih = c.candidate_info_hash || c.source_info_hash || c.info_hash || '';
+        return el('div', { class: 'subbox row', style: 'padding:8px 10px;' },
+         el('div', {},
+          el('strong', { class: 'small', text: title }),
+          el('div', { class: 'small muted', text: `${c.matched_files ?? c.loose_episodes ?? 0}/${c.total_files ?? '?'} files · ${c.tracker_domain || c.tracker || 'tracker'}${ih ? ' · ' + ih.slice(0, 12) : ''}` })
+         ),
+         el('button', {
+          type: 'button',
+          class: 'btn sm primary',
+          text: 'Plan / Migrate',
+          onclick: async () => runPlan({ id: c.id, info_hash: ih || undefined, dry_run: Boolean(dryCb.checked) }),
+         })
+        );
+       })),
+    outPre
    );
   } catch (_) {}
  };
@@ -19690,15 +19810,28 @@
   openAddModalCard('Cross-Seed Configuration', false);
   const body = document.getElementById('add-modal-body');
   if (!body) return;
-  const flexCb = el('input', { type: 'checkbox', checked: cfg.allow_flexible_matches !== false });
-  const linkCb = el('input', { type: 'checkbox', checked: cfg.use_hardlinks !== false });
+  const curMode = cfg.match_mode || (cfg.allow_flexible_matches === false ? 'strict' : 'flexible');
+  const modeSel = el('select', { style: 'width:100%;' },
+   el('option', { value: 'strict', selected: curMode === 'strict', text: 'Strict (Exact filename + size + pieces)' }),
+   el('option', { value: 'flexible', selected: curMode === 'flexible', text: 'Flexible (Ignore minor sidecars / filename diffs)' }),
+   el('option', { value: 'partial', selected: curMode === 'partial', text: 'Partial (Allow missing non-video sidecars)' })
+  );
+  const curLink = cfg.link_type || (cfg.use_hardlinks === false ? 'symlink' : 'hardlink_strict');
+  const linkSel = el('select', { style: 'width:100%;' },
+   el('option', { value: 'hardlink_strict', selected: curLink === 'hardlink_strict', text: 'Hardlink Strict (Fail closed on EXDEV)' }),
+   el('option', { value: 'reflink', selected: curLink === 'reflink', text: 'CoW Reflink (Btrfs / XFS / APFS)' }),
+   el('option', { value: 'symlink', selected: curLink === 'symlink', text: 'Symlink (Cross-mount allowed)' })
+  );
+  const dryCb = el('input', { type: 'checkbox', checked: cfg.dry_run !== false });
   const pauseCb = el('input', { type: 'checkbox', checked: Boolean(cfg.inject_paused) });
-  const intIn = el('input', { type: 'number', min: '5', value: String(cfg.interval_minutes ?? 360), style: 'width:100px;' });
+  const defaultIntSecs = cfg.search_interval_secs ?? (cfg.interval_minutes != null ? Number(cfg.interval_minutes) * 60 : 86400);
+  const intIn = el('input', { type: 'number', min: '60', value: String(defaultIntSecs), style: 'width:120px;' });
   body.replaceChildren(
-   el('label', { class: 'check-label' }, flexCb, el('span', { text: 'Allow Flexible Size/File-Tree Matches' })),
-   el('label', { class: 'check-label' }, linkCb, el('span', { text: 'Hardlink Data Files (Zero Extra Disk Usage)' })),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Match Mode' }), modeSel),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Link Type' }), linkSel),
+   el('label', { class: 'check-label' }, dryCb, el('span', { text: 'Dry-Run Mode (Verify matches without injecting)' })),
    el('label', { class: 'check-label' }, pauseCb, el('span', { text: 'Inject Matched Torrents Paused for Inspection' })),
-   el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Search Interval (minutes)' }), intIn),
+   el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' }, el('span', { text: 'Search Interval (seconds)' }), intIn),
    el('div', { class: 'row', style: 'justify-content:flex-end;' },
     el('button', {
      type: 'button',
@@ -19709,10 +19842,11 @@
        method: 'PUT',
        headers: { 'Content-Type': 'application/json' },
        body: JSON.stringify({
-        allow_flexible_matches: flexCb.checked,
-        use_hardlinks: linkCb.checked,
-        inject_paused: pauseCb.checked,
-        interval_minutes: Math.max(5, Number(intIn.value) || 360),
+        match_mode: modeSel.value,
+        link_type: linkSel.value,
+        dry_run: Boolean(dryCb.checked),
+        inject_paused: Boolean(pauseCb.checked),
+        search_interval_secs: Math.max(60, Number(intIn.value) || 86400),
        }),
       });
       window.closeAddModal();
@@ -19738,47 +19872,61 @@
     apiJson('/api/v1/collections/overlays/audit').catch(() => []),
    ]);
    const rulesArr = Array.isArray(rules) ? rules : (rules?.rules || []);
-   const ovArr = Array.isArray(overlays) ? overlays : (overlays?.overlays || []);
-   const audArr = Array.isArray(audit) ? audit : (audit?.items || []);
+   const ovArr = Array.isArray(overlays) ? overlays : (overlays?.states || overlays?.overlays || []);
+   const audArr = Array.isArray(audit) ? audit : (audit?.states || audit?.items || []);
    state.collections.rules = rulesArr;
    state.collections.overlays = ovArr;
    state.collections.audit = audArr;
+   const activeOvCount = overlays?.applied_count ?? ovArr.filter(o => Boolean(o.applied_hash) || (!o.plex_item_rating_key && o.enabled !== false)).length;
+   const overlaidCount = audArr.filter(a => Boolean(a.applied_hash || a.has_overlay)).length;
    kpiBox.replaceChildren(
     statCard('Collection Rules', fmtCount(rulesArr.length), 'Smart playlists & builders', 'info'),
-    statCard('Active Overlays', fmtCount(ovArr.filter(o => o.enabled !== false).length), `${ovArr.length} configured badges`, 'ok'),
-    statCard('Overlaid Posters', fmtCount(audArr.filter(a => a.has_overlay).length), `${audArr.length} scanned items`, 'info'),
+    statCard('Active Overlays', fmtCount(activeOvCount), `${ovArr.length} overlay records`, 'ok'),
+    statCard('Overlaid Posters', fmtCount(overlaidCount), `${audArr.length} scanned items`, 'info'),
     statCard('Sync Mode', 'Non-Destructive', 'Originals backed up cleanly', 'ok')
    );
    if (rulesBox) {
     rulesBox.replaceChildren(
      rulesArr.length === 0
       ? el('div', { class: 'empty-state', text: 'No Collection rules configured yet. Create a rule or import Kometa YAML.' })
-      : el('div', { class: 'view-stack', style: 'gap:6px;' }, ...rulesArr.map(r => el('div', { class: 'subbox row', style: 'padding:8px 10px;gap:8px;flex-wrap:wrap;' },
-         el('div', { style: 'flex:1;min-width:160px;' },
-          el('strong', { class: 'small', text: r.name || r.title || 'Collection' }),
-          el('div', { class: 'small muted', text: `${r.builder || r.source || 'smart_filter'} · ${r.matched_count ?? 0} items · Sync: ${r.sync_mode || 'append'}` })
-         ),
-         el('div', { class: 'flex', style: 'gap:6px;' },
-          pill(r.enabled !== false ? 'Enabled' : 'Disabled', r.enabled !== false ? 'ok' : 'muted'),
-          el('button', { type: 'button', class: 'btn sm', text: 'Edit', onclick: () => window.openCollectionRuleModal(r) }),
-          makeInlineConfirmDelete({
-           label: 'Delete',
-           confirmLabel: 'Confirm',
-           className: 'btn sm',
-           onConfirm: async () => {
-            await apiJson(`/api/v1/collections/rules/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-            toast(`Deleted collection rule "${r.name}"`, 'ok');
-            loadCollectionsTab();
-           },
-          })
-         )
-        )))
+      : el('div', { class: 'view-stack', style: 'gap:6px;' }, ...rulesArr.map(r => {
+         const bType = r.builder_type || r.builder || r.source || 'smart_filter';
+         const sMode = r.presentation_json?.sync_mode || r.sync_mode || 'append';
+         return el('div', { class: 'subbox row', style: 'padding:8px 10px;gap:8px;flex-wrap:wrap;' },
+          el('div', { style: 'flex:1;min-width:160px;' },
+           el('strong', { class: 'small', text: r.name || r.title || 'Collection' }),
+           el('div', { class: 'small muted', text: `${bType} · ${r.matched_count ?? 0} items · Sync: ${sMode}` })
+          ),
+          el('div', { class: 'flex', style: 'gap:6px;' },
+           pill(r.enabled !== false ? 'Enabled' : 'Disabled', r.enabled !== false ? 'ok' : 'muted'),
+           el('button', { type: 'button', class: 'btn sm', text: 'Edit', onclick: () => window.openCollectionRuleModal(r) }),
+           makeInlineConfirmDelete({
+            label: 'Delete',
+            confirmLabel: 'Confirm',
+            className: 'btn sm',
+            onConfirm: async () => {
+             await apiJson(`/api/v1/collections/rules/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
+             toast(`Deleted collection rule "${r.name}"`, 'ok');
+             loadCollectionsTab();
+            },
+           })
+          )
+         );
+        }))
     );
    }
    if (studioBox) {
     const sampleItem = state.allItems[0] || null;
     const origUrl = sampleItem ? `/api/v1/posters/${encodeURIComponent(sampleItem.id)}?original=1` : '';
     const ovUrl = sampleItem ? `/api/v1/posters/${encodeURIComponent(sampleItem.id)}?overlay_preview=1` : '';
+    const studioBadges = ovArr.some(o => o.name || o.corner)
+     ? ovArr
+     : [
+       { id: 'res', name: '4K / 1080p Ribbon', corner: 'top-left', enabled: true },
+       { id: 'hdr', name: 'DV / HDR10+ Badge', corner: 'top-right', enabled: true },
+       { id: 'audio', name: 'Atmos / TrueHD Badge', corner: 'bottom-left', enabled: true },
+       { id: 'rating', name: 'IMDb / Rotten Tomatoes Score', corner: 'bottom-right', enabled: true },
+      ];
     studioBox.replaceChildren(
      el('div', { class: 'overlay-studio-grid' },
       el('div', { class: 'overlay-preview-pair' },
@@ -19793,12 +19941,7 @@
       ),
       el('div', { class: 'view-stack', style: 'gap:6px;' },
        el('strong', { class: 'small', text: 'Overlay Badges (Resolution · HDR · Audio · Ratings)' }),
-       ...(ovArr.length > 0 ? ovArr : [
-        { id: 'res', name: '4K / 1080p Ribbon', corner: 'top-left', enabled: true },
-        { id: 'hdr', name: 'DV / HDR10+ Badge', corner: 'top-right', enabled: true },
-        { id: 'audio', name: 'Atmos / TrueHD Badge', corner: 'bottom-left', enabled: true },
-        { id: 'rating', name: 'IMDb / Rotten Tomatoes Score', corner: 'bottom-right', enabled: true },
-       ]).map(o => el('div', { class: 'subbox row', style: 'padding:5px 8px;' },
+       ...studioBadges.map(o => el('div', { class: 'subbox row', style: 'padding:5px 8px;' },
         el('span', { class: 'small', text: `${o.name || o.id} (${o.corner || 'top-left'})` }),
         pill(o.enabled !== false ? 'Active' : 'Off', o.enabled !== false ? 'ok' : 'muted')
        ))
@@ -19813,11 +19956,16 @@
       : el('div', { class: 'table-wrap' },
          el('table', { class: 'data-table' },
           el('thead', {}, el('tr', {}, el('th', { text: 'Item' }), el('th', { text: 'Original Backup' }), el('th', { text: 'Overlay Status' }))),
-          el('tbody', {}, ...audArr.slice(0, 60).map(a => el('tr', {},
-           el('td', { class: 'small', text: a.title || a.item_id || '-' }),
-           el('td', {}, pill(a.original_backed_up !== false ? 'Backed Up' : 'Missing', a.original_backed_up !== false ? 'ok' : 'warn')),
-           el('td', {}, pill(a.has_overlay ? 'Stamped' : 'Clean', a.has_overlay ? 'info' : 'muted'))
-          )))
+          el('tbody', {}, ...audArr.slice(0, 60).map(a => {
+           const hasBackup = Boolean(a.original_rel_path || a.original_sha256 || a.original_backed_up !== false);
+           const stamped = Boolean(a.applied_hash || a.has_overlay);
+           const label = a.title || a.catalog_item_id || a.item_id || a.plex_item_rating_key || '-';
+           return el('tr', {},
+            el('td', { class: 'small', text: label }),
+            el('td', {}, pill(hasBackup ? 'Backed Up' : 'Missing', hasBackup ? 'ok' : 'warn')),
+            el('td', {}, pill(stamped ? 'Stamped' : 'Clean', stamped ? 'info' : 'muted'))
+           );
+          }))
          )
         )
     );
@@ -19830,16 +19978,22 @@
   const body = document.getElementById('add-modal-body');
   if (!body) return;
   const nameIn = el('input', { type: 'text', value: existing?.name || '', placeholder: 'e.g. 4K HDR Reference Demo', style: 'width:100%;' });
+  const curBuilder = existing?.builder_type || existing?.builder || 'smart_filter';
+  const builderOpts = Array.from(new Set([
+   'smart_filter', 'dynamic_studio', 'dynamic_decade', 'dynamic_genre',
+   'tmdb_franchise', 'tmdb_discover', 'tmdb_chart', 'tmdb_list',
+   'import_list', 'awards', 'overlay_badge', curBuilder,
+  ].filter(Boolean)));
   const builderSel = el('select', { style: 'width:100%;' },
-   ...['smart_filter', 'tmdb_popular', 'tmdb_collection', 'trakt_list', 'imdb_chart', 'decade'].map(b => el('option', { value: b, text: b }))
+   ...builderOpts.map(b => el('option', { value: b, selected: b === curBuilder, text: b }))
   );
-  if (existing?.builder) builderSel.value = existing.builder;
+  const curSync = existing?.presentation_json?.sync_mode || existing?.sync_mode || 'append';
   const syncSel = el('select', { style: 'width:100%;' },
-   el('option', { value: 'append', text: 'append (keep manual additions)' }),
-   el('option', { value: 'sync', text: 'sync (mirror collection exactly)' })
+   el('option', { value: 'append', selected: curSync === 'append', text: 'append (keep manual additions)' }),
+   el('option', { value: 'sync', selected: curSync === 'sync', text: 'sync (mirror collection exactly)' })
   );
-  if (existing?.sync_mode) syncSel.value = existing.sync_mode;
-  const filterIn = el('textarea', { rows: '5', class: 'mono', style: 'width:100%;font-size:12px;' }, JSON.stringify(existing?.filter_json || { resolution: '2160p', sort_by: 'critic_rating.desc' }, null, 2));
+  const curFilter = existing?.builder_config_json || existing?.filter_json || { resolution: '2160p', sort_by: 'critic_rating.desc' };
+  const filterIn = el('textarea', { rows: '5', class: 'mono', style: 'width:100%;font-size:12px;' }, JSON.stringify(curFilter, null, 2));
   body.replaceChildren(
    el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Collection Name' }), nameIn),
    el('div', { class: 'flex', style: 'gap:8px;' },
@@ -19862,7 +20016,16 @@
       await apiJson(path, {
        method,
        headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ name, builder: builderSel.value, sync_mode: syncSel.value, filter_json: fj, enabled: true }),
+       body: JSON.stringify({
+        name,
+        builder_type: builderSel.value,
+        builder_config_json: fj,
+        presentation_json: { sync_mode: syncSel.value },
+        builder: builderSel.value,
+        sync_mode: syncSel.value,
+        filter_json: fj,
+        enabled: true,
+       }),
       });
       window.closeAddModal();
       toast(`Saved collection rule "${name}"`, 'ok');
@@ -19893,7 +20056,8 @@
        body: JSON.stringify({ yaml }),
       });
       window.closeAddModal();
-      toast(`Imported ${res.imported_count ?? 1} Kometa collection rule(s)`, 'ok');
+      const importedN = res?.imported_rules ?? res?.imported_count ?? 0;
+      toast(`Imported ${importedN} Kometa collection rule(s)`, 'ok');
       loadCollectionsTab();
      },
     })
@@ -19908,12 +20072,14 @@
    body: JSON.stringify({ dry_run: true }),
   });
   state.collections.diff = res;
+  const addCount = res?.items_added ?? res?.to_add_count ?? 0;
+  const removeCount = res?.items_removed ?? res?.to_remove_count ?? 0;
   if (diffBox) {
    diffBox.replaceChildren(
     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
      pill(`Dry-Run Preview`, 'info'),
-     pill(`Add: ${res.to_add_count ?? 0}`, 'ok'),
-     pill(`Remove: ${res.to_remove_count ?? 0}`, 'warn')
+     pill(`Add: ${addCount}`, 'ok'),
+     pill(`Remove: ${removeCount}`, 'warn')
     ),
     el('pre', { class: 'code-out', style: 'max-height:220px;', text: JSON.stringify(res, null, 2) })
    );
@@ -19928,7 +20094,8 @@
    headers: { 'Content-Type': 'application/json' },
    body: JSON.stringify({ dry_run: false }),
   });
-  toast(`Synced collections to Plex (${res.synced_count ?? 0} collections updated)`, 'ok');
+  const syncedN = res?.collections_synced ?? res?.synced_count ?? 0;
+  toast(`Synced collections to Plex (${syncedN} collections updated)`, 'ok');
   loadCollectionsTab();
  };
  window.applyAllOverlays = async () => {
@@ -19937,40 +20104,115 @@
    headers: { 'Content-Type': 'application/json' },
    body: JSON.stringify({ dry_run: false }),
   });
-  toast(`Applied poster overlays (${res.updated_count ?? 0} posters stamped)`, 'ok');
+  const appliedN = res?.count ?? res?.updated_count ?? (Array.isArray(res?.results) ? res.results.length : (res?.applied_hash || res?.rating_key ? 1 : 0));
+  toast(`Applied poster overlays (${appliedN} posters stamped)`, 'ok');
   loadCollectionsTab();
  };
  window.resetAllOverlays = async () => {
   const ok = await showConfirmModal('Reset All Poster Overlays', 'Restore all clean backed-up posters and clear generated overlay badges?', 'Restore Clean Posters', 'danger');
   if (!ok) return;
   const res = await apiJson('/api/v1/collections/overlays/reset', { method: 'POST' });
-  toast(`Restored ${res.restored_count ?? 0} clean posters`, 'ok');
+  const restoredN = res?.reverted ?? res?.restored_count ?? 0;
+  toast(`Restored ${restoredN} clean posters`, 'ok');
   loadCollectionsTab();
  };
 
  // ---- SEERR REQUESTS, DISCOVER, ISSUES & USERS HUB (10) ----
+ function syncRequestsHubTabs(sub) {
+  document.querySelectorAll('#reqhub-subtabs .seg-btn, #reqhub-subtabs .chip').forEach(btn => {
+   const target = btn.dataset.reqsub;
+   const match = target === sub || (target === 'requests' && sub === 'queue');
+   btn.classList.toggle('active', match);
+  });
+ }
  window.setRequestsHubSub = (sub) => {
   state.requestsHub.sub = sub;
-  document.querySelectorAll('#reqhub-subtabs .chip').forEach(btn => {
-   btn.classList.toggle('active', btn.dataset.reqsub === sub);
-  });
+  syncRequestsHubTabs(sub);
   loadRequestsTab();
  };
  window.searchDiscoverFromHub = () => {
   state.requestsHub.discoverQuery = document.getElementById('reqhub-search')?.value || '';
   if (state.requestsHub.sub !== 'discover') {
    state.requestsHub.sub = 'discover';
-   document.querySelectorAll('#reqhub-subtabs .chip').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.reqsub === 'discover');
-   });
+   syncRequestsHubTabs('discover');
   }
   loadRequestsTab();
  };
+ function openDeclineRequestModal(reqRow) {
+  openAddModalCard(`Decline Request · ${reqRow.title || reqRow.id}`, false);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  const reasonIn = el('textarea', { rows: '3', placeholder: 'Optional reason for declining...', style: 'width:100%;' });
+  body.replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Decline Reason (optional)' }), reasonIn),
+   el('div', { class: 'row', style: 'justify-content:flex-end;gap:8px;' },
+    el('button', { type: 'button', class: 'btn sm', text: 'Cancel', onclick: () => window.closeAddModal() }),
+    el('button', {
+     type: 'button',
+     class: 'btn sm danger',
+     text: 'Confirm Decline',
+     onclick: async () => {
+      const reason = reasonIn.value.trim();
+      await apiJson(`/api/v1/requests/${encodeURIComponent(reqRow.id)}/decline`, {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify(reason ? { reason } : {}),
+      });
+      window.closeAddModal();
+      toast(`Declined "${reqRow.title || reqRow.id}"`, 'warn');
+      loadRequestsTab();
+     },
+    })
+   )
+  );
+ }
+ function openAddNotificationChannelModal() {
+  openAddModalCard('Add Notification Channel', false);
+  const body = document.getElementById('add-modal-body');
+  if (!body) return;
+  const nameIn = el('input', { type: 'text', placeholder: 'e.g. Discord Requests', style: 'width:100%;' });
+  const kindSel = el('select', { style: 'width:100%;' },
+   el('option', { value: 'discord', text: 'Discord Webhook' }),
+   el('option', { value: 'slack', text: 'Slack Webhook' }),
+   el('option', { value: 'webhook', text: 'Generic JSON Webhook' }),
+   el('option', { value: 'pushover', text: 'Pushover' }),
+   el('option', { value: 'ntfy', text: 'ntfy' }),
+   el('option', { value: 'email', text: 'Email' })
+  );
+  const targetIn = el('input', { type: 'text', placeholder: 'https://discord.com/api/webhooks/... or email', style: 'width:100%;' });
+  body.replaceChildren(
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Channel Name' }), nameIn),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Channel Kind' }), kindSel),
+   el('div', { class: 'view-stack', style: 'gap:4px;' }, el('label', { class: 'small soft', text: 'Target / Webhook URL' }), targetIn),
+   el('div', { class: 'row', style: 'justify-content:flex-end;gap:8px;' },
+    el('button', { type: 'button', class: 'btn sm', text: 'Cancel', onclick: () => window.closeAddModal() }),
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary',
+     text: 'Save Channel',
+     onclick: async () => {
+      const name = nameIn.value.trim();
+      const target = targetIn.value.trim();
+      if (!name || !target) { toast('Channel name and target are required', 'warn'); return; }
+      await apiJson('/api/v1/notifications/channels', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ name, kind: kindSel.value, target, enabled: true }),
+      });
+      window.closeAddModal();
+      toast(`Saved notification channel "${name}"`, 'ok');
+      loadRequestsTab();
+     },
+    })
+   )
+  );
+ }
  async function loadRequestsTab() {
   const body = document.getElementById('reqhub-body');
   const quotaEl = document.getElementById('reqhub-quota-pill');
   if (!body) return;
   const sub = state.requestsHub.sub || 'discover';
+  syncRequestsHubTabs(sub);
   try {
    const quota = await apiJson('/api/v1/requests/quota').catch(() => null);
    if (quotaEl && quota) {
@@ -20014,7 +20256,7 @@
       )
      );
     })));
-   } else if (sub === 'queue') {
+   } else if (sub === 'queue' || sub === 'requests') {
     const reqs = await apiJson('/api/v1/requests').catch(() => []);
     const arr = Array.isArray(reqs) ? reqs : (reqs?.requests || []);
     const badge = document.getElementById('nav-badge-requests');
@@ -20025,12 +20267,13 @@
       ? el('div', { class: 'empty-state', text: 'No media requests in queue.' })
       : el('div', { class: 'view-stack', style: 'gap:8px;' }, ...arr.map(r => {
          const tone = r.status === 'available' ? 'ok' : (r.status === 'approved' ? 'info' : (r.status === 'declined' ? 'bad' : 'warn'));
+         const seasonsList = Array.isArray(r.season_numbers) ? r.season_numbers : (Array.isArray(r.seasons) ? r.seasons : []);
          return el('div', { class: 'subbox row', style: 'padding:9px 12px;gap:8px;flex-wrap:wrap;' },
           el('div', { style: 'flex:1;min-width:180px;' },
            el('div', { class: 'flex', style: 'gap:6px;align-items:center;' },
             el('strong', { class: 'small', text: `[${r.kind || 'movie'}] ${r.title}` }),
             r.is_4k ? pill('4K', 'violet') : null,
-            Array.isArray(r.seasons) && r.seasons.length ? pill(`S${r.seasons.join(', S')}`, 'info') : null
+            seasonsList.length ? pill(`S${seasonsList.join(', S')}`, 'info') : null
            ),
            el('div', { class: 'small muted', text: `Requested by ${r.requested_by || 'user'}${r.created_at ? ' · ' + r.created_at : ''}` })
           ),
@@ -20050,11 +20293,7 @@
             type: 'button',
             class: 'btn sm',
             text: 'Decline',
-            onclick: async () => {
-             await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}/decline`, { method: 'POST' });
-             toast(`Declined "${r.title}"`, 'warn');
-             loadRequestsTab();
-            },
+            onclick: () => openDeclineRequestModal(r),
            }) : null,
            el('button', {
             type: 'button',
@@ -20101,7 +20340,7 @@
            }) : null
           )
          ),
-         el('div', { class: 'small muted', text: iss.description || '-' })
+         el('div', { class: 'small muted', text: iss.message || iss.description || '-' })
         )))
     );
    } else if (sub === 'users') {
@@ -20136,7 +20375,7 @@
       )),
       iArr.length > 0 ? el('strong', { class: 'small', style: 'margin-top:6px;', text: 'Active Invite Codes' }) : null,
       ...iArr.map(inv => el('div', { class: 'subbox row', style: 'padding:6px 10px;' },
-       el('span', { class: 'mono small', text: `${inv.code} · role: ${inv.role || 'requester'}${inv.expires_at ? ' · exp ' + inv.expires_at : ''}` }),
+       el('span', { class: 'mono small', text: `${inv.code} · role: ${inv.assigned_role || inv.role || 'requester'}${inv.expires_at ? ' · exp ' + inv.expires_at : ''}` }),
        el('button', {
         type: 'button',
         class: 'btn sm',
@@ -20145,6 +20384,55 @@
        })
       ))
      )
+    );
+   } else if (sub === 'notifications') {
+    const [chRes, delRes] = await Promise.all([
+     apiJson('/api/v1/notifications/channels').catch(() => ({ channels: [] })),
+     apiJson('/api/v1/notifications/deliveries?limit=30').catch(() => ({ deliveries: [] })),
+    ]);
+    const channels = Array.isArray(chRes) ? chRes : (chRes?.channels || []);
+    const deliveries = Array.isArray(delRes) ? delRes : (delRes?.deliveries || []);
+    body.replaceChildren(
+     el('div', { class: 'row', style: 'margin-bottom:8px;flex-wrap:wrap;gap:6px;' },
+      el('strong', { class: 'small', text: `Notification Channels (${channels.length})` }),
+      el('button', { type: 'button', class: 'btn sm primary', text: '+ Add Channel', onclick: () => openAddNotificationChannelModal() })
+     ),
+     channels.length === 0
+      ? el('div', { class: 'empty-state', text: 'No notification channels configured yet.' })
+      : el('div', { class: 'view-stack', style: 'gap:6px;' }, ...channels.map(ch => el('div', { class: 'subbox row', style: 'padding:7px 10px;gap:8px;flex-wrap:wrap;' },
+         el('div', { style: 'flex:1;min-width:160px;' },
+          el('strong', { class: 'small', text: ch.name || ch.id }),
+          el('div', { class: 'small muted mono trunc', text: `${ch.kind || 'webhook'} · ${ch.target || '-'}` })
+         ),
+         el('div', { class: 'flex', style: 'gap:6px;' },
+          pill(ch.enabled !== false ? 'Enabled' : 'Disabled', ch.enabled !== false ? 'ok' : 'muted'),
+          el('button', {
+           type: 'button',
+           class: 'btn sm',
+           text: 'Test',
+           onclick: async () => {
+            await apiJson(`/api/v1/notifications/channels/${encodeURIComponent(ch.id)}/test`, { method: 'POST' });
+            toast(`Tested channel "${ch.name || ch.id}"`, 'ok');
+            loadRequestsTab();
+           },
+          }),
+          el('button', {
+           type: 'button',
+           class: 'btn sm danger',
+           text: 'Delete',
+           onclick: async () => {
+            await apiJson(`/api/v1/notifications/channels/${encodeURIComponent(ch.id)}`, { method: 'DELETE' });
+            toast(`Deleted channel "${ch.name || ch.id}"`, 'ok');
+            loadRequestsTab();
+           },
+          })
+         )
+        ))),
+     deliveries.length > 0 ? el('strong', { class: 'small', style: 'margin-top:8px;', text: `Recent Deliveries (${deliveries.length})` }) : null,
+     deliveries.length > 0 ? el('div', { class: 'view-stack', style: 'gap:4px;' }, ...deliveries.slice(0, 15).map(d => el('div', { class: 'subbox row', style: 'padding:5px 8px;' },
+      el('span', { class: 'small', text: `${d.event_kind || d.title || 'notification'} · ${d.channel_name || d.channel_id || '-'}` }),
+      pill(d.status || (d.ok ? 'sent' : 'failed'), (d.status === 'sent' || d.ok) ? 'ok' : 'warn')
+     ))) : null
     );
    }
   } catch (_) {}
@@ -20185,12 +20473,12 @@
         external_id: item.tmdb_id ? `tmdb:${item.tmdb_id}` : (item.external_id || undefined),
         tmdb_id: item.tmdb_id || item.id || undefined,
         is_4k: k4Cb.checked,
-        seasons: kind === 'tv' ? Array.from(selectedSeasons) : undefined,
+        season_numbers: kind === 'tv' ? Array.from(selectedSeasons) : undefined,
        }),
       });
       window.closeAddModal();
       toast(`Requested "${item.title || item.name}"`, 'ok');
-      window.setRequestsHubSub('queue');
+      window.setRequestsHubSub('requests');
      },
     })
    )
@@ -20203,9 +20491,9 @@
   const msgIn = el('textarea', { rows: '3', placeholder: 'Add admin or user reply...', style: 'width:100%;' });
   const comments = Array.isArray(iss.comments) ? iss.comments : [];
   body.replaceChildren(
-   el('div', { class: 'small', text: iss.description || '-' }),
+   el('div', { class: 'small', text: iss.message || iss.description || '-' }),
    el('div', { class: 'view-stack', style: 'gap:4px;max-height:180px;overflow-y:auto;' },
-    ...(comments.length === 0 ? [el('div', { class: 'small muted', text: 'No comments yet.' })] : comments.map(c => el('div', { class: 'subbox small', text: `${c.author || 'user'}: ${c.message || c.text}` })))
+    ...(comments.length === 0 ? [el('div', { class: 'small muted', text: 'No comments yet.' })] : comments.map(c => el('div', { class: 'subbox small', text: `${c.author_name || c.author || 'user'}: ${c.body || c.message || c.text}` })))
    ),
    msgIn,
    el('div', { class: 'row', style: 'justify-content:flex-end;' },
@@ -20219,7 +20507,7 @@
       await apiJson(`/api/v1/issues/${encodeURIComponent(iss.id)}/comments`, {
        method: 'POST',
        headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ message: msg }),
+       body: JSON.stringify({ body: msg, message: msg }),
       });
       window.closeAddModal();
       toast('Comment posted', 'ok');
@@ -20234,9 +20522,10 @@
   const body = document.getElementById('add-modal-body');
   if (!body) return;
   const roleSel = el('select', { style: 'width:100%;' },
-   el('option', { value: 'requester', text: 'Requester (Auto/Approval)' }),
-   el('option', { value: 'auto_approve', text: 'Trusted Requester (Auto-Approve)' }),
-   el('option', { value: 'admin', text: 'Admin' })
+   el('option', { value: 'requester', text: 'Requester (Standard User)' }),
+   el('option', { value: 'manager', text: 'Manager (Manage Requests & Issues)' }),
+   el('option', { value: 'admin', text: 'Admin (Full Portal Control)' }),
+   el('option', { value: 'viewer', text: 'Viewer (Read-Only)' })
   );
   const mvLimIn = el('input', { type: 'number', min: '0', value: '5', style: 'width:100px;' });
   const tvLimIn = el('input', { type: 'number', min: '0', value: '3', style: 'width:100px;' });
@@ -20252,13 +20541,16 @@
      class: 'btn sm primary',
      text: 'Generate Invite',
      onclick: async () => {
+      const mvVal = mvLimIn.value.trim();
+      const tvVal = tvLimIn.value.trim();
       const res = await apiJson('/api/v1/auth/invites', {
        method: 'POST',
        headers: { 'Content-Type': 'application/json' },
        body: JSON.stringify({
+        assigned_role: roleSel.value,
         role: roleSel.value,
-        movie_quota_limit: Number(mvLimIn.value) || 0,
-        tv_quota_limit: Number(tvLimIn.value) || 0,
+        movie_quota_limit: mvVal === '' ? null : Number(mvVal),
+        tv_quota_limit: tvVal === '' ? null : Number(tvVal),
        }),
       });
       window.closeAddModal();
