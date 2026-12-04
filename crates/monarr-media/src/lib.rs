@@ -25,7 +25,7 @@ use monarr_db::{Database, MediaFileEntry};
 use monarr_indexers::IndexerHub;
 use monarr_scoring::{
     calculate_matching_custom_formats, custom_format_names_for_renaming,
-    evaluate_candidate_canonical, parse_movie_title, ArrQualityProfile, CustomFormat,
+    evaluate_candidate_canonical, parse_movie_title,
     CustomFormatInput, IndexerFlags, MediaInfoTokens, QualityProfile, ReleaseType,
     ScoreExplanation,
 };

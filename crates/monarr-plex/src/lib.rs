@@ -403,18 +403,21 @@ impl PlexEngine {
     }
 
     pub async fn enqueue_import_scan(&self, kind: MediaKind, dest_path: &std::path::Path) {
-        if !matches!(kind, MediaKind::Tv | MediaKind::Movie) {
+        if !matches!(
+            kind,
+            MediaKind::Tv | MediaKind::Movie | MediaKind::ChannelFeed
+        ) {
             return;
         }
         let cfg = self.current_config();
         let mapper = PathMapper::new(cfg.path_mappings);
         let sections = self.db.list_plex_sections().await.unwrap_or_default();
-        let targets = resolve_sections_for_import(
+        let targets = scanner::resolve_sections_for_import_kind(
             &mapper,
             dest_path,
             &sections,
             &cfg.sections,
-            kind == MediaKind::Movie,
+            kind,
         );
         for (sec_key, dir_opt) in targets {
             self.coalescer.enqueue(sec_key, dir_opt);

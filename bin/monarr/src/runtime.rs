@@ -782,7 +782,7 @@ impl MonarrRuntime {
             )
             .await;
 
-        #[cfg(all(feature = "crossseed", feature = "indexers"))]
+        #[cfg(feature = "indexers")]
         {
             #[cfg(feature = "racer")]
             let resolver: Arc<dyn monarr_core::AnnounceDownloadResolver> =
@@ -799,7 +799,10 @@ impl MonarrRuntime {
             #[cfg(not(feature = "racer"))]
             let resolver: Arc<dyn monarr_core::AnnounceDownloadResolver> =
                 Arc::new(indexers.clone());
-            crossseed.set_announce_resolver(Some(resolver)).await;
+            #[cfg(feature = "crossseed")]
+            crossseed.set_announce_resolver(Some(resolver.clone())).await;
+            #[cfg(feature = "media")]
+            media.set_announce_resolver(Some(resolver));
         }
 
         #[cfg(feature = "unpack")]
