@@ -157,7 +157,6 @@ impl TorznabAdapter {
         xml: &str,
     ) -> Result<Vec<ReleaseCandidate>> {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
 
         let mut results = Vec::new();
         let mut in_item = false;
@@ -286,24 +285,27 @@ impl TorznabAdapter {
                 Ok(XmlEvent::Text(ref e)) if in_item => {
                     let text = e
                         .decode()
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).trim().to_string());
-                    if text.is_empty() {
-                        continue;
-                    }
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
                         "link" => cur_link_tag.push_str(&text),
                         "size" => {
-                            if let Ok(sz) = text.parse::<u64>() {
-                                cur_size = sz;
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(sz) = trimmed.parse::<u64>() {
+                                    cur_size = sz;
+                                }
                             }
                         }
                         "pubdate" => {
-                            if let Ok(dt) = DateTime::parse_from_rfc2822(&text) {
-                                cur_pub_date = Some(dt.with_timezone(&Utc));
-                            } else if let Ok(dt) = DateTime::parse_from_rfc3339(&text) {
-                                cur_pub_date = Some(dt.with_timezone(&Utc));
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+                                    cur_pub_date = Some(dt.with_timezone(&Utc));
+                                } else if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+                                    cur_pub_date = Some(dt.with_timezone(&Utc));
+                                }
                             }
                         }
                         _ => {}
@@ -327,7 +329,7 @@ impl TorznabAdapter {
                     }
                 }
                 Ok(XmlEvent::CData(ref e)) if in_item => {
-                    let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                    let text = String::from_utf8_lossy(e.as_ref()).into_owned();
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
                         "link" => cur_link_tag.push_str(&text),
@@ -343,12 +345,13 @@ impl TorznabAdapter {
                         .to_ascii_lowercase();
                     if local == "item" && in_item {
                         in_item = false;
+                        let final_title = cur_title.trim().to_string();
                         let final_link = if !cur_link.is_empty() {
                             cur_link.clone()
                         } else {
                             cur_link_tag.trim().to_string()
                         };
-                        if !cur_title.is_empty() && !final_link.is_empty() {
+                        if !final_title.is_empty() && !final_link.is_empty() {
                             let leechers = match (cur_peers, cur_seeders) {
                                 (Some(p), Some(s)) => Some(p.saturating_sub(s)),
                                 _ => None,
@@ -357,7 +360,7 @@ impl TorznabAdapter {
                                 id: Uuid::new_v4().to_string(),
                                 indexer_id: indexer_id.to_string(),
                                 indexer_name: indexer_name.to_string(),
-                                title: cur_title.clone(),
+                                title: final_title,
                                 download_url: final_link,
                                 info_hash: cur_info_hash.clone(),
                                 size_bytes: cur_size,
@@ -943,7 +946,7 @@ impl HourlyQuotaBudget {
     fn try_acquire(&self, intent: IndexerSearchIntent) -> std::result::Result<u32, String> {
         let now = Instant::now();
         let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().expect("hourly quota lock");
+        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(&front) = guard.front() {
             if now.duration_since(front) >= window {
                 guard.pop_front();
@@ -972,7 +975,7 @@ impl HourlyQuotaBudget {
     fn remaining(&self) -> u32 {
         let now = Instant::now();
         let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().expect("hourly quota lock");
+        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(&front) = guard.front() {
             if now.duration_since(front) >= window {
                 guard.pop_front();
@@ -1196,9 +1199,7 @@ impl IndexerHub {
             IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone())),
             IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone())),
             IndexerKind::BtnJsonRpc => {
-                let rpc = btn_rpc::BtnJsonRpcClient::new_with_client(&cfg, active_http.clone())
-                    .expect("btn_rpc construction is infallible");
-                Arc::new(rpc)
+                Arc::new(btn_rpc::BtnJsonRpcClient::from_parts(&cfg, active_http.clone()))
             }
             IndexerKind::Ptp => Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone())),
             IndexerKind::Hdbits => {
@@ -3737,5 +3738,39 @@ mod tests {
             }
         }
         assert_eq!(auth_unhealthy_count, 1);
+    }
+
+    #[test]
+    fn parse_torznab_preserves_whitespace_around_general_ref_entities() {
+        let xml = r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <item>
+              <title>  Foo &amp; Bar &lt;2025&gt; &#x27;Special&#x27;  </title>
+              <link> https://tracker.test/download?a=1&amp;b=2 </link>
+              <size> 4294967296 </size>
+            </item>
+          </channel>
+        </rss>"#;
+        let parsed = TorznabAdapter::parse_torznab_xml("idx", "Idx", "torrent", xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Foo & Bar <2025> 'Special'");
+        assert_eq!(
+            parsed[0].download_url,
+            "https://tracker.test/download?a=1&b=2"
+        );
+        assert_eq!(parsed[0].size_bytes, 4_294_967_296);
+    }
+
+    #[test]
+    fn hourly_quota_budget_recovers_from_poisoned_mutex() {
+        let budget = HourlyQuotaBudget::new(10, 2);
+        let ts = Arc::clone(&budget.timestamps);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ts.lock().unwrap();
+            panic!("poison hourly quota lock");
+        }));
+        assert_eq!(budget.remaining(), 10);
+        assert!(budget.try_acquire(IndexerSearchIntent::Interactive).is_ok());
+        assert_eq!(budget.remaining(), 9);
     }
 }
