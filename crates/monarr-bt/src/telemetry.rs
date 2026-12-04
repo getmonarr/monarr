@@ -560,12 +560,7 @@ impl ResumePermissionsCache {
 }
 
 fn append_secure_jsonl<T: Serialize>(resume_dir: &Path, filename: &str, value: &T) -> Result<()> {
-    std::fs::create_dir_all(resume_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(resume_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    crate::resume::create_dir_all_0700(resume_dir)?;
 
     let path = resume_dir.join(filename);
     if let Ok(meta) = std::fs::metadata(&path) {
@@ -577,7 +572,14 @@ fn append_secure_jsonl<T: Serialize>(resume_dir: &Path, filename: &str, value: &
 
     let line = serde_json::to_string(value)
         .map_err(|e| monarr_core::MonarrError::Internal(e.to_string()))?;
-    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path)?;
     writeln!(f, "{line}")?;
     #[cfg(unix)]
     {

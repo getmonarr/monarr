@@ -1103,15 +1103,10 @@ impl BtTuningDials {
         });
         let raw = serde_json::to_vec_pretty(&payload)
             .map_err(|e| MonarrError::Internal(format!("serialize dials_learned: {e}")))?;
+        crate::resume::create_dir_all_0700(resume_dir)?;
         let tmp = resume_dir.join("dials_learned.json.tmp");
         let dst = resume_dir.join("dials_learned.json");
-        std::fs::write(&tmp, &raw)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &dst)?;
+        crate::resume::write_file_atomic_0600(&tmp, &dst, &raw)?;
         Ok(())
     }
 

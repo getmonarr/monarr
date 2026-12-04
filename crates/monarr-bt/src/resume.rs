@@ -87,29 +87,58 @@ fn restrict_file_perms(path: &Path) {
     let _ = path;
 }
 
+pub(crate) fn create_dir_all_0700(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    restrict_dir_perms(path);
+    Ok(())
+}
+
+pub(crate) fn write_file_atomic_0600(
+    tmp: &Path,
+    target: &Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp)?;
+    file.write_all(data)?;
+    file.flush()?;
+    drop(file);
+    restrict_file_perms(tmp);
+    std::fs::rename(tmp, target)?;
+    restrict_file_perms(target);
+    Ok(())
+}
+
 pub fn save_torrent_bytes(resume_dir: &Path, info_hash: &str, raw: &[u8]) -> Result<()> {
-    std::fs::create_dir_all(resume_dir)?;
-    restrict_dir_perms(resume_dir);
+    create_dir_all_0700(resume_dir)?;
     let target = torrent_file_path(resume_dir, info_hash);
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-        restrict_dir_perms(parent);
+        create_dir_all_0700(parent)?;
     }
     let tmp = target.with_extension("torrent.tmp");
-    std::fs::write(&tmp, raw)?;
-    restrict_file_perms(&tmp);
-    std::fs::rename(&tmp, &target)?;
-    restrict_file_perms(&target);
+    write_file_atomic_0600(&tmp, &target, raw)?;
     Ok(())
 }
 
 pub fn save_compact_state(resume_dir: &Path, state: &CompactTorrentState) -> Result<()> {
-    std::fs::create_dir_all(resume_dir)?;
-    restrict_dir_perms(resume_dir);
+    create_dir_all_0700(resume_dir)?;
     let target = state_file_path(resume_dir, &state.info_hash);
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-        restrict_dir_perms(parent);
+        create_dir_all_0700(parent)?;
     }
     let trimmed;
     let to_write = if state.metainfo_fallback.is_some()
@@ -125,10 +154,7 @@ pub fn save_compact_state(resume_dir: &Path, state: &CompactTorrentState) -> Res
     let data =
         serde_json::to_vec_pretty(to_write).map_err(|e| MonarrError::Internal(e.to_string()))?;
     let tmp = target.with_extension("json.tmp");
-    std::fs::write(&tmp, data)?;
-    restrict_file_perms(&tmp);
-    std::fs::rename(&tmp, &target)?;
-    restrict_file_perms(&target);
+    write_file_atomic_0600(&tmp, &target, &data)?;
     Ok(())
 }
 
@@ -264,5 +290,62 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0.info_hash_v1_hex, meta.info_hash_v1_hex);
         assert_eq!(loaded[0].0.pieces_v1.len(), 64);
+    }
+
+    #[test]
+    fn atomic_0600_saves_never_expose_looser_permissions_to_concurrent_audit() {
+        let dir = tempdir().unwrap();
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"perm.iso".to_vec()));
+        info.insert(b"length".to_vec(), BencodeValue::Int(262_144));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11u8; 16 * 20]));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://example.org/announce?passkey=secret".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw_torrent = BencodeValue::Dict(root).encode();
+        let meta = TorrentMetainfo::from_bytes(&raw_torrent).unwrap();
+
+        let st = CompactTorrentState {
+            info_hash: meta.info_hash_v1_hex.clone(),
+            save_path: dir.path().join("dl"),
+            category: None,
+            tags: vec![],
+            state: TransferState::Downloading,
+            verified_bitfield_hex: "00".repeat(2),
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            seed_time_secs: 0,
+            tracker_status: None,
+            added_at: Utc::now(),
+            completed_at: None,
+            download_limit_bps: 0,
+            upload_limit_bps: 0,
+            completed_sent: false,
+            metainfo_fallback: None,
+        };
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = std::sync::Arc::clone(&stop);
+        let audit_dir = dir.path().to_path_buf();
+        let reader = std::thread::spawn(move || {
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(
+                    crate::telemetry::check_resume_file_permissions(&audit_dir),
+                    "observed looser-than-0600/0700 file or directory during concurrent save"
+                );
+            }
+        });
+
+        for _ in 0..80 {
+            save_torrent_bytes(dir.path(), &meta.info_hash_v1_hex, &raw_torrent).unwrap();
+            save_compact_state(dir.path(), &st).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(crate::telemetry::check_resume_file_permissions(dir.path()));
     }
 }

@@ -674,23 +674,12 @@ impl ContextualDialBandit {
 
     /// Persist bandit Q-tables and learned context policies atomically to `resume_dir/rl_bandit_state.json` (0600).
     pub fn save(&self, resume_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(resume_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(resume_dir, std::fs::Permissions::from_mode(0o700));
-        }
+        crate::resume::create_dir_all_0700(resume_dir)?;
         let raw = serde_json::to_vec_pretty(self)
             .map_err(|e| MonarrError::Internal(format!("serialize rl_bandit_state: {e}")))?;
         let tmp = resume_dir.join("rl_bandit_state.json.tmp");
         let dst = resume_dir.join("rl_bandit_state.json");
-        std::fs::write(&tmp, &raw)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &dst)?;
+        crate::resume::write_file_atomic_0600(&tmp, &dst, &raw)?;
         Ok(())
     }
 
