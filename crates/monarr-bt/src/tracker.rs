@@ -389,6 +389,45 @@ pub async fn announce(
     }
 }
 
+pub const MAX_TRACKER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn udp_bind_addr_for_target(target: SocketAddr) -> &'static str {
+    match target {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    }
+}
+
+async fn read_http_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("tracker announce response exceeds {max_bytes} bytes limit"),
+            });
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| MonarrError::Transfer {
+        backend: "native_bt".into(),
+        message: e.to_string(),
+    })? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("tracker announce response exceeds {max_bytes} bytes limit"),
+            });
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 async fn announce_http(
     http: &Client,
     params: &AnnounceParams,
@@ -439,10 +478,7 @@ async fn announce_http(
         });
     }
 
-    let raw = resp.bytes().await.map_err(|e| MonarrError::Transfer {
-        backend: "native_bt".into(),
-        message: e.to_string(),
-    })?;
+    let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES).await?;
     parse_http_announce_response(&raw)
 }
 
@@ -565,8 +601,47 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
         message: "udp tracker missing host".into(),
     })?;
     let port = parsed.port().unwrap_or(80);
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    sock.connect((host, port)).await?;
+    let targets: Vec<SocketAddr> = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
+        Some(url::Host::Domain(dom)) => tokio::net::lookup_host((dom, port)).await?.collect(),
+        None => {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: "udp tracker missing host".into(),
+            });
+        }
+    };
+    if targets.is_empty() {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!("udp tracker '{host}' resolved to no addresses"),
+        });
+    }
+    let mut connected: Option<(UdpSocket, SocketAddr)> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for target in targets {
+        match UdpSocket::bind(udp_bind_addr_for_target(target)).await {
+            Ok(s) => match s.connect(target).await {
+                Ok(()) => {
+                    connected = Some((s, target));
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            },
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let (sock, target_addr) = match connected {
+        Some(pair) => pair,
+        None => {
+            return Err(last_err
+                .unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "udp connect failed")
+                })
+                .into());
+        }
+    };
 
     let tx_id: u32 = rand::thread_rng().gen();
     let mut connect_req = [0u8; 16];
@@ -645,11 +720,15 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
     let complete = u32::from_be_bytes(resp_buf[16..20].try_into().unwrap_or([0; 4]));
 
     let mut peers = Vec::new();
-    for chunk in resp_buf[20..n2].chunks_exact(6) {
-        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-        let p = u16::from_be_bytes([chunk[4], chunk[5]]);
-        if p > 0 {
-            peers.push(SocketAddr::new(IpAddr::V4(ip), p));
+    if target_addr.is_ipv6() {
+        peers.extend(parse_compact_peers_v6(&resp_buf[20..n2]));
+    } else {
+        for chunk in resp_buf[20..n2].chunks_exact(6) {
+            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+            let p = u16::from_be_bytes([chunk[4], chunk[5]]);
+            if p > 0 {
+                peers.push(SocketAddr::new(IpAddr::V4(ip), p));
+            }
         }
     }
 
@@ -803,5 +882,72 @@ mod tests {
         }
         one_plus_tail.extend_from_slice(&[0xff; 17]);
         assert_eq!(parse_compact_peers_v6(&one_plus_tail), vec![expected]);
+    }
+
+    #[test]
+    fn udp_bind_addr_matches_target_ip_family() {
+        let v4: SocketAddr = "198.51.100.1:6969".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
+        assert_eq!(udp_bind_addr_for_target(v4), "0.0.0.0:0");
+        assert_eq!(udp_bind_addr_for_target(v6), "[::]:0");
+    }
+
+    #[tokio::test]
+    async fn read_http_body_capped_enforces_streaming_size_limit() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route("/small", get(|| async { vec![b'a'; 128] }))
+            .route("/big", get(|| async { vec![b'x'; 1024] }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunked_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await;
+                let chunk = vec![b'z'; 512];
+                let _ = sock.write_all(b"200\r\n").await;
+                let _ = sock.write_all(&chunk).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let ok_resp = client
+            .get(format!("http://{addr}/small"))
+            .send()
+            .await
+            .unwrap();
+        let ok_bytes = read_http_body_capped(ok_resp, 256).await.unwrap();
+        assert_eq!(ok_bytes.len(), 128);
+
+        let big_resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_http_body_capped(big_resp, 256).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 256 bytes limit"));
+
+        let streamed_resp = client
+            .get(format!("http://{chunked_addr}/streamed"))
+            .send()
+            .await
+            .unwrap();
+        let err_streamed = read_http_body_capped(streamed_resp, 256)
+            .await
+            .unwrap_err();
+        assert!(err_streamed.to_string().contains("exceeds 256 bytes limit"));
     }
 }

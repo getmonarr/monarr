@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use storage_io::{Bitfield, DiskIoEngine, PieceMap};
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_security_event_jsonl, append_telemetry_jsonl, read_process_rss_bytes,
+    append_security_event_jsonl, append_telemetry_jsonl, read_process_rss_bytes_async,
     BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent, BtTelemetryCounters,
     BtTorrentTelemetry, ResumePermissionsCache,
 };
@@ -617,7 +617,7 @@ impl NativeBtEngine {
             connected_peers_total,
             global_active_peers: self.coordinator.global_active_peers.load(Ordering::Relaxed),
             banned_ips_count,
-            process_rss_bytes: read_process_rss_bytes(),
+            process_rss_bytes: read_process_rss_bytes_async().await,
             disk_cache: self.disk.cache_stats(),
             counters: self.telemetry.snapshot(),
             compliance_audit: BtComplianceAuditReport {
@@ -774,13 +774,23 @@ impl NativeBtEngine {
         let save_path = req
             .save_path
             .unwrap_or_else(|| self.cfg.download_dir.clone());
-        std::fs::create_dir_all(&save_path)?;
+        let save_path_for_dir = save_path.clone();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&save_path_for_dir))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
         let piece_map = Arc::new(PieceMap::from_metainfo(&meta, &save_path));
         let file_paths = meta.resolved_file_paths(&save_path);
-        let any_file_exists = file_paths.iter().any(|(p, _)| p.exists());
-        let all_files_exist = file_paths.iter().all(|(p, _)| p.exists());
-        if !all_files_exist {
+        let paths_to_check: Vec<std::path::PathBuf> =
+            file_paths.iter().map(|(p, _)| p.clone()).collect();
+        let (any_file_exists, all_files_exist) = tokio::task::spawn_blocking(move || {
+            let any = paths_to_check.iter().any(|p| p.exists());
+            let all = paths_to_check.iter().all(|p| p.exists());
+            (any, all)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if !meta.files.is_empty() && !all_files_exist {
             if let Err(e) = self.disk.preallocate_files(Arc::clone(&piece_map)).await {
                 warn!(error = %e, "file preallocation failed (continuing with sparse writes)");
             }
@@ -829,8 +839,13 @@ impl NativeBtEngine {
                     if pre_verified { Some(Utc::now()) } else { None },
                 )
             };
-        if let Some(raw) = raw_torrent.as_deref() {
-            save_torrent_bytes(&self.cfg.resume_dir, &hash, raw)?;
+        if let Some(raw) = raw_torrent.as_ref() {
+            let resume_dir = self.cfg.resume_dir.clone();
+            let hash_c = hash.clone();
+            let raw_c = raw.clone();
+            tokio::task::spawn_blocking(move || save_torrent_bytes(&resume_dir, &hash_c, &raw_c))
+                .await
+                .map_err(|e| MonarrError::Internal(e.to_string()))??;
         }
 
         let entry = Arc::new(TorrentRuntimeEntry::new(
@@ -868,10 +883,17 @@ impl NativeBtEngine {
             guard.insert(hash.clone(), Arc::clone(&entry));
         }
 
-        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        let resume_dir = self.cfg.resume_dir.clone();
+        let snapshot = entry.to_compact_state();
+        tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         if !req.paused {
             self.coordinator.start_swarm(Arc::clone(&entry)).await;
-            let _ = save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state());
+            let resume_dir = self.cfg.resume_dir.clone();
+            let snapshot = entry.to_compact_state();
+            let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                .await;
         }
         let info = Self::to_transfer_info(&entry);
         let _ = self.db.upsert_transfer(&info).await;
@@ -947,12 +969,18 @@ impl TransferBackend for NativeBtEngine {
     async fn export_torrent(&self, info_hash: &str) -> Result<Vec<u8>> {
         let key = info_hash.to_ascii_lowercase();
         let path = resume::torrent_file_path(&self.cfg.resume_dir, &key);
-        if !path.exists() {
-            return Err(MonarrError::NotFound(format!(
-                "raw .torrent bytes not stored for native transfer '{info_hash}'"
-            )));
-        }
-        let raw = std::fs::read(&path)?;
+        let info_hash_owned = info_hash.to_string();
+        let raw = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MonarrError::NotFound(
+                    format!("raw .torrent bytes not stored for native transfer '{info_hash_owned}'"),
+                )),
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))??;
         TorrentMetainfo::from_bytes(&raw)?;
         Ok(raw)
     }
@@ -1048,7 +1076,11 @@ impl TransferBackend for NativeBtEngine {
         if let Some(ul) = patch.upload_limit_bps {
             entry.ul_limit.set_limit_bps(ul.max(0) as u64);
         }
-        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        let resume_dir = self.cfg.resume_dir.clone();
+        let snapshot = entry.to_compact_state();
+        tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         let _ = self
             .db
             .upsert_transfer(&Self::to_transfer_info(&entry))
@@ -1137,7 +1169,11 @@ impl TransferBackend for NativeBtEngine {
             .coordinator
             .announce_event(&entry, AnnounceEvent::None, false)
             .await;
-        save_compact_state(&self.cfg.resume_dir, &entry.to_compact_state())?;
+        let resume_dir = self.cfg.resume_dir.clone();
+        let snapshot = entry.to_compact_state();
+        tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         Ok(())
     }
 
@@ -1529,11 +1565,14 @@ fn parse_magnet_stub(uri: &str) -> Result<TorrentMetainfo> {
     }
     let mut info_hash_v1 = [0u8; 20];
     info_hash_v1.copy_from_slice(&bytes);
+    let safe_name = name
+        .filter(|n| metainfo::validate_path_component(n, "magnet dn").is_ok())
+        .unwrap_or_else(|| hex_hash.clone());
     Ok(TorrentMetainfo {
         info_hash_v1,
-        info_hash_v1_hex: hex_hash.clone(),
+        info_hash_v1_hex: hex_hash,
         info_hash_v2_hex: None,
-        name: name.unwrap_or(hex_hash),
+        name: safe_name,
         piece_length: 262_144,
         pieces_v1: Vec::new(),
         files: Vec::new(),

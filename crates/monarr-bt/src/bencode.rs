@@ -85,8 +85,10 @@ impl BencodeValue {
     }
 }
 
+pub const MAX_BENCODE_DEPTH: usize = 32;
+
 pub fn decode(input: &[u8]) -> Result<BencodeValue> {
-    let (val, consumed) = decode_at(input, 0)?;
+    let (val, consumed) = decode_at(input, 0, 0)?;
     if consumed != input.len() {
         // Tolerate trailing whitespace/newlines some trackers append, reject arbitrary garbage.
         if !input[consumed..].iter().all(|b| b.is_ascii_whitespace()) {
@@ -113,7 +115,7 @@ pub fn decode_with_raw_info(input: &[u8]) -> Result<(BencodeValue, Option<&[u8]>
     while pos < input.len() && input[pos] != b'e' {
         let (key_val, next_pos) = decode_bytes(input, pos)?;
         let val_start = next_pos;
-        let (val, val_end) = decode_at(input, val_start)?;
+        let (val, val_end) = decode_at(input, val_start, 1)?;
         if key_val == b"info" {
             raw_info = Some(&input[val_start..val_end]);
         }
@@ -126,7 +128,7 @@ pub fn decode_with_raw_info(input: &[u8]) -> Result<(BencodeValue, Option<&[u8]>
     Ok((BencodeValue::Dict(map), raw_info))
 }
 
-fn decode_at(input: &[u8], pos: usize) -> Result<(BencodeValue, usize)> {
+fn decode_at(input: &[u8], pos: usize, depth: usize) -> Result<(BencodeValue, usize)> {
     if pos >= input.len() {
         return Err(MonarrError::Parse("unexpected EOF in bencode".into()));
     }
@@ -146,10 +148,15 @@ fn decode_at(input: &[u8], pos: usize) -> Result<(BencodeValue, usize)> {
             Ok((BencodeValue::Int(i), end + 1))
         }
         b'l' => {
+            if depth >= MAX_BENCODE_DEPTH {
+                return Err(MonarrError::Parse(format!(
+                    "bencode nesting exceeds maximum depth of {MAX_BENCODE_DEPTH}"
+                )));
+            }
             let mut cur = pos + 1;
             let mut items = Vec::new();
             while cur < input.len() && input[cur] != b'e' {
-                let (item, next) = decode_at(input, cur)?;
+                let (item, next) = decode_at(input, cur, depth + 1)?;
                 items.push(item);
                 cur = next;
             }
@@ -159,11 +166,16 @@ fn decode_at(input: &[u8], pos: usize) -> Result<(BencodeValue, usize)> {
             Ok((BencodeValue::List(items), cur + 1))
         }
         b'd' => {
+            if depth >= MAX_BENCODE_DEPTH {
+                return Err(MonarrError::Parse(format!(
+                    "bencode nesting exceeds maximum depth of {MAX_BENCODE_DEPTH}"
+                )));
+            }
             let mut cur = pos + 1;
             let mut map = BTreeMap::new();
             while cur < input.len() && input[cur] != b'e' {
                 let (k, next_k) = decode_bytes(input, cur)?;
-                let (v, next_v) = decode_at(input, next_k)?;
+                let (v, next_v) = decode_at(input, next_k, depth + 1)?;
                 map.insert(k, v);
                 cur = next_v;
             }
@@ -230,5 +242,31 @@ mod tests {
             raw_info.unwrap(),
             BencodeValue::Dict(info).encode().as_slice()
         );
+    }
+
+    #[test]
+    fn enforces_max_bencode_depth_across_lists_and_dicts() {
+        let ok_lists = format!("{}i42e{}", "l".repeat(MAX_BENCODE_DEPTH), "e".repeat(MAX_BENCODE_DEPTH));
+        assert!(decode(ok_lists.as_bytes()).is_ok());
+
+        let deep_lists = format!(
+            "{}i42e{}",
+            "l".repeat(MAX_BENCODE_DEPTH + 1),
+            "e".repeat(MAX_BENCODE_DEPTH + 1)
+        );
+        let err = decode(deep_lists.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("maximum depth"));
+
+        // Mixed dicts/lists exceeding MAX_BENCODE_DEPTH via both decode and decode_with_raw_info.
+        let mut deep_dicts = Vec::new();
+        for _ in 0..=MAX_BENCODE_DEPTH {
+            deep_dicts.extend_from_slice(b"d1:a");
+        }
+        deep_dicts.extend_from_slice(b"i1e");
+        for _ in 0..=MAX_BENCODE_DEPTH {
+            deep_dicts.push(b'e');
+        }
+        assert!(decode(&deep_dicts).is_err());
+        assert!(decode_with_raw_info(&deep_dicts).is_err());
     }
 }
