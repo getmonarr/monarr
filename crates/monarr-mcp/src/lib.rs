@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::debug;
 
 mod dispatch;
 mod prompts;
@@ -230,7 +230,7 @@ impl McpServer {
         let parsed: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                error!(error = %e, "invalid MCP JSON-RPC input");
+                debug!(error = %e, "invalid MCP JSON-RPC input");
                 return Some(Self::parse_error_response(&e.to_string()));
             }
         };
@@ -243,7 +243,7 @@ impl McpServer {
         match std::str::from_utf8(raw) {
             Ok(s) => self.handle_jsonrpc_str(s).await,
             Err(e) => {
-                error!(error = %e, "non-UTF-8 MCP JSON-RPC input");
+                debug!(error = %e, "non-UTF-8 MCP JSON-RPC input");
                 Some(Self::parse_error_response(&e.to_string()))
             }
         }
