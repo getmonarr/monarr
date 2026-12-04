@@ -108,12 +108,15 @@ impl PlexEngine {
 
     pub fn update_config(&self, full_cfg: &MonarrConfig) {
         let eff = full_cfg.effective_plex_config();
-        let mut g = self.cfg.write().expect("plex cfg write");
+        let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         *g = eff;
     }
 
     pub fn current_config(&self) -> monarr_core::PlexConfig {
-        self.cfg.read().expect("plex cfg read").clone()
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn client_id(&self) -> &str {
@@ -144,7 +147,7 @@ impl PlexEngine {
         if !cfg.defer_maintenance_during_streams {
             return None;
         }
-        let g = self.live.read().expect("live read");
+        let g = self.live.read().unwrap_or_else(|e| e.into_inner());
         if g.active_sessions.is_empty() {
             return None;
         }
@@ -162,7 +165,7 @@ impl PlexEngine {
             && cfg.token.as_ref().is_some_and(|t| !t.is_empty());
         let sections = self.db.list_plex_sections().await.unwrap_or_default();
         let (health, active_sessions, last_sync) = {
-            let g = self.live.read().expect("live read");
+            let g = self.live.read().unwrap_or_else(|e| e.into_inner());
             (
                 if configured {
                     g.health.clone()
@@ -238,7 +241,7 @@ impl PlexEngine {
         let mapper = PathMapper::new(cfg.path_mappings);
         let report = sync_library(&client, &self.db, &mapper, &cfg.sections).await?;
         {
-            let mut g = self.live.write().expect("live write");
+            let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
             g.last_sync = Some(report.clone());
         }
         let _ = history::sync_watch_history(
@@ -470,7 +473,7 @@ impl Module for PlexEngine {
                 }
                 Err(_) => {
                     {
-                        let mut g = self.live.write().expect("live write");
+                        let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
                         g.health = PlexHealth::Unconfigured;
                         g.active_sessions.clear();
                     }
@@ -885,9 +888,10 @@ mod tests {
             )
             .route(
                 "/api/v2/pins/{id}",
-                get(move || {
+                get(move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
                     let c = poll_srv.fetch_add(1, Ordering::SeqCst);
                     async move {
+                        assert_eq!(q.get("code").map(String::as_str), Some("ABCD"));
                         if c == 0 {
                             Json(json!({ "id": 4242, "code": "ABCD", "authToken": null }))
                         } else {
@@ -941,5 +945,27 @@ mod tests {
             second.servers[0].recommended_url.as_deref(),
             Some("http://192.168.1.100:32400")
         );
+    }
+
+    #[test]
+    fn plex_client_rejects_non_http_schemes() {
+        assert!(PlexClient::new(
+            "file:///etc/passwd",
+            SecretString::new("tok"),
+            "cid".into()
+        )
+        .is_err());
+        assert!(PlexClient::new(
+            "ftp://plex.lan:32400",
+            SecretString::new("tok"),
+            "cid".into()
+        )
+        .is_err());
+        assert!(PlexClient::new(
+            "https://plex.lan:32400",
+            SecretString::new("tok"),
+            "cid".into()
+        )
+        .is_ok());
     }
 }

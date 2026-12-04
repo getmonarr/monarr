@@ -2935,6 +2935,17 @@ impl SwarmCoordinator {
                 begin,
                 length,
             } => {
+                let reject = |sender: &tokio::sync::mpsc::Sender<OutboundWireItem>| {
+                    if peer_supports_fast {
+                        let _ = sender.try_send(OutboundWireItem::control(
+                            PeerMessage::RejectRequest {
+                                index,
+                                begin,
+                                length,
+                            },
+                        ));
+                    }
+                };
                 let pending_uploads = {
                     let Ok(g) = entry.peers.lock() else {
                         return false;
@@ -2949,9 +2960,11 @@ impl SwarmCoordinator {
                     }
                 };
                 let Some(pending_uploads) = pending_uploads else {
+                    reject(tx);
                     return true;
                 };
                 if length == 0 || length > BLOCK_SIZE * 2 {
+                    reject(tx);
                     return true;
                 }
                 let have_piece = entry
@@ -2960,6 +2973,7 @@ impl SwarmCoordinator {
                     .map(|pk| pk.have().has(index))
                     .unwrap_or(false);
                 if !have_piece {
+                    reject(tx);
                     return true;
                 }
                 let req_cancel = peer_cancel.child_token();
@@ -2970,6 +2984,7 @@ impl SwarmCoordinator {
                     .clamp(16, 256);
                 let inserted = {
                     let Ok(mut pending) = pending_uploads.lock() else {
+                        reject(tx);
                         return true;
                     };
                     if pending.len() >= max_pending_uploads {
@@ -2982,6 +2997,7 @@ impl SwarmCoordinator {
                     }
                 };
                 if !inserted {
+                    reject(tx);
                     return true;
                 }
                 let coord = self.clone();
@@ -3013,6 +3029,14 @@ impl SwarmCoordinator {
                             .telemetry
                             .total_disk_read_errors
                             .fetch_add(1, Ordering::Relaxed);
+                        if peer_supports_fast && !req_cancel.is_cancelled() {
+                            let _ = ptx
+                                .try_send(OutboundWireItem::control(PeerMessage::RejectRequest {
+                                    index,
+                                    begin,
+                                    length,
+                                }));
+                        }
                     }
                     if let Ok(mut pending) = pending_uploads.lock() {
                         pending.remove(&(index, begin));

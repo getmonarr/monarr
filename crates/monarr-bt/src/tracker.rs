@@ -103,6 +103,7 @@ pub struct TrackerSession {
     pub completed_fire_count: u32,
     pub pending_started: bool,
     pub pending_completed: bool,
+    pub pending_stopped: bool,
     pub session_uploaded: u64,
     pub session_downloaded: u64,
     pub interval_secs: u64,
@@ -123,6 +124,7 @@ impl TrackerSession {
             completed_fire_count: u32::from(completed_sent),
             pending_started: false,
             pending_completed: false,
+            pending_stopped: false,
             session_uploaded: 0,
             session_downloaded: 0,
             interval_secs: 1800,
@@ -169,7 +171,7 @@ impl TrackerSession {
                 }
             }
             AnnounceEvent::Stopped => {
-                if !self.session_started {
+                if !self.session_started && !self.pending_stopped {
                     return None;
                 }
             }
@@ -224,6 +226,7 @@ impl TrackerSession {
             AnnounceEvent::Started => {
                 self.session_started = true;
                 self.pending_started = false;
+                self.pending_stopped = false;
                 self.next_announce_at = Some(now + Duration::from_secs(interval));
             }
             AnnounceEvent::Completed => {
@@ -238,6 +241,7 @@ impl TrackerSession {
                 self.session_started = false;
                 self.pending_started = false;
                 self.pending_completed = false;
+                self.pending_stopped = false;
                 self.session_uploaded = 0;
                 self.session_downloaded = 0;
                 self.next_announce_at = None;
@@ -294,27 +298,24 @@ impl TrackerSession {
                 self.session_started = false;
                 self.pending_started = false;
                 self.pending_completed = false;
-                self.session_uploaded = 0;
-                self.session_downloaded = 0;
-                self.next_announce_at = None;
+                // Preserve unacknowledged session_uploaded/session_downloaded and retain stop-retry state.
+                self.pending_stopped = true;
             }
             AnnounceEvent::None => {}
         }
 
-        if prepared.event != AnnounceEvent::Stopped {
-            let base_backoff = match self.consecutive_failures {
-                1 => 30,
-                2 => 60,
-                3 => 120,
-                _ => 300,
-            };
-            let backoff_secs = if prepared.event == AnnounceEvent::None {
-                base_backoff.max(self.min_interval_secs)
-            } else {
-                base_backoff
-            };
-            self.next_announce_at = Some(now + Duration::from_secs(backoff_secs));
-        }
+        let base_backoff = match self.consecutive_failures {
+            1 => 30,
+            2 => 60,
+            3 => 120,
+            _ => 300,
+        };
+        let backoff_secs = if prepared.event == AnnounceEvent::None {
+            base_backoff.max(self.min_interval_secs)
+        } else {
+            base_backoff
+        };
+        self.next_announce_at = Some(now + Duration::from_secs(backoff_secs));
 
         let host = url::Url::parse(announce_url)
             .ok()
@@ -345,7 +346,9 @@ impl TrackerSession {
         if now < next {
             return None;
         }
-        if self.pending_started && !self.session_started {
+        if self.pending_stopped {
+            Some(AnnounceEvent::Stopped)
+        } else if self.pending_started && !self.session_started {
             Some(AnnounceEvent::Started)
         } else if self.pending_completed && self.session_started && !self.completed_sent {
             Some(AnnounceEvent::Completed)
@@ -590,7 +593,88 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
     })
 }
 
-/// BEP-15 UDP tracker announce (connect -> announce).
+fn parse_udp_error_packet(buf: &[u8], expected_tx: u32) -> Option<String> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let action = u32::from_be_bytes(buf[0..4].try_into().ok()?);
+    let tx = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+    if action == 3 && tx == expected_tx {
+        let msg = String::from_utf8_lossy(&buf[8..]).trim().to_string();
+        Some(if msg.is_empty() {
+            "tracker returned unspecified BEP-15 error".to_string()
+        } else {
+            msg
+        })
+    } else {
+        None
+    }
+}
+
+async fn udp_send_recv_with_retry(
+    sock: &UdpSocket,
+    req: &[u8],
+    expected_tx: u32,
+    timeout: Duration,
+    phase: &str,
+) -> Result<Vec<u8>> {
+    const MAX_ATTEMPTS: usize = 3;
+    let total_budget = timeout.max(Duration::from_millis(50));
+    let overall_deadline = tokio::time::Instant::now() + total_budget;
+    let mut resp_buf = [0u8; 2048];
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            break;
+        }
+        sock.send(req).await?;
+        let remaining = overall_deadline.saturating_duration_since(now);
+        let attempt_budget = if attempt + 1 == MAX_ATTEMPTS {
+            remaining
+        } else {
+            (total_budget / MAX_ATTEMPTS as u32)
+                .max(Duration::from_millis(50))
+                .min(remaining)
+        };
+        let attempt_deadline = now + attempt_budget;
+
+        loop {
+            let cur = tokio::time::Instant::now();
+            if cur >= attempt_deadline {
+                break;
+            }
+            let wait_for = attempt_deadline.saturating_duration_since(cur);
+            match tokio::time::timeout(wait_for, sock.recv(&mut resp_buf)).await {
+                Ok(Ok(n)) => {
+                    if let Some(err_msg) = parse_udp_error_packet(&resp_buf[..n], expected_tx) {
+                        return Err(MonarrError::Transfer {
+                            backend: "native_bt".into(),
+                            message: format!("udp tracker {phase} error: {err_msg}"),
+                        });
+                    }
+                    if n >= 8 {
+                        let resp_tx =
+                            u32::from_be_bytes(resp_buf[4..8].try_into().unwrap_or([0; 4]));
+                        if resp_tx != expected_tx {
+                            continue;
+                        }
+                    }
+                    return Ok(resp_buf[..n].to_vec());
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => break, // retransmit on attempt timeout
+            }
+        }
+    }
+
+    Err(MonarrError::Transfer {
+        backend: "native_bt".into(),
+        message: format!("udp tracker {phase} timed out after {MAX_ATTEMPTS} attempts"),
+    })
+}
+
+/// BEP-15 UDP tracker announce (connect -> announce) with bounded retransmit retries.
 async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<AnnounceResponse> {
     let parsed = url::Url::parse(&params.announce_url).map_err(|e| MonarrError::Transfer {
         backend: "native_bt".into(),
@@ -648,30 +732,24 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
     connect_req[0..8].copy_from_slice(&0x417_2710_1980u64.to_be_bytes());
     connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // action = connect
     connect_req[12..16].copy_from_slice(&tx_id.to_be_bytes());
-    sock.send(&connect_req).await?;
 
-    let mut resp_buf = [0u8; 2048];
-    let n = tokio::time::timeout(timeout, sock.recv(&mut resp_buf))
-        .await
-        .map_err(|_| MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: "udp tracker connect timed out".into(),
-        })??;
-    if n < 16 {
+    let conn_resp =
+        udp_send_recv_with_retry(&sock, &connect_req, tx_id, timeout, "connect").await?;
+    if conn_resp.len() < 16 {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: "udp connect response too short".into(),
         });
     }
-    let resp_action = u32::from_be_bytes(resp_buf[0..4].try_into().unwrap_or([0; 4]));
-    let resp_tx = u32::from_be_bytes(resp_buf[4..8].try_into().unwrap_or([0; 4]));
+    let resp_action = u32::from_be_bytes(conn_resp[0..4].try_into().unwrap_or([0; 4]));
+    let resp_tx = u32::from_be_bytes(conn_resp[4..8].try_into().unwrap_or([0; 4]));
     if resp_action != 0 || resp_tx != tx_id {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: "udp connect action/tx mismatch".into(),
         });
     }
-    let conn_id = u64::from_be_bytes(resp_buf[8..16].try_into().unwrap_or([0; 8]));
+    let conn_id = u64::from_be_bytes(conn_resp[8..16].try_into().unwrap_or([0; 8]));
 
     let tx_id2: u32 = rand::thread_rng().gen();
     let key: u32 = params
@@ -693,37 +771,31 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
     ann_req[88..92].copy_from_slice(&key.to_be_bytes());
     ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
     ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
-    sock.send(&ann_req).await?;
 
-    let n2 = tokio::time::timeout(timeout, sock.recv(&mut resp_buf))
-        .await
-        .map_err(|_| MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: "udp tracker announce timed out".into(),
-        })??;
-    if n2 < 20 {
+    let ann_resp = udp_send_recv_with_retry(&sock, &ann_req, tx_id2, timeout, "announce").await?;
+    if ann_resp.len() < 20 {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: "udp announce response too short".into(),
         });
     }
-    let a2 = u32::from_be_bytes(resp_buf[0..4].try_into().unwrap_or([0; 4]));
-    let tx2 = u32::from_be_bytes(resp_buf[4..8].try_into().unwrap_or([0; 4]));
+    let a2 = u32::from_be_bytes(ann_resp[0..4].try_into().unwrap_or([0; 4]));
+    let tx2 = u32::from_be_bytes(ann_resp[4..8].try_into().unwrap_or([0; 4]));
     if a2 != 1 || tx2 != tx_id2 {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: "udp announce response error".into(),
         });
     }
-    let interval = u32::from_be_bytes(resp_buf[8..12].try_into().unwrap_or([0; 4])) as u64;
-    let incomplete = u32::from_be_bytes(resp_buf[12..16].try_into().unwrap_or([0; 4]));
-    let complete = u32::from_be_bytes(resp_buf[16..20].try_into().unwrap_or([0; 4]));
+    let interval = u32::from_be_bytes(ann_resp[8..12].try_into().unwrap_or([0; 4])) as u64;
+    let incomplete = u32::from_be_bytes(ann_resp[12..16].try_into().unwrap_or([0; 4]));
+    let complete = u32::from_be_bytes(ann_resp[16..20].try_into().unwrap_or([0; 4]));
 
     let mut peers = Vec::new();
     if target_addr.is_ipv6() {
-        peers.extend(parse_compact_peers_v6(&resp_buf[20..n2]));
+        peers.extend(parse_compact_peers_v6(&ann_resp[20..]));
     } else {
-        for chunk in resp_buf[20..n2].chunks_exact(6) {
+        for chunk in ann_resp[20..].chunks_exact(6) {
             let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
             let p = u16::from_be_bytes([chunk[4], chunk[5]]);
             if p > 0 {
@@ -949,5 +1021,166 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err_streamed.to_string().contains("exceeds 256 bytes limit"));
+    }
+
+    #[test]
+    fn stopped_announce_failure_preserves_stats_and_retains_retry_state() {
+        let mut session = TrackerSession::new(false);
+        session.session_started = true;
+        session.record_uploaded(4096);
+        session.record_downloaded(8192);
+        let now = Instant::now();
+
+        let stopped = session
+            .plan_announce(AnnounceEvent::Stopped, 0, true, now, true)
+            .unwrap();
+        assert_eq!(stopped.uploaded, 4096);
+        assert_eq!(stopped.downloaded, 8192);
+
+        session.commit_announce_failure(
+            "https://tracker.example/announce",
+            &stopped,
+            "connection reset",
+            12,
+            now,
+        );
+
+        assert!(session.pending_stopped);
+        assert_eq!(session.session_uploaded, 4096);
+        assert_eq!(session.session_downloaded, 8192);
+
+        let retry_at = now + Duration::from_secs(31);
+        assert_eq!(session.next_due_event(retry_at), Some(AnnounceEvent::Stopped));
+        let retry_plan = session
+            .plan_announce(AnnounceEvent::Stopped, 0, true, retry_at, true)
+            .unwrap();
+        assert_eq!(retry_plan.uploaded, 4096);
+        assert_eq!(retry_plan.downloaded, 8192);
+
+        let ok_resp = AnnounceResponse {
+            interval: 1800,
+            min_interval: None,
+            complete: Some(1),
+            incomplete: Some(0),
+            peers: Vec::new(),
+            warning_message: None,
+        };
+        session.commit_announce_success(
+            "https://tracker.example/announce",
+            &retry_plan,
+            &ok_resp,
+            8,
+            retry_at,
+        );
+        assert!(!session.pending_stopped);
+        assert_eq!(session.session_uploaded, 0);
+        assert_eq!(session.session_downloaded, 0);
+        assert_eq!(session.next_due_event(retry_at + Duration::from_secs(5)), None);
+    }
+
+    #[tokio::test]
+    async fn announce_udp_parses_bep15_action3_error_and_retransmits_on_drop() {
+        // 1) Action 3 error packet surfaced cleanly on announce.
+        let err_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, peer)) = err_sock.recv_from(&mut buf).await {
+                if n >= 16 {
+                    let tx = &buf[12..16];
+                    let mut conn = [0u8; 16];
+                    conn[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    conn[4..8].copy_from_slice(tx);
+                    conn[8..16].copy_from_slice(&0x1122334455667788u64.to_be_bytes());
+                    let _ = err_sock.send_to(&conn, peer).await;
+                }
+            }
+            if let Ok((n, peer)) = err_sock.recv_from(&mut buf).await {
+                if n >= 16 {
+                    let tx = &buf[12..16];
+                    let msg = b"torrent not registered";
+                    let mut pkt = Vec::with_capacity(8 + msg.len());
+                    pkt.extend_from_slice(&3u32.to_be_bytes());
+                    pkt.extend_from_slice(tx);
+                    pkt.extend_from_slice(msg);
+                    let _ = err_sock.send_to(&pkt, peer).await;
+                }
+            }
+        });
+
+        let params_err = AnnounceParams {
+            announce_url: format!("udp://{err_addr}/announce"),
+            info_hash: [1u8; 20],
+            peer_id: [2u8; 20],
+            port: 51413,
+            uploaded: 0,
+            downloaded: 0,
+            left: 100,
+            event: AnnounceEvent::Started,
+            numwant: 50,
+            key: Some("AABBCCDD".into()),
+        };
+        let err = announce_udp(&params_err, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("torrent not registered"),
+            "unexpected udp error: {err}"
+        );
+
+        // 2) Drops first connect packet, succeeds on bounded retransmit.
+        let retry_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let retry_addr = retry_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            // Drop first connect packet
+            let _ = retry_sock.recv_from(&mut buf).await;
+            // Reply to retransmitted connect packet
+            if let Ok((n, peer)) = retry_sock.recv_from(&mut buf).await {
+                if n >= 16 {
+                    let tx = &buf[12..16];
+                    let mut conn = [0u8; 16];
+                    conn[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    conn[4..8].copy_from_slice(tx);
+                    conn[8..16].copy_from_slice(&0x99u64.to_be_bytes());
+                    let _ = retry_sock.send_to(&conn, peer).await;
+                }
+            }
+            // Reply to announce packet
+            if let Ok((n, peer)) = retry_sock.recv_from(&mut buf).await {
+                if n >= 16 {
+                    let tx = &buf[12..16];
+                    let mut ann = vec![0u8; 26];
+                    ann[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    ann[4..8].copy_from_slice(tx);
+                    ann[8..12].copy_from_slice(&900u32.to_be_bytes());
+                    ann[12..16].copy_from_slice(&2u32.to_be_bytes());
+                    ann[16..20].copy_from_slice(&5u32.to_be_bytes());
+                    ann[20..24].copy_from_slice(&[203, 0, 113, 9]);
+                    ann[24..26].copy_from_slice(&6881u16.to_be_bytes());
+                    let _ = retry_sock.send_to(&ann, peer).await;
+                }
+            }
+        });
+
+        let params_ok = AnnounceParams {
+            announce_url: format!("udp://{retry_addr}/announce"),
+            info_hash: [3u8; 20],
+            peer_id: [4u8; 20],
+            port: 51413,
+            uploaded: 0,
+            downloaded: 0,
+            left: 100,
+            event: AnnounceEvent::Started,
+            numwant: 50,
+            key: Some("11223344".into()),
+        };
+        let ok = announce_udp(&params_ok, Duration::from_millis(900))
+            .await
+            .unwrap();
+        assert_eq!(ok.interval, 900);
+        assert_eq!(ok.complete, Some(5));
+        assert_eq!(ok.incomplete, Some(2));
+        assert_eq!(ok.peers, vec!["203.0.113.9:6881".parse().unwrap()]);
     }
 }

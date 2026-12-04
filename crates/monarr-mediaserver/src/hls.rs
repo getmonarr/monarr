@@ -228,14 +228,16 @@ impl HlsSessionManager {
         expired
     }
 
-    fn spawn_session_dir_and_child(
+    async fn spawn_session_dir_and_child(
         &self,
         build_args: impl FnOnce(&Path) -> Vec<String>,
     ) -> std::result::Result<(String, PathBuf, Child), HlsError> {
         let seq = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("monarr-hls-{}-{seq}", std::process::id());
         let session_dir = self.inner.base_dir.join(&session_id);
-        std::fs::create_dir_all(&session_dir).map_err(|e| HlsError::Io(e.to_string()))?;
+        tokio::fs::create_dir_all(&session_dir)
+            .await
+            .map_err(|e| HlsError::Io(e.to_string()))?;
         let output_m3u8 = session_dir.join("master.m3u8");
         let args = build_args(&output_m3u8);
         match Command::new(&self.inner.ffmpeg_bin)
@@ -249,7 +251,8 @@ impl HlsSessionManager {
         {
             Ok(child) => Ok((session_id, session_dir, child)),
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&session_dir);
+                let dir = session_dir.clone();
+                let _ = tokio::fs::remove_dir_all(&dir).await;
                 Err(HlsError::SpawnFailed(e.to_string()))
             }
         }
@@ -275,7 +278,7 @@ impl HlsSessionManager {
     ) -> std::result::Result<HlsStartOutcome, HlsError> {
         let now = Instant::now();
         let key = (owner_uid.to_string(), media_file_id.to_string());
-        let (result, expired) = {
+        let (precheck, expired) = {
             let mut guard = self
                 .inner
                 .sessions
@@ -286,85 +289,129 @@ impl HlsSessionManager {
             if let Some(existing) = guard.get_mut(&key) {
                 if Self::is_child_alive(&mut existing.child) {
                     existing.last_accessed = now;
-                    let outcome = HlsStartOutcome {
-                        session_id: existing.session_id.clone(),
-                        session_dir: existing.dir.clone(),
-                        reused: true,
-                    };
-                    (Ok(outcome), expired)
+                    (
+                        Some(Ok(HlsStartOutcome {
+                            session_id: existing.session_id.clone(),
+                            session_dir: existing.dir.clone(),
+                            reused: true,
+                        })),
+                        expired,
+                    )
                 } else {
                     if let Some(dead) = guard.remove(&key) {
                         expired.push(dead);
                     }
                     if guard.len() >= self.inner.max_sessions {
                         (
-                            Err(HlsError::CapacityExceeded {
+                            Some(Err(HlsError::CapacityExceeded {
                                 max: self.inner.max_sessions,
-                            }),
+                            })),
                             expired,
                         )
                     } else {
-                        match self.spawn_session_dir_and_child(build_args) {
-                            Ok((session_id, session_dir, child)) => {
-                                let outcome = HlsStartOutcome {
-                                    session_id: session_id.clone(),
-                                    session_dir: session_dir.clone(),
-                                    reused: false,
-                                };
-                                guard.insert(
-                                    key,
-                                    HlsSession {
-                                        session_id,
-                                        owner_uid: owner_uid.to_string(),
-                                        media_file_id: media_file_id.to_string(),
-                                        position_secs: 0.0,
-                                        dir: session_dir,
-                                        child: Some(child),
-                                        last_accessed: now,
-                                    },
-                                );
-                                (Ok(outcome), expired)
-                            }
-                            Err(e) => (Err(e), expired),
-                        }
+                        (None, expired)
                     }
                 }
             } else if guard.len() >= self.inner.max_sessions {
                 (
-                    Err(HlsError::CapacityExceeded {
+                    Some(Err(HlsError::CapacityExceeded {
                         max: self.inner.max_sessions,
-                    }),
+                    })),
                     expired,
                 )
             } else {
-                match self.spawn_session_dir_and_child(build_args) {
-                    Ok((session_id, session_dir, child)) => {
-                        let outcome = HlsStartOutcome {
-                            session_id: session_id.clone(),
-                            session_dir: session_dir.clone(),
-                            reused: false,
-                        };
-                        guard.insert(
-                            key,
-                            HlsSession {
-                                session_id,
-                                owner_uid: owner_uid.to_string(),
-                                media_file_id: media_file_id.to_string(),
-                                position_secs: 0.0,
-                                dir: session_dir,
-                                child: Some(child),
-                                last_accessed: now,
-                            },
-                        );
-                        (Ok(outcome), expired)
-                    }
-                    Err(e) => (Err(e), expired),
-                }
+                (None, expired)
             }
         };
 
         if !expired.is_empty() {
             cleanup_sessions_async(expired).await;
+        }
+        if let Some(outcome) = precheck {
+            return outcome;
+        }
+
+        // Perform filesystem directory creation and ffmpeg spawn outside the sessions mutex.
+        let (session_id, session_dir, child) = self.spawn_session_dir_and_child(build_args).await?;
+        let candidate = HlsSession {
+            session_id: session_id.clone(),
+            owner_uid: owner_uid.to_string(),
+            media_file_id: media_file_id.to_string(),
+            position_secs: 0.0,
+            dir: session_dir.clone(),
+            child: Some(child),
+            last_accessed: Instant::now(),
+        };
+
+        let (result, discarded) = {
+            let now_commit = Instant::now();
+            let mut guard = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| HlsError::Io("HLS session lock poisoned".into()))?;
+            let mut discarded =
+                Self::drain_expired_locked(&mut guard, now_commit, self.inner.idle_timeout);
+
+            if let Some(existing) = guard.get_mut(&key) {
+                if Self::is_child_alive(&mut existing.child) {
+                    existing.last_accessed = now_commit;
+                    discarded.push(candidate);
+                    (
+                        Ok(HlsStartOutcome {
+                            session_id: existing.session_id.clone(),
+                            session_dir: existing.dir.clone(),
+                            reused: true,
+                        }),
+                        discarded,
+                    )
+                } else {
+                    if let Some(dead) = guard.remove(&key) {
+                        discarded.push(dead);
+                    }
+                    if guard.len() >= self.inner.max_sessions {
+                        discarded.push(candidate);
+                        (
+                            Err(HlsError::CapacityExceeded {
+                                max: self.inner.max_sessions,
+                            }),
+                            discarded,
+                        )
+                    } else {
+                        guard.insert(key, candidate);
+                        (
+                            Ok(HlsStartOutcome {
+                                session_id,
+                                session_dir,
+                                reused: false,
+                            }),
+                            discarded,
+                        )
+                    }
+                }
+            } else if guard.len() >= self.inner.max_sessions {
+                discarded.push(candidate);
+                (
+                    Err(HlsError::CapacityExceeded {
+                        max: self.inner.max_sessions,
+                    }),
+                    discarded,
+                )
+            } else {
+                guard.insert(key, candidate);
+                (
+                    Ok(HlsStartOutcome {
+                        session_id,
+                        session_dir,
+                        reused: false,
+                    }),
+                    discarded,
+                )
+            }
+        };
+
+        if !discarded.is_empty() {
+            cleanup_sessions_async(discarded).await;
         }
         result
     }
@@ -485,13 +532,13 @@ impl HlsSessionManager {
             )));
         }
         let now = Instant::now();
-        let (res, to_cleanup) = {
+        let (target_info, to_cleanup) = {
             let mut guard = self
                 .inner
                 .sessions
                 .lock()
                 .map_err(|_| HlsError::Io("HLS session lock poisoned".into()))?;
-            let expired = Self::drain_expired_locked(&mut guard, now, self.inner.idle_timeout);
+            let mut expired = Self::drain_expired_locked(&mut guard, now, self.inner.idle_timeout);
             let found_key = guard
                 .iter()
                 .find(|(_, s)| s.session_id == session_id)
@@ -501,42 +548,66 @@ impl HlsSessionManager {
                 None => (Err(HlsError::SessionNotFound), expired),
                 Some((_, false, _)) => (Err(HlsError::Forbidden), expired),
                 Some((key, true, media_file_id)) => {
-                    let mut to_cleanup = expired;
                     if let Some(old) = guard.remove(&key) {
-                        to_cleanup.push(old);
+                        expired.push(old);
                     }
-                    match self.spawn_session_dir_and_child(|out_m3u8| {
-                        build_args(&media_file_id, position_secs, out_m3u8)
-                    }) {
-                        Ok((new_sid, new_dir, child)) => {
-                            let info = HlsSessionInfo {
-                                session_id: new_sid.clone(),
-                                owner_uid: owner_uid.to_string(),
-                                media_file_id: media_file_id.clone(),
-                                position_secs,
-                                running: true,
-                            };
-                            guard.insert(
-                                key,
-                                HlsSession {
-                                    session_id: new_sid,
-                                    owner_uid: owner_uid.to_string(),
-                                    media_file_id,
-                                    position_secs,
-                                    dir: new_dir,
-                                    child: Some(child),
-                                    last_accessed: now,
-                                },
-                            );
-                            (Ok(info), to_cleanup)
-                        }
-                        Err(e) => (Err(e), to_cleanup),
-                    }
+                    (Ok((key, media_file_id)), expired)
                 }
             }
         };
         if !to_cleanup.is_empty() {
             cleanup_sessions_async(to_cleanup).await;
+        }
+        let (key, media_file_id) = target_info?;
+
+        let (new_sid, new_dir, child) = self
+            .spawn_session_dir_and_child(|out_m3u8| {
+                build_args(&media_file_id, position_secs, out_m3u8)
+            })
+            .await?;
+        let candidate = HlsSession {
+            session_id: new_sid.clone(),
+            owner_uid: owner_uid.to_string(),
+            media_file_id: media_file_id.clone(),
+            position_secs,
+            dir: new_dir,
+            child: Some(child),
+            last_accessed: Instant::now(),
+        };
+
+        let (res, discarded) = {
+            let now_commit = Instant::now();
+            let mut guard = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| HlsError::Io("HLS session lock poisoned".into()))?;
+            let mut discarded =
+                Self::drain_expired_locked(&mut guard, now_commit, self.inner.idle_timeout);
+            if guard.len() >= self.inner.max_sessions {
+                discarded.push(candidate);
+                (
+                    Err(HlsError::CapacityExceeded {
+                        max: self.inner.max_sessions,
+                    }),
+                    discarded,
+                )
+            } else {
+                if let Some(prev) = guard.insert(key, candidate) {
+                    discarded.push(prev);
+                }
+                let info = HlsSessionInfo {
+                    session_id: new_sid,
+                    owner_uid: owner_uid.to_string(),
+                    media_file_id,
+                    position_secs,
+                    running: true,
+                };
+                (Ok(info), discarded)
+            }
+        };
+        if !discarded.is_empty() {
+            cleanup_sessions_async(discarded).await;
         }
         res
     }

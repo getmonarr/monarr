@@ -89,7 +89,7 @@ pub async fn refresh_sessions_once(
     }
 
     let prev_count = {
-        let g = live.read().expect("live read");
+        let g = live.read().unwrap_or_else(|e| e.into_inner());
         g.active_sessions.len()
     };
     let transcode_count = sessions.iter().filter(|s| s.is_transcode).count();
@@ -105,7 +105,7 @@ pub async fn refresh_sessions_once(
         .collect();
 
     {
-        let mut g = live.write().expect("live write");
+        let mut g = live.write().unwrap_or_else(|e| e.into_inner());
         g.active_sessions = sessions.clone();
         g.last_sessions_at = Some(Utc::now());
     }
@@ -122,7 +122,7 @@ pub async fn refresh_sessions_once(
 }
 
 pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -> u64 {
-    let mut g = live.write().expect("live write");
+    let mut g = live.write().unwrap_or_else(|e| e.into_inner());
     match err {
         MonarrError::Policy(msg) => {
             g.health = PlexHealth::AuthFailed {
@@ -152,6 +152,8 @@ pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -
     }
 }
 
+const SSE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Listen to Plex Server-Sent Events (`/:/eventsource/notifications`) and notify `on_activity`
 /// whenever a playback or timeline notification arrives. Returns on disconnect/error.
 pub async fn pump_plex_sse(
@@ -166,7 +168,13 @@ pub async fn pump_plex_sse(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            chunk_opt = stream.next() => {
+            chunk_timed = tokio::time::timeout(SSE_READ_IDLE_TIMEOUT, stream.next()) => {
+                let chunk_opt = chunk_timed.map_err(|_| {
+                    MonarrError::Network(format!(
+                        "plex SSE read idle timed out after {}s; reconnecting",
+                        SSE_READ_IDLE_TIMEOUT.as_secs()
+                    ))
+                })?;
                 let Some(chunk_res) = chunk_opt else {
                     return Ok(());
                 };
@@ -232,7 +240,7 @@ pub async fn run_sse_supervisor_step(
 ) -> Duration {
     match client.identity().await {
         Ok(id) => {
-            let mut g = live.write().expect("live write");
+            let mut g = live.write().unwrap_or_else(|e| e.into_inner());
             g.health = PlexHealth::Connected {
                 machine_id: id.machine_identifier,
                 version: id.version,

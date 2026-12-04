@@ -102,7 +102,13 @@ impl PlexClient {
         if trimmed.is_empty() {
             return Err(MonarrError::Config("plex.url is empty".into()));
         }
-        Url::parse(&trimmed).map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
+        let parsed = Url::parse(&trimmed)
+            .map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(MonarrError::Config(
+                "plex.url must use http:// or https:// with a valid host".into(),
+            ));
+        }
 
         let http = Client::builder()
             .user_agent("Monarr/0.1.0")

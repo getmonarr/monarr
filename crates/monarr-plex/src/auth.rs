@@ -2,9 +2,30 @@ use monarr_core::{MonarrError, Result, SecretString};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const DEFAULT_PLEX_TV_BASE: &str = "https://plex.tv";
+
+static PIN_CODES: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+
+fn remember_pin_code(pin_id: u64, code: &str) {
+    let map = PIN_CODES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(pin_id, code.to_string());
+}
+
+fn lookup_pin_code(pin_id: u64) -> Option<String> {
+    let map = PIN_CODES.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pin_id)
+        .cloned()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexPin {
@@ -104,6 +125,7 @@ impl PlexAuthClient {
             percent_encoding::utf8_percent_encode(client_id, percent_encoding::NON_ALPHANUMERIC),
             percent_encoding::utf8_percent_encode(&code, percent_encoding::NON_ALPHANUMERIC),
         );
+        remember_pin_code(id, &code);
         Ok(PlexPin {
             id,
             code,
@@ -113,7 +135,24 @@ impl PlexAuthClient {
     }
 
     pub async fn check_pin(&self, client_id: &str, pin_id: u64) -> Result<PlexPinCheckResult> {
-        let url = format!("{}/api/v2/pins/{pin_id}", self.base_url);
+        let cached_code = lookup_pin_code(pin_id);
+        self.check_pin_with_code(client_id, pin_id, cached_code.as_deref())
+            .await
+    }
+
+    pub async fn check_pin_with_code(
+        &self,
+        client_id: &str,
+        pin_id: u64,
+        code: Option<&str>,
+    ) -> Result<PlexPinCheckResult> {
+        let mut url = format!("{}/api/v2/pins/{pin_id}", self.base_url);
+        if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str(&format!(
+                "?code={}",
+                percent_encoding::utf8_percent_encode(c, percent_encoding::NON_ALPHANUMERIC)
+            ));
+        }
         let resp = self
             .http
             .get(&url)

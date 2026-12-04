@@ -23,6 +23,7 @@ use quick_xml::Reader;
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -54,6 +55,95 @@ pub fn is_permanent_auth_error(msg: &str) -> bool {
         || lower.contains("requires a non-empty api_")
 }
 
+fn is_disallowed_ssrf_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()
+}
+
+fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ssrf_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ipv4(mapped);
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
+fn validate_url_host(parsed: &url::Url, label: &str) -> std::result::Result<(), String> {
+    let Some(host) = parsed.host() else {
+        return Err(format!("{label} URL missing host"));
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_disallowed_ssrf_ip(IpAddr::V4(v4)) {
+                return Err(format!("{label} target IP '{v4}' is disallowed (SSRF guard)"));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_disallowed_ssrf_ip(IpAddr::V6(v6)) {
+                return Err(format!("{label} target IP '{v6}' is disallowed (SSRF guard)"));
+            }
+        }
+        url::Host::Domain(dom) => {
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            if low.is_empty()
+                || low == "metadata.google.internal"
+                || low == "metadata.goog"
+                || low == "metadata"
+            {
+                return Err(format!("{label} host '{dom}' is disallowed (SSRF guard)"));
+            }
+            if let Ok(ip) = low.parse::<IpAddr>() {
+                if is_disallowed_ssrf_ip(ip) {
+                    return Err(format!("{label} target IP '{ip}' is disallowed (SSRF guard)"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| MonarrError::Indexer {
+        indexer: indexer_id.to_string(),
+        message: format!("invalid indexer url: {e}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Indexer {
+            indexer: indexer_id.to_string(),
+            message: format!(
+                "unsupported indexer url scheme '{}': only http/https allowed",
+                parsed.scheme()
+            ),
+        });
+    }
+    validate_url_host(&parsed, "indexer").map_err(|msg| MonarrError::Indexer {
+        indexer: indexer_id.to_string(),
+        message: msg,
+    })?;
+    Ok(parsed)
+}
+
+pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid proxy_url: {e}"))?;
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+    ) {
+        return Err(format!(
+            "unsupported proxy_url scheme '{}'",
+            parsed.scheme()
+        ));
+    }
+    validate_url_host(&parsed, "proxy_url")?;
+    Ok(parsed)
+}
+
 // ---- Torznab / Newznab Adapter ----
 
 pub struct TorznabAdapter {
@@ -67,10 +157,15 @@ impl TorznabAdapter {
     }
 
     fn build_search_url(&self, query: &SearchQuery) -> Result<String> {
-        let mut parsed = url::Url::parse(&self.cfg.url).map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: format!("invalid indexer url: {e}"),
-        })?;
+        self.build_search_url_with_offset(query, None)
+    }
+
+    pub fn build_search_url_with_offset(
+        &self,
+        query: &SearchQuery,
+        offset: Option<usize>,
+    ) -> Result<String> {
+        let mut parsed = validate_indexer_url(&self.cfg.url, &self.cfg.id)?;
 
         let t_param = if query.kind == Some(MediaKind::Tv)
             || query.tvdb_id.is_some()
@@ -146,8 +241,74 @@ impl TorznabAdapter {
             if let Some(limit) = query.limit {
                 qp.append_pair("limit", &limit.to_string());
             }
+            if let Some(offset) = offset {
+                qp.append_pair("offset", &offset.to_string());
+            }
         }
         Ok(parsed.to_string())
+    }
+
+    pub fn extract_torznab_error(xml: &str) -> Option<(String, String)> {
+        let mut reader = Reader::from_str(xml);
+        let mut buf = Vec::new();
+        let mut in_item = false;
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(XmlEvent::Start(ref e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                    let local = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                    if local == "item" {
+                        in_item = true;
+                    } else if !in_item && local == "error" {
+                        let mut code = String::new();
+                        let mut desc = String::new();
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = String::from_utf8_lossy(attr.value.as_ref()).trim().to_string();
+                            if k == "code" {
+                                code = v;
+                            } else if k == "description" {
+                                desc = v;
+                            }
+                        }
+                        if !code.is_empty() || !desc.is_empty() {
+                            return Some((code, desc));
+                        }
+                    }
+                }
+                Ok(XmlEvent::Empty(ref e)) if !in_item => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                    let local = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                    if local == "error" {
+                        let mut code = String::new();
+                        let mut desc = String::new();
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = String::from_utf8_lossy(attr.value.as_ref()).trim().to_string();
+                            if k == "code" {
+                                code = v;
+                            } else if k == "description" {
+                                desc = v;
+                            }
+                        }
+                        if !code.is_empty() || !desc.is_empty() {
+                            return Some((code, desc));
+                        }
+                    }
+                }
+                Ok(XmlEvent::End(ref e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                    let local = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                    if local == "item" {
+                        in_item = false;
+                    }
+                }
+                Ok(XmlEvent::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        None
     }
 
     pub fn parse_torznab_xml(
@@ -156,6 +317,12 @@ impl TorznabAdapter {
         protocol: &str,
         xml: &str,
     ) -> Result<Vec<ReleaseCandidate>> {
+        if let Some((code, desc)) = Self::extract_torznab_error(xml) {
+            return Err(MonarrError::Indexer {
+                indexer: indexer_id.to_string(),
+                message: format!("torznab error {code}: {desc}"),
+            });
+        }
         let mut reader = Reader::from_str(xml);
 
         let mut results = Vec::new();
@@ -545,10 +712,7 @@ impl IndexerClient for TorznabAdapter {
     }
 
     async fn test_connection(&self) -> Result<String> {
-        let mut parsed = url::Url::parse(&self.cfg.url).map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let mut parsed = validate_indexer_url(&self.cfg.url, &self.cfg.id)?;
         {
             let mut qp = parsed.query_pairs_mut();
             qp.append_pair("t", "caps");
@@ -566,13 +730,24 @@ impl IndexerClient for TorznabAdapter {
                 indexer: self.cfg.id.clone(),
                 message: format!("caps check failed ({}): {e}", redact_url_secrets(&url)),
             })?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("HTTP {}", resp.status()),
+                message: format!("HTTP {}", status),
             });
         }
-        Ok(format!("caps ok (HTTP {})", resp.status().as_u16()))
+        let body = resp.text().await.map_err(|e| MonarrError::Indexer {
+            indexer: self.cfg.id.clone(),
+            message: format!("caps body read failed: {e}"),
+        })?;
+        if let Some((code, desc)) = Self::extract_torznab_error(&body) {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("torznab error {code}: {desc}"),
+            });
+        }
+        Ok(format!("caps ok (HTTP {})", status.as_u16()))
     }
 }
 
@@ -1166,6 +1341,9 @@ impl IndexerHub {
         let custom_proxy_http = cfg.proxy_url.as_deref().and_then(|purl| {
             let trimmed = purl.trim();
             if trimmed.is_empty() {
+                None
+            } else if let Err(reason) = validate_proxy_url(trimmed) {
+                warn!(indexer = %cfg.id, error = %reason, "rejected unsafe indexer proxy_url");
                 None
             } else {
                 reqwest::Proxy::all(trimmed).ok().and_then(|p| {
@@ -2184,7 +2362,7 @@ impl IndexerHub {
     }
 
     pub async fn test_indexer(&self, id: &str) -> Result<String> {
-        let (client, breaker, searchable) = {
+        let (client, breaker, searchable, url, proxy_url) = {
             let guard = self.indexers.read().await;
             let target = guard
                 .iter()
@@ -2194,6 +2372,8 @@ impl IndexerHub {
                 Arc::clone(&target.client),
                 target.breaker.clone(),
                 target.searchable,
+                target.cfg.url.clone(),
+                target.cfg.proxy_url.clone(),
             )
         };
         if !searchable {
@@ -2202,6 +2382,16 @@ impl IndexerHub {
                 message: "indexer is metadata-only from an *arr app and not directly searchable"
                     .to_string(),
             });
+        }
+        validate_indexer_url(&url, id)?;
+        if let Some(ref purl) = proxy_url {
+            let trimmed = purl.trim();
+            if !trimmed.is_empty() {
+                validate_proxy_url(trimmed).map_err(|msg| MonarrError::Indexer {
+                    indexer: id.to_string(),
+                    message: msg,
+                })?;
+            }
         }
         let res = client.test_connection().await;
         match &res {
@@ -2255,8 +2445,16 @@ impl IndexerHub {
         query: &SearchQuery,
         intent: IndexerSearchIntent,
     ) -> FanoutSearchReport {
+        enum IndexerTaskOutcome {
+            Ok(Vec<ReleaseCandidate>),
+            Failed(String),
+            SkippedCircuitOpen(String),
+        }
+
         struct SearchTarget {
             id: String,
+            url: String,
+            proxy_url: Option<String>,
             client: Arc<dyn IndexerClient>,
             bucket: TokenBucket,
             breaker: CircuitBreaker,
@@ -2292,6 +2490,8 @@ impl IndexerHub {
                 }
                 out.push(SearchTarget {
                     id: m.cfg.id.clone(),
+                    url: m.cfg.url.clone(),
+                    proxy_url: m.cfg.proxy_url.clone(),
                     client: Arc::clone(&m.client),
                     bucket: m.bucket.clone(),
                     breaker: m.breaker.clone(),
@@ -2304,6 +2504,8 @@ impl IndexerHub {
         let mut tasks = Vec::with_capacity(candidates.len());
         for target in candidates {
             let id = target.id;
+            let target_url = target.url;
+            let target_proxy = target.proxy_url;
             let client = target.client;
             let bucket = target.bucket;
             let breaker = target.breaker;
@@ -2313,10 +2515,21 @@ impl IndexerHub {
             let q = query.clone();
 
             tasks.push(async move {
+                if let Err(e) = validate_indexer_url(&target_url, &id) {
+                    return (id, IndexerTaskOutcome::Failed(e.to_string()));
+                }
+                if let Some(ref purl) = target_proxy {
+                    let trimmed = purl.trim();
+                    if !trimmed.is_empty() {
+                        if let Err(msg) = validate_proxy_url(trimmed) {
+                            return (id, IndexerTaskOutcome::Failed(msg));
+                        }
+                    }
+                }
                 if let Err(until) = breaker.check_ready() {
                     return (
                         id,
-                        Err(format!(
+                        IndexerTaskOutcome::SkippedCircuitOpen(format!(
                             "circuit open until {}",
                             until.format("%H:%M:%S UTC")
                         )),
@@ -2325,11 +2538,14 @@ impl IndexerHub {
                 if let Err(wait) = bucket.try_acquire() {
                     return (
                         id,
-                        Err(format!("rate limited (retry in {}ms)", wait.as_millis())),
+                        IndexerTaskOutcome::Failed(format!(
+                            "rate limited (retry in {}ms)",
+                            wait.as_millis()
+                        )),
                     );
                 }
                 if let Err(msg) = quota.try_acquire(intent) {
-                    return (id, Err(msg));
+                    return (id, IndexerTaskOutcome::Failed(msg));
                 }
 
                 let outcome =
@@ -2346,7 +2562,7 @@ impl IndexerHub {
                                 at: Utc::now(),
                             });
                         }
-                        (id, Ok(items))
+                        (id, IndexerTaskOutcome::Ok(items))
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -2371,7 +2587,7 @@ impl IndexerHub {
                                 at: Utc::now(),
                             });
                         }
-                        (id, Err(msg))
+                        (id, IndexerTaskOutcome::Failed(msg))
                     }
                     Err(_) => {
                         let msg = "search timed out after 15s".to_string();
@@ -2388,7 +2604,7 @@ impl IndexerHub {
                                 at: Utc::now(),
                             });
                         }
-                        (id, Err(msg))
+                        (id, IndexerTaskOutcome::Failed(msg))
                     }
                 }
             });
@@ -2403,7 +2619,7 @@ impl IndexerHub {
         for (id, outcome) in outcomes {
             queried.push(id.clone());
             match outcome {
-                Ok(items) => {
+                IndexerTaskOutcome::Ok(items) => {
                     for item in items.into_iter().take(query.limit.unwrap_or(usize::MAX)) {
                         if let Some(ref h) = item.info_hash {
                             if !seen_hashes.insert(format!("{}:{h}", item.indexer_id)) {
@@ -2413,8 +2629,12 @@ impl IndexerHub {
                         results.push(item);
                     }
                 }
-                Err(err) => {
+                IndexerTaskOutcome::Failed(err) => {
                     warn!(indexer = %id, error = %err, "indexer search failed (isolated)");
+                    errors.insert(id, err);
+                }
+                IndexerTaskOutcome::SkippedCircuitOpen(err) => {
+                    debug!(indexer = %id, error = %err, "indexer search skipped; circuit breaker already open");
                     errors.insert(id, err);
                 }
             }
@@ -3772,5 +3992,75 @@ mod tests {
         assert_eq!(budget.remaining(), 10);
         assert!(budget.try_acquire(IndexerSearchIntent::Interactive).is_ok());
         assert_eq!(budget.remaining(), 9);
+    }
+
+    #[tokio::test]
+    async fn torznab_offset_error_elements_and_ssrf_guards_work() {
+        use axum::{routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let adapter = TorznabAdapter::new(
+            IndexerConfig {
+                id: "t1".into(),
+                name: "Torznab".into(),
+                kind: IndexerKind::Torznab,
+                url: "https://prowlarr.lan/api".into(),
+                ..Default::default()
+            },
+            Client::new(),
+        );
+        let url = adapter
+            .build_search_url_with_offset(
+                &SearchQuery {
+                    text: Some("Dune".into()),
+                    limit: Some(50),
+                    ..Default::default()
+                },
+                Some(100),
+            )
+            .unwrap();
+        assert!(url.contains("limit=50"));
+        assert!(url.contains("offset=100"));
+
+        // <error code="..." description="..."/> parsed in parse_torznab_xml
+        let err_xml = r#"<?xml version="1.0" encoding="UTF-8"?><error code="100" description="Invalid API Key"/>"#;
+        let err = TorznabAdapter::parse_torznab_xml("t1", "Torznab", "torrent", err_xml)
+            .unwrap_err();
+        assert!(err.to_string().contains("torznab error 100: Invalid API Key"));
+        assert!(is_permanent_auth_error(&err.to_string()));
+
+        // test_connection surfaces Torznab <error .../> even on HTTP 200
+        let app = Router::new().route(
+            "/api",
+            get(|| async {
+                r#"<?xml version="1.0"?><error code="101" description="Account suspended"/>"#
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let adapter_err = TorznabAdapter::new(
+            IndexerConfig {
+                id: "t2".into(),
+                name: "Torznab".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}/api"),
+                ..Default::default()
+            },
+            Client::builder().no_proxy().build().unwrap(),
+        );
+        let conn_err = adapter_err.test_connection().await.unwrap_err();
+        assert!(conn_err
+            .to_string()
+            .contains("torznab error 101: Account suspended"));
+
+        // SSRF checks on indexer URL and proxy_url
+        assert!(validate_indexer_url("http://169.254.169.254/latest/meta-data", "s1").is_err());
+        assert!(validate_indexer_url("file:///etc/passwd", "s2").is_err());
+        assert!(validate_proxy_url("http://169.254.169.254:8080").is_err());
+        assert!(validate_proxy_url("file:///tmp/sock").is_err());
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
     }
 }

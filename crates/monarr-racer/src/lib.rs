@@ -1320,6 +1320,7 @@ pub struct RacerEngine {
     recent_announces: Arc<Mutex<VecDeque<ObservedAnnounce>>>,
     kill_switched: Arc<AtomicBool>,
     kill_switch_reason: Arc<Mutex<Option<String>>>,
+    network_kill_switches: Arc<Mutex<HashMap<String, String>>>,
     disconnect_notify: Arc<Notify>,
     outbound_audit: Arc<Mutex<VecDeque<OutboundAuditEntry>>>,
     outbound_messages_sent: Arc<AtomicU64>,
@@ -1361,6 +1362,7 @@ impl RacerEngine {
             recent_announces: Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_ANNOUNCE_CAP))),
             kill_switched: Arc::new(AtomicBool::new(false)),
             kill_switch_reason: Arc::new(Mutex::new(None)),
+            network_kill_switches: Arc::new(Mutex::new(HashMap::new())),
             disconnect_notify: Arc::new(Notify::new()),
             outbound_audit: Arc::new(Mutex::new(VecDeque::with_capacity(OUTBOUND_AUDIT_CAP))),
             outbound_messages_sent: Arc::new(AtomicU64::new(0)),
@@ -1371,6 +1373,67 @@ impl RacerEngine {
 
     pub fn is_kill_switched(&self) -> bool {
         self.kill_switched.load(Ordering::SeqCst)
+    }
+
+    pub fn is_network_kill_switched(&self, network: &str) -> bool {
+        let key = network.to_ascii_lowercase();
+        self.network_kill_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    fn network_kill_switch_reason(&self, network: &str) -> Option<String> {
+        let key = network.to_ascii_lowercase();
+        self.network_kill_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    /// Scopes an outbound-proof violation or policy disconnect strictly to `network`
+    /// without tripping the global `kill_switched` circuit across all other IRC networks.
+    pub fn trigger_network_disconnect(&self, network: &str, reason: impl Into<String>) {
+        let reason_str = reason.into();
+        error!(
+            network = %network,
+            reason = %reason_str,
+            "PER-NETWORK IRC KILL-SWITCH TRIGGERED: disconnecting network immediately"
+        );
+        {
+            let mut nks = self
+                .network_kill_switches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nks.entry(network.to_ascii_lowercase())
+                .or_insert_with(|| reason_str.clone());
+        }
+        {
+            let mut txs = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
+            txs.retain(|k, _| !k.eq_ignore_ascii_case(network));
+        }
+        {
+            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = tel.get_mut(network) {
+                t.connected = false;
+                t.joined_channels.clear();
+                t.last_error = Some(reason_str.clone());
+            }
+        }
+        self.record_channel_line(
+            network,
+            "#kill-switch",
+            ChannelTranscriptLine {
+                at: Utc::now(),
+                kind: "kill_switch".to_string(),
+                sender: "GUARD".to_string(),
+                text: reason_str,
+                is_self: false,
+                authorized_email_uid: None,
+            },
+        );
+        self.disconnect_notify.notify_waiters();
     }
 
     pub fn set_filters(&self, filters: Vec<RacerFilterConfig>) {
@@ -1568,21 +1631,22 @@ impl RacerEngine {
         blocked_channels: &[String],
         proof: EmailBridgeReplyProof,
     ) -> std::result::Result<usize, String> {
-        if self.is_kill_switched() {
+        if self.is_kill_switched() || self.is_network_kill_switched(network) {
             return Err(
-                "IRC emergency kill-switch is active; outbound replies disabled".to_string(),
+                "IRC emergency kill-switch is active for this network; outbound replies disabled"
+                    .to_string(),
             );
         }
         if proof.email_uid == 0
             || proof.thread_id.trim().is_empty()
             || proof.sender_email.trim().is_empty()
         {
-            self.trigger_emergency_disconnect(
+            self.trigger_network_disconnect(
                 network,
                 "attempted outbound IRC reply without verified email-bridge proof",
             );
             return Err(
-                "outbound IRC reply rejected: missing verified email-bridge proof (kill-switch triggered)"
+                "outbound IRC reply rejected: missing verified email-bridge proof (network disconnected)"
                     .to_string(),
             );
         }
@@ -1705,10 +1769,18 @@ impl RacerEngine {
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect()
         };
+        let network_kill_switches: BTreeMap<String, String> = {
+            let guard = self
+                .network_kill_switches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
         json!({
             "listen_only": self.cfg.listen_only,
             "kill_switched": self.is_kill_switched(),
             "kill_switch_reason": kill_switch_reason,
+            "network_kill_switches": network_kill_switches,
             "outbound_messages_sent": self.outbound_messages_sent.load(Ordering::Relaxed),
             "outbound_audit": outbound_audit,
             "networks": networks,
@@ -1877,13 +1949,20 @@ fn jittered_backoff(secs: u64) -> Duration {
     Duration::from_millis(jittered_ms)
 }
 
+const IRC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IRC_PING_INTERVAL: Duration = Duration::from_secs(60);
+const IRC_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
 async fn run_irc_network(net: IrcNetworkConfig, engine: RacerEngine, cancel: CancellationToken) {
     let base_delay = net.reconnect_delay_secs.max(1);
     let max_delay = net.max_reconnect_delay_secs.max(base_delay);
     let mut current_delay = base_delay;
 
     loop {
-        if cancel.is_cancelled() || engine.is_kill_switched() {
+        if cancel.is_cancelled()
+            || engine.is_kill_switched()
+            || engine.is_network_kill_switched(&net.name)
+        {
             break;
         }
         let started = Instant::now();
@@ -1897,7 +1976,10 @@ async fn run_irc_network(net: IrcNetworkConfig, engine: RacerEngine, cancel: Can
                 t.last_error = outcome.as_ref().err().cloned();
             }
         }
-        if cancel.is_cancelled() || engine.is_kill_switched() {
+        if cancel.is_cancelled()
+            || engine.is_kill_switched()
+            || engine.is_network_kill_switched(&net.name)
+        {
             break;
         }
         if started.elapsed() >= Duration::from_secs(300) {
@@ -1934,9 +2016,13 @@ async fn connect_and_run_irc(
     cancel: &CancellationToken,
 ) -> std::result::Result<(), String> {
     let _nick_guard = IrcNickGuard::acquire(&net.server, net.port, &net.nick)?;
-    let tcp = TcpStream::connect((net.server.as_str(), net.port))
-        .await
-        .map_err(|e| format!("tcp connect failed: {e}"))?;
+    let tcp = tokio::time::timeout(
+        IRC_CONNECT_TIMEOUT,
+        TcpStream::connect((net.server.as_str(), net.port)),
+    )
+    .await
+    .map_err(|_| format!("tcp connect timed out after {}s", IRC_CONNECT_TIMEOUT.as_secs()))?
+    .map_err(|e| format!("tcp connect failed: {e}"))?;
     if net.use_tls {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1950,10 +2036,13 @@ async fn connect_and_run_irc(
         let connector = TlsConnector::from(Arc::new(tls_cfg));
         let server_name = ServerName::try_from(net.server.clone())
             .map_err(|e| format!("invalid TLS server name '{}': {e}", net.server))?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("tls handshake failed: {e}"))?;
+        let tls_stream = tokio::time::timeout(
+            IRC_CONNECT_TIMEOUT,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| format!("tls handshake timed out after {}s", IRC_CONNECT_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("tls handshake failed: {e}"))?;
         handle_irc_io(tls_stream, net, engine, cancel).await
     } else {
         handle_irc_io(tcp, net, engine, cancel).await
@@ -2055,6 +2144,32 @@ async fn write_irc_line<W: AsyncWrite + Unpin>(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaslState {
+    NotUsed,
+    Requested,
+    AwaitingPlus,
+    AwaitingOutcome,
+    Completed,
+}
+
+fn parse_cap_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(&'a str, Vec<&'a str>)> {
+    let cap_idx = if tokens.first().copied() == Some("CAP") {
+        0
+    } else if tokens.get(1).copied() == Some("CAP") {
+        1
+    } else {
+        return None;
+    };
+    let subcmd = tokens.get(cap_idx + 2).copied()?;
+    let caps: Vec<&str> = tokens
+        .iter()
+        .skip(cap_idx + 3)
+        .map(|s| s.trim_start_matches(':'))
+        .collect();
+    Some((subcmd, caps))
+}
+
 async fn handle_irc_io_inner<S>(
     stream: S,
     net: &IrcNetworkConfig,
@@ -2074,26 +2189,39 @@ where
     let mut lines = BufReader::new(read_half).lines();
 
     let use_sasl = net.sasl_username.is_some() && net.sasl_password.is_some();
-    if use_sasl {
+    let mut sasl_state = if use_sasl {
         write_irc_line(&mut write_half, "CAP REQ :sasl").await?;
-    }
+        SaslState::Requested
+    } else {
+        SaslState::NotUsed
+    };
     write_irc_line(&mut write_half, &format!("NICK {safe_nick}")).await?;
     write_irc_line(&mut write_half, &format!("USER {safe_nick} 0 * :{safe_nick}")).await?;
     write_half.flush().await.map_err(|e| e.to_string())?;
 
     let mut welcomed = false;
-    let mut sasl_sent = false;
     let mut join_sent: BTreeSet<String> = BTreeSet::new();
     let mut pending_join_at: Option<tokio::time::Instant> = None;
+    let mut next_outbound_at: Option<tokio::time::Instant> = None;
+    let mut last_rx = tokio::time::Instant::now();
+    let mut ping_sent_at: Option<tokio::time::Instant> = None;
     let mut assembler = BtnMultiLineAssembler::new();
     let mut channel_history = ChannelHistoryRing::default();
 
     loop {
-        if engine.is_kill_switched() {
+        if engine.is_kill_switched() || engine.is_network_kill_switched(&net.name) {
             let _ = write_half.write_all(b"QUIT\r\n").await;
             let _ = write_half.flush().await;
-            return Err("IRC emergency kill-switch triggered".to_string());
+            let reason = engine
+                .network_kill_switch_reason(&net.name)
+                .unwrap_or_else(|| "IRC emergency kill-switch triggered".to_string());
+            return Err(reason);
         }
+        let keepalive_deadline = if ping_sent_at.is_none() {
+            last_rx + IRC_PING_INTERVAL
+        } else {
+            last_rx + IRC_READ_IDLE_TIMEOUT
+        };
         let line_opt = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = write_half.write_all(b"QUIT\r\n").await;
@@ -2101,16 +2229,23 @@ where
                 return Ok(());
             }
             _ = engine.disconnect_notify.notified() => {
+                if !engine.is_kill_switched() && !engine.is_network_kill_switched(&net.name) {
+                    continue;
+                }
                 let _ = write_half
                     .write_all(b"QUIT\r\n")
                     .await;
                 let _ = write_half.flush().await;
-                let reason = engine
-                    .kill_switch_reason
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_else(|| "IRC emergency kill-switch triggered".to_string());
+                let reason = if let Some(net_reason) = engine.network_kill_switch_reason(&net.name) {
+                    net_reason
+                } else {
+                    engine
+                        .kill_switch_reason
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| "IRC emergency kill-switch triggered".to_string())
+                };
                 return Err(reason);
             }
             _ = async {
@@ -2120,6 +2255,9 @@ where
                 }
             } => {
                 pending_join_at = None;
+                if !matches!(sasl_state, SaslState::NotUsed | SaslState::Completed) {
+                    continue;
+                }
                 let already_joined: BTreeSet<String> = {
                     let tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     tel.get(&net.name)
@@ -2150,6 +2288,15 @@ where
                 continue;
             }
             _ = async {
+                match next_outbound_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                next_outbound_at = None;
+                continue;
+            }
+            _ = async {
                 if assembler.has_pending() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 } else {
@@ -2161,9 +2308,23 @@ where
                 }
                 continue;
             }
-            maybe_out = rx_out.recv() => {
+            _ = tokio::time::sleep_until(keepalive_deadline) => {
+                if ping_sent_at.is_none() {
+                    write_irc_line(&mut write_half, "PING :monarr-keepalive").await?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    ping_sent_at = Some(tokio::time::Instant::now());
+                    continue;
+                } else {
+                    return Err(format!(
+                        "IRC read idle / PING keepalive timed out after {}s",
+                        IRC_READ_IDLE_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            maybe_out = rx_out.recv(), if next_outbound_at.is_none() => {
                 if let Some(out) = maybe_out {
                     if engine.is_kill_switched()
+                        || engine.is_network_kill_switched(&net.name)
                         || out.proof.email_uid == 0
                         || out.proof.thread_id.trim().is_empty()
                         || out.proof.sender_email.trim().is_empty()
@@ -2176,7 +2337,7 @@ where
                             sanitize_irc_field(&out.target),
                             out.proof.email_uid
                         );
-                        engine.trigger_emergency_disconnect(&net.name, reason.clone());
+                        engine.trigger_network_disconnect(&net.name, reason.clone());
                         let _ = write_half
                             .write_all(b"QUIT\r\n")
                             .await;
@@ -2219,7 +2380,8 @@ where
                         thread_id = %out.proof.thread_id,
                         "sent email-authorized IRC bridge reply"
                     );
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    next_outbound_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(600));
                 }
                 continue;
             }
@@ -2228,6 +2390,8 @@ where
         let Some(line) = line_opt else {
             return Ok(());
         };
+        last_rx = tokio::time::Instant::now();
+        ping_sent_at = None;
 
         if let Some(ping_rest) = line.strip_prefix("PING ") {
             let safe_ping = sanitize_irc_field(ping_rest);
@@ -2236,37 +2400,84 @@ where
             continue;
         }
 
-        if use_sasl
-            && !sasl_sent
-            && line.contains(" CAP ")
-            && line.contains(" ACK ")
-            && line.contains("sasl")
-        {
-            write_half
-                .write_all(b"AUTHENTICATE PLAIN\r\n")
-                .await
-                .map_err(|e| e.to_string())?;
-            write_half.flush().await.map_err(|e| e.to_string())?;
-            continue;
-        }
-
-        if use_sasl && !sasl_sent && line.starts_with("AUTHENTICATE +") {
+        if sasl_state == SaslState::AwaitingPlus && line.starts_with("AUTHENTICATE +") {
             if let (Some(user), Some(pass)) = (&net.sasl_username, &net.sasl_password) {
-                let raw = format!("\0{user}\0{}", pass.expose_secret());
+                let pass_str = pass.expose_secret();
+                if has_irc_control_chars(user) || has_irc_control_chars(pass_str) {
+                    let _ = write_half.write_all(b"QUIT\r\n").await;
+                    let _ = write_half.flush().await;
+                    return Err("SASL credentials contain invalid control characters".to_string());
+                }
+                let raw = format!("\0{user}\0{pass_str}");
                 let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-                let cmd = format!("AUTHENTICATE {b64}\r\nCAP END\r\n");
+                let cmd = format!("AUTHENTICATE {b64}\r\n");
                 write_half
                     .write_all(cmd.as_bytes())
                     .await
                     .map_err(|e| e.to_string())?;
                 write_half.flush().await.map_err(|e| e.to_string())?;
-                sasl_sent = true;
+                sasl_state = SaslState::AwaitingOutcome;
             }
             continue;
         }
 
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let cmd_tok = tokens.get(1).copied();
+
+        if sasl_state == SaslState::Requested {
+            if let Some((subcmd, caps)) = parse_cap_subcommand(&tokens) {
+                if subcmd.eq_ignore_ascii_case("ACK")
+                    && caps.iter().any(|c| c.eq_ignore_ascii_case("sasl"))
+                {
+                    write_half
+                        .write_all(b"AUTHENTICATE PLAIN\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    sasl_state = SaslState::AwaitingPlus;
+                    continue;
+                }
+                if subcmd.eq_ignore_ascii_case("NAK") {
+                    warn!(network = %net.name, "IRC server returned CAP NAK for sasl; ending capability negotiation");
+                    write_half
+                        .write_all(b"CAP END\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    sasl_state = SaslState::Completed;
+                    continue;
+                }
+            }
+        }
+
+        if matches!(cmd_tok, Some("903" | "904" | "905" | "906")) {
+            match cmd_tok {
+                Some("903") => {
+                    info!(network = %net.name, "SASL authentication succeeded (903); sending CAP END");
+                    write_half
+                        .write_all(b"CAP END\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    sasl_state = SaslState::Completed;
+                    if welcomed && !net.join_on_invite_only && join_sent.is_empty() {
+                        pending_join_at = Some(tokio::time::Instant::now());
+                    }
+                }
+                Some(fail_code) => {
+                    warn!(network = %net.name, code = %fail_code, "SASL authentication failed; disconnecting for backoff");
+                    let _ = write_half.write_all(b"QUIT\r\n").await;
+                    let _ = write_half.flush().await;
+                    return Err(format!("SASL authentication failed ({fail_code}); backing off"));
+                }
+                None => {}
+            }
+            continue;
+        }
+
+        if cmd_tok == Some("PONG") || tokens.first().copied() == Some("PONG") {
+            continue;
+        }
 
         if !welcomed && matches!(cmd_tok, Some("001" | "376" | "422")) {
             welcomed = true;
@@ -2316,7 +2527,9 @@ where
                 }
             }
             if !net.join_on_invite_only {
-                if has_pending_auth {
+                if !matches!(sasl_state, SaslState::NotUsed | SaslState::Completed) {
+                    // Defer channel JOIN until SASL 903 + CAP END completes.
+                } else if has_pending_auth {
                     pending_join_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
                 } else {
                     for chan in &net.channels {
@@ -3036,11 +3249,10 @@ mod tests {
                     .await
                     .unwrap();
                     w.flush().await.unwrap();
-                } else if line.starts_with("PRIVMSG #BTN :on it!") {
+                } else if line == "QUIT" {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
         });
 
         let events = EventBus::default();
@@ -3271,19 +3483,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_email_proof_rejected_and_trips_kill_switch() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_client_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_clone = Arc::clone(&seen_client_lines);
+    async fn invalid_email_proof_rejected_and_scopes_disconnect_per_network() {
+        let listener_btn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_btn = listener_btn.local_addr().unwrap();
+        let seen_btn_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_btn_clone = Arc::clone(&seen_btn_lines);
 
-        let srv = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
+        let srv_btn = tokio::spawn(async move {
+            let (socket, _) = listener_btn.accept().await.unwrap();
             let (r, mut w) = tokio::io::split(socket);
             let mut lines = BufReader::new(r).lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
-                seen_clone
+                seen_btn_clone
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(line.clone());
@@ -3301,22 +3513,66 @@ mod tests {
             }
         });
 
+        let listener_ptp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ptp = listener_ptp.local_addr().unwrap();
+        let seen_ptp_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ptp_clone = Arc::clone(&seen_ptp_lines);
+
+        let srv_ptp = tokio::spawn(async move {
+            let (socket, _) = listener_ptp.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_ptp_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(line.clone());
+                if line.starts_with("USER ") {
+                    w.write_all(b":irc.ptp 001 testusr2 :Welcome\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":testusr2!u@host JOIN :#PTP\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
         let engine = RacerEngine::new(
             RacerConfig {
                 listen_only: true,
-                irc_networks: vec![IrcNetworkConfig {
-                    name: "btn".into(),
-                    tracker_preset: Some("btn".into()),
-                    server: "127.0.0.1".into(),
-                    port: addr.port(),
-                    use_tls: false,
-                    nick: "testusr".into(),
-                    join_on_invite_only: false,
-                    channels: vec!["#BTN".into()],
-                    reconnect_delay_secs: 1,
-                    max_reconnect_delay_secs: 2,
-                    ..Default::default()
-                }],
+                irc_networks: vec![
+                    IrcNetworkConfig {
+                        name: "btn".into(),
+                        tracker_preset: Some("btn".into()),
+                        server: "127.0.0.1".into(),
+                        port: addr_btn.port(),
+                        use_tls: false,
+                        nick: "testusr".into(),
+                        join_on_invite_only: false,
+                        channels: vec!["#BTN".into()],
+                        reconnect_delay_secs: 1,
+                        max_reconnect_delay_secs: 2,
+                        ..Default::default()
+                    },
+                    IrcNetworkConfig {
+                        name: "ptp".into(),
+                        tracker_preset: Some("ptp".into()),
+                        server: "127.0.0.1".into(),
+                        port: addr_ptp.port(),
+                        use_tls: false,
+                        nick: "testusr2".into(),
+                        join_on_invite_only: false,
+                        channels: vec!["#PTP".into()],
+                        reconnect_delay_secs: 1,
+                        max_reconnect_delay_secs: 2,
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             },
             EventBus::default(),
@@ -3326,11 +3582,12 @@ mod tests {
         let cancel_run = cancel.clone();
         let task = tokio::spawn(async move { engine.run(cancel_run).await });
 
-        // Wait until joined before testing bad proof.
+        // Wait until both networks are connected before testing bad proof on btn.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         loop {
             let snap = engine_ref.status_snapshot();
-            if snap["networks"][0]["connected"] == true {
+            let nets = snap["networks"].as_array().unwrap();
+            if nets.len() == 2 && nets.iter().all(|n| n["connected"] == true) {
                 break;
             }
             assert!(
@@ -3352,18 +3609,49 @@ mod tests {
             },
         );
         assert!(err1.is_err());
-        assert!(engine_ref.is_kill_switched());
+        assert!(engine_ref.is_network_kill_switched("btn"));
+        assert!(!engine_ref.is_network_kill_switched("ptp"));
+        assert!(!engine_ref.is_kill_switched());
 
-        tokio::time::timeout(Duration::from_secs(4), task)
-            .await
-            .expect("kill-switch disconnect should terminate network loop")
-            .unwrap()
-            .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_btn).await;
+        let sent_btn = seen_btn_lines.lock().unwrap().clone();
+        assert!(!sent_btn.iter().any(|l| l.starts_with("PRIVMSG #BTN")));
+        assert!(sent_btn.iter().any(|l| l == "QUIT"));
 
-        let sent = seen_client_lines.lock().unwrap().clone();
-        assert!(!sent.iter().any(|l| l.starts_with("PRIVMSG #BTN")));
-        assert!(sent.iter().any(|l| l == "QUIT"));
+        // PTP remains connected and can still receive valid email-authorized replies.
+        let ok_ptp = engine_ref.send_irc_reply(
+            "ptp",
+            "#PTP",
+            vec!["verified reply".into()],
+            &[],
+            EmailBridgeReplyProof {
+                email_uid: 7,
+                thread_id: "tid-ptp".into(),
+                sender_email: "owner@example.com".into(),
+            },
+        );
+        assert_eq!(ok_ptp, Ok(1));
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if seen_ptp_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "PRIVMSG #PTP :verified reply")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for PTP reply"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_ptp).await;
     }
 
     #[tokio::test]
@@ -3962,5 +4250,226 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no spurious announcements should be emitted");
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn sasl_waits_for_903_before_cap_end_and_handles_904_and_cap_nak() {
+        use monarr_core::SecretString;
+
+        // 1) SASL 903 flow: CAP END must ONLY be sent after 903, and JOIN after 001.
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let seen_ok = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ok_clone = Arc::clone(&seen_ok);
+
+        let srv_ok = tokio::spawn(async move {
+            let (socket, _) = listener_ok.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_ok_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * ACK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE PLAIN" {
+                    w.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line.starts_with("AUTHENTICATE ") && line != "AUTHENTICATE PLAIN" {
+                    w.write_all(b":irc.test 903 nick :SASL authentication successful\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "CAP END" {
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_ok = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_ok".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_ok.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("p1")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan".into()],
+                    reconnect_delay_secs: 1,
+                    max_reconnect_delay_secs: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_ok = CancellationToken::new();
+        let eng_ok_ref = eng_ok.clone();
+        let c_ok = cancel_ok.clone();
+        let t_ok = tokio::spawn(async move { eng_ok.run(c_ok).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_ok.lock().unwrap().iter().any(|l| l == "JOIN #chan") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for SASL 903 JOIN");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(eng_ok_ref.status_snapshot()["networks"][0]["connected"], true);
+        let lines_ok = seen_ok.lock().unwrap().clone();
+        let auth_pos = lines_ok
+            .iter()
+            .position(|l| l.starts_with("AUTHENTICATE ") && l != "AUTHENTICATE PLAIN")
+            .unwrap();
+        let cap_end_pos = lines_ok.iter().position(|l| l == "CAP END").unwrap();
+        let join_pos = lines_ok.iter().position(|l| l == "JOIN #chan").unwrap();
+        assert!(auth_pos < cap_end_pos && cap_end_pos < join_pos);
+        cancel_ok.cancel();
+        let _ = t_ok.await;
+        let _ = srv_ok.await;
+
+        // 2) SASL 904 fail -> disconnects without sending CAP END or JOIN.
+        let listener_fail = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_fail = listener_fail.local_addr().unwrap();
+        let seen_fail = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_fail_clone = Arc::clone(&seen_fail);
+
+        let srv_fail = tokio::spawn(async move {
+            let (socket, _) = listener_fail.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_fail_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * ACK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE PLAIN" {
+                    w.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line.starts_with("AUTHENTICATE ") && line != "AUTHENTICATE PLAIN" {
+                    w.write_all(b":irc.test 904 nick :SASL authentication failed\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_fail = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_fail".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_fail.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("bad")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan".into()],
+                    reconnect_delay_secs: 5,
+                    max_reconnect_delay_secs: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_fail = CancellationToken::new();
+        let eng_fail_ref = eng_fail.clone();
+        let c_fail = cancel_fail.clone();
+        let t_fail = tokio::spawn(async move { eng_fail.run(c_fail).await });
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_fail.lock().unwrap().iter().any(|l| l == "QUIT") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2, "timed out waiting for SASL 904 QUIT");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let snap_fail = eng_fail_ref.status_snapshot();
+        assert!(snap_fail["networks"][0]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("904"));
+        let lines_fail = seen_fail.lock().unwrap().clone();
+        assert!(!lines_fail.iter().any(|l| l == "CAP END"));
+        assert!(!lines_fail.iter().any(|l| l.starts_with("JOIN ")));
+        cancel_fail.cancel();
+        let _ = t_fail.await;
+        let _ = srv_fail.await;
+
+        // 3) CAP * NAK -> ends capability negotiation cleanly and finishes registration.
+        let listener_nak = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_nak = listener_nak.local_addr().unwrap();
+        let seen_nak = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_nak_clone = Arc::clone(&seen_nak);
+
+        let srv_nak = tokio::spawn(async move {
+            let (socket, _) = listener_nak.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_nak_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * NAK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "CAP END" {
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_nak = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_nak".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_nak.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("p1")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan".into()],
+                    reconnect_delay_secs: 1,
+                    max_reconnect_delay_secs: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_nak = CancellationToken::new();
+        let c_nak = cancel_nak.clone();
+        let t_nak = tokio::spawn(async move { eng_nak.run(c_nak).await });
+
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_nak.lock().unwrap().iter().any(|l| l == "JOIN #chan") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline3, "timed out waiting for CAP NAK JOIN");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_nak.lock().unwrap().iter().any(|l| l == "CAP END"));
+        cancel_nak.cancel();
+        let _ = t_nak.await;
+        let _ = srv_nak.await;
     }
 }

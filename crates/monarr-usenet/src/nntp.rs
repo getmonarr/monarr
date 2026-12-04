@@ -354,57 +354,54 @@ impl NntpClient {
         let mut out = Vec::new();
         let mut line_buf = Vec::with_capacity(256);
 
-        timeout(IO_TIMEOUT, async {
-            loop {
-                let buf = self.reader.fill_buf().await?;
-                if buf.is_empty() {
-                    return Err(NntpError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "NNTP connection closed before '.' terminator",
-                    )));
-                }
-                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    if out.len() + line_buf.len() + pos + 1 > MAX_SEGMENT_BYTES {
-                        return Err(NntpError::SegmentTooLarge {
-                            max_bytes: MAX_SEGMENT_BYTES,
-                        });
-                    }
-                    line_buf.extend_from_slice(&buf[..pos]);
-                    self.reader.consume(pos + 1);
-
-                    let line = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
-                    if line == b"." {
-                        break;
-                    }
-                    let unstuffed = dot_unstuff_line(line);
-                    if out.len() + unstuffed.len() + 1 > MAX_SEGMENT_BYTES {
-                        return Err(NntpError::SegmentTooLarge {
-                            max_bytes: MAX_SEGMENT_BYTES,
-                        });
-                    }
-                    out.extend_from_slice(unstuffed);
-                    out.push(b'\n');
-                    line_buf.clear();
-                } else {
-                    if out.len() + line_buf.len() + buf.len() > MAX_SEGMENT_BYTES {
-                        return Err(NntpError::SegmentTooLarge {
-                            max_bytes: MAX_SEGMENT_BYTES,
-                        });
-                    }
-                    line_buf.extend_from_slice(buf);
-                    let len = buf.len();
-                    self.reader.consume(len);
-                }
+        loop {
+            let buf = timeout(IO_TIMEOUT, self.reader.fill_buf())
+                .await
+                .map_err(|_| {
+                    NntpError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "NNTP body read idle timed out",
+                    ))
+                })??;
+            if buf.is_empty() {
+                return Err(NntpError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "NNTP connection closed before '.' terminator",
+                )));
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| {
-            NntpError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "NNTP body read timed out",
-            ))
-        })??;
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if out.len() + line_buf.len() + pos + 1 > MAX_SEGMENT_BYTES {
+                    return Err(NntpError::SegmentTooLarge {
+                        max_bytes: MAX_SEGMENT_BYTES,
+                    });
+                }
+                line_buf.extend_from_slice(&buf[..pos]);
+                self.reader.consume(pos + 1);
+
+                let line = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
+                if line == b"." {
+                    break;
+                }
+                let unstuffed = dot_unstuff_line(line);
+                if out.len() + unstuffed.len() + 1 > MAX_SEGMENT_BYTES {
+                    return Err(NntpError::SegmentTooLarge {
+                        max_bytes: MAX_SEGMENT_BYTES,
+                    });
+                }
+                out.extend_from_slice(unstuffed);
+                out.push(b'\n');
+                line_buf.clear();
+            } else {
+                if out.len() + line_buf.len() + buf.len() > MAX_SEGMENT_BYTES {
+                    return Err(NntpError::SegmentTooLarge {
+                        max_bytes: MAX_SEGMENT_BYTES,
+                    });
+                }
+                line_buf.extend_from_slice(buf);
+                let len = buf.len();
+                self.reader.consume(len);
+            }
+        }
 
         Ok(out)
     }

@@ -51,6 +51,9 @@ pub struct NzbDocument {
     pub total_bytes: u64,
 }
 
+pub const MAX_NZB_FILES: usize = 10_000;
+pub const MAX_NZB_SEGMENTS: usize = 250_000;
+
 pub fn parse_nzb_bytes(raw: &[u8]) -> Result<NzbDocument> {
     let xml = yenc::decode_utf8_or_latin1(raw);
     parse_nzb(&xml)
@@ -61,6 +64,7 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
     reader.config_mut().trim_text(true);
 
     let mut files = Vec::new();
+    let mut total_segments = 0usize;
     let mut cur_file: Option<NzbFile> = None;
     let mut cur_seg: Option<NzbSegment> = None;
     let mut cur_tag = String::new();
@@ -73,6 +77,11 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 cur_tag = tag.clone();
                 if tag == "file" {
+                    if files.len() >= MAX_NZB_FILES {
+                        return Err(MonarrError::Parse(format!(
+                            "NZB exceeds maximum file cap ({MAX_NZB_FILES})"
+                        )));
+                    }
                     let mut subject = String::new();
                     let mut poster = String::new();
                     for attr in e.attributes().flatten() {
@@ -98,6 +107,12 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                 } else if tag == "group" {
                     group_buf.clear();
                 } else if tag == "segment" {
+                    if total_segments >= MAX_NZB_SEGMENTS {
+                        return Err(MonarrError::Parse(format!(
+                            "NZB exceeds maximum segment cap ({MAX_NZB_SEGMENTS})"
+                        )));
+                    }
+                    total_segments += 1;
                     let mut number = 0u32;
                     let mut bytes = 0u64;
                     for attr in e.attributes().flatten() {
@@ -163,6 +178,11 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                     }
                 } else if tag == "file" {
                     if let Some(mut f) = cur_file.take() {
+                        if files.len() >= MAX_NZB_FILES {
+                            return Err(MonarrError::Parse(format!(
+                                "NZB exceeds maximum file cap ({MAX_NZB_FILES})"
+                            )));
+                        }
                         f.segments.sort_by_key(|s| s.number);
                         files.push(f);
                     }
@@ -179,8 +199,7 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
     let total_bytes = files
         .iter()
         .flat_map(|f| f.segments.iter())
-        .map(|s| s.bytes)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
     Ok(NzbDocument { files, total_bytes })
 }
 
@@ -299,6 +318,59 @@ struct JobRecord {
     job_cancel: CancellationToken,
     done_notify: Arc<Notify>,
     active: bool,
+}
+
+fn normalize_with_existing_prefix(path: &Path) -> PathBuf {
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        if cur.exists() {
+            if let Ok(mut base) = std::fs::canonicalize(cur) {
+                for comp in tail.into_iter().rev() {
+                    base.push(comp);
+                }
+                return base;
+            }
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+}
+
+fn confine_save_path(download_dir: &Path, requested: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    for comp in requested.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(MonarrError::Policy(format!(
+                "usenet save_path '{}' must not contain '..' traversal",
+                requested.display()
+            )));
+        }
+    }
+
+    let joined = if requested.is_relative() {
+        download_dir.join(requested)
+    } else {
+        requested.to_path_buf()
+    };
+
+    let norm_root = normalize_with_existing_prefix(download_dir);
+    let norm_target = normalize_with_existing_prefix(&joined);
+    if !norm_target.starts_with(&norm_root) {
+        return Err(MonarrError::Policy(format!(
+            "usenet save_path '{}' escapes configured download_dir '{}'",
+            requested.display(),
+            download_dir.display()
+        )));
+    }
+    Ok(norm_target)
 }
 
 fn part_file_path(
@@ -467,6 +539,11 @@ impl TransferBackend for UsenetEngine {
             })
             .collect();
 
+        let save_path = match req.save_path {
+            Some(ref p) => confine_save_path(&self.cfg.download_dir, p)?,
+            None => self.cfg.download_dir.clone(),
+        };
+
         let info = TransferInfo {
             id: id.clone(),
             info_hash: id.clone(),
@@ -486,9 +563,7 @@ impl TransferBackend for UsenetEngine {
             )),
             category: req.category,
             tags: req.tags,
-            save_path: req
-                .save_path
-                .unwrap_or_else(|| self.cfg.download_dir.clone()),
+            save_path,
             total_bytes: doc.total_bytes,
             downloaded_bytes: 0,
             uploaded_bytes: 0,
@@ -937,7 +1012,7 @@ async fn download_and_decode_segment(
     message_id: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<SegmentTaskResult>> {
-    let mut last_err: Option<NntpError> = None;
+    let mut last_err: Option<MonarrError> = None;
 
     for server in servers {
         if cancel.is_cancelled() {
@@ -945,14 +1020,25 @@ async fn download_and_decode_segment(
         }
         match server.fetch_body_with_cancel(message_id, cancel).await {
             Ok(None) => return Ok(None),
-            Ok(Some(raw_body)) => {
-                let decoded = decode_yenc_segment(&raw_body)?;
-                return Ok(Some(SegmentTaskResult {
-                    file_idx,
-                    seg_idx,
-                    decoded,
-                }));
-            }
+            Ok(Some(raw_body)) => match decode_yenc_segment(&raw_body) {
+                Ok(decoded) => {
+                    return Ok(Some(SegmentTaskResult {
+                        file_idx,
+                        seg_idx,
+                        decoded,
+                    }));
+                }
+                Err(e) => {
+                    debug!(
+                        server = %server.cfg.name,
+                        priority = server.cfg.priority,
+                        message_id = %message_id,
+                        error = %e,
+                        "yEnc decode failed; trying backup NNTP server if available"
+                    );
+                    last_err = Some(e);
+                }
+            },
             Err(NntpError::ArticleNotFound(id)) => {
                 debug!(
                     server = %server.cfg.name,
@@ -960,7 +1046,7 @@ async fn download_and_decode_segment(
                     message_id = %id,
                     "NNTP 430 article not found; failing over to next server"
                 );
-                last_err = Some(NntpError::ArticleNotFound(id));
+                last_err = Some(MonarrError::from(NntpError::ArticleNotFound(id)));
             }
             Err(e) => {
                 debug!(
@@ -969,17 +1055,15 @@ async fn download_and_decode_segment(
                     error = %e,
                     "NNTP fetch error; trying next server if available"
                 );
-                last_err = Some(e);
+                last_err = Some(MonarrError::from(e));
             }
         }
     }
 
-    Err(last_err
-        .map(MonarrError::from)
-        .unwrap_or_else(|| MonarrError::Transfer {
-            backend: "usenet".into(),
-            message: format!("all NNTP servers failed for <{message_id}>"),
-        }))
+    Err(last_err.unwrap_or_else(|| MonarrError::Transfer {
+        backend: "usenet".into(),
+        message: format!("all NNTP servers failed for <{message_id}>"),
+    }))
 }
 
 async fn cleanup_job_files(paths: &[(PathBuf, PathBuf)], delete_policy: DeletePolicy) {
@@ -1906,5 +1990,123 @@ mod tests {
         mod_cancel.cancel();
         stop.cancel();
         let _ = mod_handle.await;
+    }
+
+    #[test]
+    fn parse_nzb_enforces_caps_and_saturates_total_bytes() {
+        // Saturating total_bytes avoids u64 overflow panic.
+        let overflow_xml = format!(
+            r#"<nzb><file subject="a"><segments>
+                <segment bytes="{}" number="1">s1@test</segment>
+                <segment bytes="10" number="2">s2@test</segment>
+            </segments></file></nzb>"#,
+            u64::MAX
+        );
+        let doc = parse_nzb(&overflow_xml).unwrap();
+        assert_eq!(doc.total_bytes, u64::MAX);
+
+        // Exceeding MAX_NZB_FILES is rejected cleanly.
+        let mut too_many_files = String::from("<nzb>");
+        for i in 0..=MAX_NZB_FILES {
+            too_many_files.push_str(&format!(
+                r#"<file subject="f{i}"><segments><segment bytes="1" number="1">id{i}@t</segment></segments></file>"#
+            ));
+        }
+        too_many_files.push_str("</nzb>");
+        let err = parse_nzb(&too_many_files).unwrap_err();
+        assert!(err.to_string().contains("maximum file cap"));
+    }
+
+    #[tokio::test]
+    async fn add_transfer_confines_save_path_within_download_dir() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let cfg = UsenetConfig {
+            download_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = UsenetEngine::new(cfg);
+        let nzb = make_nzb("Test", &[(1, 4, "s1@test")]);
+
+        // Traversal and outside absolute path are rejected.
+        for bad in [
+            PathBuf::from("../outside"),
+            outside.path().to_path_buf(),
+        ] {
+            let err = engine
+                .add_transfer(AddTransferRequest {
+                    source: TransferSource::NzbBytes(nzb.clone()),
+                    save_path: Some(bad),
+                    category: None,
+                    tags: Vec::new(),
+                    paused: true,
+                    skip_hash_check: false,
+                    preferred_backend: None,
+                    tracker_hint: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)), "expected Policy error, got {err}");
+        }
+
+        // Relative subdirectory inside download_dir succeeds and resolves inside download_dir.
+        let ok = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb),
+                save_path: Some(PathBuf::from("movies/sub")),
+                category: None,
+                tags: Vec::new(),
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+        let expected_prefix = normalize_with_existing_prefix(dir.path());
+        assert!(ok.save_path.starts_with(&expected_prefix));
+    }
+
+    #[tokio::test]
+    async fn download_and_decode_segment_fails_over_on_corrupt_yenc() {
+        let mut articles_primary = HashMap::new();
+        articles_primary.insert("seg1@test".to_string(), b"not-valid-yenc-payload\r\n".to_vec());
+        let (p1, _calls1, _c1, stop1) = spawn_mock_nntp_server(articles_primary, None).await;
+
+        let mut articles_backup = HashMap::new();
+        let good_part = make_yenc_part("ok.bin", 4, 1, 1, 1, b"GOOD");
+        articles_backup.insert("seg1@test".to_string(), good_part);
+        let (p2, _calls2, _c2, stop2) = spawn_mock_nntp_server(articles_backup, None).await;
+
+        let s1 = Arc::new(ServerPool::new(NntpServerConfig {
+            name: "primary".into(),
+            host: "127.0.0.1".into(),
+            port: p1,
+            use_tls: false,
+            username: Some("user".into()),
+            password: Some(monarr_core::SecretString::new("pass")),
+            connections: 1,
+            priority: 0,
+        }));
+        let s2 = Arc::new(ServerPool::new(NntpServerConfig {
+            name: "backup".into(),
+            host: "127.0.0.1".into(),
+            port: p2,
+            use_tls: false,
+            username: Some("user".into()),
+            password: Some(monarr_core::SecretString::new("pass")),
+            connections: 1,
+            priority: 1,
+        }));
+
+        let cancel = CancellationToken::new();
+        let res = download_and_decode_segment(&[s1, s2], 0, 0, "seg1@test", &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.decoded.data, b"GOOD");
+
+        stop1.cancel();
+        stop2.cancel();
     }
 }

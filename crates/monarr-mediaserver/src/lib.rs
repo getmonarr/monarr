@@ -14,13 +14,17 @@ use monarr_core::config::{HwAccelMode, MediaServerConfig};
 use monarr_core::{CatalogItem, Module, ModuleId, MonarrError, Result};
 use monarr_db::{Database, MediaFileEntry, WatchProgressRow};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::SeekFrom;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use subtitles::{discover_subtitles, load_subtitle_as_vtt, SubtitleTrackInfo};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const JELLYFIN_TICKS_PER_SEC: f64 = 10_000_000.0;
 
@@ -30,6 +34,7 @@ pub struct MediaServerEngine {
     db: Database,
     http: reqwest::Client,
     hls: Arc<HlsSessionManager>,
+    auth_tokens: Arc<HashMap<String, Option<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +43,7 @@ pub struct MediaServerStatus {
     pub web_player_enabled: bool,
     pub jellyfin_compat_enabled: bool,
     pub dlna_enabled: bool,
+    pub dlna_supported: bool,
     pub hw_accel: HwAccelMode,
     pub indexed_media_files: usize,
 }
@@ -92,12 +98,65 @@ impl MediaServerEngine {
             DEFAULT_MAX_HLS_SESSIONS,
             DEFAULT_HLS_IDLE_TIMEOUT,
         ));
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             cfg,
             db,
-            http: reqwest::Client::new(),
+            http,
             hls,
+            auth_tokens: Arc::new(HashMap::new()),
         }
+    }
+
+    /// Configure a shared server access token (accepts `X-Emby-Token` or `Authorization`).
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into();
+        if !tok.trim().is_empty() {
+            let mut map = (*self.auth_tokens).clone();
+            map.insert(tok, None);
+            self.auth_tokens = Arc::new(map);
+        }
+        self
+    }
+
+    /// Bind an access token strictly to a specific authenticated user ID.
+    pub fn with_user_token(mut self, uid: impl Into<String>, token: impl Into<String>) -> Self {
+        let uid_s = uid.into();
+        let tok = token.into();
+        if !uid_s.trim().is_empty() && !tok.trim().is_empty() {
+            let mut map = (*self.auth_tokens).clone();
+            map.insert(tok, Some(uid_s));
+            self.auth_tokens = Arc::new(map);
+        }
+        self
+    }
+
+    /// Configure multiple user-bound `(uid, token)` pairs.
+    pub fn with_user_tokens<I, U, T>(mut self, pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (U, T)>,
+        U: Into<String>,
+        T: Into<String>,
+    {
+        let mut map = (*self.auth_tokens).clone();
+        for (u, t) in pairs {
+            let uid_s = u.into();
+            let tok = t.into();
+            if !uid_s.trim().is_empty() && !tok.trim().is_empty() {
+                map.insert(tok, Some(uid_s));
+            }
+        }
+        self.auth_tokens = Arc::new(map);
+        self
+    }
+
+    fn has_auth_tokens(&self) -> bool {
+        !self.auth_tokens.is_empty()
     }
 
     /// Override the HLS session manager (primarily for custom `ffmpeg` paths or limits in tests).
@@ -117,6 +176,7 @@ impl MediaServerEngine {
             web_player_enabled: self.cfg.enable_web_player,
             jellyfin_compat_enabled: self.cfg.enable_jellyfin_compat,
             dlna_enabled: self.cfg.enable_dlna,
+            dlna_supported: false,
             hw_accel: self.cfg.hw_accel,
             indexed_media_files: files.len(),
         })
@@ -186,7 +246,15 @@ impl MediaServerEngine {
     pub async fn notify_external_refresh(&self) -> Vec<(String, std::result::Result<u16, String>)> {
         let mut results = Vec::new();
         for wh in &self.cfg.external_webhooks {
-            let mut req = self.http.get(&wh.url);
+            let parsed_url = match validate_webhook_url(&wh.url) {
+                Ok(u) => u,
+                Err(reason) => {
+                    warn!(webhook = %wh.name, error = %reason, "rejected unsafe external webhook URL");
+                    results.push((wh.name.clone(), Err(reason)));
+                    continue;
+                }
+            };
+            let mut req = self.http.get(parsed_url);
             if let Some(tok) = &wh.token {
                 if wh.kind.eq_ignore_ascii_case("plex") {
                     req = req.header("X-Plex-Token", tok.expose_secret());
@@ -283,6 +351,72 @@ fn item_name_for_file(f: &MediaFileEntry, parent: Option<&CatalogItem>) -> Strin
     })
 }
 
+fn is_disallowed_webhook_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()
+}
+
+fn is_disallowed_webhook_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_webhook_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_webhook_ipv4(mapped);
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
+fn validate_webhook_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("malformed webhook URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported webhook URL scheme '{}': only http/https allowed",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("webhook URL missing host".to_string());
+    };
+    let host_unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if is_disallowed_webhook_ip(ip) {
+            return Err(format!(
+                "webhook URL target IP '{ip}' is disallowed (SSRF guard)"
+            ));
+        }
+    } else {
+        let low = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if low.is_empty()
+            || low == "metadata.google.internal"
+            || low == "metadata.goog"
+            || low == "metadata"
+        {
+            return Err(format!(
+                "webhook URL host '{host}' is disallowed (SSRF guard)"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -303,7 +437,7 @@ fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
     Ok(trimmed.to_string())
 }
 
-fn parse_mediabrowser_userid(header_val: &str) -> Option<String> {
+fn parse_mediabrowser_field(header_val: &str, field_name: &str) -> Option<String> {
     let trimmed = header_val.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("mediabrowser ") && !lower.starts_with("emby ") {
@@ -311,9 +445,11 @@ fn parse_mediabrowser_userid(header_val: &str) -> Option<String> {
     }
     for part in trimmed.split(',') {
         let kv = part.trim();
-        let (k, v) = kv.split_once('=')?;
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
         let key_clean = k.split_ascii_whitespace().last().unwrap_or("");
-        if key_clean.eq_ignore_ascii_case("userid") {
+        if key_clean.eq_ignore_ascii_case(field_name) {
             let val = v.trim().trim_matches('"').trim_matches('\'');
             if !val.is_empty() {
                 return Some(val.to_string());
@@ -323,7 +459,48 @@ fn parse_mediabrowser_userid(header_val: &str) -> Option<String> {
     None
 }
 
-fn extract_authenticated_uid(headers: &HeaderMap) -> std::result::Result<Option<String>, Response> {
+fn extract_presented_token(headers: &HeaderMap) -> std::result::Result<Option<String>, Response> {
+    for hname in ["x-emby-token", "x-mediabrowser-token"] {
+        if let Some(val) = headers.get(hname) {
+            let s = val.to_str().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid token header encoding" })),
+                )
+                    .into_response()
+            })?;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    for hname in ["x-emby-authorization", "authorization"] {
+        if let Some(val) = headers.get(hname) {
+            let s = val.to_str().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid authorization header encoding" })),
+                )
+                    .into_response()
+            })?;
+            if let Some(tok) = parse_mediabrowser_field(s, "token") {
+                return Ok(Some(tok));
+            }
+            if hname == "authorization" {
+                if let Some(rest) = s.trim().strip_prefix("Bearer ").or_else(|| s.trim().strip_prefix("bearer ")) {
+                    let tok = rest.trim();
+                    if !tok.is_empty() {
+                        return Ok(Some(tok.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_asserted_uid_headers(headers: &HeaderMap) -> std::result::Result<Option<String>, Response> {
     let mut found: Option<String> = None;
     for hname in ["x-monarr-user", "x-user-id", "x-emby-user-id"] {
         if let Some(val) = headers.get(hname) {
@@ -351,7 +528,7 @@ fn extract_authenticated_uid(headers: &HeaderMap) -> std::result::Result<Option<
 
     for hname in ["x-emby-authorization", "authorization"] {
         if let Some(val) = headers.get(hname).and_then(|v| v.to_str().ok()) {
-            if let Some(raw_uid) = parse_mediabrowser_userid(val) {
+            if let Some(raw_uid) = parse_mediabrowser_field(val, "userid") {
                 let uid = validate_uid(&raw_uid)?;
                 if let Some(ref prev) = found {
                     if prev != &uid {
@@ -371,15 +548,91 @@ fn extract_authenticated_uid(headers: &HeaderMap) -> std::result::Result<Option<
     Ok(found)
 }
 
-fn resolve_effective_uid(headers: &HeaderMap) -> std::result::Result<String, Response> {
-    Ok(extract_authenticated_uid(headers)?.unwrap_or_else(|| "default".to_string()))
+fn verify_token<'a>(
+    srv: &'a MediaServerEngine,
+    presented: &str,
+) -> Option<&'a Option<String>> {
+    let mut matched = None;
+    for (tok, bound_uid) in srv.auth_tokens.iter() {
+        if ct_eq(tok.as_bytes(), presented.as_bytes()) {
+            matched = Some(bound_uid);
+        }
+    }
+    matched
+}
+
+fn extract_authenticated_uid(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+) -> std::result::Result<Option<String>, Response> {
+    let asserted_uid = extract_asserted_uid_headers(headers)?;
+    let presented_tok = extract_presented_token(headers)?;
+
+    if srv.has_auth_tokens() {
+        let Some(tok) = presented_tok else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "authentication token required" })),
+            )
+                .into_response());
+        };
+        let Some(bound_uid) = verify_token(srv, &tok) else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "invalid authentication token" })),
+            )
+                .into_response());
+        };
+        if let Some(expected_uid) = bound_uid {
+            if let Some(ref claimed) = asserted_uid {
+                if claimed != expected_uid {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "asserted user id does not match authenticated token" })),
+                    )
+                        .into_response());
+                }
+            }
+            return Ok(Some(expected_uid.clone()));
+        }
+        return Ok(asserted_uid);
+    }
+
+    // No tokens configured: refuse unauthenticated user-identity assertions so callers
+    // cannot impersonate arbitrary user profiles via forged headers.
+    if asserted_uid.is_some() || presented_tok.is_some() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "verified token or session required before asserting user identity"
+            })),
+        )
+            .into_response());
+    }
+
+    Ok(None)
+}
+
+fn require_authenticated_request(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+) -> std::result::Result<(), Response> {
+    extract_authenticated_uid(srv, headers).map(|_| ())
+}
+
+fn resolve_effective_uid(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+) -> std::result::Result<String, Response> {
+    Ok(extract_authenticated_uid(srv, headers)?.unwrap_or_else(|| "default".to_string()))
 }
 
 fn resolve_profile_for_uid(
+    srv: &MediaServerEngine,
     headers: &HeaderMap,
     requested_profile: Option<String>,
 ) -> std::result::Result<String, Response> {
-    match extract_authenticated_uid(headers)? {
+    match extract_authenticated_uid(srv, headers)? {
         Some(auth_uid) => {
             if let Some(ref req_prof) = requested_profile {
                 if req_prof != &auth_uid {
@@ -459,17 +712,23 @@ async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> Response 
 
 async fn jellyfin_list_items(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     Query(q): Query<ItemsQuery>,
 ) -> Response {
     if !srv.cfg.enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
+    if let Err(resp) = require_authenticated_request(&srv, &headers) {
+        return resp;
+    }
     let files = srv.db.list_media_files(None).await.unwrap_or_default();
     let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
+    let catalog_by_id: HashMap<&str, &CatalogItem> =
+        catalog.iter().map(|c| (c.id.as_str(), c)).collect();
     let items: Vec<serde_json::Value> = files
         .into_iter()
         .filter_map(|f| {
-            let parent = catalog.iter().find(|c| c.id == f.catalog_item_id);
+            let parent = catalog_by_id.get(f.catalog_item_id.as_str()).copied();
             if let Some(ref k) = q.kind {
                 if parent.map(|p| p.kind.as_str()) != Some(k.as_str()) {
                     return None;
@@ -500,6 +759,8 @@ async fn build_resume_items_response(
 ) -> Response {
     let files = srv.db.list_media_files(None).await.unwrap_or_default();
     let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
+    let catalog_by_id: HashMap<&str, &CatalogItem> =
+        catalog.iter().map(|c| (c.id.as_str(), c)).collect();
 
     let mut pairs: Vec<(MediaFileEntry, WatchProgressRow)> = Vec::new();
     for f in files {
@@ -523,7 +784,7 @@ async fn build_resume_items_response(
     let items: Vec<serde_json::Value> = pairs
         .into_iter()
         .map(|(f, progress)| {
-            let parent = catalog.iter().find(|c| c.id == f.catalog_item_id);
+            let parent = catalog_by_id.get(f.catalog_item_id.as_str()).copied();
             let ticks = (progress.position_secs.max(0.0) * JELLYFIN_TICKS_PER_SEC) as i64;
             serde_json::json!({
                 "Id": f.id,
@@ -561,7 +822,7 @@ async fn resume_items_handler(
     if !srv.cfg.enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let profile = match resolve_profile_for_uid(&headers, q.profile) {
+    let profile = match resolve_profile_for_uid(&srv, &headers, q.profile) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -577,7 +838,7 @@ async fn user_resume_items_handler(
     if !srv.cfg.enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let auth_uid = match extract_authenticated_uid(&headers) {
+    let auth_uid = match extract_authenticated_uid(&srv, &headers) {
         Ok(Some(u)) => u,
         Ok(None) => {
             return (
@@ -613,7 +874,7 @@ async fn get_progress_handler(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
-    let profile = match resolve_profile_for_uid(&headers, q.profile) {
+    let profile = match resolve_profile_for_uid(&srv, &headers, q.profile) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -638,7 +899,7 @@ async fn update_progress_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ProgressUpdate>,
 ) -> Response {
-    let profile_name = match resolve_profile_for_uid(&headers, body.profile_name) {
+    let profile_name = match resolve_profile_for_uid(&srv, &headers, body.profile_name) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -671,7 +932,7 @@ async fn jellyfin_playing_progress_handler(
     if !srv.cfg.enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let profile_name = match resolve_profile_for_uid(&headers, body.profile_name) {
+    let profile_name = match resolve_profile_for_uid(&srv, &headers, body.profile_name) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -729,10 +990,24 @@ fn subtitle_track_infos(id: &str, tracks: &[subtitles::SubtitleTrack]) -> Vec<Su
         .collect()
 }
 
+fn build_response(builder: axum::http::response::Builder, body: Body) -> Response {
+    builder.body(body).unwrap_or_else(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to build response: {e}") })),
+        )
+            .into_response()
+    })
+}
+
 async fn list_subtitles_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_authenticated_request(&srv, &headers) {
+        return resp;
+    }
     let Ok(Some(file_entry)) = srv.db.get_media_file(&id).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -757,8 +1032,12 @@ async fn list_subtitles_handler(
 
 async fn serve_subtitle_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath((id, index)): AxumPath<(String, usize)>,
 ) -> Response {
+    if let Err(resp) = require_authenticated_request(&srv, &headers) {
+        return resp;
+    }
     let Ok(Some(file_entry)) = srv.db.get_media_file(&id).await else {
         return (StatusCode::NOT_FOUND, "media file not found").into_response();
     };
@@ -771,11 +1050,12 @@ async fn serve_subtitle_handler(
     };
     let loaded = tokio::task::spawn_blocking(move || load_subtitle_as_vtt(&track)).await;
     match loaded {
-        Ok(Ok(vtt)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
-            .body(Body::from(vtt))
-            .unwrap(),
+        Ok(Ok(vtt)) => build_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+            Body::from(vtt),
+        ),
         Ok(Err(MonarrError::NotFound(m))) => (StatusCode::NOT_FOUND, m).into_response(),
         Ok(Err(MonarrError::Policy(m))) => (StatusCode::PAYLOAD_TOO_LARGE, m).into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -789,16 +1069,16 @@ async fn media_info_handler(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
+    let profile = match resolve_profile_for_uid(&srv, &headers, q.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let Ok(Some(file_entry)) = srv.db.get_media_file(&id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "media file not found" })),
         )
             .into_response();
-    };
-    let profile = match resolve_profile_for_uid(&headers, q.profile) {
-        Ok(p) => p,
-        Err(resp) => return resp,
     };
     let progress = srv.db.get_watch_progress(&id, &profile).await.ok().flatten();
     let path = file_entry.path.clone();
@@ -837,7 +1117,7 @@ async fn hls_start_handler(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let uid = match resolve_effective_uid(&headers) {
+    let uid = match resolve_effective_uid(&srv, &headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -848,7 +1128,7 @@ async fn hls_start_handler(
         )
             .into_response();
     };
-    if !file_entry.path.exists() {
+    if !matches!(tokio::fs::try_exists(&file_entry.path).await, Ok(true)) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "media file missing on disk" })),
@@ -900,7 +1180,7 @@ async fn serve_hls_segment(
     id: &str,
     segment: &str,
 ) -> Response {
-    let uid = match resolve_effective_uid(headers) {
+    let uid = match resolve_effective_uid(srv, headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -910,10 +1190,13 @@ async fn serve_hls_segment(
         Err(e) => return hls_err_response(e),
     };
 
-    if segment == "master.m3u8" && !seg_path.exists() && still_running {
+    if segment == "master.m3u8"
+        && !matches!(tokio::fs::try_exists(&seg_path).await, Ok(true))
+        && still_running
+    {
         for _ in 0..25 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if seg_path.exists() {
+            if matches!(tokio::fs::try_exists(&seg_path).await, Ok(true)) {
                 break;
             }
         }
@@ -930,7 +1213,7 @@ async fn list_hls_sessions_handler(
     State(srv): State<MediaServerEngine>,
     headers: HeaderMap,
 ) -> Response {
-    let uid = match resolve_effective_uid(&headers) {
+    let uid = match resolve_effective_uid(&srv, &headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -947,7 +1230,7 @@ async fn inspect_hls_session_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    let uid = match resolve_effective_uid(&headers) {
+    let uid = match resolve_effective_uid(&srv, &headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -963,7 +1246,7 @@ async fn seek_hls_session_handler(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<SeekRequest>,
 ) -> Response {
-    let uid = match resolve_effective_uid(&headers) {
+    let uid = match resolve_effective_uid(&srv, &headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -995,7 +1278,7 @@ async fn terminate_hls_session_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    let uid = match resolve_effective_uid(&headers) {
+    let uid = match resolve_effective_uid(&srv, &headers) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -1058,6 +1341,9 @@ async fn stream_media_handler(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(resp) = require_authenticated_request(&srv, &headers) {
+        return resp;
+    }
     let Ok(Some(file_entry)) = srv.db.get_media_file(&id).await else {
         return (StatusCode::NOT_FOUND, "media file not found").into_response();
     };
@@ -1153,33 +1439,23 @@ fn mime_for_path(path: &Path) -> &'static str {
 }
 
 fn stream_file_region(file: tokio::fs::File, limit: u64) -> Body {
-    let stream = futures::stream::try_unfold((file, limit), |(mut f, rem)| async move {
-        if rem == 0 {
-            return Ok::<_, std::io::Error>(None);
-        }
-        let to_read = (rem as usize).min(64 * 1024);
-        let mut buf = vec![0u8; to_read];
-        let n = f.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.truncate(n);
-        Ok(Some((bytes::Bytes::from(buf), (f, rem - n as u64))))
-    });
-    Body::from_stream(stream)
+    Body::from_stream(ReaderStream::with_capacity(file.take(limit), 64 * 1024))
 }
 
 async fn serve_range_file(
     path: &Path,
     range_hdr: Option<&axum::http::HeaderValue>,
 ) -> Result<Response> {
-    if !path.exists() {
-        return Err(MonarrError::NotFound(format!(
-            "file '{}' missing on disk",
-            path.display()
-        )));
-    }
-    let mut f = tokio::fs::File::open(path).await?;
+    let mut f = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MonarrError::NotFound(format!(
+                "file '{}' missing on disk",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let total_len = f.metadata().await?.len();
     let mime = mime_for_path(path);
 
@@ -1189,36 +1465,39 @@ async fn serve_range_file(
                 let chunk_len = end - start + 1;
                 f.seek(SeekFrom::Start(start)).await?;
 
-                return Ok(Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, mime)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_LENGTH, chunk_len.to_string())
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {start}-{end}/{total_len}"),
-                    )
-                    .body(stream_file_region(f, chunk_len))
-                    .unwrap());
+                return Ok(build_response(
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total_len}"),
+                        ),
+                    stream_file_region(f, chunk_len),
+                ));
             }
             ParsedByteRange::Unsatisfiable => {
-                return Ok(Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
-                    .body(Body::empty())
-                    .unwrap());
+                return Ok(build_response(
+                    Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{total_len}")),
+                    Body::empty(),
+                ));
             }
             ParsedByteRange::Ignore => {}
         }
     }
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, total_len.to_string())
-        .body(stream_file_region(f, total_len))
-        .unwrap())
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_len.to_string()),
+        stream_file_region(f, total_len),
+    ))
 }
 
 #[async_trait]
@@ -1237,6 +1516,14 @@ impl Module for MediaServerEngine {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         debug!(server = %self.cfg.server_name, "media server module active");
+        if self.cfg.enable_dlna {
+            warn!(
+                server = %self.cfg.server_name,
+                dlna_enabled = true,
+                dlna_supported = false,
+                "enable_dlna=true is configured, but DLNA SSDP/SOAP discovery is not yet supported"
+            );
+        }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             tokio::select! {
@@ -1318,7 +1605,7 @@ mod tests {
         seed_media_item(&db, "cat1", "Demo Film", "mf1", video, 20, 1).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // Check Jellyfin-compatible Public Info endpoint.
         let res_info = app
@@ -1386,7 +1673,7 @@ mod tests {
         .await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // Full-file 200 OK stream without Range header
         let full_res = app
@@ -1447,7 +1734,7 @@ mod tests {
         seed_media_item(&db, "c3", "Done Movie", "mf3", v3, 1, 12).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // Missing progress returns 404.
         let missing = app
@@ -1579,8 +1866,8 @@ mod tests {
         assert_eq!(limited_default_json["TotalRecordCount"], 1);
         assert_eq!(limited_default_json["Items"][0]["Id"], "mf2");
 
-        // Post progress as authenticated user alice and query /Users/alice/Items/Resume
-        let alice_p = app
+        // Unauthenticated x-monarr-user header must be rejected (cannot impersonate alice).
+        let spoof_p = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -1595,13 +1882,33 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(spoof_p.status(), StatusCode::UNAUTHORIZED);
+
+        // Post progress as authenticated user alice (with verified token) and query /Users/alice/Items/Resume
+        let authed_app = srv.with_user_token("alice", "alice-tok").router();
+        let alice_p = authed_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/progress/mf1")
+                    .header("x-emby-token", "alice-tok")
+                    .header("x-monarr-user", "alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"position_secs": 300.0, "duration_secs": 3600.0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(alice_p.status(), StatusCode::OK);
 
-        let limited = app
+        let limited = authed_app
             .oneshot(
                 Request::builder()
                     .uri("/Users/alice/Items/Resume?limit=1")
-                    .header("x-monarr-user", "alice")
+                    .header("x-emby-token", "alice-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1628,7 +1935,7 @@ mod tests {
         seed_media_item(&db, "cjf", "Jellyfin Movie", "mf_jf", v1, 1, 20).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // 125.5 seconds = 1_255_000_000 ticks; 1000s = 10_000_000_000 ticks
         let res = app
@@ -1688,7 +1995,7 @@ mod tests {
         seed_media_item(&db, "c_sub", "Film 2025", "mf_sub", video, 11, 30).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // GET /Videos/mf_sub/subtitles
         let list_res = app
@@ -1929,7 +2236,7 @@ mod tests {
         seed_media_item(&db, "cat_r", "RangeTest", "mf_rng", media_path, 16, 1).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
-        let app = srv.router();
+        let app = srv.clone().router();
 
         // Suffix -0 -> 416 with Content-Range: bytes */16 (no integer underflow panic)
         let r_zero = app
@@ -2104,17 +2411,22 @@ mod tests {
             hls_base.path(),
         ));
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
-            .with_hls_manager(hls_mgr.clone());
+            .with_hls_manager(hls_mgr.clone())
+            .with_user_token("alice", "alice-tok")
+            .with_user_token("bob", "bob-tok");
         let app = srv.router();
 
-        // Alice starts an HLS playback session
+        // Alice starts an HLS playback session (authenticated via MediaBrowser Token= + UserId=)
         let start_a = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/Videos/mf_iso/hls/start")
-                    .header("x-monarr-user", "alice")
+                    .header(
+                        "authorization",
+                        r#"MediaBrowser Client="Test", Token="alice-tok", UserId="alice""#,
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2130,13 +2442,28 @@ mod tests {
         let alice_sid = start_a_json["session_id"].as_str().unwrap().to_string();
         assert_eq!(start_a_json["owner_uid"], "alice");
 
+        // Bob cannot impersonate Alice by pairing Bob's token with x-monarr-user: alice
+        let spoof_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hls/sessions")
+                    .header("x-emby-token", "bob-tok")
+                    .header("x-monarr-user", "alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof_a.status(), StatusCode::FORBIDDEN);
+
         // Bob cannot see Alice's session in /hls/sessions or /Sessions
         let list_bob = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/hls/sessions")
-                    .header("x-monarr-user", "bob")
+                    .header("x-emby-token", "bob-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2180,7 +2507,7 @@ mod tests {
                     Request::builder()
                         .method(method)
                         .uri(&uri)
-                        .header("x-monarr-user", "bob")
+                        .header("x-emby-token", "bob-tok")
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(body)
                         .unwrap(),
@@ -2200,7 +2527,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/Videos/mf_iso/hls/master.m3u8")
-                    .header("x-monarr-user", "bob")
+                    .header("x-emby-token", "bob-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2214,7 +2541,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/Users/alice/Items/Resume")
-                    .header("x-monarr-user", "bob")
+                    .header("x-emby-token", "bob-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2239,7 +2566,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/progress/mf_iso?profile=alice")
-                    .header("x-monarr-user", "bob")
+                    .header("x-emby-token", "bob-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2254,7 +2581,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/hls/sessions/{alice_sid}/seek"))
-                    .header("x-monarr-user", "alice")
+                    .header("x-emby-token", "alice-tok")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"position_secs": 45.0}"#))
                     .unwrap(),
@@ -2276,7 +2603,7 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri(format!("/hls/sessions/{new_alice_sid}"))
-                    .header("x-monarr-user", "alice")
+                    .header("x-emby-token", "alice-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2285,5 +2612,107 @@ mod tests {
         assert_eq!(term_a.status(), StatusCode::OK);
 
         hls_mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn enforces_auth_on_stream_subtitles_and_items_when_tokens_configured() {
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("auth_movie.mp4");
+        let sub = dir.path().join("auth_movie.en.srt");
+        std::fs::write(&video, b"0123456789").unwrap();
+        std::fs::write(&sub, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_auth", "Auth Movie", "mf_auth", video, 10, 77).await;
+
+        let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_auth_token("shared-secret");
+        let app = srv.router();
+
+        for uri in [
+            "/Videos/mf_auth/stream",
+            "/stream/mf_auth",
+            "/Videos/mf_auth/subtitles",
+            "/Videos/mf_auth/subtitles/0",
+            "/Items",
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "expected 401 for {uri}");
+
+            let forged_header = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-monarr-user", "admin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                forged_header.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 when forging user header without token for {uri}"
+            );
+
+            let ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-emby-token", "shared-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK, "expected 200 with valid token for {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_external_refresh_rejects_ssrf_targets_and_dlna_reports_unsupported() {
+        use monarr_core::config::ExternalMediaWebhook;
+
+        let db = Database::open_in_memory().unwrap();
+        let cfg = MediaServerConfig {
+            enable_dlna: true,
+            external_webhooks: vec![
+                ExternalMediaWebhook {
+                    name: "aws-meta".into(),
+                    kind: "jellyfin".into(),
+                    url: "http://169.254.169.254/latest/meta-data/".into(),
+                    token: None,
+                },
+                ExternalMediaWebhook {
+                    name: "local-file".into(),
+                    kind: "plex".into(),
+                    url: "file:///etc/passwd".into(),
+                    token: None,
+                },
+                ExternalMediaWebhook {
+                    name: "bad-url".into(),
+                    kind: "jellyfin".into(),
+                    url: "not a valid url".into(),
+                    token: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let srv = MediaServerEngine::new(cfg, db);
+        let st = srv.status().await.unwrap();
+        assert!(st.dlna_enabled);
+        assert!(!st.dlna_supported);
+
+        let outcomes = srv.notify_external_refresh().await;
+        assert_eq!(outcomes.len(), 3);
+        for (name, res) in outcomes {
+            assert!(res.is_err(), "expected SSRF rejection for {name}, got {res:?}");
+        }
     }
 }

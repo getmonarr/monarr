@@ -29,6 +29,8 @@ REPO_DIR = os.environ.get("REPO_DIR", "/home/agent/repo")
 WORKTREE_ROOT = os.environ.get("WORKTREE_ROOT", "/home/agent/worktrees")
 DEFAULT_DIAGNOSE_MODEL = os.environ.get("DIAGNOSE_MODEL", "gemini-4-hydrogen-medium")
 DEFAULT_REPAIR_MODEL = os.environ.get("REPAIR_MODEL", "gemini-4-neon-medium")
+DEFAULT_DIAGNOSE_FALLBACK_MODEL = os.environ.get("DIAGNOSE_FALLBACK_MODEL", "").strip()
+DEFAULT_REPAIR_FALLBACK_MODEL = os.environ.get("REPAIR_FALLBACK_MODEL", "").strip()
 DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 TV_GATEWAY_URL = os.environ.get("TV_GATEWAY_URL", "http://127.0.0.1:8765").rstrip("/")
 MONARR_STATUS_URL = os.environ.get("MONARR_STATUS_URL", "http://127.0.0.1:8787/api/v1/status").strip()
@@ -607,6 +609,84 @@ def health_payload():
     }
 
 
+_RATE_LIMIT_429_RE = re.compile(
+    r"resource_exhausted|error_code\s*[:=]\s*429|\b(?:http|status|code)\s*[:=]?\s*429\b|\b429\b[^0-9]*too\s+many\s+requests",
+    re.IGNORECASE,
+)
+
+
+def looks_like_rate_limit_429(text):
+    return bool(_RATE_LIMIT_429_RE.search(text or ""))
+
+
+def pick_agy_fallback_model(primary_model, mode, cfg):
+    if mode == "repair":
+        explicit = (cfg.get("repair_fallback_model") or DEFAULT_REPAIR_FALLBACK_MODEL or "").strip()
+    else:
+        explicit = (cfg.get("diagnose_fallback_model") or DEFAULT_DIAGNOSE_FALLBACK_MODEL or "").strip()
+    if explicit and explicit != primary_model:
+        return explicit
+
+    if primary_model == "gemini-4-hydrogen-medium":
+        candidates = ["gemini-4-neon-medium", "gemini-3-flash"]
+    elif primary_model == "gemini-4-neon-medium":
+        candidates = ["gemini-4-hydrogen-medium", "gemini-3-flash"]
+    else:
+        candidates = ["gemini-4-hydrogen-medium", "gemini-4-neon-medium", "gemini-3-flash"]
+
+    for m in BACKEND_DEFAULTS["agy"]["models"]:
+        if m not in candidates:
+            candidates.append(m)
+    for cand in candidates:
+        if cand and cand != primary_model:
+            return cand
+    return None
+
+
+def _build_agy_cmd(agy_bin, model, mode, prompt):
+    cmd = [
+        agy_bin,
+        "--disable-slash-commands",
+        "--output-format",
+        "text",
+        "--model",
+        model,
+    ]
+    if mode == "repair":
+        cmd.extend(["--mode", "accept-edits", "--dangerously-skip-permissions"])
+    elif mode == "diagnose":
+        cmd.extend(["--mode", "plan", "--dangerously-skip-permissions"])
+    cmd.extend(["-p", prompt])
+    return cmd
+
+
+def _invoke_agy_once(agy_bin, model, mode, prompt, work_dir, timeout, is_fallback=False):
+    cmd = _build_agy_cmd(agy_bin, model, mode, prompt)
+    t0 = time.monotonic()
+    log_event(
+        "info",
+        "agy_prompt_start",
+        mode=mode,
+        model=model,
+        cwd=work_dir,
+        fallback=True if is_fallback else None,
+    )
+    rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
+    dur_ms = int((time.monotonic() - t0) * 1000)
+    combined = redact_text(f"{out}\n{err}".strip())
+    log_event(
+        "info" if rc == 0 else "warn",
+        "agy_prompt_done",
+        mode=mode,
+        model=model,
+        rc=rc,
+        duration_ms=dur_ms,
+        fallback=True if is_fallback else None,
+        err_tail=(err or "")[-240:] if rc != 0 else None,
+    )
+    return rc, out, err, combined
+
+
 def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
     cfg = load_config()
     backend = cfg.get("backend", "agy")
@@ -632,45 +712,39 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
                 backend,
                 model,
             )
-        cmd = [
-            agy_bin,
-            "--disable-slash-commands",
-            "--output-format",
-            "text",
-            "--model",
-            model,
-        ]
-        if mode == "repair":
-            cmd.extend(["--mode", "accept-edits", "--dangerously-skip-permissions"])
-        elif mode == "diagnose":
-            cmd.extend(["--mode", "plan", "--dangerously-skip-permissions"])
-        cmd.extend(["-p", prompt])
-        t0 = time.monotonic()
-        log_event("info", "agy_prompt_start", mode=mode, model=model, cwd=work_dir)
-        rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
-        dur_ms = int((time.monotonic() - t0) * 1000)
-        combined = redact_text(f"{out}\n{err}".strip())
-        log_event(
-            "info" if rc == 0 else "warn",
-            "agy_prompt_done",
-            mode=mode,
-            model=model,
-            rc=rc,
-            duration_ms=dur_ms,
-            err_tail=(err or "")[-240:] if rc != 0 else None,
+        active_model = model
+        rc, out, err, combined = _invoke_agy_once(
+            agy_bin, active_model, mode, prompt, work_dir, timeout, is_fallback=False
         )
+        if rc != 0:
+            auth_req = rc == 78 or looks_like_auth_error(combined)
+            if not auth_req and looks_like_rate_limit_429(combined):
+                fallback_model = pick_agy_fallback_model(active_model, mode, cfg)
+                if fallback_model:
+                    log_event(
+                        "warn",
+                        "agy_model_429_fallback",
+                        mode=mode,
+                        primary_model=active_model,
+                        fallback_model=fallback_model,
+                        reason="RESOURCE_EXHAUSTED",
+                    )
+                    active_model = fallback_model
+                    rc, out, err, combined = _invoke_agy_once(
+                        agy_bin, active_model, mode, prompt, work_dir, timeout, is_fallback=True
+                    )
         if rc == 0:
             _AGY_AUTH_COOLDOWN_UNTIL = 0.0
             if not cfg.get("agy_authenticated"):
                 cfg["agy_authenticated"] = True
                 save_config(cfg)
-            return True, redact_text(out) or combined, "", False, backend, model
+            return True, redact_text(out) or combined, "", False, backend, active_model
         auth_req = rc == 78 or looks_like_auth_error(combined)
         if auth_req:
             _AGY_AUTH_COOLDOWN_UNTIL = time.time() + AGY_AUTH_COOLDOWN_SECS
             cfg["agy_authenticated"] = False
             save_config(cfg)
-        return False, redact_text(out), combined or f"agy exited with {rc}", auth_req, backend, model
+        return False, redact_text(out), combined or f"agy exited with {rc}", auth_req, backend, active_model
 
     if backend == "claude":
         claude_bin = find_bin("claude", "CLAUDE_BIN")
