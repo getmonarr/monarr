@@ -14458,6 +14458,7 @@ mod tests {
                     target: "https://discord.com/api/webhooks/123?token=secret_tok".into(),
                     webhook_secret: Some(SecretString::new("wh-secret")),
                     enabled: true,
+                    allow_local: false,
                 }];
                 cfg.to_redacted_json()
             }

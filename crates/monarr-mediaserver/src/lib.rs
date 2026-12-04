@@ -762,12 +762,23 @@ async fn build_resume_items_response(
     let catalog_by_id: HashMap<&str, &CatalogItem> =
         catalog.iter().map(|c| (c.id.as_str(), c)).collect();
 
+    let progress_rows = srv
+        .db
+        .list_watch_progress_for_profile(&profile)
+        .await
+        .unwrap_or_default();
+    let mut progress_by_file: HashMap<String, WatchProgressRow> =
+        HashMap::with_capacity(progress_rows.len());
+    for progress in progress_rows {
+        if !progress.completed && progress.position_secs > 0.0 {
+            progress_by_file.insert(progress.media_file_id.clone(), progress);
+        }
+    }
+
     let mut pairs: Vec<(MediaFileEntry, WatchProgressRow)> = Vec::new();
     for f in files {
-        if let Ok(Some(progress)) = srv.db.get_watch_progress(&f.id, &profile).await {
-            if !progress.completed && progress.position_secs > 0.0 {
-                pairs.push((f, progress));
-            }
+        if let Some(progress) = progress_by_file.remove(&f.id) {
+            pairs.push((f, progress));
         }
     }
 
