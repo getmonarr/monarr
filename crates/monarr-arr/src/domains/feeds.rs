@@ -1,20 +1,38 @@
-use crate::domains::youtube::YouTubeEngine;
+use crate::domains::youtube::{presets, remove_file_if_within_root, validate_http_url, YouTubeEngine};
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use monarr_core::config::FeedsDomainConfig;
 use monarr_core::{
-    ArrCatalogDomain, ArrModuleMeta, CatalogItem, CatalogNode, DomainScoreResult, ExternalIdRef,
-    Module, ModuleId, ReleaseGateStatus, Result, SearchQuery,
+    ArrCatalogDomain, ArrModuleMeta, CatalogItem, CatalogNode, DomainScoreResult, EventBus,
+    ExternalIdRef, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, PostProcessJobKind,
+    ReleaseGateStatus, Result, SearchQuery,
 };
+use monarr_db::youtube::{
+    NewRssFeedInput, NewRssFeedItemInput, RssFeedItemRow, RssFeedPatch, RssFeedRow,
+};
+use monarr_db::{Database, MediaFileEntry, PostprocessJobRow};
+use monarr_kernel::{AdmissionKind, ContainerMemoryBudget, SharedAdmissionController};
 use monarr_scoring::{evaluate_release, QualityProfile};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
 use url::{Host, Url};
+use uuid::Uuid;
+
+const MAX_RSS_BODY_BYTES: usize = 2 * 1024 * 1024;
+const RSS_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedFeedEntry {
@@ -31,6 +49,14 @@ pub struct FeedEnclosureItem {
     pub byte_length: Option<u64>,
     pub guid: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedFeedMetadata {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub artwork_url: Option<String>,
+    pub items: Vec<FeedEnclosureItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +136,132 @@ impl FeedsDomain {
     /// Parse RSS 2.0 `<enclosure>` and Atom `<link rel="enclosure">` items with MIME type,
     /// byte length, GUID, publication timestamp, and safe link validation.
     pub fn parse_feed_items_detailed(xml: &str) -> Vec<FeedEnclosureItem> {
+        Self::parse_feed_items_inner(xml, false)
+    }
+
+    /// Parse channel-level metadata (`title`, `description`, `itunes:image` / `image/url`)
+    /// alongside safe enclosure items.
+    pub fn parse_feed_with_metadata(xml: &str) -> ParsedFeedMetadata {
+        Self::parse_feed_with_metadata_inner(xml, false)
+    }
+
+    fn parse_feed_with_metadata_inner(xml: &str, allow_loopback_test: bool) -> ParsedFeedMetadata {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(true);
+        let mut meta = ParsedFeedMetadata::default();
+        let mut in_entry = false;
+        let mut in_channel_image = false;
+        let mut cur_tag = String::new();
+        let mut title = String::new();
+        let mut desc = String::new();
+        let mut buf = Vec::new();
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(XmlEvent::Start(ref e)) => {
+                    let raw = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    let local = raw.rsplit(':').next().unwrap_or("").to_string();
+                    if local == "item" || local == "entry" {
+                        in_entry = true;
+                    } else if !in_entry {
+                        if local == "image" {
+                            if let Some(href) = attr_value(e, "href") {
+                                if meta.artwork_url.is_none()
+                                    && (Self::is_safe_feed_url(&href) || allow_loopback_test)
+                                {
+                                    meta.artwork_url = Some(href);
+                                }
+                            } else {
+                                in_channel_image = true;
+                            }
+                        }
+                        cur_tag = raw;
+                    }
+                }
+                Ok(XmlEvent::Empty(ref e)) if !in_entry => {
+                    let raw = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    let local = raw.rsplit(':').next().unwrap_or("");
+                    if local == "image" || raw == "itunes:image" {
+                        if let Some(href) = attr_value(e, "href") {
+                            if meta.artwork_url.is_none()
+                                && (Self::is_safe_feed_url(&href) || allow_loopback_test)
+                            {
+                                meta.artwork_url = Some(href);
+                            }
+                        }
+                    }
+                }
+                Ok(XmlEvent::Text(ref e)) if !in_entry => {
+                    let txt = e
+                        .decode()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
+                    let trimmed = txt.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let local = cur_tag.rsplit(':').next().unwrap_or("");
+                    if in_channel_image && local == "url" {
+                        if meta.artwork_url.is_none()
+                            && (Self::is_safe_feed_url(trimmed) || allow_loopback_test)
+                        {
+                            meta.artwork_url = Some(trimmed.to_string());
+                        }
+                    } else if !in_channel_image {
+                        match local {
+                            "title" if meta.title.is_none() => title.push_str(trimmed),
+                            "description" | "subtitle" | "summary" if meta.description.is_none() => {
+                                desc.push_str(trimmed);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(XmlEvent::CData(ref e)) if !in_entry => {
+                    let txt = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                    if !txt.is_empty() && !in_channel_image {
+                        let local = cur_tag.rsplit(':').next().unwrap_or("");
+                        match local {
+                            "title" if meta.title.is_none() => title.push_str(&txt),
+                            "description" | "subtitle" | "summary" if meta.description.is_none() => {
+                                desc.push_str(&txt);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(XmlEvent::End(ref e)) => {
+                    let local = String::from_utf8_lossy(e.name().as_ref())
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if local == "item" || local == "entry" {
+                        in_entry = false;
+                    } else if local == "image" {
+                        in_channel_image = false;
+                    } else if !in_entry {
+                        if local == "title" && meta.title.is_none() && !title.trim().is_empty() {
+                            meta.title = Some(title.trim().to_string());
+                        } else if matches!(local.as_str(), "description" | "subtitle" | "summary")
+                            && meta.description.is_none()
+                            && !desc.trim().is_empty()
+                        {
+                            meta.description = Some(desc.trim().to_string());
+                        }
+                    }
+                    cur_tag.clear();
+                }
+                Ok(XmlEvent::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        meta.items = Self::parse_feed_items_inner(xml, allow_loopback_test);
+        meta
+    }
+
+    fn parse_feed_items_inner(xml: &str, allow_loopback_test: bool) -> Vec<FeedEnclosureItem> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
         let mut entries = Vec::new();
@@ -291,7 +443,9 @@ impl FeedsDomain {
                         } else {
                             &fallback_url
                         };
-                        if !title.is_empty() && Self::is_safe_feed_url(candidate_url) {
+                        let url_ok = Self::is_safe_feed_url(candidate_url)
+                            || (cfg!(test) && allow_loopback_test);
+                        if !title.is_empty() && url_ok {
                             entries.push(FeedEnclosureItem {
                                 title: title.trim().to_string(),
                                 media_url: candidate_url.trim().to_string(),
@@ -584,13 +738,1032 @@ impl ArrCatalogDomain for FeedsDomain {
     }
 }
 
+fn attr_value(e: &quick_xml::events::BytesStart<'_>, attr_name: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+        if k == attr_name {
+            let v = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).to_string());
+            if !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AddRssFeedReq {
+    pub feed_url: String,
+    pub title: Option<String>,
+    pub feed_kind: Option<String>,
+    pub enabled: Option<bool>,
+    pub preset_id: Option<String>,
+    pub output_root: Option<String>,
+    pub folder_template: Option<String>,
+    pub filename_template: Option<String>,
+    pub retention_days: Option<u32>,
+    pub max_items_keep: Option<u32>,
+    pub download_after: Option<DateTime<Utc>>,
+    pub poll_interval_secs: Option<u64>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone)]
+pub struct RssFeedEngine {
+    cfg: Arc<RwLock<FeedsDomainConfig>>,
+    db: Database,
+    events: EventBus,
+    admission: SharedAdmissionController,
+    http: reqwest::Client,
+    dl_sem: Arc<Semaphore>,
+    queue_notify: Arc<Notify>,
+    #[cfg(test)]
+    test_allow_loopback: bool,
+}
+
+impl RssFeedEngine {
+    pub fn new(cfg: FeedsDomainConfig, db: Database, events: EventBus) -> Self {
+        let budget = ContainerMemoryBudget::detect();
+        let admission = SharedAdmissionController::new(&budget);
+        Self::with_shared(
+            Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+            admission,
+        )
+    }
+
+    pub fn from_youtube(youtube: &YouTubeEngine) -> Self {
+        Self::with_shared(
+            Arc::clone(youtube.cfg()),
+            youtube.db().clone(),
+            youtube.events().clone(),
+            youtube.admission().clone(),
+        )
+    }
+
+    pub fn with_shared(
+        cfg: Arc<RwLock<FeedsDomainConfig>>,
+        db: Database,
+        events: EventBus,
+        admission: SharedAdmissionController,
+    ) -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str()) {
+                return attempt.error(format!("SSRF blocked redirect: {reason}"));
+            }
+            attempt.follow()
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .redirect(redirect_policy)
+            .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            cfg,
+            db,
+            events,
+            admission,
+            http,
+            dl_sem: Arc::new(Semaphore::new(1)),
+            queue_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            test_allow_loopback: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_test_allow_loopback(mut self, allow: bool) -> Self {
+        self.test_allow_loopback = allow;
+        if allow {
+            self.http = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 {
+                        return attempt.error("too many redirects");
+                    }
+                    if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str()) {
+                        return attempt.error(format!("SSRF blocked redirect: {reason}"));
+                    }
+                    attempt.follow()
+                }))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+        }
+        self
+    }
+
+    fn allow_loopback_in_tests(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_allow_loopback
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    async fn validate_url_and_resolved_ips(&self, raw: &str) -> Result<Url> {
+        if self.allow_loopback_in_tests() {
+            return validate_http_url(raw);
+        }
+        let parsed = FeedsDomain::validate_safe_feed_url(raw)
+            .map_err(|e| MonarrError::Policy(format!("unsafe feed URL: {e}")))?;
+        if let Some(host) = parsed.host_str() {
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+                for addr in addrs {
+                    match addr.ip() {
+                        IpAddr::V4(v4) if is_disallowed_ipv4(v4) => {
+                            return Err(MonarrError::Policy(format!(
+                                "feed host '{host}' resolved to disallowed IPv4 {v4}"
+                            )));
+                        }
+                        IpAddr::V6(v6) if is_disallowed_ipv6(v6) => {
+                            return Err(MonarrError::Policy(format!(
+                                "feed host '{host}' resolved to disallowed IPv6 {v6}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    pub async fn run_loop(&self, cancel: CancellationToken) -> Result<()> {
+        if let Ok(reset) = self.db.reset_stale_downloading_rss_items().await {
+            if reset > 0 {
+                info!(reset, "re-queued interrupted RSS downloads from prior run");
+            }
+        }
+        let poll_secs = self.cfg.read().await.rss_poll_interval_secs.max(60);
+        let mut poll_tick = tokio::time::interval(Duration::from_secs(poll_secs));
+        let mut queue_tick = tokio::time::interval(Duration::from_secs(30));
+        let mut retention_tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+        poll_tick.tick().await;
+        retention_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    debug!("rss feed engine cancelled");
+                    break;
+                }
+                _ = self.queue_notify.notified() => {
+                    let _ = self.process_queue_batch(8).await;
+                }
+                _ = queue_tick.tick() => {
+                    let _ = self.process_queue_batch(4).await;
+                }
+                _ = poll_tick.tick() => {
+                    if let Err(e) = self.poll_enabled_feeds().await {
+                        warn!(error = %e, "scheduled rss feed poll failed");
+                    }
+                }
+                _ = retention_tick.tick() => {
+                    if let Err(e) = self.apply_retention().await {
+                        warn!(error = %e, "rss retention pass failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn add_feed(&self, req: AddRssFeedReq) -> Result<Value> {
+        let cfg = self.cfg.read().await.clone();
+        self.validate_url_and_resolved_ips(&req.feed_url).await?;
+        if let Some(ref root) = req.output_root {
+            presets::validate_output_root(&cfg, Path::new(root), &[])?;
+        }
+        if let Some(ref tpl) = req.folder_template {
+            presets::validate_template_string(tpl)?;
+        }
+        if let Some(ref tpl) = req.filename_template {
+            presets::validate_template_string(tpl)?;
+        }
+
+        let fetched = self.fetch_feed_xml(&req.feed_url, None, None).await?;
+        let meta = match fetched {
+            RssFetchOutcome::Fetched { body, .. } => {
+                FeedsDomain::parse_feed_with_metadata_inner(&body, self.allow_loopback_in_tests())
+            }
+            RssFetchOutcome::NotModified => ParsedFeedMetadata::default(),
+        };
+
+        let resolved_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(meta.title.clone())
+            .unwrap_or_else(|| req.feed_url.clone());
+
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "title": resolved_title,
+                "description": meta.description,
+                "artwork_url": meta.artwork_url,
+                "items_found": meta.items.len(),
+                "items_preview": meta.items.iter().take(20).collect::<Vec<_>>(),
+            }));
+        }
+
+        let feed_id = format!(
+            "rss-{}",
+            &hex::encode(Sha256::digest(req.feed_url.trim().as_bytes()))[..16]
+        );
+        let feed = self
+            .db
+            .upsert_rss_feed(&NewRssFeedInput {
+                id: feed_id,
+                title: resolved_title,
+                feed_url: req.feed_url.trim().to_string(),
+                feed_kind: req.feed_kind.unwrap_or_else(|| "podcast".to_string()),
+                enabled: req.enabled.unwrap_or(true),
+                preset_id: req.preset_id,
+                output_root: req.output_root,
+                folder_template: req.folder_template,
+                filename_template: req.filename_template,
+                artwork_url: meta.artwork_url,
+                description: meta.description,
+                retention_days: req.retention_days,
+                max_items_keep: req.max_items_keep,
+                download_after: req.download_after,
+                poll_interval_secs: req.poll_interval_secs.unwrap_or(cfg.rss_poll_interval_secs),
+            })
+            .await?;
+
+        let poll_summary = if feed.enabled {
+            self.poll_feed(&feed.id, false).await.unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let fresh = self.db.get_rss_feed(&feed.id).await?.unwrap_or(feed);
+        Ok(json!({ "feed": fresh, "poll": poll_summary }))
+    }
+
+    pub async fn list_feeds(&self, enabled: Option<bool>, limit: usize, offset: usize) -> Result<Value> {
+        let (items, total) = self.db.list_rss_feeds(enabled, limit, offset).await?;
+        Ok(json!({ "total": total, "count": items.len(), "items": items }))
+    }
+
+    pub async fn update_feed(&self, id: &str, patch: RssFeedPatch) -> Result<RssFeedRow> {
+        let cfg = self.cfg.read().await.clone();
+        if let Some(Some(ref root)) = patch.output_root {
+            presets::validate_output_root(&cfg, Path::new(root), &[])?;
+        }
+        if let Some(Some(ref tpl)) = patch.folder_template {
+            presets::validate_template_string(tpl)?;
+        }
+        if let Some(Some(ref tpl)) = patch.filename_template {
+            presets::validate_template_string(tpl)?;
+        }
+        self.db
+            .update_rss_feed(id, patch)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("rss feed '{id}' not found")))
+    }
+
+    pub async fn delete_feed(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_rss_feed(id).await?;
+        if !deleted {
+            return Err(MonarrError::NotFound(format!("rss feed '{id}' not found")));
+        }
+        Ok(json!({ "deleted": true, "id": id }))
+    }
+
+    pub async fn list_items(
+        &self,
+        feed_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let (items, total) = self
+            .db
+            .list_rss_feed_items(feed_id, status, limit, offset)
+            .await?;
+        Ok(json!({ "total": total, "count": items.len(), "items": items }))
+    }
+
+    pub async fn item_action(&self, item_id: &str, action: &str) -> Result<Value> {
+        let item = self
+            .db
+            .get_rss_feed_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("rss item '{item_id}' not found")))?;
+        match action.trim().to_ascii_lowercase().as_str() {
+            "download" | "retry" | "queue" => {
+                self.db.set_rss_item_status(item_id, "queued", None).await?;
+                self.queue_notify.notify_one();
+            }
+            "skip" => {
+                self.db
+                    .set_rss_item_status(item_id, "skipped", Some("manual_skip"))
+                    .await?;
+            }
+            "delete_file" => {
+                if let Some(ref fp) = item.file_path {
+                    let cfg = self.cfg.read().await.clone();
+                    let feed = self.db.get_rss_feed(&item.feed_id).await?;
+                    let root = self.effective_feed_root(&cfg, feed.as_ref()).await;
+                    remove_file_if_within_root(&root, Path::new(fp)).await?;
+                }
+                if let Some(ref mf_id) = item.media_file_id {
+                    let _ = self.db.delete_media_file_by_id(mf_id).await;
+                }
+                self.db
+                    .set_rss_item_status(item_id, "deleted", Some("manual_delete"))
+                    .await?;
+            }
+            other => {
+                return Err(MonarrError::Config(format!(
+                    "unsupported rss item action '{other}'"
+                )));
+            }
+        }
+        let updated = self.db.get_rss_feed_item(item_id).await?;
+        Ok(json!({ "ok": true, "item": updated }))
+    }
+
+    pub async fn poll_enabled_feeds(&self) -> Result<Value> {
+        let (feeds, _) = self.db.list_rss_feeds(Some(true), 500, 0).await?;
+        let mut polled = 0usize;
+        let mut queued_total = 0usize;
+        let mut errors = Vec::new();
+        for feed in feeds {
+            match self.poll_feed(&feed.id, false).await {
+                Ok(res) => {
+                    polled += 1;
+                    queued_total += res.get("queued").and_then(Value::as_u64).unwrap_or(0) as usize;
+                }
+                Err(e) => {
+                    errors.push(json!({ "feed_id": feed.id, "error": e.to_string() }));
+                }
+            }
+        }
+        if queued_total > 0 {
+            self.queue_notify.notify_one();
+        }
+        Ok(json!({
+            "feeds_polled": polled,
+            "items_queued": queued_total,
+            "errors": errors,
+        }))
+    }
+
+    pub async fn poll_feed(&self, feed_id: &str, dry_run: bool) -> Result<Value> {
+        let feed = self
+            .db
+            .get_rss_feed(feed_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("rss feed '{feed_id}' not found")))?;
+
+        let fetched = match self
+            .fetch_feed_xml(
+                &feed.feed_url,
+                feed.etag.as_deref(),
+                feed.last_modified.as_deref(),
+            )
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                if !dry_run {
+                    let _ = self
+                        .db
+                        .mark_rss_feed_polled(&feed.id, None, None, Some(&e.to_string()))
+                        .await;
+                }
+                return Err(e);
+            }
+        };
+
+        let (body, etag, last_modified) = match fetched {
+            RssFetchOutcome::NotModified => {
+                if !dry_run {
+                    self.db
+                        .mark_rss_feed_polled(&feed.id, None, None, None)
+                        .await?;
+                }
+                return Ok(json!({
+                    "feed_id": feed.id,
+                    "not_modified": true,
+                    "entries_seen": 0,
+                    "queued": 0,
+                }));
+            }
+            RssFetchOutcome::Fetched {
+                body,
+                etag,
+                last_modified,
+            } => (body, etag, last_modified),
+        };
+
+        let meta =
+            FeedsDomain::parse_feed_with_metadata_inner(&body, self.allow_loopback_in_tests());
+        let mut items = meta.items;
+        if let Some(max_keep) = feed.max_items_keep {
+            items.truncate(max_keep.max(1) as usize);
+        }
+
+        if dry_run {
+            return Ok(json!({
+                "feed_id": feed.id,
+                "dry_run": true,
+                "entries_seen": items.len(),
+                "items": items,
+            }));
+        }
+
+        let mut discovered_new = 0usize;
+        let mut queued = 0usize;
+        let mut skipped = 0usize;
+        for item in &items {
+            let guid = item
+                .guid
+                .clone()
+                .unwrap_or_else(|| item.media_url.clone());
+            let before_cutoff = match (feed.download_after, item.published_at) {
+                (Some(cut), Some(pub_dt)) => pub_dt < cut,
+                _ => false,
+            };
+            let (status, skip_reason) = if !feed.enabled {
+                ("discovered", None)
+            } else if before_cutoff {
+                ("skipped", Some("before_cutoff"))
+            } else {
+                ("queued", None)
+            };
+            let item_id = format!(
+                "rssi-{}",
+                &hex::encode(Sha256::digest(
+                    format!("{}:{guid}", feed.id).as_bytes()
+                ))[..16]
+            );
+            let inserted = self
+                .db
+                .upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+                    id: item_id,
+                    feed_id: feed.id.clone(),
+                    item_guid: guid,
+                    title: item.title.clone(),
+                    media_url: item.media_url.clone(),
+                    mime_type: item.mime_type.clone(),
+                    expected_bytes: item.byte_length,
+                    published_at: item.published_at,
+                    status: status.to_string(),
+                    skip_reason: skip_reason.map(str::to_string),
+                })
+                .await?;
+            if inserted {
+                discovered_new += 1;
+                if status == "queued" {
+                    queued += 1;
+                } else if status == "skipped" {
+                    skipped += 1;
+                }
+            }
+        }
+
+        self.db
+            .mark_rss_feed_polled(
+                &feed.id,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                None,
+            )
+            .await?;
+
+        if queued > 0 {
+            self.queue_notify.notify_one();
+        }
+        Ok(json!({
+            "feed_id": feed.id,
+            "entries_seen": items.len(),
+            "discovered_new": discovered_new,
+            "queued": queued,
+            "skipped": skipped,
+        }))
+    }
+
+    async fn fetch_feed_xml(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<RssFetchOutcome> {
+        self.validate_url_and_resolved_ips(url).await?;
+        let mut req = self.http.get(url);
+        if let Some(e) = etag {
+            req = req.header(IF_NONE_MATCH, e);
+        }
+        if let Some(lm) = last_modified {
+            req = req.header(IF_MODIFIED_SINCE, lm);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("rss fetch failed: {e}")))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(RssFetchOutcome::NotModified);
+        }
+        if !status.is_success() {
+            return Err(MonarrError::Network(format!(
+                "rss feed returned HTTP {status}"
+            )));
+        }
+        let next_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let next_lm = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| MonarrError::Network(format!("rss body read failed: {e}")))?;
+        let slice = &bytes[..bytes.len().min(MAX_RSS_BODY_BYTES)];
+        Ok(RssFetchOutcome::Fetched {
+            body: String::from_utf8_lossy(slice).into_owned(),
+            etag: next_etag,
+            last_modified: next_lm,
+        })
+    }
+
+    pub async fn process_queue_batch(&self, max_items: usize) -> Result<Value> {
+        let mut processed = 0usize;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for _ in 0..max_items.max(1) {
+            let permit = match self.dl_sem.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let Some(item) = self.db.claim_next_queued_rss_item().await? else {
+                drop(permit);
+                break;
+            };
+            processed += 1;
+            let res = self.download_single_item(&item).await;
+            drop(permit);
+            match res {
+                Ok(()) => succeeded += 1,
+                Err(e) => {
+                    failed += 1;
+                    warn!(item_id = %item.id, error = %e, "rss enclosure download failed");
+                    let _ = self.db.mark_rss_item_failed(&item.id, &e.to_string()).await;
+                }
+            }
+        }
+        Ok(json!({
+            "processed": processed,
+            "succeeded": succeeded,
+            "failed": failed,
+        }))
+    }
+
+    async fn effective_feed_root(
+        &self,
+        cfg: &FeedsDomainConfig,
+        feed: Option<&RssFeedRow>,
+    ) -> PathBuf {
+        if let Some(f) = feed {
+            if let Some(ref r) = f.output_root {
+                if !r.trim().is_empty() {
+                    return PathBuf::from(r.trim());
+                }
+            }
+            if let Some(ref pid) = f.preset_id {
+                if let Ok(chain) = self.db.resolve_preset_chain(pid).await {
+                    let spec = presets::ResolvedDownloadSpec::resolve(cfg, &chain, None);
+                    return spec.output_root;
+                }
+            }
+        }
+        cfg.root_path.clone()
+    }
+
+    async fn download_single_item(&self, item: &RssFeedItemRow) -> Result<()> {
+        self.validate_url_and_resolved_ips(&item.media_url).await?;
+        let cfg = self.cfg.read().await.clone();
+        let feed = self.db.get_rss_feed(&item.feed_id).await?;
+        let root = self.effective_feed_root(&cfg, feed.as_ref()).await;
+        presets::validate_output_root(&cfg, &root, &[])?;
+
+        let staging_dir = root.join(".staging");
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .map_err(|e| MonarrError::Storage(format!("failed creating rss staging dir: {e}")))?;
+        let part_path = staging_dir.join(format!("rss-{}.part", sanitize_path_segment(&item.id)));
+
+        let mut resp = self
+            .http
+            .get(&item.media_url)
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("rss enclosure GET failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "rss enclosure returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let total_bytes = resp.content_length().or(item.expected_bytes);
+        if let Some(expected) = total_bytes {
+            if expected > cfg.rss_max_enclosure_bytes {
+                return Err(MonarrError::Policy(format!(
+                    "rss enclosure size {} exceeds max cap {}",
+                    expected, cfg.rss_max_enclosure_bytes
+                )));
+            }
+        }
+
+        self.events.publish(MonarrEvent::FeedDownloadProgress {
+            source_kind: "rss".into(),
+            item_id: item.id.clone(),
+            channel_id: Some(item.feed_id.clone()),
+            title: item.title.clone(),
+            stage: "downloading".into(),
+            percent: Some(0.0),
+            downloaded_bytes: 0,
+            total_bytes,
+            speed_bps: None,
+            eta_secs: None,
+            at: Utc::now(),
+        });
+
+        let mut file = tokio::fs::File::create(&part_path)
+            .await
+            .map_err(|e| MonarrError::Storage(format!("failed creating part file: {e}")))?;
+        let mut downloaded = 0u64;
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(2);
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| MonarrError::Network(format!("rss enclosure stream error: {e}")))?
+        {
+            downloaded += chunk.len() as u64;
+            if downloaded > cfg.rss_max_enclosure_bytes {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(MonarrError::Policy(format!(
+                    "rss enclosure exceeded max size ({downloaded} > {})",
+                    cfg.rss_max_enclosure_bytes
+                )));
+            }
+            for sub in chunk.chunks(RSS_DOWNLOAD_CHUNK_BYTES) {
+                file.write_all(sub)
+                    .await
+                    .map_err(|e| MonarrError::Storage(format!("failed writing rss chunk: {e}")))?;
+            }
+            if last_emit.elapsed() >= Duration::from_secs(1) {
+                last_emit = Instant::now();
+                let elapsed = started.elapsed().as_secs_f64().max(0.1);
+                let speed = (downloaded as f64 / elapsed).round() as u64;
+                let pct = total_bytes
+                    .filter(|t| *t > 0)
+                    .map(|t| ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32);
+                self.events.publish(MonarrEvent::FeedDownloadProgress {
+                    source_kind: "rss".into(),
+                    item_id: item.id.clone(),
+                    channel_id: Some(item.feed_id.clone()),
+                    title: item.title.clone(),
+                    stage: "downloading".into(),
+                    percent: pct,
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    speed_bps: Some(speed),
+                    eta_secs: total_bytes.and_then(|t| {
+                        (speed > 0 && t > downloaded).then_some((t - downloaded) / speed)
+                    }),
+                    at: Utc::now(),
+                });
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| MonarrError::Storage(e.to_string()))?;
+        drop(file);
+
+        let ext = infer_enclosure_ext(&item.media_url, item.mime_type.as_deref());
+        let feed_title = feed
+            .as_ref()
+            .map(|f| f.title.clone())
+            .or_else(|| item.feed_title.clone())
+            .unwrap_or_else(|| item.feed_id.clone());
+        let pub_dt = item.published_at.unwrap_or_else(Utc::now);
+        let folder_tpl = feed
+            .as_ref()
+            .and_then(|f| f.folder_template.clone())
+            .unwrap_or_else(|| "{channel}".to_string());
+        let file_tpl = feed
+            .as_ref()
+            .and_then(|f| f.filename_template.clone())
+            .unwrap_or_else(|| "{year}-{month_padded}-{day_padded} - {file_title}".to_string());
+        let ctx = presets::TemplateContext {
+            subscription_name: feed_title.clone(),
+            uploader: feed_title.clone(),
+            title: item.title.clone(),
+            uid: item.id.clone(),
+            ext: ext.clone(),
+            published_at: pub_dt,
+            season: pub_dt.year(),
+            episode: (pub_dt.month() * 100 + pub_dt.day()) as i32,
+            episode_numbering_mode: "date_mmdd".into(),
+            playlist_index: None,
+            playlist_title: None,
+        };
+        let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
+        spec.output_root = root.clone();
+        spec.folder_template = folder_tpl;
+        spec.season_folder_template = String::new();
+        spec.filename_template = file_tpl;
+        let dest_path = presets::render_output_path(&spec, &ctx)?;
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| MonarrError::Storage(e.to_string()))?;
+        }
+        match tokio::fs::rename(&part_path, &dest_path).await {
+            Ok(()) => {}
+            Err(_) => {
+                tokio::fs::copy(&part_path, &dest_path)
+                    .await
+                    .map_err(|e| MonarrError::Storage(e.to_string()))?;
+                let _ = tokio::fs::remove_file(&part_path).await;
+            }
+        }
+
+        let catalog_item_id = self
+            .ensure_catalog_item_for_feed(&root, feed.as_ref(), &feed_title, &item.feed_id)
+            .await?;
+        let media_file_id = Uuid::new_v4().to_string();
+        let (dev, ino) = stat_dev_ino_rss(&dest_path);
+        self.db
+            .insert_media_file(&MediaFileEntry {
+                id: media_file_id.clone(),
+                catalog_item_id: catalog_item_id.clone(),
+                path: dest_path.clone(),
+                size_bytes: downloaded,
+                dev,
+                ino,
+                quality_label: "rss".to_string(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: Utc::now(),
+            })
+            .await?;
+
+        let _medium_permit = self.admission.acquire(AdmissionKind::DiskProbe).await.ok();
+        let now = Utc::now();
+        let mut jobs = vec![PostprocessJobRow {
+            id: Uuid::new_v4().to_string(),
+            module_id: "media_feeds".to_string(),
+            catalog_item_id: catalog_item_id.clone(),
+            media_file_id: Some(media_file_id.clone()),
+            job_kind: PostProcessJobKind::FeedMediainfoProbe.as_str().to_string(),
+            status: "queued".to_string(),
+            inode_lock_checked: true,
+            dry_run: false,
+            detail_json: json!({ "path": dest_path.to_string_lossy() }),
+            created_at: now,
+            updated_at: now,
+        }];
+        if let Some(art_url) = feed.as_ref().and_then(|f| f.artwork_url.as_ref()) {
+            jobs.push(PostprocessJobRow {
+                id: Uuid::new_v4().to_string(),
+                module_id: "media_feeds".to_string(),
+                catalog_item_id: catalog_item_id.clone(),
+                media_file_id: Some(media_file_id.clone()),
+                job_kind: PostProcessJobKind::FeedArtworkFetch.as_str().to_string(),
+                status: "queued".to_string(),
+                inode_lock_checked: true,
+                dry_run: false,
+                detail_json: json!({ "artwork_url": art_url }),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        let _ = self.db.insert_postprocess_jobs_batch(&jobs).await;
+
+        self.db
+            .mark_rss_item_downloaded(
+                &item.id,
+                Some(&media_file_id),
+                &dest_path.to_string_lossy(),
+                downloaded,
+            )
+            .await?;
+
+        self.events.publish(MonarrEvent::FeedDownloadProgress {
+            source_kind: "rss".into(),
+            item_id: item.id.clone(),
+            channel_id: Some(item.feed_id.clone()),
+            title: item.title.clone(),
+            stage: "completed".into(),
+            percent: Some(100.0),
+            downloaded_bytes: downloaded,
+            total_bytes: Some(downloaded),
+            speed_bps: None,
+            eta_secs: Some(0),
+            at: Utc::now(),
+        });
+
+        self.events.publish(MonarrEvent::FileImported {
+            catalog_item_id,
+            kind: MediaKind::ChannelFeed,
+            source_path: part_path,
+            dest_path,
+            hardlinked: false,
+            media_file_id: Some(media_file_id),
+            is_upgrade: false,
+            quality_label: Some("rss".to_string()),
+            release_group: None,
+            custom_format_score: None,
+            season: None,
+            episode: None,
+            at: Utc::now(),
+        });
+
+        Ok(())
+    }
+
+    async fn ensure_catalog_item_for_feed(
+        &self,
+        root: &Path,
+        feed: Option<&RssFeedRow>,
+        feed_title: &str,
+        feed_id: &str,
+    ) -> Result<String> {
+        if let Some(f) = feed {
+            if let Some(ref existing_id) = f.catalog_item_id {
+                return Ok(existing_id.clone());
+            }
+        }
+        let cid = format!("rss-feed-{feed_id}");
+        let now = Utc::now();
+        self.db
+            .upsert_catalog_item(&CatalogItem {
+                id: cid.clone(),
+                kind: MediaKind::ChannelFeed,
+                title: feed_title.to_string(),
+                year: None,
+                external_id: Some(feed_id.to_string()),
+                monitored: feed.is_some_and(|f| f.enabled),
+                quality_profile: "feeds-audio".to_string(),
+                root_path: root.join(sanitize_path_segment(feed_title)),
+                status: "continuing".to_string(),
+                metadata_json: json!({
+                    "source": "rss",
+                    "feed_id": feed_id,
+                    "feed_url": feed.map(|f| f.feed_url.as_str()),
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        self.db.set_rss_feed_catalog_item(feed_id, &cid).await?;
+        Ok(cid)
+    }
+
+    pub async fn apply_retention(&self) -> Result<usize> {
+        let cfg = self.cfg.read().await.clone();
+        let (feeds, _) = self.db.list_rss_feeds(None, 500, 0).await?;
+        let mut pruned = 0usize;
+        for f in feeds {
+            let ret_days = f.retention_days.unwrap_or(cfg.retention_days);
+            let max_keep = f.max_items_keep;
+            if ret_days == 0 && max_keep.is_none() {
+                continue;
+            }
+            let items = self.db.list_downloaded_rss_items_for_feed(&f.id).await?;
+            let root = self.effective_feed_root(&cfg, Some(&f)).await;
+            let cutoff = (ret_days > 0)
+                .then(|| Utc::now() - ChronoDuration::days(i64::from(ret_days)));
+            for (idx, it) in items.iter().enumerate() {
+                let over_count = max_keep.is_some_and(|m| idx >= m as usize);
+                let over_age = cutoff.is_some_and(|c| {
+                    it.published_at
+                        .or(it.downloaded_at)
+                        .is_some_and(|dt| dt < c)
+                });
+                if over_count || over_age {
+                    if let Some(ref fp) = it.file_path {
+                        if let Err(e) = remove_file_if_within_root(&root, Path::new(fp)).await {
+                            warn!(item_id = %it.id, error = %e, "rss retention skipped protected file");
+                            continue;
+                        }
+                    }
+                    if let Some(ref mf) = it.media_file_id {
+                        let _ = self.db.delete_media_file_by_id(mf).await;
+                    }
+                    let _ = self
+                        .db
+                        .set_rss_item_status(&it.id, "deleted", Some("retention_pruned"))
+                        .await;
+                    pruned += 1;
+                }
+            }
+        }
+        Ok(pruned)
+    }
+}
+
+enum RssFetchOutcome {
+    NotModified,
+    Fetched {
+        body: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+fn infer_enclosure_ext(url: &str, mime: Option<&str>) -> String {
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
+            if let Some((_, ext)) = seg.rsplit_once('.') {
+                let clean = ext.trim().to_ascii_lowercase();
+                if matches!(
+                    clean.as_str(),
+                    "mp3" | "m4a" | "mp4" | "mkv" | "webm" | "opus" | "ogg" | "flac" | "aac"
+                ) {
+                    return clean;
+                }
+            }
+        }
+    }
+    match mime.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        Some("audio/mpeg" | "audio/mp3") => "mp3".into(),
+        Some("audio/mp4" | "audio/x-m4a" | "audio/aac") => "m4a".into(),
+        Some("audio/opus" | "audio/ogg") => "opus".into(),
+        Some("audio/flac") => "flac".into(),
+        Some("video/webm") => "webm".into(),
+        _ => "mp4".into(),
+    }
+}
+
+#[cfg(unix)]
+fn stat_dev_ino_rss(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .map(|m| (m.dev(), m.ino()))
+        .unwrap_or((0, 0))
+}
+
+#[cfg(not(unix))]
+fn stat_dev_ino_rss(_path: &Path) -> (u64, u64) {
+    (0, 0)
+}
+
 pub struct FeedsMediaModule {
     youtube: YouTubeEngine,
+    rss: RssFeedEngine,
 }
 
 impl FeedsMediaModule {
     pub fn new(youtube: YouTubeEngine) -> Self {
-        Self { youtube }
+        let rss = RssFeedEngine::from_youtube(&youtube);
+        Self { youtube, rss }
+    }
+
+    pub fn with_rss(youtube: YouTubeEngine, rss: RssFeedEngine) -> Self {
+        Self { youtube, rss }
+    }
+
+    pub fn youtube(&self) -> &YouTubeEngine {
+        &self.youtube
+    }
+
+    pub fn rss(&self) -> &RssFeedEngine {
+        &self.rss
     }
 }
 
@@ -605,12 +1778,16 @@ impl Module for FeedsMediaModule {
     }
 
     fn description(&self) -> &'static str {
-        "YouTube OAuth subscription sync, selectable channel RSS polling, and first-class yt-dlp acquisition"
+        "YouTube OAuth subscription sync, selectable channel RSS polling, podcast enclosures, and first-class yt-dlp acquisition"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!("feeds/youtube module starting");
-        self.youtube.run_loop(cancel).await
+        debug!("feeds/youtube + rss module starting");
+        tokio::try_join!(
+            self.youtube.run_loop(cancel.clone()),
+            self.rss.run_loop(cancel)
+        )?;
+        Ok(())
     }
 }
 
@@ -745,5 +1922,209 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].title, "Recent");
         assert_eq!(kept[1].title, "Undated");
+    }
+
+    #[test]
+    fn parses_itunes_podcast_metadata_and_enclosures() {
+        let podcast_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+          <channel>
+            <title>Systems Engineering Cast</title>
+            <itunes:summary>Deep dives into Rust and ZFS</itunes:summary>
+            <itunes:image href="https://cdn.example.org/artwork/cover.jpg" />
+            <item>
+              <title>Ep 1: Zero Copy</title>
+              <guid>sec-ep-1</guid>
+              <pubDate>Tue, 10 Mar 2026 10:00:00 +0000</pubDate>
+              <enclosure url="https://cdn.example.org/ep1.m4a" length="4096" type="audio/mp4" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let meta = FeedsDomain::parse_feed_with_metadata(podcast_rss);
+        assert_eq!(meta.title.as_deref(), Some("Systems Engineering Cast"));
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Deep dives into Rust and ZFS")
+        );
+        assert_eq!(
+            meta.artwork_url.as_deref(),
+            Some("https://cdn.example.org/artwork/cover.jpg")
+        );
+        assert_eq!(meta.items.len(), 1);
+        assert_eq!(meta.items[0].mime_type.as_deref(), Some("audio/mp4"));
+    }
+
+    #[tokio::test]
+    async fn rss_feed_engine_downloads_dedups_blocks_ssrf_and_prunes_retention() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let has_etag = req.to_ascii_lowercase().contains("if-none-match: \"v1\"");
+
+                    if first_line.starts_with("GET /feed.xml") {
+                        if has_etag {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let body = format!(
+                                r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Mock Podcast</title>
+    <description>Mock Desc</description>
+    <item>
+      <title>Episode One</title>
+      <guid>ep-1</guid>
+      <pubDate>Wed, 15 Apr 2026 12:00:00 +0000</pubDate>
+      <enclosure url="{base}/ep1.mp3" length="14" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if first_line.starts_with("GET /ep1.mp3") {
+                        let payload = b"mock-mp3-audio";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(payload).await;
+                    } else if first_line.starts_with("GET /redirect-ssrf") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+
+        let mut cfg = FeedsDomainConfig::default();
+        cfg.root_path = tmp.path().to_path_buf();
+        cfg.retention_days = 0;
+
+        // Production SSRF client rejects 127.0.0.1 immediately
+        let strict_engine = RssFeedEngine::new(cfg.clone(), db.clone(), events.clone());
+        assert!(strict_engine
+            .add_feed(AddRssFeedReq {
+                feed_url: format!("http://127.0.0.1:{}/feed.xml", addr.port()),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        // Test engine allowing loopback for local mock TcpListener, still blocking SSRF redirects
+        let engine = RssFeedEngine::new(cfg, db.clone(), events).with_test_allow_loopback(true);
+
+        // Redirect to 127.0.0.1 must be blocked by redirect policy
+        assert!(engine
+            .fetch_feed_xml(&format!("http://127.0.0.1:{}/redirect-ssrf", addr.port()), None, None)
+            .await
+            .is_err());
+
+        // Dry-run preview does not persist
+        let preview = engine
+            .add_feed(AddRssFeedReq {
+                feed_url: format!("http://127.0.0.1:{}/feed.xml", addr.port()),
+                dry_run: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["title"], "Mock Podcast");
+        assert_eq!(preview["items_found"], 1);
+        assert_eq!(db.list_rss_feeds(None, 10, 0).await.unwrap().1, 0);
+
+        // Persist + initial poll
+        let added = engine
+            .add_feed(AddRssFeedReq {
+                feed_url: format!("http://127.0.0.1:{}/feed.xml", addr.port()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let feed_id = added["feed"]["id"].as_str().unwrap().to_string();
+        assert_eq!(added["poll"]["queued"], 1);
+
+        // Re-poll hits 304 Not Modified
+        let repoll = engine.poll_feed(&feed_id, false).await.unwrap();
+        assert_eq!(repoll["not_modified"], true);
+
+        // Process queued enclosure download
+        let batch = engine.process_queue_batch(1).await.unwrap();
+        assert_eq!(batch["succeeded"], 1);
+
+        let (items, _) = db.list_rss_feed_items(Some(&feed_id), None, 10, 0).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "downloaded");
+        let fp = PathBuf::from(items[0].file_path.as_ref().unwrap());
+        assert!(fp.exists());
+        assert_eq!(std::fs::read(&fp).unwrap(), b"mock-mp3-audio");
+
+        let jobs = db.list_postprocess_jobs(None).await.unwrap();
+        assert!(jobs
+            .iter()
+            .any(|j| j.job_kind == PostProcessJobKind::FeedMediainfoProbe.as_str()));
+
+        let mut saw_rss_progress = false;
+        let mut saw_rss_import = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                MonarrEvent::FeedDownloadProgress { source_kind, .. } if source_kind == "rss" => {
+                    saw_rss_progress = true;
+                }
+                MonarrEvent::FileImported { kind: MediaKind::ChannelFeed, .. } => {
+                    saw_rss_import = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_rss_progress);
+        assert!(saw_rss_import);
+
+        // Retention max_items_keep = 0? No, set retention_days = 1 & backdate item? Or set max_items_keep = 0!
+        engine
+            .update_feed(
+                &feed_id,
+                RssFeedPatch {
+                    max_items_keep: Some(Some(0)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let pruned = engine.apply_retention().await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(!fp.exists());
+
+        server_task.abort();
     }
 }
