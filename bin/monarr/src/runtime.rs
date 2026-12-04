@@ -4769,6 +4769,35 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-movies")]
+    async fn movie_update(
+        &self,
+        item_id: &str,
+        monitored: Option<bool>,
+        quality_profile_id: Option<i64>,
+    ) -> Result<Value> {
+        if !self
+            .config
+            .read()
+            .await
+            .modules
+            .is_enabled(ModuleId::MediaMovies)
+        {
+            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
+        }
+        self.ensure_movie_mutations_allowed("movie_update").await?;
+        let mut detail = self
+            .media
+            .movie_update(item_id, monitored, quality_profile_id)
+            .await?;
+        if let Ok(enrich) = self.library_artwork_enrichment().await {
+            if let Some(entry) = enrich.get("items").and_then(|m| m.get(item_id)) {
+                apply_detail_artwork(&mut detail, "movie_meta", entry);
+            }
+        }
+        Ok(detail)
+    }
+
+    #[cfg(feature = "media-movies")]
     async fn movie_collections_list(&self) -> Result<Value> {
         if !self
             .config
@@ -4872,11 +4901,9 @@ impl ControlPlane for MonarrRuntime {
     async fn blocklist_remove(&self, id: &str) -> Result<Value> {
         let entry = self
             .db
-            .list_all_blocklist_entries()
+            .get_blocklist_entry(id)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|e| e.id == id);
+            .unwrap_or_default();
         if let Some(item_id) = entry.and_then(|e| e.catalog_item_id) {
             self.ensure_item_mutations_allowed(&item_id, "blocklist_remove")
                 .await?;
@@ -5565,6 +5592,20 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_series_delete(
+        &self,
+        id: u64,
+        delete_files: bool,
+        add_import_exclusion: bool,
+    ) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_series_delete")
+            .await?;
+        self.media
+            .sonarr_compat_series_delete(id, delete_files, add_import_exclusion)
+            .await
+    }
+
+    #[cfg(feature = "media-tv")]
     async fn sonarr_compat_episodes(
         &self,
         series_id: Option<u64>,
@@ -5605,6 +5646,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.ensure_tv_mutations_allowed("sonarr_compat_episode_file_delete")
+            .await?;
+        self.media.sonarr_compat_episode_file_delete(file_id).await
+    }
+
+    #[cfg(feature = "media-tv")]
     async fn sonarr_compat_root_folders(&self) -> Result<Value> {
         self.media.sonarr_compat_root_folders().await
     }
@@ -5627,15 +5675,32 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
+        self.media.arr_compat_tags(domain).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
-        let kind = if domain == "radarr" {
-            MediaKind::Movie
-        } else {
-            MediaKind::Tv
-        };
+        let kind = arr_domain_kind(domain);
         self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_create")
             .await?;
         self.media.arr_compat_tag_create(domain, label).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_tag_update(&self, domain: &str, id: u64, label: &str) -> Result<Value> {
+        let kind = arr_domain_kind(domain);
+        self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_update")
+            .await?;
+        self.media.arr_compat_tag_update(domain, id, label).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
+        let kind = arr_domain_kind(domain);
+        self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_delete")
+            .await?;
+        self.media.arr_compat_tag_delete(domain, id).await
     }
 
     #[cfg(feature = "media-tv")]
@@ -8337,6 +8402,15 @@ impl MonarrRuntime {
     }
 }
 
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+fn arr_domain_kind(domain: &str) -> MediaKind {
+    if domain.eq_ignore_ascii_case("radarr") {
+        MediaKind::Movie
+    } else {
+        MediaKind::Tv
+    }
+}
+
 fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: &Value) {
     let Some(meta_obj) = detail.get_mut(meta_field).and_then(Value::as_object_mut) else {
         return;
@@ -10320,5 +10394,144 @@ mod tests {
         rt.artwork_enrichment_cache.invalidate();
         let refreshed = rt.library_artwork_enrichment().await.unwrap();
         assert!(refreshed["items"].get("radarr:2").is_some(), "should reflect new item after invalidation");
+    }
+
+    fn assert_no_unsigned_artwork_urls(val: &Value) {
+        match val {
+            Value::String(s) => {
+                if s.contains("/api/v1/artwork/") {
+                    assert!(
+                        s.contains("sig="),
+                        "unsigned /api/v1/artwork/ URL emitted: {s}"
+                    );
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    assert_no_unsigned_artwork_urls(v);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    assert_no_unsigned_artwork_urls(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn control_plane_new_ops_respect_lock_policy_and_artwork_signing() {
+        let tmp = TempDirGuard::new("monarr-cp-new-ops");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = true;
+        cfg.general.allow_tv_mutations_in_shadow = false;
+        cfg.general.allow_movie_mutations_in_shadow = false;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        let now = chrono::Utc::now();
+
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "radarr:55".into(),
+                kind: MediaKind::Movie,
+                title: "Locked Movie".into(),
+                year: Some(2024),
+                external_id: Some("tmdb:55".into()),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: tmp.0.join("movies/Locked Movie"),
+                status: "wanted".into(),
+                metadata_json: json!({
+                    "tmdb_id": 55,
+                    "poster_url": "https://image.tmdb.org/t/p/w342/locked.jpg",
+                    "digital_release": now.to_rfc3339()
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "sonarr:66".into(),
+                kind: MediaKind::Tv,
+                title: "Locked Show".into(),
+                year: Some(2024),
+                external_id: Some("tvdb:66".into()),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: tmp.0.join("tv/Locked Show"),
+                status: "wanted".into(),
+                metadata_json: json!({ "sonarr_id": 66, "tvdb_id": 66 }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Locked mutations fail closed with Policy error
+        assert!(matches!(
+            rt.movie_update("radarr:55", Some(false), None).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.sonarr_compat_series_delete(66, true, false).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.sonarr_compat_episode_file_delete(1).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.arr_compat_tag_update("radarr", 11, "x").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            rt.arr_compat_tag_delete("sonarr", 11).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // F-029: calendar_events & library_artwork_enrichment never emit unsigned /api/v1/artwork/ URLs
+        let enrich = rt.library_artwork_enrichment().await.unwrap();
+        assert_no_unsigned_artwork_urls(&enrich);
+        let cal = rt
+            .calendar_events(None, None, true, Some("off"))
+            .await
+            .unwrap();
+        assert_no_unsigned_artwork_urls(&cal);
+
+        // Unlock mutations and verify round-trip through ControlPlane
+        {
+            let mut w = rt.config.write().await;
+            w.general.lock_runtime_mutations = false;
+            rt.media.set_mutation_policy(w.general.mutation_policy());
+        }
+        let m_upd = rt
+            .movie_update("radarr:55", Some(false), None)
+            .await
+            .unwrap();
+        assert_eq!(m_upd["item"]["monitored"], false);
+
+        let tag = rt.arr_compat_tag_create("radarr", "remux").await.unwrap();
+        let tid = tag["id"].as_u64().unwrap();
+        assert_eq!(rt.arr_compat_tags("radarr").await.unwrap().as_array().unwrap().len(), 1);
+        let tag_upd = rt
+            .arr_compat_tag_update("radarr", tid, "remux-4k")
+            .await
+            .unwrap();
+        assert_eq!(tag_upd["label"], "remux-4k");
+        let tag_del = rt.arr_compat_tag_delete("radarr", tid).await.unwrap();
+        assert_eq!(tag_del["deleted"], true);
+        assert!(rt.arr_compat_tags("radarr").await.unwrap().as_array().unwrap().is_empty());
+
+        let ser_del = rt
+            .sonarr_compat_series_delete(66, false, true)
+            .await
+            .unwrap();
+        assert_eq!(ser_del["deleted"], true);
+        assert_eq!(ser_del["exclusion_added"], true);
     }
 }

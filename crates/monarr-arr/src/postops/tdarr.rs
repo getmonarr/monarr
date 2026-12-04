@@ -81,13 +81,12 @@ impl TranscodeEngine {
             .collect();
 
         let mut bindings_cache: HashMap<String, Vec<monarr_core::TransferBinding>> = HashMap::new();
-        for f in &video_files {
-            if f.source_info_hash.is_some() && !bindings_cache.contains_key(&f.catalog_item_id) {
-                let bindings = self
-                    .db
-                    .list_transfer_bindings_for_item(&f.catalog_item_id)
-                    .await?;
-                bindings_cache.insert(f.catalog_item_id.clone(), bindings);
+        if video_files.iter().any(|f| f.source_info_hash.is_some()) {
+            for b in self.db.list_all_transfer_bindings().await? {
+                bindings_cache
+                    .entry(b.catalog_item_id.clone())
+                    .or_default()
+                    .push(b);
             }
         }
 
