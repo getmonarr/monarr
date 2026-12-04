@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use monarr_core::{redact_url_secrets, DeletePolicy, TransferAction};
+use monarr_core::{redact_url_secrets, DeletePolicy, MediaKind, TransferAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -171,8 +171,27 @@ pub fn router() -> Router<WebAppState> {
             get(exclusions_list).post(exclusion_add),
         )
         .route("/api/v3/exclusions/{id}", delete(exclusion_delete))
-        .route("/api/v3/importlist", get(importlist_list))
-        .route("/api/v3/importList", get(importlist_list))
+        .route(
+            "/api/v3/importlist",
+            get(importlist_list).post(importlist_create),
+        )
+        .route(
+            "/api/v3/importList",
+            get(importlist_list).post(importlist_create),
+        )
+        .route(
+            "/api/v3/importlist/{id}",
+            get(importlist_get)
+                .put(importlist_update)
+                .delete(importlist_delete),
+        )
+        .route(
+            "/api/v3/importList/{id}",
+            get(importlist_get)
+                .put(importlist_update)
+                .delete(importlist_delete),
+        )
+        .route("/api/v3/importlist/action/sync", post(importlist_sync_all))
         .route("/api/v3/command", get(command_list).post(command_post))
         .route("/api/v3/command/{id}", get(command_get))
         .route("/api/v3/release", get(release_search).post(release_grab))
@@ -1072,6 +1091,7 @@ async fn custom_format_update(
 
 async fn custom_format_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -1079,14 +1099,33 @@ async fn custom_format_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "error": "customformat delete pending Stage 3 ControlPlane wiring",
-            "id": id,
-        })),
-    )
-        .into_response()
+    let mut target_id = format!("radarr:{id}");
+    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Movie)).await {
+        if let Some(arr) = rows.as_array() {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(idx as u64 + 1);
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                target_id = matched;
+            }
+        }
+    }
+    match st.control.delete_custom_format(&target_id).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 async fn movie_editor_put(
@@ -1200,6 +1239,67 @@ async fn collection_get(
     }
 }
 
+fn radarr_stable_id(raw: &str, fallback: u64) -> u64 {
+    raw.rsplit(':')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ fallback;
+            for b in raw.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x1000_0000_1b3);
+            }
+            (h & 0x7fff_ffff).max(1)
+        })
+}
+
+fn import_list_row_to_radarr(idx: usize, row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = radarr_stable_id(raw_id, idx as u64 + 1);
+    json!({
+        "id": id,
+        "monarrId": raw_id,
+        "name": row.get("name").cloned().unwrap_or_else(|| json!("Import List")),
+        "enabled": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "enableAuto": row.get("enable_auto_add").and_then(Value::as_bool).unwrap_or(true),
+        "searchOnAdd": row.get("search_on_add").and_then(Value::as_bool).unwrap_or(false),
+        "implementation": row.get("provider").cloned().unwrap_or_else(|| json!("rss_feed")),
+        "rootFolderPath": row.get("root_path").cloned().unwrap_or_else(|| json!("/media/movies")),
+        "fields": [],
+    })
+}
+
+fn radarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> Value {
+    let mut out = json!({
+        "name": body.get("name").and_then(Value::as_str).unwrap_or("Import List"),
+        "kind": "movie",
+        "provider": body.get("provider").or_else(|| body.get("implementation")).and_then(Value::as_str).unwrap_or("rss_feed"),
+        "enabled": body.get("enabled").or_else(|| body.get("enable")).and_then(Value::as_bool).unwrap_or(true),
+        "enable_auto_add": body.get("enableAuto").or_else(|| body.get("enable_auto_add")).and_then(Value::as_bool).unwrap_or(true),
+        "search_on_add": body.get("searchOnAdd").or_else(|| body.get("search_on_add")).and_then(Value::as_bool).unwrap_or(false),
+        "root_path": body.get("rootFolderPath").or_else(|| body.get("root_path")).cloned().unwrap_or(Value::Null),
+    });
+    if let Some(rid) = id_override {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("id".to_string(), json!(rid));
+        }
+    }
+    out
+}
+
+async fn resolve_radarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
+    let v = st.control.list_import_lists(Some(MediaKind::Movie)).await.ok()?;
+    let arr = v.get("items").and_then(Value::as_array).or_else(|| v.as_array())?;
+    arr.iter().enumerate().find_map(|(idx, r)| {
+        let raw = r.get("id").and_then(Value::as_str)?;
+        if radarr_stable_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 async fn importlist_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -1208,7 +1308,139 @@ async fn importlist_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    Json(json!([])).into_response()
+    match st.control.list_import_lists(Some(MediaKind::Movie)).await {
+        Ok(v) => {
+            let arr = v
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mapped: Vec<Value> = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| import_list_row_to_radarr(idx, r))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
+        }
+        Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Json(json!([])).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn importlist_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let req = radarr_import_list_body_to_req(&body, None);
+    match st.control.upsert_import_list(req).await {
+        Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_radarr(0, &v))).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn importlist_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.list_import_lists(Some(MediaKind::Movie)).await {
+        Ok(v) => {
+            let arr = v
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let found = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| import_list_row_to_radarr(idx, r))
+                .find(|item| item.get("id").and_then(Value::as_u64) == Some(id));
+            match found {
+                Some(item) => Json(item).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn importlist_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let resolved = resolve_radarr_import_list_id(&st, id)
+        .await
+        .unwrap_or_else(|| id.to_string());
+    let req = radarr_import_list_body_to_req(&body, Some(resolved));
+    match st.control.upsert_import_list(req).await {
+        Ok(v) => Json(import_list_row_to_radarr(0, &v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn importlist_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let Some(resolved) = resolve_radarr_import_list_id(&st, id).await else {
+        return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
+    };
+    match st.control.delete_import_list(&resolved).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn importlist_sync_all(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let lists = match st.control.list_import_lists(Some(MediaKind::Movie)).await {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let mut synced = Vec::new();
+    for l in lists {
+        if let Some(lid) = l.get("id").and_then(Value::as_str) {
+            if let Ok(rep) = st.control.sync_import_list(lid).await {
+                synced.push(rep);
+            }
+        }
+    }
+    cache.invalidate_library_and_wanted().await;
+    Json(json!({ "synced": synced.len(), "reports": synced })).into_response()
 }
 
 async fn release_search(

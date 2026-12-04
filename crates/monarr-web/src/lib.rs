@@ -1,5 +1,9 @@
 pub mod arr_compat;
+pub mod auth;
 pub mod globe;
+pub mod parity_routes;
+pub mod prowlarr_routes;
+pub mod qbit_bridge;
 pub mod qbit_compat;
 pub mod radarr_compat;
 pub mod sonarr_compat;
@@ -1830,12 +1834,6 @@ struct TvMonitorBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct MovieUpdateBody {
-    monitored: Option<bool>,
-    quality_profile_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
 struct NodeMonitorBody {
     monitored: bool,
 }
@@ -2114,6 +2112,13 @@ pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
     {
         return true;
     }
+    if headers
+        .get(auth::INTERNAL_SESSION_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some(auth::SESSION_AUTH_NONCE.as_str())
+    {
+        return true;
+    }
     let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2185,6 +2190,7 @@ fn build_router_with_telemetry(
         .route("/favicon.ico", get(favicon_svg))
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
+        .route("/requests", get(index_html))
         .route("/api/v1/status", get(api_status))
         .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
         .route("/api/v1/modules", get(api_modules_list))
@@ -2197,7 +2203,10 @@ fn build_router_with_telemetry(
         )
         .route("/api/v1/indexers/presets", get(api_indexers_presets))
         .route("/api/v1/indexers/sync", post(api_indexers_sync))
-        .route("/api/v1/indexers/{id}", delete(api_indexers_delete))
+        .route(
+            "/api/v1/indexers/{id}",
+            patch(prowlarr_routes::api_indexers_patch).delete(api_indexers_delete),
+        )
         .route("/api/v1/indexers/{id}/test", post(api_indexer_test))
         .route("/api/v1/search", get(api_search))
         .route("/api/v1/transfers", get(api_transfers_list))
@@ -2295,9 +2304,13 @@ fn build_router_with_telemetry(
             "/api/v1/retention/queue/execute",
             post(api_retention_queue_execute),
         )
+        .route("/api/v1/retention/execute", post(api_retention_queue_execute))
         .route("/api/v1/telemetry", get(api_telemetry_summary))
         .route("/api/v1/telemetry/events", post(api_telemetry_record))
-        .route("/api/v1/notifications", get(api_notifications_list))
+        .route(
+            "/api/v1/notifications",
+            get(api_notifications_list).post(auth::api_notif_channel_upsert),
+        )
         .route("/api/v1/notifications/test", post(api_notifications_test))
         .route("/api/v1/invites", get(api_invites_list))
         .route("/api/v1/invites", post(api_invites_create))
@@ -2311,7 +2324,12 @@ fn build_router_with_telemetry(
         .route("/api/v1/arr/port", post(api_arr_port))
         .route("/api/v1/calendar", get(api_calendar))
         .route("/api/v1/scoring/explain", get(api_scoring_explain))
-        .route("/api/v1/tv/{id}", get(api_tv_detail))
+        .route(
+            "/api/v1/tv/{id}",
+            get(api_tv_detail)
+                .patch(parity_routes::api_tv_update)
+                .delete(parity_routes::api_library_delete),
+        )
         .route("/api/v1/tv/{id}/monitor", post(api_tv_monitor))
         .route(
             "/api/v1/library/{id}/nodes/{node_id}",
@@ -2325,7 +2343,9 @@ fn build_router_with_telemetry(
         .route("/api/v1/movies/collections", get(api_movies_collections))
         .route(
             "/api/v1/movies/collections/{id}",
-            patch(api_movies_collection_update).delete(api_movies_collection_delete),
+            get(parity_routes::api_movies_collection_detail)
+                .patch(api_movies_collection_update)
+                .delete(api_movies_collection_delete),
         )
         .route(
             "/api/v1/movies/exclusions",
@@ -2337,7 +2357,9 @@ fn build_router_with_telemetry(
         )
         .route(
             "/api/v1/movies/{id}",
-            get(api_movie_detail).patch(api_movie_update),
+            get(api_movie_detail)
+                .patch(api_movie_update)
+                .delete(parity_routes::api_library_delete),
         )
         .route(
             "/api/v1/library/{id}/interactive-search",
@@ -2378,8 +2400,14 @@ fn build_router_with_telemetry(
             "/api/v1/profiles/custom-formats",
             get(api_profiles_cf_list).post(api_profiles_cf_upsert),
         )
-        .route("/api/v1/profiles/delay", get(api_profiles_delay_list))
-        .route("/api/v1/profiles/release", get(api_profiles_release_list))
+        .route(
+            "/api/v1/profiles/delay",
+            get(api_profiles_delay_list).post(parity_routes::api_delay_profile_upsert),
+        )
+        .route(
+            "/api/v1/profiles/release",
+            get(api_profiles_release_list).post(parity_routes::api_release_profile_upsert),
+        )
         .route(
             "/api/v1/naming/{kind}",
             get(api_naming_get).put(api_naming_set),
@@ -2622,9 +2650,25 @@ fn build_router_with_telemetry(
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
+    app = app
+        .merge(auth::router().with_state(state.clone()))
+        .merge(qbit_bridge::router().with_state(state.clone()))
+        .merge(prowlarr_routes::indexer_parity_router().with_state(state.clone()))
+        .merge(prowlarr_routes::prowlarr_router().with_state(state.clone()))
+        .merge(parity_routes::router().with_state(state.clone()));
+    if state.cfg.enable_torznab_proxy {
+        app = app.merge(prowlarr_routes::torznab_router().with_state(state.clone()));
+    }
+
     let layer_state = state.clone();
     if state.cfg.enable_qbit_compat {
-        app = app.nest("/qbit", qbit_compat::router().with_state(state.clone()));
+        let bridge = Arc::new(qbit_bridge::ControlPlaneQbitBridge::new(Arc::clone(
+            &state.control,
+        )));
+        app = app.nest(
+            "/qbit",
+            qbit_compat::router_with_bridge(Some(bridge)).with_state(state.clone()),
+        );
     }
     if state.cfg.enable_sonarr_compat {
         app = app.nest("/sonarr", sonarr_compat::router().with_state(state.clone()));
@@ -2652,6 +2696,10 @@ fn build_router_with_telemetry(
     let tel_state = (Arc::clone(&web_tel), layer_state.cfg.clone());
     app.layer(Extension(read_cache))
         .layer(Extension(Arc::clone(&web_tel)))
+        .layer(middleware::from_fn_with_state(
+            layer_state.clone(),
+            auth::session_rbac_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             layer_state,
             local_lan_auth_middleware,
@@ -3864,21 +3912,57 @@ async fn api_movie_update(
     Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Json(body): Json<MovieUpdateBody>,
+    Json(body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if body.monitored.is_none() && body.quality_profile_id.is_none() {
+    let monitored = body.get("monitored").and_then(Value::as_bool);
+    let quality_profile_id = body
+        .get("quality_profile_id")
+        .or_else(|| body.get("qualityProfileId"))
+        .and_then(Value::as_i64);
+    let minimum_availability = body
+        .get("minimum_availability")
+        .or_else(|| body.get("minimumAvailability"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let tags = body.get("tags").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect::<Vec<_>>()
+    });
+    if monitored.is_none()
+        && quality_profile_id.is_none()
+        && minimum_availability.is_none()
+        && tags.is_none()
+    {
         return json_err(
             StatusCode::BAD_REQUEST,
             "monitored or quality_profile_id is required",
         );
     }
-    let res = st
-        .control
-        .movie_update(&id, body.monitored, body.quality_profile_id)
-        .await;
+    let mut patch = serde_json::Map::new();
+    if let Some(m) = monitored {
+        patch.insert("monitored".to_string(), json!(m));
+    }
+    if let Some(qp) = quality_profile_id {
+        patch.insert("quality_profile_id".to_string(), json!(qp));
+    }
+    if let Some(ref ma) = minimum_availability {
+        patch.insert("minimum_availability".to_string(), json!(ma));
+    }
+    if let Some(ref t) = tags {
+        patch.insert("tags".to_string(), json!(t));
+    }
+    let res = match st.control.movie_update_patch(&id, Value::Object(patch)).await {
+        Err(MonarrError::ModuleUnavailable(_)) => {
+            st.control
+                .movie_update(&id, monitored, quality_profile_id)
+                .await
+        }
+        other => other,
+    };
     if res.is_ok() {
         cache.invalidate_library_and_wanted().await;
     }
@@ -3941,7 +4025,12 @@ async fn api_movies_collection_update(
         .get("monitored")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let res = st.control.movie_collection_update(&id, monitored).await;
+    let res = match st.control.update_movie_collection(&id, body).await {
+        Err(MonarrError::ModuleUnavailable(_)) => {
+            st.control.movie_collection_update(&id, monitored).await
+        }
+        other => other,
+    };
     if res.is_ok() {
         cache.invalidate_library_and_wanted().await;
     }
@@ -5220,10 +5309,11 @@ async fn api_collections_sync_plex(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match st.control.sync_collections_to_plex(payload).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    let res = match st.control.kometa_sync_plex(payload.clone()).await {
+        Err(MonarrError::ModuleUnavailable(_)) => st.control.sync_collections_to_plex(payload).await,
+        other => other,
+    };
+    json_control_result(res)
 }
 
 async fn api_policy_bundles(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -5266,30 +5356,30 @@ async fn api_requests_list(State(st): State<WebAppState>, headers: HeaderMap) ->
 
 async fn api_requests_submit(
     State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<auth::AuthPrincipal>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.submit_request(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    auth::submit_request_normalized(&st, principal.as_ref(), body).await
 }
 
 async fn api_request_approve(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.approve_request(&id).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    let opts = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    auth::approve_request_normalized(&st, &id, opts).await
 }
 
 async fn api_request_decline(
@@ -5432,10 +5522,11 @@ async fn api_notifications_list(State(st): State<WebAppState>, headers: HeaderMa
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.notification_history().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    let res = match st.control.notification_list_channels().await {
+        Err(MonarrError::ModuleUnavailable(_)) => st.control.notification_history().await,
+        other => other,
+    };
+    json_control_result(res)
 }
 
 async fn api_notifications_test(
@@ -5497,12 +5588,13 @@ async fn api_invites_redeem(
     };
     let username = body.get("username").and_then(|v| v.as_str());
     let email = body.get("email").and_then(|v| v.as_str());
-    match st
-        .control
-        .redeem_invite_with_user(code, username, email)
-        .await
-    {
+    match st.control.seerr_redeem_invite(body.clone()).await {
         Ok(v) => Json(v).into_response(),
+        Err(MonarrError::ModuleUnavailable(_)) => json_control_result(
+            st.control
+                .redeem_invite_with_user(code, username, email)
+                .await,
+        ),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -6888,6 +6980,10 @@ async fn api_tv_alerts_clear_all(State(st): State<WebAppState>, headers: HeaderM
     (status, Json(payload)).into_response()
 }
 
+pub(crate) fn serialize_ws_event(ev: &MonarrEvent) -> Option<String> {
+    serde_json::to_string(ev).ok()
+}
+
 async fn ws_events(
     ws: std::result::Result<
         WebSocketUpgrade,
@@ -6898,7 +6994,19 @@ async fn ws_events(
     headers: HeaderMap,
     Query(params): Query<WsAuthParams>,
 ) -> Response {
-    if !(check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref())) {
+    let mut authorized =
+        check_auth(&st.cfg, &headers) || check_ws_query_token(&st.cfg, params.token.as_deref());
+    if !authorized {
+        let cookie_tok = auth::extract_session_cookie(&headers);
+        if let Some(tok) = cookie_tok.as_deref().or(params.token.as_deref()) {
+            if let Ok(val) = st.control.seerr_validate_session(tok).await {
+                if val.get("valid").and_then(Value::as_bool).unwrap_or(false) {
+                    authorized = true;
+                }
+            }
+        }
+    }
+    if !authorized {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let ws = match ws {
@@ -6930,7 +7038,7 @@ async fn handle_ws(
         tokio::select! {
             ev_res = rx.recv() => match ev_res {
                 Ok(ev) => {
-                    if let Ok(txt) = serde_json::to_string(&ev) {
+                    if let Some(txt) = serialize_ws_event(&ev) {
                         if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
                             break;
                         }
@@ -15251,3 +15359,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod parity_tests;

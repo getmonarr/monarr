@@ -168,43 +168,43 @@ pub fn router() -> Router<WebAppState> {
         )
         .route(
             "/api/v3/delayprofile",
-            get(delay_profiles_list).post(delay_profile_mutate_pending),
+            get(delay_profiles_list).post(delay_profile_create),
         )
         .route(
             "/api/v3/delayProfile",
-            get(delay_profiles_list).post(delay_profile_mutate_pending),
+            get(delay_profiles_list).post(delay_profile_create),
         )
         .route(
             "/api/v3/delayprofile/{id}",
             get(delay_profile_get)
-                .put(delay_profile_mutate_pending_id)
-                .delete(delay_profile_mutate_pending_id),
+                .put(delay_profile_update)
+                .delete(delay_profile_delete),
         )
         .route(
             "/api/v3/delayProfile/{id}",
             get(delay_profile_get)
-                .put(delay_profile_mutate_pending_id)
-                .delete(delay_profile_mutate_pending_id),
+                .put(delay_profile_update)
+                .delete(delay_profile_delete),
         )
         .route(
             "/api/v3/releaseprofile",
-            get(release_profiles_list).post(release_profile_mutate_pending),
+            get(release_profiles_list).post(release_profile_create),
         )
         .route(
             "/api/v3/releaseProfile",
-            get(release_profiles_list).post(release_profile_mutate_pending),
+            get(release_profiles_list).post(release_profile_create),
         )
         .route(
             "/api/v3/releaseprofile/{id}",
             get(release_profile_get)
-                .put(release_profile_mutate_pending_id)
-                .delete(release_profile_mutate_pending_id),
+                .put(release_profile_update)
+                .delete(release_profile_delete),
         )
         .route(
             "/api/v3/releaseProfile/{id}",
             get(release_profile_get)
-                .put(release_profile_mutate_pending_id)
-                .delete(release_profile_mutate_pending_id),
+                .put(release_profile_update)
+                .delete(release_profile_delete),
         )
         .route("/api/v3/languageprofile", get(language_profiles))
         .route("/api/v3/languageProfile", get(language_profiles))
@@ -256,40 +256,40 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/blocklist/{id}", delete(blocklist_delete))
         .route(
             "/api/v3/importlist",
-            get(import_lists_pending).post(import_lists_pending),
+            get(import_lists_list).post(import_lists_create),
         )
         .route(
             "/api/v3/importList",
-            get(import_lists_pending).post(import_lists_pending),
+            get(import_lists_list).post(import_lists_create),
         )
         .route(
             "/api/v3/importlist/{id}",
-            get(import_lists_pending_id)
-                .put(import_lists_pending_id)
-                .delete(import_lists_pending_id),
+            get(import_list_get)
+                .put(import_list_update)
+                .delete(import_list_delete),
         )
         .route(
             "/api/v3/importList/{id}",
-            get(import_lists_pending_id)
-                .put(import_lists_pending_id)
-                .delete(import_lists_pending_id),
+            get(import_list_get)
+                .put(import_list_update)
+                .delete(import_list_delete),
         )
-        .route("/api/v3/importlist/action/sync", post(import_lists_pending))
+        .route("/api/v3/importlist/action/sync", post(import_lists_sync_all))
         .route(
             "/api/v3/importlistexclusion",
-            get(import_lists_pending).post(import_lists_pending),
+            get(import_exclusions_list).post(import_exclusions_create),
         )
         .route(
             "/api/v3/importListExclusion",
-            get(import_lists_pending).post(import_lists_pending),
+            get(import_exclusions_list).post(import_exclusions_create),
         )
         .route(
             "/api/v3/importlistexclusion/bulk",
-            delete(import_lists_pending),
+            delete(import_exclusions_bulk_delete),
         )
         .route(
             "/api/v3/importlistexclusion/{id}",
-            delete(import_lists_pending_id),
+            delete(import_exclusions_delete),
         )
         .route("/api/v3/history", get(history_list))
         .route("/api/v3/wanted/missing", get(wanted_missing))
@@ -1236,19 +1236,66 @@ async fn quality_profile_update(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct QualityProfileDeleteQuery {
+    apikey: Option<String>,
+    #[serde(alias = "reassignTo")]
+    reassign_to: Option<String>,
+}
+
 async fn quality_profile_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
-    Query(q): Query<ApiKeyQuery>,
+    Query(q): Query<QualityProfileDeleteQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        format!("qualityprofile {id} delete requires Stage 3 ControlPlane wiring"),
-    )
+    let rows = st
+        .control
+        .quality_profiles_list(Some(MediaKind::Tv))
+        .await
+        .ok();
+    let resolve_qp = |raw_num: u64| -> Option<String> {
+        let arr = rows.as_ref()?.as_array()?;
+        arr.iter().enumerate().find_map(|(idx, r)| {
+            let rid = r.get("id").and_then(Value::as_str)?;
+            let compat_id = rid
+                .strip_prefix("sonarr:")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_else(|| deterministic_sonarr_id(rid, 100 + idx as u64));
+            if compat_id == raw_num || rid == raw_num.to_string() {
+                Some(rid.to_string())
+            } else {
+                None
+            }
+        })
+    };
+    let target_id = resolve_qp(id).unwrap_or_else(|| id.to_string());
+    let reassign_target = q
+        .reassign_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u64>()
+                .ok()
+                .and_then(&resolve_qp)
+                .unwrap_or_else(|| s.to_string())
+        });
+    match st
+        .control
+        .delete_quality_profile(&target_id, reassign_target.as_deref())
+        .await
+    {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(crate::parity_routes::policy_conflict_status(&e), e.to_string()),
+    }
 }
 
 async fn custom_format_get(
@@ -1356,6 +1403,7 @@ async fn custom_format_update(
 
 async fn custom_format_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -1363,10 +1411,33 @@ async fn custom_format_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        format!("customformat {id} delete requires Stage 3 ControlPlane wiring"),
-    )
+    let mut target_id = id.to_string();
+    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Tv)).await {
+        if let Some(arr) = rows.as_array() {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(idx as u64 + 1);
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                target_id = matched;
+            }
+        }
+    }
+    match st.control.delete_custom_format(&target_id).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 fn delay_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
@@ -1441,33 +1512,118 @@ async fn delay_profile_get(
     }
 }
 
-async fn delay_profile_mutate_pending(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-    Query(q): Query<ApiKeyQuery>,
-) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+fn sonarr_delay_body_to_req(body: &Value, id_override: Option<String>) -> Value {
+    let mut pj = serde_json::Map::new();
+    if let Some(v) = body.get("enableUsenet").or_else(|| body.get("enable_usenet")) {
+        pj.insert("enable_usenet".to_string(), v.clone());
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "delayprofile write requires Stage 3 ControlPlane wiring",
-    )
+    if let Some(v) = body.get("enableTorrent").or_else(|| body.get("enable_torrent")) {
+        pj.insert("enable_torrent".to_string(), v.clone());
+    }
+    if let Some(v) = body.get("preferredProtocol").or_else(|| body.get("preferred_protocol")) {
+        pj.insert("preferred_protocol".to_string(), v.clone());
+    }
+    if let Some(v) = body.get("usenetDelay").or_else(|| body.get("usenet_delay_mins")) {
+        pj.insert("usenet_delay_mins".to_string(), v.clone());
+    }
+    if let Some(v) = body.get("torrentDelay").or_else(|| body.get("torrent_delay_mins")) {
+        pj.insert("torrent_delay_mins".to_string(), v.clone());
+    }
+    if let Some(v) = body.get("bypassIfHighestQuality").or_else(|| body.get("bypass_if_highest_quality")) {
+        pj.insert("bypass_if_highest_quality".to_string(), v.clone());
+    }
+    if let Some(v) = body
+        .get("bypassIfAboveCustomFormatScore")
+        .or_else(|| body.get("bypass_if_above_custom_format_score"))
+    {
+        pj.insert("bypass_if_above_custom_format_score".to_string(), v.clone());
+    }
+    if let Some(v) = body
+        .get("minimumCustomFormatScore")
+        .or_else(|| body.get("minimum_custom_format_score"))
+    {
+        pj.insert("minimum_custom_format_score".to_string(), v.clone());
+    }
+    let mut out = json!({
+        "kind": "tv",
+        "name": body.get("name").and_then(Value::as_str).unwrap_or("Delay Profile"),
+        "order_index": body.get("order").or_else(|| body.get("order_index")).and_then(Value::as_i64).unwrap_or(0),
+        "profile_json": Value::Object(pj),
+    });
+    if let Some(rid) = id_override {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("id".to_string(), json!(rid));
+        }
+    }
+    out
 }
 
-async fn delay_profile_mutate_pending_id(
+async fn resolve_sonarr_delay_id(st: &WebAppState, id: u64) -> Option<String> {
+    let rows = st.control.delay_profiles_list(Some(MediaKind::Tv)).await.ok()?;
+    let arr = rows.as_array()?;
+    arr.iter().enumerate().find_map(|(idx, r)| {
+        let raw_id = r.get("id").and_then(Value::as_str)?;
+        let mapped = delay_profile_row_to_sonarr(idx, r);
+        if mapped.get("id").and_then(Value::as_u64) == Some(id) || raw_id == id.to_string() {
+            Some(raw_id.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+async fn delay_profile_create(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let req = sonarr_delay_body_to_req(&body, None);
+    match st.control.upsert_delay_profile(req).await {
+        Ok(v) => (StatusCode::CREATED, Json(delay_profile_row_to_sonarr(0, &v))).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn delay_profile_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let resolved = resolve_sonarr_delay_id(&st, id)
+        .await
+        .unwrap_or_else(|| id.to_string());
+    let req = sonarr_delay_body_to_req(&body, Some(resolved));
+    match st.control.upsert_delay_profile(req).await {
+        Ok(v) => Json(delay_profile_row_to_sonarr(0, &v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn delay_profile_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "delayprofile write requires Stage 3 ControlPlane wiring",
-    )
+    let Some(resolved) = resolve_sonarr_delay_id(&st, id).await else {
+        return json_err(StatusCode::NOT_FOUND, format!("delayprofile {id} not found"));
+    };
+    match st.control.delete_delay_profile(&resolved).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 fn release_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
@@ -1537,33 +1693,95 @@ async fn release_profile_get(
     }
 }
 
-async fn release_profile_mutate_pending(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-    Query(q): Query<ApiKeyQuery>,
-) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+fn sonarr_release_body_to_req(body: &Value, id_override: Option<String>) -> Value {
+    let mut pj = serde_json::Map::new();
+    if let Some(v) = body.get("required") {
+        pj.insert("required".to_string(), v.clone());
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "releaseprofile write requires Stage 3 ControlPlane wiring",
-    )
+    if let Some(v) = body.get("ignored") {
+        pj.insert("ignored".to_string(), v.clone());
+    }
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let mut out = json!({
+        "kind": "tv",
+        "name": body.get("name").and_then(Value::as_str).unwrap_or("Release Profile"),
+        "enabled": enabled,
+        "profile_json": Value::Object(pj),
+    });
+    if let Some(rid) = id_override {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("id".to_string(), json!(rid));
+        }
+    }
+    out
 }
 
-async fn release_profile_mutate_pending_id(
+async fn resolve_sonarr_release_id(st: &WebAppState, id: u64) -> Option<String> {
+    let rows = st.control.release_profiles_list(Some(MediaKind::Tv)).await.ok()?;
+    let arr = rows.as_array()?;
+    arr.iter().enumerate().find_map(|(idx, r)| {
+        let raw_id = r.get("id").and_then(Value::as_str)?;
+        let mapped = release_profile_row_to_sonarr(idx, r);
+        if mapped.get("id").and_then(Value::as_u64) == Some(id) || raw_id == id.to_string() {
+            Some(raw_id.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+async fn release_profile_create(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let req = sonarr_release_body_to_req(&body, None);
+    match st.control.upsert_release_profile(req).await {
+        Ok(v) => (StatusCode::CREATED, Json(release_profile_row_to_sonarr(0, &v))).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn release_profile_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let resolved = resolve_sonarr_release_id(&st, id)
+        .await
+        .unwrap_or_else(|| id.to_string());
+    let req = sonarr_release_body_to_req(&body, Some(resolved));
+    match st.control.upsert_release_profile(req).await {
+        Ok(v) => Json(release_profile_row_to_sonarr(0, &v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn release_profile_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "releaseprofile write requires Stage 3 ControlPlane wiring",
-    )
+    let Some(resolved) = resolve_sonarr_release_id(&st, id).await else {
+        return json_err(StatusCode::NOT_FOUND, format!("releaseprofile {id} not found"));
+    };
+    match st.control.delete_release_profile(&resolved).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 async fn series_editor_update(
@@ -2048,33 +2266,336 @@ async fn blocklist_bulk_delete(
     Json(json!({ "deleted": removed })).into_response()
 }
 
-async fn import_lists_pending(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-    Query(q): Query<ApiKeyQuery>,
-) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
-    }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "importlist compat endpoint requires Stage 3 ControlPlane wiring",
-    )
+fn import_list_row_to_sonarr(idx: usize, row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = deterministic_sonarr_id(raw_id, idx as u64 + 1);
+    json!({
+        "id": id,
+        "monarrId": raw_id,
+        "name": row.get("name").cloned().unwrap_or_else(|| json!("Import List")),
+        "enable": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "enableAuto": row.get("enable_auto_add").and_then(Value::as_bool).unwrap_or(true),
+        "searchForMissingEpisodes": row.get("search_on_add").and_then(Value::as_bool).unwrap_or(false),
+        "implementation": row.get("provider").cloned().unwrap_or_else(|| json!("rss_feed")),
+        "rootFolderPath": row.get("root_path").cloned().unwrap_or_else(|| json!("/media/tv")),
+        "fields": [],
+    })
 }
 
-async fn import_lists_pending_id(
+fn sonarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> Value {
+    let mut out = json!({
+        "name": body.get("name").and_then(Value::as_str).unwrap_or("Import List"),
+        "kind": "tv",
+        "provider": body.get("provider").or_else(|| body.get("implementation")).and_then(Value::as_str).unwrap_or("rss_feed"),
+        "enabled": body.get("enable").or_else(|| body.get("enabled")).and_then(Value::as_bool).unwrap_or(true),
+        "enable_auto_add": body.get("enableAuto").or_else(|| body.get("enable_auto_add")).and_then(Value::as_bool).unwrap_or(true),
+        "search_on_add": body.get("searchForMissingEpisodes").or_else(|| body.get("search_on_add")).and_then(Value::as_bool).unwrap_or(false),
+        "root_path": body.get("rootFolderPath").or_else(|| body.get("root_path")).cloned().unwrap_or(Value::Null),
+    });
+    if let Some(rid) = id_override {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("id".to_string(), json!(rid));
+        }
+    }
+    out
+}
+
+async fn resolve_sonarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
+    let v = st.control.list_import_lists(Some(MediaKind::Tv)).await.ok()?;
+    let arr = v.get("items").and_then(Value::as_array).or_else(|| v.as_array())?;
+    arr.iter().enumerate().find_map(|(idx, r)| {
+        let raw = r.get("id").and_then(Value::as_str)?;
+        if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+async fn import_lists_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "importlist compat endpoint requires Stage 3 ControlPlane wiring",
-    )
+    match st.control.list_import_lists(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let arr = v
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mapped: Vec<Value> = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| import_list_row_to_sonarr(idx, r))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_lists_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let req = sonarr_import_list_body_to_req(&body, None);
+    match st.control.upsert_import_list(req).await {
+        Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_sonarr(0, &v))).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_list_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.list_import_lists(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let arr = v
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let found = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| import_list_row_to_sonarr(idx, r))
+                .find(|item| item.get("id").and_then(Value::as_u64) == Some(id));
+            match found {
+                Some(item) => Json(item).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_list_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let resolved = resolve_sonarr_import_list_id(&st, id)
+        .await
+        .unwrap_or_else(|| id.to_string());
+    let req = sonarr_import_list_body_to_req(&body, Some(resolved));
+    match st.control.upsert_import_list(req).await {
+        Ok(v) => Json(import_list_row_to_sonarr(0, &v)).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_list_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let Some(resolved) = resolve_sonarr_import_list_id(&st, id).await else {
+        return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
+    };
+    match st.control.delete_import_list(&resolved).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_lists_sync_all(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let lists = match st.control.list_import_lists(Some(MediaKind::Tv)).await {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let mut synced = Vec::new();
+    for l in lists {
+        if let Some(lid) = l.get("id").and_then(Value::as_str) {
+            if let Ok(rep) = st.control.sync_import_list(lid).await {
+                synced.push(rep);
+            }
+        }
+    }
+    cache.invalidate_library_and_wanted().await;
+    Json(json!({ "synced": synced.len(), "reports": synced })).into_response()
+}
+
+fn exclusion_row_to_sonarr(idx: usize, row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let tvdb_id = row
+        .get("external_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("tvdb:"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| row.get("tvdb_id").and_then(Value::as_u64))
+        .unwrap_or(0);
+    json!({
+        "id": deterministic_sonarr_id(raw_id, idx as u64 + 1),
+        "monarrId": raw_id,
+        "tvdbId": tvdb_id,
+        "title": row.get("title").cloned().unwrap_or_else(|| json!("")),
+    })
+}
+
+async fn import_exclusions_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.list_import_exclusions(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let arr = v
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mapped: Vec<Value> = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| exclusion_row_to_sonarr(idx, r))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_exclusions_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let req = json!({
+        "kind": "tv",
+        "tvdb_id": body.get("tvdbId").or_else(|| body.get("tvdb_id")).cloned().unwrap_or(Value::Null),
+        "external_id": body.get("external_id").cloned().unwrap_or(Value::Null),
+        "title": body.get("title").and_then(Value::as_str).unwrap_or(""),
+    });
+    match st.control.add_import_exclusion(req).await {
+        Ok(v) => (StatusCode::CREATED, Json(exclusion_row_to_sonarr(0, &v))).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_exclusions_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let rows = match st.control.list_import_exclusions(Some(MediaKind::Tv)).await {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let Some(resolved) = rows.iter().enumerate().find_map(|(idx, r)| {
+        let raw = r.get("id").and_then(Value::as_str)?;
+        if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    }) else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("importlistexclusion {id} not found"),
+        );
+    };
+    match st.control.delete_import_exclusion(&resolved).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn import_exclusions_bulk_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let rows = match st.control.list_import_exclusions(Some(MediaKind::Tv)).await {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let mut deleted = 0usize;
+    for target in ids {
+        if let Some(resolved) = rows.iter().enumerate().find_map(|(idx, r)| {
+            let raw = r.get("id").and_then(Value::as_str)?;
+            if deterministic_sonarr_id(raw, idx as u64 + 1) == target {
+                Some(raw.to_string())
+            } else {
+                None
+            }
+        }) {
+            if st.control.delete_import_exclusion(&resolved).await.is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+    Json(json!({ "deleted": deleted })).into_response()
 }
 
 #[cfg(test)]
