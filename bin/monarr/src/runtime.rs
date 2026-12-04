@@ -7764,6 +7764,31 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-feeds")]
+    async fn youtube_import_takeout(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_import_takeout")
+            .await?;
+        let parsed: monarr_arr::domains::youtube::TakeoutImportReq = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid takeout import payload: {e}")))?;
+        self.youtube.import_takeout_subscriptions(parsed).await
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_sync_cookies_subscriptions(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed_for_kind(
+            MediaKind::ChannelFeed,
+            "youtube_sync_cookies_subscriptions",
+        )
+        .await?;
+        let parsed: monarr_arr::domains::youtube::CookiesSyncReq = if req.is_null() {
+            Default::default()
+        } else {
+            serde_json::from_value(req)
+                .map_err(|e| MonarrError::Parse(format!("invalid cookies sync payload: {e}")))?
+        };
+        self.youtube.sync_subscriptions_from_cookies(parsed).await
+    }
+
+    #[cfg(feature = "media-feeds")]
     async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
         let q = query.get("q").and_then(Value::as_str);
         let download_enabled = query.get("download_enabled").and_then(Value::as_bool);

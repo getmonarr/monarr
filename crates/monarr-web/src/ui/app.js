@@ -241,6 +241,9 @@
    selected: new Set(),
    lastCheckedIdx: null,
    oauthOpen: false,
+   connectTab: null,
+   lastOAuthEventTs: 0,
+   dropzonesBound: false,
    grabOpen: false,
    devicePollTimer: null,
    deviceCountdownTimer: null,
@@ -6351,7 +6354,11 @@
    }
   }
   if (cidInput && st?.oauth?.client_id && !cidInput.value) cidInput.value = st.oauth.client_id;
-  if (ruriInput && st?.oauth?.redirect_uri && !ruriInput.value) ruriInput.value = st.oauth.redirect_uri;
+  if (ruriInput) {
+   ruriInput.placeholder = `${window.location.origin}/api/v1/youtube/oauth/callback`;
+   if (st?.oauth?.redirect_uri && !ruriInput.value) ruriInput.value = st.oauth.redirect_uri;
+  }
+  renderYoutubeConnectPanelState(st);
   if (discBtn) discBtn.classList.toggle('hidden', !connected || locked);
   if (acctBadge) {
    if (connected) {
@@ -6478,11 +6485,11 @@
       el('span', { class: 'yt-step-num', text: (oauthOk || chTotal > 0) ? '✓' : '2' }),
       el('strong', { style: 'font-size:13px;', text: 'Link Account or Add Channel' })
      ),
-     el('div', { class: 'small muted', style: 'margin-top:6px;', text: oauthOk ? `Linked ${connected.account_label}. Sync subscriptions anytime.` : 'Sign in via Google OAuth (Device or Browser) or paste any @handle below.' })
+     el('div', { class: 'small muted', style: 'margin-top:6px;', text: oauthOk ? `Linked ${connected.account_label}. Sync subscriptions anytime.` : 'Import Takeout CSV (30 sec), sync via cookies.txt, link Google OAuth, or paste any @handle below.' })
     ),
     el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
      !oauthOk
-      ? el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Configure OAuth')
+      ? el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Connect YouTube')
       : el('button', { class: 'btn sm primary', type: 'button', disabled: Boolean(state.mutationsLocked), onclick: () => window.syncYoutubeSubscriptions() }, 'Sync Subs'),
      el('button', { class: 'btn sm', type: 'button', onclick: () => window.focusYoutubeAddChannel() }, 'Add @handle')
     )
@@ -6513,6 +6520,21 @@
   sel.replaceChildren(...opts);
   sel.value = cur;
  }
+ function isYoutubeSyncedSource(src) {
+  return src === 'oauth_subscription' || src === 'takeout_csv' || src === 'cookies_sync';
+ }
+ function youtubeSourceBadge(src) {
+  if (src === 'oauth_subscription') return pill('OAuth Sub', 'info');
+  if (src === 'takeout_csv') return pill('Takeout CSV', 'info');
+  if (src === 'cookies_sync') return pill('Cookies Sync', 'info');
+  return pill('Manual', 'muted');
+ }
+ function youtubeSourceLabel(src) {
+  if (src === 'oauth_subscription') return 'OAuth Subscription';
+  if (src === 'takeout_csv') return 'Takeout Import';
+  if (src === 'cookies_sync') return 'Cookies Sync';
+  return 'Manual Channel';
+ }
  function renderYoutubeChannelChips() {
   const box = document.getElementById('yt-ch-chips');
   if (!box) return;
@@ -6521,7 +6543,7 @@
    { key: 'all', label: 'All', count: all.length },
    { key: 'enabled', label: 'Auto-Download ON', count: all.filter(c => c.download_enabled).length },
    { key: 'disabled', label: 'OFF', count: all.filter(c => !c.download_enabled).length },
-   { key: 'oauth', label: 'OAuth Synced', count: all.filter(c => c.source === 'oauth_subscription').length },
+   { key: 'oauth', label: 'Synced / Imported', count: all.filter(c => isYoutubeSyncedSource(c.source)).length },
    { key: 'manual', label: 'Manual', count: all.filter(c => c.source === 'manual').length },
   ];
   box.replaceChildren(...defs.map(d =>
@@ -6571,7 +6593,7 @@
    }
    if (f === 'enabled' && !ch.download_enabled) return false;
    if (f === 'disabled' && ch.download_enabled) return false;
-   if (f === 'oauth' && ch.source !== 'oauth_subscription') return false;
+   if (f === 'oauth' && !isYoutubeSyncedSource(ch.source)) return false;
    if (f === 'manual' && ch.source !== 'manual') return false;
    return true;
   });
@@ -6630,7 +6652,7 @@
     el('div', { class: 'panel empty-state view-stack', style: 'gap:10px;align-items:center;' },
      el('div', { text: (state.youtube.channels || []).length === 0 ? 'No YouTube channels tracked yet.' : 'No channels match your current filter.' }),
      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
-      el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Connect Google OAuth'),
+      el('button', { class: 'btn sm primary', type: 'button', onclick: () => { state.youtube.oauthOpen = true; renderYoutubePanelsVisibility(); } }, 'Connect YouTube'),
       el('button', { class: 'btn sm', type: 'button', onclick: () => window.focusYoutubeAddChannel() }, 'Add Channel by @handle')
      )
     )
@@ -6668,7 +6690,7 @@
        makeYoutubeSwitch(ch)
       ),
       el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;' },
-       pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
+       youtubeSourceBadge(ch.source),
        !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
        ch.quality_override ? pill(ch.quality_override, 'muted') : null,
        ch.last_error ? pill('Poll Error', 'bad') : null
@@ -6706,7 +6728,7 @@
        el('button', { type: 'button', class: 'yt-card-title', onclick: () => openYoutubeChannelDrawer(ch.channel_id, 'videos'), text: ch.title || ch.channel_id }),
        el('div', { class: 'small muted mono trunc' }, ch.handle || ch.channel_id),
        el('div', { class: 'flex', style: 'gap:4px;flex-wrap:wrap;margin-top:3px;' },
-        pill(ch.source === 'oauth_subscription' ? 'OAuth Sub' : 'Manual', ch.source === 'oauth_subscription' ? 'info' : 'muted'),
+        youtubeSourceBadge(ch.source),
         !ch.still_subscribed ? pill('Unsubscribed on YT', 'warn') : null,
         ch.quality_override ? pill(ch.quality_override, 'muted') : null,
         ch.last_error ? pill('Error', 'bad') : null
@@ -7028,7 +7050,7 @@
   document.getElementById('detail-drawer').classList.remove('hidden');
   pushModal('detail-drawer', window.closeDrawer);
   document.getElementById('drawer-title').textContent = ch.title || ch.channel_id;
-  document.getElementById('drawer-subtitle').textContent = [ch.handle, ch.channel_id, ch.source === 'oauth_subscription' ? 'OAuth Subscription' : 'Manual Channel'].filter(Boolean).join(' · ');
+  document.getElementById('drawer-subtitle').textContent = [ch.handle, ch.channel_id, youtubeSourceLabel(ch.source)].filter(Boolean).join(' · ');
   const locked = Boolean(state.mutationsLocked);
   document.getElementById('drawer-actions').replaceChildren(
    el('button', { class: 'btn sm', type: 'button', disabled: locked, onclick: (ev) => pollSingleYoutubeChannel(ch.channel_id, null, ev.currentTarget) }, 'Poll RSS'),
@@ -7346,11 +7368,335 @@
    toast('Enable failed: ' + (e && e.message ? e.message : e), 'bad');
   }
  };
+ window.setYoutubeConnectTab = (tab) => {
+  const valid = ['takeout', 'cookies', 'oauth'];
+  const next = valid.includes(tab) ? tab : 'takeout';
+  state.youtube.connectTab = next;
+  for (const t of valid) {
+   const btn = document.getElementById(`yt-connect-tab-${t}`);
+   btn?.classList.toggle('active', next === t);
+   btn?.setAttribute('aria-selected', next === t ? 'true' : 'false');
+   document.getElementById(`yt-connect-pane-${t}`)?.classList.toggle('hidden', next !== t);
+  }
+ };
+
+ function classifyYoutubeOAuthOrigin() {
+  const proto = window.location.protocol;
+  const host = (window.location.hostname || '').toLowerCase();
+  const callbackUrl = `${window.location.origin}/api/v1/youtube/oauth/callback`;
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  const isPrivateIp = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)/.test(host);
+  const isLocalMdns = host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.internal') || !host.includes('.');
+  const isLanHttp = proto === 'http:' && !isLoopback;
+  const recommendDevice = isLanHttp || isPrivateIp || isLocalMdns;
+  return { proto, host, callbackUrl, isLoopback, recommendDevice };
+ }
+
+ function bindYoutubeConnectDropzones() {
+  if (state.youtube.dropzonesBound) return;
+  state.youtube.dropzonesBound = true;
+
+  const wireDrop = (zoneId, inputId, onFile) => {
+   const zone = document.getElementById(zoneId);
+   const inp = document.getElementById(inputId);
+   if (!zone || !inp) return;
+   inp.addEventListener('change', () => {
+    const f = inp.files?.[0];
+    if (f) onFile(f);
+    inp.value = '';
+   });
+   zone.addEventListener('click', (ev) => {
+    if (ev.target && ev.target.closest('button')) return;
+    inp.click();
+   });
+   zone.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+     ev.preventDefault();
+     inp.click();
+    }
+   });
+   zone.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+    zone.classList.add('dragover');
+   });
+   zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
+   zone.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    zone.classList.remove('dragover');
+    const f = ev.dataTransfer?.files?.[0];
+    if (f) onFile(f);
+   });
+  };
+
+  wireDrop('yt-takeout-dropzone', 'yt-takeout-file', handleYoutubeTakeoutFile);
+  wireDrop('yt-cookies-dropzone', 'yt-cookies-sync-file', handleYoutubeCookiesSyncFile);
+  wireDrop('yt-oauth-json-dropzone', 'yt-oauth-json-file', handleYoutubeClientJsonFile);
+  const guideDet = document.getElementById('yt-oauth-guide-details');
+  guideDet?.querySelector('summary')?.addEventListener('click', () => {
+   guideDet.dataset.userToggled = '1';
+  });
+ }
+
+ function renderYoutubeOAuthAdvisor(st) {
+  const banner = document.getElementById('yt-oauth-origin-banner');
+  const credStrip = document.getElementById('yt-oauth-cred-summary');
+  const devBtn = document.getElementById('yt-device-auth-btn');
+  const webBtn = document.getElementById('yt-web-auth-btn');
+  const guideDet = document.getElementById('yt-oauth-guide-details');
+  const { callbackUrl, isLoopback, recommendDevice } = classifyYoutubeOAuthOrigin();
+  const oauth = st?.oauth || {};
+  const hasCid = Boolean(oauth.client_id_configured);
+  const hasSecret = Boolean(oauth.client_secret_configured);
+  const clientType = oauth.client_type || '';
+
+  if (banner) {
+   if (recommendDevice) {
+    banner.className = 'yt-origin-banner warn';
+    banner.replaceChildren(
+     el('div', { class: 'small' },
+      el('strong', { text: 'LAN / NAS address detected: ' }),
+      el('span', { text: `Google blocks Browser OAuth redirects to ${window.location.origin}. Use ` }),
+      el('strong', { text: 'Device Sign-In (TVs and Limited Input devices)' }),
+      el('span', { text: ' or access Monarr via HTTPS / localhost.' })
+     )
+    );
+   } else {
+    banner.className = 'yt-origin-banner ok';
+    banner.replaceChildren(
+     el('div', { class: 'small' },
+      el('strong', { text: isLoopback ? 'Localhost origin detected: ' : 'HTTPS origin detected: ' }),
+      el('span', { text: 'Browser OAuth callback URL: ' }),
+      el('span', { class: 'mono', text: callbackUrl })
+     ),
+     el('button', {
+      class: 'btn sm',
+      type: 'button',
+      onclick: () => copyWalkthroughText(callbackUrl, 'OAuth callback URL'),
+     }, 'Copy Callback URL')
+    );
+   }
+  }
+
+  if (credStrip) {
+   if (hasCid) {
+    const cidShort = String(oauth.client_id || '');
+    const maskedCid = cidShort.length > 26 ? `${cidShort.slice(0, 14)}…${cidShort.slice(-14)}` : cidShort;
+    const typeLabel = clientType === 'web'
+     ? 'Web App Client'
+     : (clientType === 'device' ? 'TV / Device Client' : (clientType === 'installed' ? 'Desktop / Installed' : 'Saved Client'));
+    credStrip.replaceChildren(
+     pill(`Client ID: ${maskedCid}`, 'info'),
+     pill(typeLabel, 'muted'),
+     hasSecret
+      ? pill(`Secret saved (${oauth.client_secret_hint || 'Vault'}) ✓`, 'ok')
+      : pill('No Client Secret saved', 'warn')
+    );
+   } else {
+    credStrip.replaceChildren(pill('No OAuth credentials saved yet — drop client_secret_*.json above or enter manually below.', 'muted'));
+   }
+  }
+
+  const preferDevice = clientType === 'device' || (clientType !== 'web' && recommendDevice);
+  if (devBtn) devBtn.classList.toggle('primary', preferDevice);
+  if (webBtn) webBtn.classList.toggle('primary', !preferDevice);
+
+  if (guideDet && !guideDet.dataset.userToggled) {
+   guideDet.open = !hasCid;
+  }
+ }
+
+ function renderYoutubeConnectPanelState(st) {
+  bindYoutubeConnectDropzones();
+  const oauth = st?.oauth || {};
+  const connected = getYoutubeConnectedAccount(st);
+  const cookiesOk = Boolean(st?.config?.cookies_configured);
+  const cookiesPill = document.getElementById('yt-cookies-sync-status');
+  if (cookiesPill) {
+   cookiesPill.className = 'pill ' + (cookiesOk ? 'ok' : 'muted');
+   cookiesPill.textContent = cookiesOk ? 'Cookies sealed in Vault ✓' : 'No cookies uploaded yet';
+  }
+  if (!state.youtube.connectTab) {
+   const defaultTab = (connected || oauth.client_id_configured)
+    ? 'oauth'
+    : (cookiesOk ? 'cookies' : 'takeout');
+   window.setYoutubeConnectTab(defaultTab);
+  } else {
+   window.setYoutubeConnectTab(state.youtube.connectTab);
+  }
+  renderYoutubeOAuthAdvisor(st);
+ }
+
+ function renderQrMatrixSvg(qrMatrix) {
+  if (!qrMatrix || !Array.isArray(qrMatrix.rows) || !qrMatrix.size) return null;
+  const n = Number(qrMatrix.size);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${n} ${n}`);
+  svg.setAttribute('width', '132');
+  svg.setAttribute('height', '132');
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'QR code for https://www.google.com/device');
+  const bg = document.createElementNS(ns, 'rect');
+  bg.setAttribute('width', String(n));
+  bg.setAttribute('height', String(n));
+  bg.setAttribute('fill', '#ffffff');
+  svg.appendChild(bg);
+  let d = '';
+  for (let y = 0; y < qrMatrix.rows.length; y++) {
+   const row = String(qrMatrix.rows[y] || '');
+   for (let x = 0; x < row.length; x++) {
+    if (row[x] === '1') d += `M${x} ${y}h1v1h-1z`;
+   }
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  path.setAttribute('fill', '#111827');
+  svg.appendChild(path);
+  return svg;
+ }
+
+ function countTakeoutChannelsClientSide(raw) {
+  if (!raw) return 0;
+  const matches = raw.match(/\bUC[A-Za-z0-9_-]{22}\b/g);
+  return matches ? new Set(matches).size : 0;
+ }
+
+ async function handleYoutubeTakeoutFile(file) {
+  const ta = document.getElementById('yt-takeout-text');
+  const text = await file.text();
+  if (ta) ta.value = text;
+  const count = window.previewYoutubeTakeout(file.name);
+  if (count > 0) {
+   toast(`Parsed ${count} channels from ${file.name} — click Import Subscriptions`, 'ok');
+  } else {
+   toast(`No YouTube channel IDs (UC...) found in ${file.name}`, 'warn');
+  }
+ }
+
+ window.previewYoutubeTakeout = (fileName = '') => {
+  const ta = document.getElementById('yt-takeout-text');
+  const prev = document.getElementById('yt-takeout-preview');
+  const raw = (ta?.value || '').trim();
+  const count = countTakeoutChannelsClientSide(raw);
+  if (prev) {
+   if (!raw) {
+    prev.textContent = 'Supports Google Takeout CSV (any language) and YouTube OPML exports.';
+    prev.className = 'small muted';
+   } else if (count > 0) {
+    prev.textContent = `${fileName ? fileName + ': ' : ''}Ready to import ${count} unique YouTube channel(s).`;
+    prev.className = 'small ok';
+   } else {
+    prev.textContent = 'No UC... YouTube channel IDs detected yet. Make sure you selected subscriptions.csv or .opml.';
+    prev.className = 'small warn';
+   }
+  }
+  return count;
+ };
+
+ window.importYoutubeTakeout = async () => {
+  const raw = (document.getElementById('yt-takeout-text')?.value || '').trim();
+  if (!raw) {
+   toast('Drop or paste your Google Takeout subscriptions.csv first', 'warn');
+   return;
+  }
+  await withBusyButton('yt-takeout-import-btn', 'Importing...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/subscriptions/import-takeout', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ content: raw }),
+    });
+    const s = res.summary || {};
+    state.youtube.oauthOpen = false;
+    toast(`Imported ${s.total_fetched || 0} channels (${s.added || 0} new, ${s.updated || 0} updated)`, 'ok');
+    await loadYoutube();
+   } catch (e) {
+    toast('Takeout import failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
+ };
+
+ async function handleYoutubeCookiesSyncFile(file) {
+  const ta = document.getElementById('yt-cookies-sync-text');
+  const hint = document.getElementById('yt-cookies-drop-hint');
+  const text = await file.text();
+  if (ta) ta.value = text;
+  if (hint) {
+   hint.textContent = `Loaded ${file.name} — click Sync Subscriptions from Cookies to seal & sync.`;
+   hint.className = 'small ok';
+  }
+ }
+
+ window.syncYoutubeFromCookies = async () => {
+  const ta = document.getElementById('yt-cookies-sync-text');
+  const raw = (ta?.value || '').trim();
+  await withBusyButton('yt-cookies-sync-btn', 'Syncing...', async () => {
+   try {
+    const res = await apiJson('/api/v1/youtube/subscriptions/sync-cookies', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(raw ? { cookies_txt: raw } : {}),
+    });
+    const s = res.summary || {};
+    if (ta) ta.value = '';
+    state.youtube.oauthOpen = false;
+    toast(`Synced ${s.total_fetched || 0} channels from cookies (${s.added || 0} new)`, 'ok');
+    await loadYoutube();
+   } catch (e) {
+    toast('Cookies sync failed: ' + (e && e.message ? e.message : e), 'bad');
+   }
+  });
+ };
+
+ async function handleYoutubeClientJsonFile(file) {
+  try {
+   const raw = await file.text();
+   const res = await apiJson('/api/v1/youtube/oauth/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_json: raw }),
+   });
+   const cidEl = document.getElementById('yt-client-id');
+   const secEl = document.getElementById('yt-client-secret');
+   const ruriEl = document.getElementById('yt-redirect-uri');
+   if (cidEl && res.client_id) cidEl.value = res.client_id;
+   if (secEl) secEl.value = '';
+   if (ruriEl && res.redirect_uri) ruriEl.value = res.redirect_uri;
+   const typeMsg = res.client_type === 'web' ? 'Web App' : (res.client_type === 'device' ? 'TV / Device' : 'OAuth');
+   toast(`Loaded ${typeMsg} credentials from ${file.name}`, 'ok');
+   await loadYoutube();
+  } catch (e) {
+   toast('Invalid Google OAuth JSON: ' + (e && e.message ? e.message : e), 'bad');
+  }
+ }
+
+ async function ensureYoutubeOAuthDraftSaved() {
+  const stOauth = state.youtube.status?.oauth || {};
+  const cid = (document.getElementById('yt-client-id')?.value || '').trim();
+  const sec = (document.getElementById('yt-client-secret')?.value || '').trim();
+  const ruri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
+  if (!cid) return;
+  const cidChanged = cid !== String(stOauth.client_id || '').trim();
+  const secChanged = Boolean(sec && sec !== '[REDACTED]');
+  const ruriChanged = ruri !== String(stOauth.redirect_uri || '').trim();
+  if (!cidChanged && !secChanged && !ruriChanged) return;
+  await apiJson('/api/v1/youtube/oauth/config', {
+   method: 'POST',
+   headers: { 'Content-Type': 'application/json' },
+   body: JSON.stringify({
+    client_id: cid,
+    client_secret: secChanged ? sec : null,
+    redirect_uri: ruri || null,
+   }),
+  });
+ }
+
  window.saveYoutubeOAuthConfig = async () => {
   const clientId = (document.getElementById('yt-client-id')?.value || '').trim();
   const clientSecret = (document.getElementById('yt-client-secret')?.value || '').trim();
   const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
-  if (!clientId) { toast('Enter a Google OAuth Client ID first', 'warn'); return; }
+  if (!clientId) { toast('Enter a Google OAuth Client ID or drop client_secret_*.json first', 'warn'); return; }
   await withBusyButton('yt-save-oauth-btn', 'Saving...', async () => {
    try {
     await apiJson('/api/v1/youtube/oauth/config', {
@@ -7362,6 +7708,8 @@
       redirect_uri: redirectUri || null,
      }),
     });
+    const secEl = document.getElementById('yt-client-secret');
+    if (secEl) secEl.value = '';
     toast('OAuth credentials saved', 'ok');
     loadYoutube();
    } catch (e) {
@@ -7377,17 +7725,24 @@
   clearYoutubeDeviceTimers();
   await withBusyButton('yt-device-auth-btn', 'Starting...', async () => {
    try {
+    await ensureYoutubeOAuthDraftSaved();
     const res = await apiJson('/api/v1/youtube/oauth/device/start', { method: 'POST' });
     const box = document.getElementById('yt-device-box');
     const codeEl = document.getElementById('yt-device-code');
     const linkEl = document.getElementById('yt-device-link');
     const statusEl = document.getElementById('yt-device-status');
     const cdEl = document.getElementById('yt-device-countdown');
+    const qrEl = document.getElementById('yt-device-qr');
     state.youtube.deviceCode = res.user_code || '';
     state.youtube.devicePollDelayMs = Math.max(5000, Number(res.interval || 5) * 1000);
     state.youtube.deviceExpiresAt = Date.now() + Math.max(60, Number(res.expires_in || 1800)) * 1000;
     if (codeEl) codeEl.textContent = res.user_code || '----';
     if (linkEl && res.verification_url) linkEl.href = res.verification_url;
+    if (qrEl) {
+     const svg = renderQrMatrixSvg(res.qr_matrix);
+     if (svg) qrEl.replaceChildren(svg);
+     else qrEl.replaceChildren();
+    }
     if (statusEl) statusEl.textContent = 'Waiting for Google authorization...';
     if (box) box.classList.remove('hidden');
 
@@ -7425,7 +7780,9 @@
        if (poll.slow_down) {
         state.youtube.devicePollDelayMs = Math.min(state.youtube.devicePollDelayMs + 5000, 30000);
        }
-      } catch (_) {}
+      } catch (pollErr) {
+       if (statusEl && pollErr?.message) statusEl.textContent = pollErr.message;
+      }
       scheduleNextPoll();
      }, state.youtube.devicePollDelayMs);
     };
@@ -7440,9 +7797,15 @@
   if (!code) return;
   await copyWalkthroughText(code, 'device code');
  };
+ window.copyAndOpenYoutubeDeviceAuth = async () => {
+  await window.copyYoutubeDeviceCode();
+  const url = document.getElementById('yt-device-link')?.href || 'https://www.google.com/device';
+  window.open(url, '_blank', 'noopener,noreferrer');
+ };
  window.startYoutubeWebAuth = async () => {
   await withBusyButton('yt-web-auth-btn', 'Opening...', async () => {
    try {
+    await ensureYoutubeOAuthDraftSaved();
     const redirectUri = (document.getElementById('yt-redirect-uri')?.value || '').trim();
     const res = await apiJson('/api/v1/youtube/oauth/start', {
      method: 'POST',
@@ -7450,8 +7813,9 @@
      body: JSON.stringify({ redirect_uri: redirectUri || null }),
     });
     if (res.auth_url) {
-     window.open(res.auth_url, '_blank', 'noopener');
-     toast('Complete Google sign-in in the opened tab, then click Sync Subs', 'info');
+     const popup = window.open(res.auth_url, 'monarr-yt-oauth', 'width=560,height=720');
+     if (!popup) window.open(res.auth_url, '_blank');
+     toast('Approve Google sign-in in the opened window — Monarr will auto-sync on completion', 'info');
     }
    } catch (e) {
     toast('Web OAuth start failed: ' + (e && e.message ? e.message : e), 'bad');
@@ -7804,7 +8168,7 @@
     el('button', { type: 'button', class: 'btn sm', text: 'Cancel', onclick: () => window.closeAddModal() }),
     el('button', {
      type: 'button',
-     class: 'btn sm primary',
+     class: 'btn sm',
      text: 'Seal Cookies',
      onclick: async (ev) => withBusyButton(ev.currentTarget, 'Saving...', async () => {
       try {
@@ -7822,6 +8186,27 @@
       }
       toast('Saved YouTube cookies.txt securely', 'ok');
       window.closeAddModal();
+      loadYoutube();
+     }),
+    }),
+    el('button', {
+     type: 'button',
+     class: 'btn sm primary',
+     text: 'Save & Sync Subscriptions',
+     onclick: async (ev) => withBusyButton(ev.currentTarget, 'Syncing...', async () => {
+      try {
+       const res = await apiJson('/api/v1/youtube/subscriptions/sync-cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookies_txt: ta.value }),
+       });
+       const s = res.summary || {};
+       toast(`Cookies sealed & synced ${s.total_fetched || 0} channels (${s.added || 0} new)`, 'ok');
+       window.closeAddModal();
+       await loadYoutube();
+      } catch (e) {
+       toast('Save & Sync failed: ' + (e && e.message ? e.message : e), 'bad');
+      }
      }),
     })
    )
@@ -7907,11 +8292,33 @@
   state.youtube.vchannel = document.getElementById('yt-vid-channel')?.value || '';
   loadYoutube();
  }, 200);
- window.addEventListener('message', (ev) => {
-  if (ev.origin === window.location.origin && ev.data && ev.data.type === 'monarr-youtube-oauth' && ev.data.ok) {
+ function onYoutubeOAuthCompleted(data) {
+  if (!data || data.type !== 'monarr-youtube-oauth') return;
+  const now = Date.now();
+  if (now - (state.youtube.lastOAuthEventTs || 0) < 3000) return;
+  state.youtube.lastOAuthEventTs = now;
+  if (data.ok) {
    state.youtube.oauthOpen = false;
-   toast('YouTube OAuth connected!', 'ok');
-   if (state.activeTab === 'youtube') loadYoutube();
+   toast(`YouTube connected${data.label ? ` (${data.label})` : ''}! Syncing subscriptions...`, 'ok');
+   window.syncYoutubeSubscriptions();
+  } else if (data.error) {
+   toast(`YouTube OAuth failed: ${data.error}`, 'bad');
+  }
+ }
+ if (typeof BroadcastChannel !== 'undefined') {
+  try {
+   const ytOauthBc = new BroadcastChannel('monarr-youtube-oauth');
+   ytOauthBc.addEventListener('message', (ev) => onYoutubeOAuthCompleted(ev.data));
+  } catch (_) {}
+ }
+ window.addEventListener('storage', (ev) => {
+  if (ev.key === 'monarr_yt_oauth_result' && ev.newValue) {
+   try { onYoutubeOAuthCompleted(JSON.parse(ev.newValue)); } catch (_) {}
+  }
+ });
+ window.addEventListener('message', (ev) => {
+  if (ev.origin === window.location.origin && ev.data && ev.data.type === 'monarr-youtube-oauth') {
+   onYoutubeOAuthCompleted(ev.data);
   }
  });
  async function loadCalendar(force = false) {
@@ -15843,6 +16250,11 @@
    what: 'Failed yt-dlp jobs or missing runtime binary warnings.',
    why: 'Surfaces actionable errors (such as missing yt-dlp/ffmpeg or age-gated cookie needs) in one click.',
    tips: 'Click the card to inspect failed videos or open OAuth & Engine settings.',
+  },
+  'Connect YouTube & Sync Subscriptions': {
+   what: 'Imports or syncs your YouTube subscriptions via Takeout CSV (no GCP), cookies.txt, or read-only Google OAuth.',
+   why: 'Takeout CSV & cookies.txt need zero Google Cloud setup; Device Sign-In works on LAN/NAS IPs where Google blocks raw-IP redirects.',
+   tips: 'Re-syncing or re-importing updates channel metadata without overwriting your ON/OFF auto-download toggles.',
   },
   'YouTube OAuth Account Sync': {
    what: 'Connects your YouTube account read-only (youtube.readonly) to mirror your subscription list.',

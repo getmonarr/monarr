@@ -376,6 +376,22 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "cleared": true }))
     }
 
+    async fn youtube_import_takeout(&self, req: Value) -> Result<Value> {
+        Ok(json!({
+            "source": "takeout_csv",
+            "summary": { "total_fetched": 2, "added": 2, "updated": 0, "marked_unsubscribed": 0 },
+            "req": req
+        }))
+    }
+
+    async fn youtube_sync_cookies_subscriptions(&self, req: Value) -> Result<Value> {
+        Ok(json!({
+            "source": "cookies_sync",
+            "summary": { "total_fetched": 3, "added": 3, "updated": 0, "marked_unsubscribed": 0 },
+            "req": req
+        }))
+    }
+
     async fn youtube_import_ytdl_sub(&self, req: Value) -> Result<Value> {
         Ok(json!({ "imported": true, "req": req }))
     }
@@ -2186,4 +2202,58 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(me["authenticated"], false);
     let (s, _) = send(&app_no_token, "GET", "/api/v1/requests", None, Some(req_cookie), None).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn youtube_takeout_and_cookies_sync_routes_enforce_auth_and_succeed() {
+    let (st, _) = parity_state(Some("adm-tok"));
+    let app = build_router(st, None);
+
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/youtube/subscriptions/import-takeout",
+        None,
+        None,
+        Some(json!({ "content": "Channel Id,Channel Url,Channel Title\n" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/youtube/subscriptions/sync-cookies",
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/youtube/subscriptions/import-takeout",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "content": "UC_x5XG1OV2P6uZZ5FSM9Ttw,https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw,Google" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["source"], "takeout_csv");
+    assert_eq!(v["summary"]["added"], 2);
+
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/youtube/subscriptions/sync-cookies",
+        Some("adm-tok"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["source"], "cookies_sync");
+    assert_eq!(v["summary"]["added"], 3);
 }
