@@ -368,9 +368,15 @@ impl PlexClient {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, String)> {
-        if !thumb_path.starts_with('/') {
+        if !thumb_path.starts_with('/')
+            || thumb_path.starts_with("//")
+            || thumb_path.contains(['?', '#', '\r', '\n', '\0', '\\'])
+            || thumb_path
+                .split('/')
+                .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+        {
             return Err(MonarrError::Parse(
-                "invalid plex thumb path (must be server-relative)".into(),
+                "invalid plex thumb path (must be clean server-relative path)".into(),
             ));
         }
         let enc_thumb = utf8_percent_encode(thumb_path, NON_ALPHANUMERIC).to_string();
@@ -754,4 +760,30 @@ fn parse_history_item(m: &Value) -> Option<PlexHistoryItem> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_transcoded_artwork_rejects_traversal_and_protocol_relative_paths() {
+        let client =
+            PlexClient::new("http://127.0.0.1:32400", SecretString::new("tok"), "cid".into())
+                .unwrap();
+        for bad in [
+            "//evil.example/a.jpg",
+            "/library/../etc/passwd",
+            "/library/thumb?url=http://evil",
+            "/library/thumb#frag",
+            "/library/thumb\r\nX-Injected: 1",
+            "relative/path",
+        ] {
+            let err = client.fetch_transcoded_artwork(bad, 100, 100).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid plex thumb path"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+    }
 }

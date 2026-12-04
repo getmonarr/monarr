@@ -684,31 +684,65 @@ async fn stream_media_handler(
     }
 }
 
-pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
-    let spec = header_val.trim().strip_prefix("bytes=")?;
-    let (start_s, end_s) = spec.split_once('-')?;
-    if total_len == 0 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedByteRange {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn classify_byte_range(header_val: &str, total_len: u64) -> ParsedByteRange {
+    let Some(spec) = header_val.trim().strip_prefix("bytes=") else {
+        return ParsedByteRange::Ignore;
+    };
+    let spec = spec.trim();
+    // RFC 9110 §14.1.2: ignore multi-range or non-single-range headers by serving 200 OK.
+    if spec.contains(',') {
+        return ParsedByteRange::Ignore;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ParsedByteRange::Ignore;
+    };
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
+    if start_s.is_empty() && end_s.is_empty() {
+        return ParsedByteRange::Ignore;
     }
     if start_s.is_empty() {
-        let suffix: u64 = end_s.parse().ok()?;
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ParsedByteRange::Ignore;
+        };
+        if total_len == 0 || suffix == 0 {
+            return ParsedByteRange::Unsatisfiable;
+        }
         let start = total_len.saturating_sub(suffix);
-        return Some((start, total_len - 1));
+        return ParsedByteRange::Satisfiable(start, total_len - 1);
     }
-    let start: u64 = start_s.parse().ok()?;
-    if start >= total_len {
-        return None;
-    }
-    let end = if end_s.is_empty() {
-        // Cap single range chunk read to 8 MiB for bounded memory when streaming in HTTP handler.
-        (start + 8 * 1024 * 1024 - 1).min(total_len - 1)
-    } else {
-        end_s.parse::<u64>().ok()?.min(total_len - 1)
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
     };
-    if end < start {
-        return None;
+    if end_s.is_empty() {
+        if start >= total_len {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        return ParsedByteRange::Satisfiable(start, total_len - 1);
     }
-    Some((start, end))
+    let Ok(raw_end) = end_s.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if raw_end < start {
+        return ParsedByteRange::Ignore;
+    }
+    if start >= total_len {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    ParsedByteRange::Satisfiable(start, raw_end.min(total_len - 1))
+}
+
+pub fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+    match classify_byte_range(header_val, total_len) {
+        ParsedByteRange::Satisfiable(start, end) => Some((start, end)),
+        ParsedByteRange::Unsatisfiable | ParsedByteRange::Ignore => None,
+    }
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
@@ -766,27 +800,32 @@ async fn serve_range_file(
     let mime = mime_for_path(path);
 
     if let Some(hdr) = range_hdr.and_then(|v| v.to_str().ok()) {
-        let Some((start, end)) = parse_byte_range(hdr, total_len) else {
-            return Ok(Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
-                .body(Body::empty())
-                .unwrap());
-        };
-        let chunk_len = end - start + 1;
-        f.seek(SeekFrom::Start(start)).await?;
+        match classify_byte_range(hdr, total_len) {
+            ParsedByteRange::Satisfiable(start, end) => {
+                let chunk_len = end - start + 1;
+                f.seek(SeekFrom::Start(start)).await?;
 
-        return Ok(Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, chunk_len.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{total_len}"),
-            )
-            .body(stream_file_region(f, chunk_len))
-            .unwrap());
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total_len}"),
+                    )
+                    .body(stream_file_region(f, chunk_len))
+                    .unwrap());
+            }
+            ParsedByteRange::Unsatisfiable => {
+                return Ok(Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .body(Body::empty())
+                    .unwrap());
+            }
+            ParsedByteRange::Ignore => {}
+        }
     }
 
     Ok(Response::builder()
@@ -1450,5 +1489,96 @@ mod tests {
         assert_eq!(r1_reuse.status(), StatusCode::OK);
 
         hls_mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn byte_range_edge_cases_follow_rfc9110() {
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=-5", 100), Some((95, 99)));
+        assert_eq!(parse_byte_range("bytes=10-", 10_000_000), Some((10, 9_999_999)));
+        assert_eq!(parse_byte_range("bytes=100-200", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1, 2-3", 100), None);
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let media_path = dir.path().join("range.mp4");
+        tokio::fs::write(&media_path, b"0123456789abcdef").await.unwrap();
+        seed_media_item(&db, "cat_r", "RangeTest", "mf_rng", media_path, 16, 1).await;
+
+        let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
+        let app = srv.router();
+
+        // Suffix -0 -> 416 with Content-Range: bytes */16 (no integer underflow panic)
+        let r_zero = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_rng/stream")
+                    .header(header::RANGE, "bytes=-0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_zero.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            r_zero.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
+
+        // Out-of-bounds single range -> 416 with Content-Range: bytes */16
+        let r_oob = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_rng/stream")
+                    .header(header::RANGE, "bytes=16-20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            r_oob.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
+
+        // Multi-range / malformed -> 200 OK per RFC 9110 §14.1.2
+        for bad in ["bytes=0-2, 5-7", "bytes=abc-def", "items=0-5", "bytes=10-5"] {
+            let r_bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/Videos/mf_rng/stream")
+                        .header(header::RANGE, bad)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_bad.status(), StatusCode::OK, "expected 200 for '{bad}'");
+            let body = axum::body::to_bytes(r_bad.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], b"0123456789abcdef");
+        }
+
+        // Open-ended range streams to total_len - 1
+        let r_open = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_rng/stream")
+                    .header(header::RANGE, "bytes=10-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_open.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r_open.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 10-15/16"
+        );
+        let body = axum::body::to_bytes(r_open.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"abcdef");
     }
 }

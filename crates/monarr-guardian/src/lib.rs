@@ -12,6 +12,7 @@ use monarr_storage::StorageEngine;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -67,6 +68,7 @@ pub struct GuardianEngine {
     transfers: TransferRouter,
     events: EventBus,
     audit_lock: Arc<Mutex<()>>,
+    refreshing: Arc<AtomicBool>,
     last_report: Arc<RwLock<Option<GuardianAuditReport>>>,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
 }
@@ -86,6 +88,7 @@ impl GuardianEngine {
             transfers,
             events,
             audit_lock: Arc::new(Mutex::new(())),
+            refreshing: Arc::new(AtomicBool::new(false)),
             last_report: Arc::new(RwLock::new(None)),
             btn_rpc: Arc::new(RwLock::new(None)),
         }
@@ -159,7 +162,7 @@ impl GuardianEngine {
             ));
         }
 
-        let mut synced_snatches = 0usize;
+        let mut snatch_rows = Vec::with_capacity(snatch.torrents.len());
         for (map_key, entry) in &snatch.torrents {
             let tid = entry
                 .torrent_id
@@ -212,27 +215,78 @@ impl GuardianEngine {
                 }
             }
 
+            snatch_rows.push(TrackerSnatchRecord {
+                tracker_domain: "broadcasthe.net".into(),
+                torrent_id: Some(tid),
+                info_hash,
+                release_title,
+                size_bytes: entry.downloaded,
+                release_kind: match kind {
+                    BtnTorrentKind::Episode => "episode".into(),
+                    BtnTorrentKind::SeasonPack => "season".into(),
+                },
+                origin: "btn_snatchlist".into(),
+                snatched_at,
+                seed_time_secs: entry.seedtime,
+                uploaded_bytes: entry.uploaded,
+                downloaded_bytes: entry.downloaded,
+                hnr_active,
+                satisfied,
+            });
+        }
+
+        let synced_snatches = snatch_rows.len();
+        if !snatch_rows.is_empty() {
             self.db
-                .upsert_tracker_snatch(&TrackerSnatchRecord {
-                    tracker_domain: "broadcasthe.net".into(),
-                    torrent_id: Some(tid),
-                    info_hash,
-                    release_title,
-                    size_bytes: entry.downloaded,
-                    release_kind: match kind {
-                        BtnTorrentKind::Episode => "episode".into(),
-                        BtnTorrentKind::SeasonPack => "season".into(),
-                    },
-                    origin: "btn_snatchlist".into(),
-                    snatched_at,
-                    seed_time_secs: entry.seedtime,
-                    uploaded_bytes: entry.uploaded,
-                    downloaded_bytes: entry.downloaded,
-                    hnr_active,
-                    satisfied,
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .transaction()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    {
+                        let mut stmt = tx
+                            .prepare(
+                                "INSERT INTO tracker_snatches (
+                                    tracker_domain, torrent_id, info_hash, release_title, size_bytes,
+                                    release_kind, origin, snatched_at, seed_time_secs, uploaded_bytes,
+                                    downloaded_bytes, hnr_active, satisfied
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                 ON CONFLICT(tracker_domain, info_hash) DO UPDATE SET
+                                    torrent_id = COALESCE(excluded.torrent_id, tracker_snatches.torrent_id),
+                                    release_title = CASE WHEN excluded.release_title <> '' THEN excluded.release_title ELSE tracker_snatches.release_title END,
+                                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE tracker_snatches.size_bytes END,
+                                    release_kind = CASE WHEN excluded.release_kind <> 'unknown' THEN excluded.release_kind ELSE tracker_snatches.release_kind END,
+                                    origin = CASE WHEN excluded.origin <> 'unknown' THEN excluded.origin ELSE tracker_snatches.origin END,
+                                    seed_time_secs = MAX(tracker_snatches.seed_time_secs, excluded.seed_time_secs),
+                                    uploaded_bytes = MAX(tracker_snatches.uploaded_bytes, excluded.uploaded_bytes),
+                                    downloaded_bytes = MAX(tracker_snatches.downloaded_bytes, excluded.downloaded_bytes),
+                                    hnr_active = excluded.hnr_active,
+                                    satisfied = MAX(tracker_snatches.satisfied, excluded.satisfied)",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in &snatch_rows {
+                            stmt.execute((
+                                r.tracker_domain.to_ascii_lowercase(),
+                                &r.torrent_id,
+                                r.info_hash.to_ascii_lowercase(),
+                                &r.release_title,
+                                r.size_bytes as i64,
+                                &r.release_kind,
+                                &r.origin,
+                                r.snatched_at.to_rfc3339(),
+                                r.seed_time_secs as i64,
+                                r.uploaded_bytes as i64,
+                                r.downloaded_bytes as i64,
+                                i64::from(r.hnr_active),
+                                i64::from(r.satisfied),
+                            ))
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                    }
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(())
                 })
                 .await?;
-            synced_snatches += 1;
         }
 
         if let Ok(transfers) = self.transfers.list_transfers().await {
@@ -470,13 +524,71 @@ impl GuardianEngine {
         )
     }
 
+    fn spawn_background_refresh(&self) {
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let engine = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                struct RefreshReset(Arc<AtomicBool>);
+                impl Drop for RefreshReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = RefreshReset(Arc::clone(&engine.refreshing));
+                if let Err(e) = engine.audit_fresh().await {
+                    warn!(error = %e, "background guardian audit refresh failed");
+                }
+            });
+        } else {
+            self.refreshing.store(false, Ordering::Release);
+        }
+    }
+
     pub async fn audit(&self) -> Result<GuardianAuditReport> {
+        if let Some(cached) = self.last_report.read().await.clone() {
+            if (Utc::now() - cached.generated_at).num_seconds() >= 120 {
+                self.spawn_background_refresh();
+            }
+            return Ok(cached);
+        }
+
+        // Cold start: coalesce concurrent callers behind audit_lock so hydration runs once.
         let _guard = self.audit_lock.lock().await;
+        if let Some(cached) = self.last_report.read().await.clone() {
+            return Ok(cached);
+        }
+        self.run_audit_fresh_locked().await
+    }
+
+    pub async fn audit_fresh(&self) -> Result<GuardianAuditReport> {
+        let _guard = self.audit_lock.lock().await;
+        self.run_audit_fresh_locked().await
+    }
+
+    async fn run_audit_fresh_locked(&self) -> Result<GuardianAuditReport> {
         let started = Instant::now();
 
         let mut transfers = self.transfers.list_transfers().await?;
         if self.cfg.exhaustive_client_audit {
-            self.transfers.hydrate_transfers(&mut transfers).await?;
+            if tokio::time::timeout(
+                Duration::from_secs(30),
+                self.transfers.hydrate_transfers(&mut transfers),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    count = transfers.len(),
+                    "guardian hydrate_transfers exceeded 30s bound; continuing with partial metadata"
+                );
+            }
         }
 
         let engine = self.clone();
@@ -640,7 +752,7 @@ impl GuardianEngine {
             dry_run_override.unwrap_or(self.cfg.dry_run)
         };
         let policy = policy_override.unwrap_or(self.cfg.default_delete_policy);
-        let report = self.audit().await?;
+        let report = self.audit_fresh().await?;
 
         let mut pruned = Vec::new();
         let mut skipped = Vec::new();
@@ -1598,5 +1710,98 @@ mod tests {
         ep.files.clear();
         ep.name = "Animal.Control.S05E08.Boas.and.Spiders.720p.AMZN.WEB-DL.DDP5.1.H.264-Kitsune.mkv".into();
         assert_eq!(infer_btn_torrent_kind(&ep), BtnTorrentKind::Episode);
+    }
+
+    #[tokio::test]
+    async fn audit_stale_while_revalidate_returns_cached_and_coalesces_concurrent_cold_starts() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowCountingBackend {
+            list_calls: Arc<AtomicUsize>,
+            hydrate_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for SlowCountingBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "slow-count"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(vec![sample_transfer(10, 1.0, None)])
+            }
+            async fn hydrate_transfer_details(&self, _: &mut [TransferInfo]) -> Result<()> {
+                self.hydrate_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(())
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let hydrate_calls = Arc::new(AtomicUsize::new(0));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(SlowCountingBackend {
+                list_calls: Arc::clone(&list_calls),
+                hydrate_calls: Arc::clone(&hydrate_calls),
+            }))
+            .await;
+
+        let db = Database::open_in_memory().unwrap();
+        let cfg = GuardianConfig {
+            exhaustive_client_audit: true,
+            ..Default::default()
+        };
+        let g = GuardianEngine::new(cfg, vec![], db, router, EventBus::default());
+
+        // 4 concurrent cold-start audit() callers coalesce into 1 hydration pass
+        let (r1, r2, r3, r4) = tokio::join!(g.audit(), g.audit(), g.audit(), g.audit());
+        assert_eq!(r1.unwrap().total_transfers, 1);
+        assert_eq!(r2.unwrap().total_transfers, 1);
+        assert_eq!(r3.unwrap().total_transfers, 1);
+        assert_eq!(r4.unwrap().total_transfers, 1);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+
+        // Force cached report stale (>120s old), then call audit() twice concurrently:
+        // must return immediately without blocking and coalesce background refresh to 1 pass.
+        {
+            let mut guard = g.last_report.write().await;
+            let rep = guard.as_mut().unwrap();
+            rep.generated_at = Utc::now() - chrono::Duration::seconds(180);
+        }
+        let t0 = Instant::now();
+        let stale_a = g.audit().await.unwrap();
+        let stale_b = g.audit().await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(stale_a.total_transfers, 1);
+        assert_eq!(stale_b.total_transfers, 1);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 2);
+        let refreshed = g.last_report().await.unwrap();
+        assert!((Utc::now() - refreshed.generated_at).num_seconds() < 5);
     }
 }

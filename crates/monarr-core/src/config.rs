@@ -225,6 +225,22 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
     if updated.arr.feeds.oauth.client_secret.expose_secret() == "[REDACTED]" {
         updated.arr.feeds.oauth.client_secret = prev.arr.feeds.oauth.client_secret.clone();
     }
+    for srv in &mut updated.usenet.servers {
+        if let Some(old) = prev
+            .usenet
+            .servers
+            .iter()
+            .find(|s| !srv.name.is_empty() && s.name == srv.name)
+            .or_else(|| {
+                prev.usenet
+                    .servers
+                    .iter()
+                    .find(|s| s.host == srv.host && s.port == srv.port)
+            })
+        {
+            keep_if_redacted(&mut srv.password, &old.password);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2209,6 +2225,41 @@ mod tests {
         assert_eq!(
             cfg.email.password.as_ref().unwrap().expose_secret(),
             "mailbox-secret-pw"
+        );
+
+        cfg.usenet.servers.push(NntpServerConfig {
+            name: "primary".into(),
+            host: "news.example.com".into(),
+            port: 563,
+            use_tls: true,
+            username: Some("u".into()),
+            password: Some(SecretString::new("usenet-secret-pw")),
+            connections: 8,
+            priority: 0,
+        });
+        let usenet_patch = serde_json::json!({
+            "usenet": {
+                "servers": [{
+                    "name": "primary",
+                    "host": "news.example.com",
+                    "port": 563,
+                    "use_tls": true,
+                    "username": "u",
+                    "password": "[REDACTED]",
+                    "connections": 12,
+                    "priority": 0
+                }]
+            }
+        });
+        cfg.apply_json_patch(&usenet_patch).unwrap();
+        assert_eq!(cfg.usenet.servers[0].connections, 12);
+        assert_eq!(
+            cfg.usenet.servers[0]
+                .password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "usenet-secret-pw"
         );
     }
 

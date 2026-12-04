@@ -145,10 +145,7 @@ impl PlexAuthClient {
             .map(|s| SecretString::new(s.to_string()));
 
         if let Some(ref secret) = tok {
-            let servers = self
-                .discover_servers(client_id, secret)
-                .await
-                .unwrap_or_default();
+            let servers = self.discover_servers(client_id, secret).await?;
             return Ok(PlexPinCheckResult {
                 authenticated: true,
                 expires_at,
@@ -231,8 +228,8 @@ impl PlexAuthClient {
                 })
                 .unwrap_or_default();
 
-            // Prefer local non-relay connections first (ideal for LAN/NAS Monarr -> Plex).
-            connections.sort_by_key(|c| (!c.local, c.relay, c.uri.starts_with("https://")));
+            // Prefer local non-relay connections first, always preferring HTTPS over cleartext HTTP.
+            connections.sort_by_key(|c| (!c.local, c.relay, !c.uri.starts_with("https://")));
             let recommended_url = connections.first().map(|c| c.uri.clone());
 
             servers.push(PlexDiscoveredServer {
@@ -245,5 +242,67 @@ impl PlexAuthClient {
             });
         }
         Ok(servers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn discover_servers_prefers_https_and_check_pin_surfaces_discovery_errors() {
+        let app = Router::new()
+            .route(
+                "/api/v2/pins/1",
+                get(|| async { Json(json!({ "id": 1, "code": "ABCD", "authToken": "tok-1" })) }),
+            )
+            .route(
+                "/api/v2/resources",
+                get(|| async {
+                    Json(json!([{
+                        "name": "NAS",
+                        "clientIdentifier": "m1",
+                        "provides": "server",
+                        "owned": true,
+                        "connections": [
+                            { "uri": "http://192.168.1.10:32400", "local": true, "relay": false },
+                            { "uri": "https://192-168-1-10.plex.direct:32400", "local": true, "relay": false }
+                        ]
+                    }]))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = PlexAuthClient::new(Some(&format!("http://{addr}"))).unwrap();
+        let res = auth.check_pin("cid", 1).await.unwrap();
+        assert_eq!(
+            res.servers[0].recommended_url.as_deref(),
+            Some("https://192-168-1-10.plex.direct:32400")
+        );
+
+        let err_app = Router::new()
+            .route(
+                "/api/v2/pins/2",
+                get(|| async { Json(json!({ "id": 2, "code": "EFGH", "authToken": "tok-2" })) }),
+            )
+            .route(
+                "/api/v2/resources",
+                get(|| async { (StatusCode::BAD_GATEWAY, "upstream error") }),
+            );
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener2, err_app).await;
+        });
+        let auth2 = PlexAuthClient::new(Some(&format!("http://{addr2}"))).unwrap();
+        let err = auth2.check_pin("cid", 2).await.unwrap_err();
+        assert!(err.to_string().contains("502"));
     }
 }

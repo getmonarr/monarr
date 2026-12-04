@@ -413,19 +413,10 @@ impl BtnMultiLineAssembler {
                 });
                 return emitted;
             }
-            if clean.contains("Uploader:")
-                || clean.contains("TVDB:")
-                || clean.contains("[ Episode ]")
-                || clean.contains("[ Season ]")
-                || clean.contains("Fasttorrent")
-                || clean.contains("Foreign")
-            {
-                enrich_btn_metadata(&mut p.metadata, clean);
-                let sz = parse_size_to_bytes(clean);
-                if sz > 0 {
-                    p.size_bytes = sz;
-                }
-                return emitted;
+            enrich_btn_metadata(&mut p.metadata, clean);
+            let sz = parse_size_to_bytes(clean);
+            if sz > 0 {
+                p.size_bytes = sz;
             }
             return emitted;
         }
@@ -1580,7 +1571,7 @@ impl RacerEngine {
             "networks": networks,
             "recent_announces": recent,
             "channel_transcripts": channel_transcripts,
-            "filter_count": self.cfg.filters.len(),
+            "filter_count": self.current_filters().len(),
         })
     }
 
@@ -1727,6 +1718,22 @@ impl RacerEngine {
     }
 }
 
+fn jittered_backoff(secs: u64) -> Duration {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base_ms = secs.saturating_mul(1000).max(100);
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let permille = (n % 501) as i64 - 250;
+    let jittered_ms = ((base_ms as i128 * (1000 + permille as i128)) / 1000).max(100) as u64;
+    Duration::from_millis(jittered_ms)
+}
+
 async fn run_irc_network(net: IrcNetworkConfig, engine: RacerEngine, cancel: CancellationToken) {
     let base_delay = net.reconnect_delay_secs.max(1);
     let max_delay = net.max_reconnect_delay_secs.max(base_delay);
@@ -1755,24 +1762,25 @@ async fn run_irc_network(net: IrcNetworkConfig, engine: RacerEngine, cancel: Can
         } else {
             current_delay = (current_delay.saturating_mul(2)).min(max_delay);
         }
+        let wait = jittered_backoff(current_delay);
         if let Err(e) = outcome {
             warn!(
                 network = %net.name,
                 server = %net.server,
-                backoff_secs = current_delay,
+                backoff_secs = wait.as_secs_f64(),
                 error = %e,
                 "IRC connection closed; waiting before reconnect"
             );
         } else {
             debug!(
                 network = %net.name,
-                backoff_secs = current_delay,
+                backoff_secs = wait.as_secs_f64(),
                 "IRC stream ended; waiting before reconnect"
             );
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(current_delay)) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -1843,6 +1851,67 @@ where
     result
 }
 
+const MAX_CHANNEL_HISTORY_KEYS: usize = 256;
+const MAX_CHANNEL_HISTORY_LINES: usize = 50;
+
+#[derive(Debug, Default)]
+struct ChannelHistoryRing {
+    entries: HashMap<String, VecDeque<String>>,
+    order: VecDeque<String>,
+}
+
+impl ChannelHistoryRing {
+    fn push(&mut self, key: String, line: String) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CHANNEL_HISTORY_KEYS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        let buf = self.entries.entry(key).or_default();
+        while buf.len() >= MAX_CHANNEL_HISTORY_LINES {
+            buf.pop_front();
+        }
+        buf.push_back(line);
+    }
+
+    fn snapshot(&self, key: &str) -> Vec<String> {
+        self.entries
+            .get(key)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+fn has_irc_control_chars(val: &str) -> bool {
+    val.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+}
+
+fn sanitize_irc_field(val: &str) -> String {
+    val.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+async fn write_irc_line<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    raw_cmd: &str,
+) -> std::result::Result<(), String> {
+    let clean = sanitize_irc_field(raw_cmd);
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let wire = format!("{clean}\r\n");
+    write_half
+        .write_all(wire.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn handle_irc_io_inner<S>(
     stream: S,
     net: &IrcNetworkConfig,
@@ -1853,24 +1922,20 @@ async fn handle_irc_io_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if has_irc_control_chars(&net.nick) || net.nick.trim().is_empty() {
+        return Err("invalid IRC nick (empty or contains control characters)".to_string());
+    }
+    let safe_nick = sanitize_irc_field(net.nick.trim());
+
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut lines = BufReader::new(read_half).lines();
 
     let use_sasl = net.sasl_username.is_some() && net.sasl_password.is_some();
     if use_sasl {
-        write_half
-            .write_all(b"CAP REQ :sasl\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
+        write_irc_line(&mut write_half, "CAP REQ :sasl").await?;
     }
-    let reg = format!(
-        "NICK {}\r\nUSER {} 0 * :{}\r\n",
-        net.nick, net.nick, net.nick
-    );
-    write_half
-        .write_all(reg.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+    write_irc_line(&mut write_half, &format!("NICK {safe_nick}")).await?;
+    write_irc_line(&mut write_half, &format!("USER {safe_nick} 0 * :{safe_nick}")).await?;
     write_half.flush().await.map_err(|e| e.to_string())?;
 
     let mut welcomed = false;
@@ -1878,7 +1943,7 @@ where
     let mut join_sent: BTreeSet<String> = BTreeSet::new();
     let mut pending_join_at: Option<tokio::time::Instant> = None;
     let mut assembler = BtnMultiLineAssembler::new();
-    let mut channel_history: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut channel_history = ChannelHistoryRing::default();
 
     loop {
         if engine.is_kill_switched() {
@@ -1920,19 +1985,20 @@ where
                 };
                 let mut wrote_any = false;
                 for chan in &net.channels {
+                    if has_irc_control_chars(chan) || chan.trim().is_empty() {
+                        warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
+                        continue;
+                    }
                     if is_blocked_btn_autojoin_channel(chan) {
                         warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
                         continue;
                     }
-                    let key = chan.to_ascii_lowercase();
+                    let safe_chan = sanitize_irc_field(chan.trim());
+                    let key = safe_chan.to_ascii_lowercase();
                     if !already_joined.contains(&key) && join_sent.insert(key) {
-                        let join = format!("JOIN {chan}\r\n");
-                        write_half
-                            .write_all(join.as_bytes())
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
                         wrote_any = true;
-                        info!(network = %net.name, channel = %chan, "sent single delayed IRC JOIN");
+                        info!(network = %net.name, channel = %safe_chan, "sent single delayed IRC JOIN");
                     }
                 }
                 if wrote_any {
@@ -1958,11 +2024,14 @@ where
                         || out.proof.email_uid == 0
                         || out.proof.thread_id.trim().is_empty()
                         || out.proof.sender_email.trim().is_empty()
+                        || has_irc_control_chars(&out.target)
+                        || out.target.trim().is_empty()
                         || is_blocked_btn_reply_target(&out.target)
                     {
                         let reason = format!(
                             "blocked unverified outbound IRC PRIVMSG to '{}' (email_uid={})",
-                            out.target, out.proof.email_uid
+                            sanitize_irc_field(&out.target),
+                            out.proof.email_uid
                         );
                         engine.trigger_emergency_disconnect(&net.name, reason.clone());
                         let _ = write_half
@@ -1971,20 +2040,21 @@ where
                         let _ = write_half.flush().await;
                         return Err(reason);
                     }
-                    engine.record_authorized_send(&net.name, &out);
-                    let cmd = format!("PRIVMSG {} :{}\r\n", out.target, out.line);
-                    write_half
-                        .write_all(cmd.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                    let hist_key = out.target.to_ascii_lowercase();
-                    let entry = format!("[{}] <{}> {}", Utc::now().format("%H:%MZ"), net.nick, out.line);
-                    let buf = channel_history.entry(hist_key).or_default();
-                    while buf.len() >= 50 {
-                        buf.pop_front();
+                    let safe_target = sanitize_irc_field(out.target.trim());
+                    let safe_line = sanitize_irc_field(&out.line);
+                    if safe_line.trim().is_empty() {
+                        continue;
                     }
-                    buf.push_back(entry);
+                    engine.record_authorized_send(&net.name, &out);
+                    write_irc_line(
+                        &mut write_half,
+                        &format!("PRIVMSG {safe_target} :{safe_line}"),
+                    )
+                    .await?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    let hist_key = safe_target.to_ascii_lowercase();
+                    let entry = format!("[{}] <{}> {}", Utc::now().format("%H:%MZ"), safe_nick, safe_line);
+                    channel_history.push(hist_key, entry);
                     if out.target.starts_with('#') {
                         engine.record_channel_line(
                             &net.name,
@@ -2017,11 +2087,8 @@ where
         };
 
         if let Some(ping_rest) = line.strip_prefix("PING ") {
-            let pong = format!("PONG {ping_rest}\r\n");
-            write_half
-                .write_all(pong.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
+            let safe_ping = sanitize_irc_field(ping_rest);
+            write_irc_line(&mut write_half, &format!("PONG {safe_ping}")).await?;
             write_half.flush().await.map_err(|e| e.to_string())?;
             continue;
         }
@@ -2070,35 +2137,36 @@ where
             }
             let mut has_pending_auth = false;
             if let Some(ref pw) = net.nickserv_password {
-                let pw_str = pw.expose_secret().trim();
+                let pw_str = sanitize_irc_field(pw.expose_secret().trim());
                 if !pw_str.is_empty() {
-                    let ident = format!("PRIVMSG NickServ :IDENTIFY {pw_str}\r\n");
-                    write_half
-                        .write_all(ident.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    write_irc_line(&mut write_half, &format!("PRIVMSG NickServ :IDENTIFY {pw_str}"))
+                        .await?;
                     has_pending_auth = true;
                     info!(network = %net.name, "sent NickServ IDENTIFY");
                 }
             }
             if let (Some(bot), Some(cmd)) = (&net.invite_bot, &net.invite_command) {
-                let bot = bot.trim();
-                let cmd_str = cmd.expose_secret().trim();
-                if is_forbidden_irc_invite(bot, cmd_str) {
+                let bot_raw = bot.trim();
+                let cmd_raw = cmd.expose_secret().trim();
+                let safe_bot = sanitize_irc_field(bot_raw);
+                let safe_cmd = sanitize_irc_field(cmd_raw);
+                if is_forbidden_irc_invite(&safe_bot, &safe_cmd) {
                     error!(
                         network = %net.name,
-                        invite_bot = %bot,
+                        invite_bot = %safe_bot,
                         "blocked forbidden IRC invite to CableGuy or containing IRCKey"
                     );
-                } else if !bot.is_empty() && !cmd_str.is_empty() {
+                } else if has_irc_control_chars(bot_raw) {
+                    warn!(network = %net.name, "blocked IRC invite_bot containing control characters");
+                } else if !safe_bot.is_empty() && !safe_cmd.is_empty() {
                     has_pending_auth = true;
                     if engine.allow_invite(&net.name, net.max_invites_per_hour) {
-                        let privmsg = format!("PRIVMSG {bot} :{cmd_str}\r\n");
-                        write_half
-                            .write_all(privmsg.as_bytes())
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        info!(network = %net.name, invite_bot = %bot, "sent single rate-capped IRC invite request");
+                        write_irc_line(
+                            &mut write_half,
+                            &format!("PRIVMSG {safe_bot} :{safe_cmd}"),
+                        )
+                        .await?;
+                        info!(network = %net.name, invite_bot = %safe_bot, "sent single rate-capped IRC invite request");
                     } else {
                         warn!(network = %net.name, max_invites = net.max_invites_per_hour, "IRC invite rate limit reached; suppressing invite command");
                     }
@@ -2109,17 +2177,18 @@ where
                     pending_join_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
                 } else {
                     for chan in &net.channels {
+                        if has_irc_control_chars(chan) || chan.trim().is_empty() {
+                            warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
+                            continue;
+                        }
                         if is_blocked_btn_autojoin_channel(chan) {
                             warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
                             continue;
                         }
-                        let key = chan.to_ascii_lowercase();
+                        let safe_chan = sanitize_irc_field(chan.trim());
+                        let key = safe_chan.to_ascii_lowercase();
                         if join_sent.insert(key) {
-                            let join = format!("JOIN {chan}\r\n");
-                            write_half
-                                .write_all(join.as_bytes())
-                                .await
-                                .map_err(|e| e.to_string())?;
+                            write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
                         }
                     }
                 }
@@ -2219,30 +2288,40 @@ where
             continue;
         }
 
-        if let Some((_sender, invited_chan)) = parse_irc_invite(&line) {
+        if let Some((sender, invited_chan)) = parse_irc_invite(&line) {
+            if has_irc_control_chars(&invited_chan)
+                || invited_chan.trim().is_empty()
+                || is_blocked_btn_autojoin_channel(&invited_chan)
+                || is_forbidden_irc_invite(&sender, &invited_chan)
+            {
+                warn!(
+                    network = %net.name,
+                    sender = %sender,
+                    channel = %sanitize_irc_field(&invited_chan),
+                    "blocked forbidden or invalid IRC INVITE"
+                );
+                continue;
+            }
+            let safe_chan = sanitize_irc_field(invited_chan.trim());
             if net.channels.is_empty()
                 || net
                     .channels
                     .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&invited_chan))
+                    .any(|c| c.eq_ignore_ascii_case(&safe_chan))
             {
-                let key = invited_chan.to_ascii_lowercase();
+                let key = safe_chan.to_ascii_lowercase();
                 let already_joined = {
                     let tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                     tel.get(&net.name).is_some_and(|t| {
                         t.joined_channels
                             .iter()
-                            .any(|c| c.eq_ignore_ascii_case(&invited_chan))
+                            .any(|c| c.eq_ignore_ascii_case(&safe_chan))
                     })
                 };
                 if !already_joined && join_sent.insert(key) {
-                    let join = format!("JOIN {invited_chan}\r\n");
-                    write_half
-                        .write_all(join.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
                     write_half.flush().await.map_err(|e| e.to_string())?;
-                    info!(network = %net.name, channel = %invited_chan, "joined invited IRC channel");
+                    info!(network = %net.name, channel = %safe_chan, "joined invited IRC channel");
                 }
             }
             continue;
@@ -2378,10 +2457,7 @@ where
                 };
 
                 if is_dm || is_mention {
-                    let ctx_snapshot: Vec<String> = channel_history
-                        .get(&hist_key)
-                        .map(|q| q.iter().cloned().collect())
-                        .unwrap_or_default();
+                    let ctx_snapshot = channel_history.snapshot(&hist_key);
                     engine.publish_irc_mention(
                         &net.name,
                         if is_dm { "DM" } else { &chan },
@@ -2393,11 +2469,7 @@ where
                 }
 
                 let hist_entry = format!("[{}] <{}> {}", Utc::now().format("%H:%MZ"), nick, clean);
-                let buf = channel_history.entry(hist_key).or_default();
-                while buf.len() >= 50 {
-                    buf.pop_front();
-                }
-                buf.push_back(hist_entry);
+                channel_history.push(hist_key, hist_entry);
             }
         }
     }
@@ -3466,5 +3538,116 @@ mod tests {
             rx.try_recv().unwrap(),
             MonarrEvent::ReleaseAnnounced { ref source, .. } if source == "racer:season-zero"
         ));
+        assert_eq!(eng.status_snapshot()["filter_count"], 1);
+    }
+
+    #[test]
+    fn btn_multiline_parses_line3_size_unconditionally_and_caps_channel_history() {
+        let mut asm = BtnMultiLineAssembler::new();
+        let net = IrcNetworkConfig {
+            name: "btn".into(),
+            tracker_preset: Some("btn".into()),
+            ..Default::default()
+        };
+        assert!(asm
+            .feed(&net, "NOW BROADCASTING! [ Some.Show.S01E01.1080p ]")
+            .is_empty());
+        assert!(asm
+            .feed(&net, "[ Title: Pilot ] [ Series: Some Show ]")
+            .is_empty());
+        // Line 3 lacking Uploader/TVDB/[ Episode ]/[ Season ] markers must still parse size_bytes
+        assert!(asm.feed(&net, "[ 2026 ] [ 2.50 GiB ]").is_empty());
+        let out = asm.feed(
+            &net,
+            "[ https://broadcasthe.net/torrents.php?action=download&id=881122 ]",
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].size_bytes, (2.50 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+        let mut ring = ChannelHistoryRing::default();
+        for i in 0..300 {
+            ring.push(format!("user_{i}"), format!("msg {i}"));
+        }
+        assert_eq!(ring.entries.len(), MAX_CHANNEL_HISTORY_KEYS);
+        assert!(ring.snapshot("user_0").is_empty());
+        assert_eq!(ring.snapshot("user_299"), vec!["msg 299".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn irc_invite_handler_blocks_btn_support_and_strips_control_chars() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen);
+
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_c.lock().unwrap().push(line.clone());
+                if line.starts_with("USER ") {
+                    w.write_all(b":irc.test 001 monarrbot :Welcome\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":BroBot!b@h INVITE monarrbot :#BTN-Support\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":CableGuy!c@h INVITE monarrbot :#BTN-Announce\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":BroBot!b@h INVITE monarrbot :#BTN-Announce\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "JOIN #BTN-Announce" {
+                    break;
+                }
+            }
+        });
+
+        let cfg = RacerConfig {
+            listen_only: true,
+            irc_networks: vec![IrcNetworkConfig {
+                name: "btn".into(),
+                server: "127.0.0.1".into(),
+                port: addr.port(),
+                use_tls: false,
+                nick: "monarrbot".into(),
+                nickserv_password: Some(SecretString::new("pw\r\nPRIVMSG #evil :injected")),
+                join_on_invite_only: true,
+                channels: vec![],
+                reconnect_delay_secs: 1,
+                max_reconnect_delay_secs: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let eng = RacerEngine::new(cfg, EventBus::default());
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = eng.run(cancel_c).await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen.lock().unwrap().iter().any(|l| l == "JOIN #BTN-Announce") {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for JOIN #BTN-Announce; seen={:?}", *seen.lock().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        let _ = task.await;
+
+        let sent = seen.lock().unwrap().clone();
+        assert!(!sent.iter().any(|l| l.contains("#BTN-Support")));
+        assert!(!sent.iter().any(|l| l.starts_with("PRIVMSG #evil")));
+        assert!(sent
+            .iter()
+            .any(|l| l == "PRIVMSG NickServ :IDENTIFY pwPRIVMSG #evil :injected"));
     }
 }
