@@ -2,6 +2,7 @@ use crate::dials::BtTuningDials;
 use crate::storage_io::{Bitfield, PieceBufferPool, PieceMap};
 use crate::telemetry::BtTelemetryCounters;
 use crate::wire::BLOCK_SIZE;
+use monarr_core::TransferFilePriority;
 use rand::Rng;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -135,6 +136,9 @@ impl InFlightPiece {
 pub struct PiecePicker {
     have: Bitfield,
     piece_sizes: Vec<usize>,
+    piece_priorities: Vec<u8>,
+    sequential_download: bool,
+    first_last_piece_prio: bool,
     availability: Vec<u32>,
     in_flight: BTreeMap<u32, InFlightPiece>,
     max_in_flight_pieces: usize,
@@ -181,6 +185,9 @@ impl PiecePicker {
         Self {
             have,
             piece_sizes,
+            piece_priorities: vec![1; count],
+            sequential_download: false,
+            first_last_piece_prio: false,
             availability: vec![0; count],
             in_flight: BTreeMap::new(),
             max_in_flight_pieces,
@@ -218,6 +225,122 @@ impl PiecePicker {
 
     pub fn set_active_downloading_swarms(&mut self, counter: Arc<AtomicUsize>) {
         self.active_downloading_swarms = Some(counter);
+    }
+
+    pub fn set_sequential(&mut self, enabled: bool) {
+        self.sequential_download = enabled;
+    }
+
+    pub fn is_sequential(&self) -> bool {
+        self.sequential_download
+    }
+
+    pub fn set_first_last_piece_prio(&mut self, enabled: bool) {
+        self.first_last_piece_prio = enabled;
+    }
+
+    pub fn is_first_last_piece_prio(&self) -> bool {
+        self.first_last_piece_prio
+    }
+
+    pub fn piece_priorities(&self) -> &[u8] {
+        &self.piece_priorities
+    }
+
+    pub fn set_piece_priorities(&mut self, mut priorities: Vec<u8>) {
+        let count = self.piece_sizes.len();
+        priorities.resize(count, 1);
+        self.piece_priorities = priorities;
+
+        // Evict any in-flight pieces whose priority was dropped to 0 (DoNotDownload).
+        let drop_idxs: Vec<u32> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&idx| self.piece_priorities.get(idx as usize).copied().unwrap_or(1) == 0)
+            .collect();
+        for idx in drop_idxs {
+            if let Some(piece) = self.in_flight.remove(&idx) {
+                for b in &piece.blocks {
+                    if !b.received {
+                        for &(pk, _) in &b.requested_by {
+                            self.pending_timeout_cancels
+                                .push((pk, idx, b.begin, b.length));
+                        }
+                    }
+                }
+                self.release_piece_buf(piece.data);
+            }
+        }
+
+        self.recompute_wanted_accounting();
+    }
+
+    fn recompute_wanted_accounting(&mut self) {
+        self.remaining_bytes = self
+            .piece_sizes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                !self.have.has(i as u32)
+                    && self.piece_priorities.get(i).copied().unwrap_or(1) > 0
+            })
+            .map(|(_, &sz)| sz as u64)
+            .sum();
+
+        self.unopened_avail_hist.clear();
+        self.unopened_avail_hist.push(0);
+        self.min_unopened_avail = 0;
+        self.known_min_avail = 1;
+        for i in 0..self.availability.len() {
+            let p = i as u32;
+            let avail = self.availability[i];
+            if self.piece_priorities.get(i).copied().unwrap_or(1) > 0
+                && !self.have.has(p)
+                && !self.in_flight.contains_key(&p)
+            {
+                self.hist_inc(avail);
+            }
+        }
+        self.sync_min_unopened_avail();
+    }
+
+    pub fn is_wanted_complete(&self) -> bool {
+        self.piece_sizes.iter().enumerate().all(|(i, _)| {
+            self.piece_priorities.get(i).copied().unwrap_or(1) == 0 || self.have.has(i as u32)
+        })
+    }
+
+    pub fn wanted_remaining_bytes(&self) -> u64 {
+        self.remaining_bytes
+    }
+
+    pub fn piece_states(&self) -> Vec<u8> {
+        (0..self.piece_sizes.len())
+            .map(|i| {
+                let p = i as u32;
+                if self.have.has(p) {
+                    2
+                } else if self.in_flight.contains_key(&p) {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    fn has_unopened_wanted(&self) -> bool {
+        for i in 0..self.piece_sizes.len() {
+            let p = i as u32;
+            if self.piece_priorities.get(i).copied().unwrap_or(1) > 0
+                && !self.have.has(p)
+                && !self.in_flight.contains_key(&p)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn hist_inc(&mut self, avail: u32) {
@@ -315,7 +438,7 @@ impl PiecePicker {
         let expiry_thresh = thresh.max(24);
         !self.in_flight.is_empty()
             && self.in_flight.len() <= expiry_thresh
-            && self.have.count_ones() + self.in_flight.len() >= self.piece_sizes.len()
+            && !self.has_unopened_wanted()
     }
 
     pub fn verified_bytes(&self) -> u64 {
@@ -335,7 +458,11 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_add(1);
                 self.availability[idx] = new_avail;
-                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                if new_avail != old_avail
+                    && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+                    && !self.have.has(p)
+                    && !self.in_flight.contains_key(&p)
+                {
                     self.hist_dec(old_avail);
                     self.hist_inc(new_avail);
                 }
@@ -350,6 +477,7 @@ impl PiecePicker {
             let new_avail = old_avail.saturating_add(1);
             self.availability[idx] = new_avail;
             if new_avail != old_avail
+                && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
                 && !self.have.has(index)
                 && !self.in_flight.contains_key(&index)
             {
@@ -366,7 +494,11 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_sub(1);
                 self.availability[idx] = new_avail;
-                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                if new_avail != old_avail
+                    && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+                    && !self.have.has(p)
+                    && !self.in_flight.contains_key(&p)
+                {
                     self.hist_dec(old_avail);
                     self.hist_inc(new_avail);
                 }
@@ -449,7 +581,7 @@ impl PiecePicker {
         swarm_rate_bps: u64,
         peer_in_flight_hint: Option<usize>,
     ) -> Vec<BlockRequest> {
-        if max_count == 0 || self.is_complete() {
+        if max_count == 0 || self.is_wanted_complete() {
             return Vec::new();
         }
 
@@ -459,7 +591,7 @@ impl PiecePicker {
 
         let endgame_thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
         let expiry_thresh = endgame_thresh.max(24);
-        let any_unopened = self.have.count_ones() + self.in_flight.len() < self.piece_sizes.len();
+        let any_unopened = self.has_unopened_wanted();
         let in_tight_endgame =
             !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= expiry_thresh;
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
@@ -699,17 +831,26 @@ impl PiecePicker {
                     .clamp(1, in_flight_room.min(owner_room))
             };
 
-            let start = self.cursor % n_pieces;
+            let start = if self.sequential_download {
+                0
+            } else {
+                self.cursor % n_pieces
+            };
             let exact_min = self.sync_min_unopened_avail();
             if exact_min == 0 {
                 break;
             }
+            let mut best_prio = 0u8;
             let mut best_avail = u32::MAX;
             let mut picks: Vec<u32> = Vec::with_capacity(pieces_want);
 
             let mut offset = 0usize;
             while offset < n_pieces {
-                let idx = (start + offset) % n_pieces;
+                let idx = if self.sequential_download {
+                    offset
+                } else {
+                    (start + offset) % n_pieces
+                };
                 if offset + 8 <= n_pieces
                     && (idx & 7) == 0
                     && idx + 8 <= n_pieces
@@ -720,9 +861,11 @@ impl PiecePicker {
                     continue;
                 }
                 scan_iters_accum += 1;
+                let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
                 let avail = self.availability[idx];
                 let piece_idx = idx as u32;
-                if avail == 0
+                if prio == 0
+                    || avail == 0
                     || self.have.has(piece_idx)
                     || self.in_flight.contains_key(&piece_idx)
                     || !peer_bf.has(piece_idx)
@@ -730,15 +873,32 @@ impl PiecePicker {
                     offset += 1;
                     continue;
                 }
-                if avail < best_avail {
-                    best_avail = avail;
-                    picks.clear();
-                    picks.push(piece_idx);
-                } else if avail == best_avail && picks.len() < pieces_want {
-                    picks.push(piece_idx);
-                }
-                if best_avail <= exact_min && picks.len() >= pieces_want {
-                    break;
+                if self.sequential_download {
+                    if prio > best_prio {
+                        best_prio = prio;
+                        picks.clear();
+                        picks.push(piece_idx);
+                    } else if prio == best_prio && picks.len() < pieces_want {
+                        picks.push(piece_idx);
+                    }
+                    if best_prio >= 8 && picks.len() >= pieces_want {
+                        break;
+                    }
+                } else {
+                    if prio > best_prio || (prio == best_prio && avail < best_avail) {
+                        best_prio = prio;
+                        best_avail = avail;
+                        picks.clear();
+                        picks.push(piece_idx);
+                    } else if prio == best_prio
+                        && avail == best_avail
+                        && picks.len() < pieces_want
+                    {
+                        picks.push(piece_idx);
+                    }
+                    if best_prio <= 1 && best_avail <= exact_min && picks.len() >= pieces_want {
+                        break;
+                    }
                 }
                 offset += 1;
             }
@@ -1206,13 +1366,16 @@ impl PiecePicker {
     pub fn commit_verified_piece(&mut self, index: u32) {
         let was_in_flight = self.in_flight.remove(&index).is_some();
         if !self.have.has(index) {
-            if !was_in_flight {
+            let prio = self.piece_priorities.get(index as usize).copied().unwrap_or(1);
+            if !was_in_flight && prio > 0 {
                 if let Some(&av) = self.availability.get(index as usize) {
                     self.hist_dec(av);
                 }
             }
-            if let Some(&sz) = self.piece_sizes.get(index as usize) {
-                self.remaining_bytes = self.remaining_bytes.saturating_sub(sz as u64);
+            if prio > 0 {
+                if let Some(&sz) = self.piece_sizes.get(index as usize) {
+                    self.remaining_bytes = self.remaining_bytes.saturating_sub(sz as u64);
+                }
             }
             self.have.set(index);
         }
@@ -1225,7 +1388,10 @@ impl PiecePicker {
         } else {
             false
         };
-        if was_in_flight && !self.have.has(index) {
+        if was_in_flight
+            && !self.have.has(index)
+            && self.piece_priorities.get(index as usize).copied().unwrap_or(1) > 0
+        {
             if let Some(&av) = self.availability.get(index as usize) {
                 self.hist_inc(av);
             }
@@ -1233,10 +1399,69 @@ impl PiecePicker {
     }
 }
 
+/// Compute per-piece priority tiers (`0 = Skip`, `1 = Normal`, `6 = High`, `7 = Maximal`, `8 = First/Last`)
+/// from per-file priorities and `first_last_piece_prio`.
+pub fn compute_piece_priorities(
+    map: &PieceMap,
+    file_priorities: &[TransferFilePriority],
+    first_last_piece_prio: bool,
+) -> Vec<u8> {
+    let n = map.piece_count;
+    let mut out = vec![0u8; n];
+    if n == 0 {
+        return out;
+    }
+    if file_priorities.is_empty() {
+        out.fill(1);
+    } else {
+        for (p_idx, slot) in out.iter_mut().enumerate() {
+            let mut max_p = 0u8;
+            for f_idx in map.files_for_piece(p_idx as u32) {
+                if map.files.get(f_idx).is_some_and(|f| f.is_padding) {
+                    continue;
+                }
+                let fp = file_priorities
+                    .get(f_idx)
+                    .copied()
+                    .unwrap_or(TransferFilePriority::Normal);
+                max_p = max_p.max(fp.as_u8());
+            }
+            *slot = max_p;
+        }
+    }
+    if first_last_piece_prio {
+        for f_idx in 0..map.files.len() {
+            if map.files[f_idx].is_padding || map.files[f_idx].length == 0 {
+                continue;
+            }
+            let fp = file_priorities
+                .get(f_idx)
+                .copied()
+                .unwrap_or(TransferFilePriority::Normal);
+            if fp == TransferFilePriority::DoNotDownload {
+                continue;
+            }
+            if let Some((first, last)) = map.piece_range_for_file(f_idx) {
+                if let Some(s) = out.get_mut(first as usize) {
+                    if *s > 0 {
+                        *s = (*s).max(8);
+                    }
+                }
+                if let Some(s) = out.get_mut(last as usize) {
+                    if *s > 0 {
+                        *s = (*s).max(8);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metainfo::MetainfoFile;
+    use crate::metainfo::{MetainfoFile, TorrentVersion};
     use std::path::{Path, PathBuf};
 
     fn dummy_map(piece_count: usize, piece_length: u64, total_size: u64) -> PieceMap {
@@ -1244,12 +1469,17 @@ mod tests {
             info_hash_v1: [1u8; 20],
             info_hash_v1_hex: "01".repeat(20),
             info_hash_v2_hex: None,
+            protocol_version: TorrentVersion::V1,
+            info_hash_v2: None,
+            piece_layers: BTreeMap::new(),
             name: "dummy.bin".into(),
             piece_length,
             pieces_v1: vec![[0u8; 20]; piece_count],
             files: vec![MetainfoFile {
                 relative_path: PathBuf::from("dummy.bin"),
                 length: total_size,
+                pieces_root: None,
+                is_padding: false,
             }],
             total_size,
             is_single_file: true,

@@ -63,6 +63,8 @@ pub struct BtTelemetryCounters {
     pub events_periodic_sent: AtomicU64,
     pub bep27_private_guards_enforced: AtomicU64,
     pub bep10_private_drops: AtomicU64,
+    pub bep9_private_drops: AtomicU64,
+    pub utp_dht_crosstalk_blocked: AtomicU64,
     pub strict_whitelist_blocks: AtomicU64,
     pub infohash_collision_blocks: AtomicU64,
     pub dht_queries_sent: AtomicU64,
@@ -191,6 +193,8 @@ impl BtTelemetryCounters {
                 .bep27_private_guards_enforced
                 .load(Ordering::Relaxed),
             bep10_private_drops: self.bep10_private_drops.load(Ordering::Relaxed),
+            bep9_private_drops: self.bep9_private_drops.load(Ordering::Relaxed),
+            utp_dht_crosstalk_blocked: self.utp_dht_crosstalk_blocked.load(Ordering::Relaxed),
             strict_whitelist_blocks: self.strict_whitelist_blocks.load(Ordering::Relaxed),
             infohash_collision_blocks: self.infohash_collision_blocks.load(Ordering::Relaxed),
             dht_queries_sent: self.dht_queries_sent.load(Ordering::Relaxed),
@@ -261,6 +265,10 @@ pub struct BtGlobalCountersSnapshot {
     pub events_periodic_sent: u64,
     pub bep27_private_guards_enforced: u64,
     pub bep10_private_drops: u64,
+    #[serde(default)]
+    pub bep9_private_drops: u64,
+    #[serde(default)]
+    pub utp_dht_crosstalk_blocked: u64,
     pub strict_whitelist_blocks: u64,
     pub infohash_collision_blocks: u64,
     #[serde(default)]
@@ -331,8 +339,18 @@ pub struct BtComplianceAuditReport {
     pub min_interval_respected: bool,
     pub persistent_session_key_verified: bool,
     pub file_permissions_0600: bool,
+    #[serde(default = "default_true_bool")]
+    pub zero_utp_dht_crosstalk_when_strict: bool,
+    #[serde(default = "default_true_bool")]
+    pub partfile_permissions_0600: bool,
+    #[serde(default = "default_true_bool")]
+    pub zero_bep9_on_private: bool,
     pub overall_compliant: bool,
     pub violations: Vec<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

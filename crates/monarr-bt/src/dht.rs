@@ -300,9 +300,14 @@ async fn launch_missing_lookups(
         .await
         .values()
         .filter(|e| {
-            if !e.policy.dht_enabled
-                || e.policy.is_private
-                || e.current_state() != TransferState::Downloading
+            let policy = e.policy();
+            let state = e.current_state();
+            if !policy.dht_enabled
+                || policy.is_private
+                || !matches!(
+                    state,
+                    TransferState::Downloading | TransferState::FetchingMetadata
+                )
             {
                 return false;
             }
@@ -325,7 +330,8 @@ async fn launch_missing_lookups(
         if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
             break;
         }
-        let ih = entry.metainfo.info_hash_v1;
+        let meta = entry.metainfo_arc();
+        let ih = meta.info_hash_v1;
         if lookups.contains_key(&ih) {
             continue;
         }
@@ -342,7 +348,7 @@ async fn launch_missing_lookups(
         }
         let mut lookup = ActiveLookup {
             info_hash: ih,
-            info_hash_hex: entry.metainfo.info_hash_v1_hex.clone(),
+            info_hash_hex: meta.info_hash_v1_hex.clone(),
             candidates,
             queried: HashSet::new(),
             queries_sent: 0,
@@ -555,8 +561,9 @@ pub fn spawn_dht_loop(
                                 if !resp.peers.is_empty() {
                                     let entry_opt = entries.read().await.get(&hash).cloned();
                                     if let Some(entry) = entry_opt {
-                                        if entry.policy.dht_enabled
-                                            && !entry.policy.is_private
+                                        let policy = entry.policy();
+                                        if policy.dht_enabled
+                                            && !policy.is_private
                                             && !strict_private_mode.load(Ordering::SeqCst)
                                         {
                                             let interleave_k = dials

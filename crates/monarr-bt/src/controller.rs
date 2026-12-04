@@ -3,6 +3,7 @@ use crate::dials::{BtTuningDials, DialSpec, LeashEnvelope};
 use crate::telemetry::{BtEngineTelemetry, BtGlobalCountersSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{MonarrError, Result, TransferState};
+use monarr_kernel::memory::ContainerMemoryBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -100,17 +101,34 @@ struct ControllerState {
 pub struct BtTuningController {
     dials: Arc<BtTuningDials>,
     auto_tune_enabled: AtomicBool,
+    rss_hard_ceiling_bytes: u64,
     state: Mutex<ControllerState>,
 }
 
 impl BtTuningController {
     /// Construct a controller bound to the engine's live atomic dial bank.
     pub fn new(dials: Arc<BtTuningDials>) -> Self {
+        let budget = ContainerMemoryBudget::detect();
+        Self::with_budget(dials, &budget)
+    }
+
+    /// Construct a controller with an explicit `ContainerMemoryBudget`.
+    pub fn with_budget(dials: Arc<BtTuningDials>, budget: &ContainerMemoryBudget) -> Self {
+        let ceiling = if budget.constrained_256m {
+            (budget.bt_rss_hard_ceiling_mib as u64).saturating_mul(1024 * 1024)
+        } else {
+            RSS_HARD_CEILING_BYTES
+        };
         Self {
             dials,
             auto_tune_enabled: AtomicBool::new(true),
+            rss_hard_ceiling_bytes: ceiling,
             state: Mutex::new(ControllerState::default()),
         }
+    }
+
+    pub fn rss_hard_ceiling_bytes(&self) -> u64 {
+        self.rss_hard_ceiling_bytes
     }
 
     pub fn is_auto_tune_enabled(&self) -> bool {
@@ -153,7 +171,9 @@ impl BtTuningController {
 
         // Canary watchdog strictly takes precedence over autonomous tuning.
         if let Some(active) = g.canary.as_ref() {
-            if let Some(reason) = check_canary_regression(active, &sample, now) {
+            if let Some(reason) =
+                check_canary_regression(active, &sample, now, self.rss_hard_ceiling_bytes)
+            {
                 let prev_dials = active.state.previous_dials.clone();
                 g.canary = None;
                 let decision = self.apply_rollback_locked(
@@ -1007,6 +1027,7 @@ fn check_canary_regression(
     active: &ActiveCanary,
     sample: &TelemetryWindowSample,
     now: Instant,
+    rss_hard_ceiling_bytes: u64,
 ) -> Option<String> {
     if sample.corrupt_pieces_delta > 0 {
         return Some(format!(
@@ -1022,7 +1043,7 @@ fn check_canary_regression(
     }
     if let Some(rss) = sample.rss_bytes {
         let base_rss = active.state.baseline_rss_bytes;
-        if rss > RSS_HARD_CEILING_BYTES
+        if rss > rss_hard_ceiling_bytes
             && (base_rss == 0 || (rss as f64) > (base_rss as f64) * 1.15)
         {
             return Some(format!(
@@ -1104,6 +1125,8 @@ mod tests {
             events_periodic_sent: 0,
             bep27_private_guards_enforced: 0,
             bep10_private_drops: 0,
+            bep9_private_drops: 0,
+            utp_dht_crosstalk_blocked: 0,
             strict_whitelist_blocks: 0,
             infohash_collision_blocks: 0,
             dht_queries_sent: 0,
@@ -1172,6 +1195,9 @@ mod tests {
                 min_interval_respected: true,
                 persistent_session_key_verified: true,
                 file_permissions_0600: true,
+                zero_utp_dht_crosstalk_when_strict: true,
+                partfile_permissions_0600: true,
+                zero_bep9_on_private: true,
                 overall_compliant: true,
                 violations: Vec::new(),
             },
