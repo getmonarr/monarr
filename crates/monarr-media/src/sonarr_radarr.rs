@@ -443,6 +443,7 @@ impl MediaManager {
                     })
                     .collect();
 
+                let policy = RadarrDomain::movie_decision_policy(&meta);
                 let decisions = RadarrDomain::evaluate_radarr_candidates(
                     &item,
                     &all_candidates,
@@ -455,9 +456,9 @@ impl MediaManager {
                     &bl_titles,
                     existing_disk,
                     existing_queue,
-                    0,
-                    false,
-                    &[],
+                    policy.availability_delay_days,
+                    policy.allow_hardcoded_subs,
+                    &policy.whitelisted_hardcoded_subs,
                     user_invoked,
                 );
                 let approved_count = decisions.iter().filter(|d| d.decision.approved).count();
@@ -694,7 +695,7 @@ impl MediaManager {
         }
         let meta = RadarrMovieMeta::from_catalog_item(&item);
         let now = Utc::now();
-        let available_now = RadarrDomain::is_movie_available(&meta, 0, now);
+        let available_now = RadarrDomain::is_movie_available_with_policy(&meta, now);
         let effective_release = RadarrDomain::effective_release_date(&meta);
         let files = self.db.list_media_files(Some(item_id.to_string())).await?;
         let details = self.db.list_media_file_details_for_item(item_id).await?;
@@ -903,7 +904,7 @@ impl MediaManager {
                 let (gate_ok, release_date) = {
                     let meta = RadarrMovieMeta::from_catalog_item(&m);
                     (
-                        RadarrDomain::is_movie_available(&meta, 0, now),
+                        RadarrDomain::is_movie_available_with_policy(&meta, now),
                         RadarrDomain::effective_release_date(&meta),
                     )
                 };
@@ -988,7 +989,7 @@ impl MediaManager {
                     continue;
                 }
                 let meta = RadarrMovieMeta::from_catalog_item(&m);
-                if RadarrDomain::is_movie_available(&meta, 0, now) {
+                if RadarrDomain::is_movie_available_with_policy(&meta, now) {
                     continue;
                 }
                 let eff_release = RadarrDomain::effective_release_date(&meta);

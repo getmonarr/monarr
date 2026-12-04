@@ -1,15 +1,16 @@
 use crate::providers::{
-    compute_opensubtitles_moviehash, evaluate_profile_for_file, is_text_subtitle_codec,
+    add_to_subtitle_blacklist, compute_opensubtitles_moviehash, delete_subtitle_track,
+    evaluate_profile_for_file, get_subtitle_track, is_text_subtitle_codec,
     list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file, record_subtitle_history,
     resolve_effective_profile_for_item, search_providers_parallel, update_subtitle_track_sync_state,
-    upsert_subtitle_track, EmbeddedTrackExtractor, SubtitleHistoryRow, SubtitleProvider,
-    SubtitleSearchQuery, SubtitleTrackRow,
+    upsert_subtitle_track, EmbeddedTrackExtractor, SubtitleBlacklistRow, SubtitleCandidate,
+    SubtitleHistoryRow, SubtitleProvider, SubtitleSearchQuery, SubtitleTrackRow,
 };
 use crate::subtitles::{
-    canonical_sidecar_filename, clean_ocr_errors, discover_all_sidecars, normalize_lang_code,
-    parse_srt_cues, probe_embedded_tracks_cached, read_subtitle_bounded, retime_srt_fps,
-    shift_srt_timestamps, strip_sdh_hi_tags, validate_subtitle_content, write_sidecar_atomic,
-    SidecarSubtitleFormat,
+    canonical_sidecar_filename, clean_ocr_errors, decode_subtitle_bytes_to_utf8,
+    discover_all_sidecars, normalize_lang_code, parse_srt_cues, probe_embedded_tracks_cached,
+    read_subtitle_bounded, retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags,
+    validate_subtitle_content, write_sidecar_atomic, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
 use crate::worker::{JobContext, JobOutcome, PostProcessJobHandler, PostProcessJobRecord};
 use async_trait::async_trait;
@@ -619,6 +620,109 @@ pub struct SubtitlePostProcessHandler {
     extractor: EmbeddedTrackExtractor,
 }
 
+struct LoadedMediaContext {
+    catalog_item_id: String,
+    video_path: PathBuf,
+    media_kind: MediaKind,
+    title: String,
+    year: Option<u16>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    quality_label: Option<String>,
+    release_group: Option<String>,
+    scene_name: Option<String>,
+    edition: Option<String>,
+    tmdb_id: Option<u64>,
+    tvdb_id: Option<u64>,
+    imdb_id: Option<String>,
+    audio_languages: Vec<String>,
+}
+
+fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
+    let clean: String = raw
+        .trim()
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once("base64,").map(|(_, b)| b))
+        .unwrap_or(raw.trim())
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Err(MonarrError::Parse("empty base64 subtitle payload".into()));
+    }
+    if clean.len() > MAX_SUBTITLE_BYTES * 2 {
+        return Err(MonarrError::Policy("uploaded subtitle exceeds 4 MiB cap".into()));
+    }
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = clean.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(MonarrError::Parse("invalid base64 length".into()));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val_of(chunk[0]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?;
+        let b = val_of(chunk[1]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(val_of(chunk[2]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(val_of(chunk[3]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?)
+        };
+        out.push((a << 2) | (b >> 4));
+        if let Some(cv) = c {
+            out.push((b << 4) | (cv >> 2));
+            if let Some(dv) = d {
+                out.push((cv << 6) | dv);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_season_episode_from_filename(path: &Path) -> (Option<i32>, Option<i32>) {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let bytes = fname.as_bytes();
+    for i in 0..bytes.len() {
+        if matches!(bytes[i], b'S' | b's') && i + 4 < bytes.len() {
+            let mut j = i + 1;
+            let mut s_num = 0i32;
+            let mut s_digits = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && s_digits < 3 {
+                s_num = s_num * 10 + i32::from(bytes[j] - b'0');
+                s_digits += 1;
+                j += 1;
+            }
+            if s_digits > 0 && j < bytes.len() && matches!(bytes[j], b'E' | b'e') {
+                j += 1;
+                let mut e_num = 0i32;
+                let mut e_digits = 0;
+                while j < bytes.len() && bytes[j].is_ascii_digit() && e_digits < 4 {
+                    e_num = e_num * 10 + i32::from(bytes[j] - b'0');
+                    e_digits += 1;
+                    j += 1;
+                }
+                if e_digits > 0 {
+                    return (Some(s_num), Some(e_num));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
 impl SubtitlePostProcessHandler {
     pub fn new(
         db: Database,
@@ -639,21 +743,7 @@ impl SubtitlePostProcessHandler {
     async fn load_media_context(
         &self,
         media_file_id: &str,
-    ) -> Result<
-        Option<(
-            String,
-            PathBuf,
-            MediaKind,
-            String,
-            Option<u16>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<u64>,
-            Vec<String>,
-        )>,
-    > {
+    ) -> Result<Option<LoadedMediaContext>> {
         let id = media_file_id.to_string();
         self.db
             .with_conn(move |conn| {
@@ -714,6 +804,7 @@ impl SubtitlePostProcessHandler {
 
                 let mut imdb_id: Option<String> = None;
                 let mut tmdb_id: Option<u64> = None;
+                let mut tvdb_id: Option<u64> = None;
                 let mut stmt = conn
                     .prepare(
                         "SELECT scheme, value FROM external_ids WHERE catalog_item_id = ?1",
@@ -728,12 +819,46 @@ impl SubtitlePostProcessHandler {
                     let (scheme, val) = er.map_err(|e| MonarrError::Database(e.to_string()))?;
                     match scheme.to_ascii_lowercase().as_str() {
                         "imdb" if imdb_id.is_none() => imdb_id = Some(val),
-                        "tmdb" if tmdb_id.is_none() => tmdb_id = val.parse().ok(),
+                        "tmdb" if tmdb_id.is_none() => tmdb_id = val.trim().parse().ok(),
+                        "tvdb" if tvdb_id.is_none() => tvdb_id = val.trim().parse().ok(),
                         _ => {}
                     }
                 }
 
-                let audio_langs = mi_json
+                // Resolve season/episode from catalog_nodes linked to this media_file_id.
+                let mut season: Option<i32> = None;
+                let mut episode: Option<i32> = None;
+                let ep_row: Option<(Option<i64>, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT season, episode
+                         FROM catalog_nodes
+                         WHERE catalog_item_id = ?1
+                           AND node_kind = 'episode'
+                           AND (json_extract(domain_meta, '$.episode_file_id') = ?2
+                                OR json_extract(domain_meta, '$.media_file_id') = ?2)
+                         LIMIT 1",
+                        params![catalog_item_id, id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if let Some((s, e)) = ep_row {
+                    season = s.and_then(|v| i32::try_from(v).ok());
+                    episode = e.and_then(|v| i32::try_from(v).ok());
+                }
+
+                let video_path = PathBuf::from(&path_s);
+                if season.is_none() || episode.is_none() {
+                    let (ps, pe) = parse_season_episode_from_filename(&video_path);
+                    if season.is_none() {
+                        season = ps;
+                    }
+                    if episode.is_none() {
+                        episode = pe;
+                    }
+                }
+
+                let audio_languages = mi_json
                     .as_deref()
                     .and_then(|j| serde_json::from_str::<monarr_core::MediaInfoSummary>(j).ok())
                     .map(|m| m.audio_languages)
@@ -742,30 +867,485 @@ impl SubtitlePostProcessHandler {
                 let kind = MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie);
                 let year = year_i.and_then(|y| u16::try_from(y).ok());
 
-                Ok(Some((
+                Ok(Some(LoadedMediaContext {
                     catalog_item_id,
-                    PathBuf::from(path_s),
-                    kind,
+                    video_path,
+                    media_kind: kind,
                     title,
                     year,
-                    Some(quality_label),
+                    season,
+                    episode,
+                    quality_label: Some(quality_label),
                     release_group,
                     scene_name,
                     edition,
                     tmdb_id,
-                    {
-                        let mut v = audio_langs;
-                        if let Some(im) = imdb_id {
-                            v.push(format!("__imdb:{im}"));
-                        }
-                        v
-                    },
-                )))
+                    tvdb_id,
+                    imdb_id,
+                    audio_languages,
+                }))
             })
             .await
     }
 
+    async fn execute_blacklist_track(&self, job: &PostProcessJobRecord) -> JobOutcome {
+        let Some(track_id) = job
+            .detail_json
+            .get("blacklist_track_id")
+            .or_else(|| job.detail_json.get("track_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return JobOutcome::PermanentFail {
+                reason: "blacklist_track job missing blacklist_track_id / track_id".into(),
+            };
+        };
+
+        let track = match get_subtitle_track(&self.db, track_id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return JobOutcome::PermanentFail {
+                    reason: format!("subtitle track '{track_id}' not found"),
+                };
+            }
+            Err(e) => {
+                return JobOutcome::Retry {
+                    reason: e.to_string(),
+                    retry_after: None,
+                };
+            }
+        };
+
+        let reason = job
+            .detail_json
+            .pointer("/options/reason")
+            .or_else(|| job.detail_json.get("reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("blacklisted by operator")
+            .to_string();
+
+        let bl = SubtitleBlacklistRow {
+            id: format!("bl-{}-{}", track.media_file_id, Utc::now().timestamp_millis()),
+            media_file_id: track.media_file_id.clone(),
+            catalog_item_id: track.catalog_item_id.clone(),
+            provider: track.provider.clone().unwrap_or_else(|| "manual".to_string()),
+            provider_sub_id: track
+                .provider_sub_id
+                .clone()
+                .unwrap_or_else(|| track.id.clone()),
+            language: track.language.clone(),
+            release_name: track.release_name.clone(),
+            reason: reason.clone(),
+            created_at: Utc::now(),
+        };
+        if let Err(e) = add_to_subtitle_blacklist(&self.db, &bl).await {
+            return JobOutcome::Retry {
+                reason: e.to_string(),
+                retry_after: None,
+            };
+        }
+
+        let _ = delete_subtitle_track(&self.db, &track.id).await;
+        let sidecar_path = PathBuf::from(&track.path);
+        let sidecar_ext = sidecar_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            sidecar_ext.as_str(),
+            "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx"
+        ) && tokio::fs::try_exists(&sidecar_path).await.unwrap_or(false)
+        {
+            let _ = tokio::fs::remove_file(&sidecar_path).await;
+        }
+
+        let _ = record_subtitle_history(
+            &self.db,
+            &SubtitleHistoryRow {
+                id: format!("sh-bl-{}-{}", track.id, Utc::now().timestamp_millis()),
+                catalog_item_id: Some(track.catalog_item_id),
+                media_file_id: Some(track.media_file_id),
+                action: "blacklisted".into(),
+                language: track.language,
+                forced: track.forced,
+                hearing_impaired: track.hearing_impaired,
+                provider: track.provider,
+                provider_sub_id: track.provider_sub_id,
+                score: track.score,
+                sync_engine: Some(track.sync_engine),
+                detail_json: json!({
+                    "track_id": track.id,
+                    "path": track.path,
+                    "reason": reason,
+                }),
+                created_at: Utc::now(),
+            },
+        )
+        .await;
+
+        JobOutcome::Succeeded {
+            result_json: json!({
+                "blacklisted": true,
+                "track_id": track_id,
+                "removed_path": track.path,
+            }),
+        }
+    }
+
+    async fn execute_manual_upload(
+        &self,
+        job: &PostProcessJobRecord,
+        media_file_id: &str,
+        ctx_data: &LoadedMediaContext,
+        auto_sync_enabled: bool,
+    ) -> JobOutcome {
+        let raw_bytes: Vec<u8> = if let Some(b64) = job
+            .detail_json
+            .get("content_base64")
+            .and_then(Value::as_str)
+        {
+            match decode_base64_standard(b64) {
+                Ok(b) => b,
+                Err(e) => {
+                    return JobOutcome::PermanentFail {
+                        reason: format!("invalid manual_upload base64 payload: {e}"),
+                    };
+                }
+            }
+        } else if let Some(txt) = job
+            .detail_json
+            .get("content")
+            .or_else(|| job.detail_json.get("subtitle_text"))
+            .and_then(Value::as_str)
+        {
+            if txt.len() > MAX_SUBTITLE_BYTES {
+                return JobOutcome::PermanentFail {
+                    reason: "manual_upload subtitle exceeds 4 MiB cap".into(),
+                };
+            }
+            txt.as_bytes().to_vec()
+        } else {
+            return JobOutcome::PermanentFail {
+                reason: "manual_upload job missing detail_json.content_base64 or content".into(),
+            };
+        };
+
+        let lang = job
+            .detail_json
+            .get("language")
+            .and_then(Value::as_str)
+            .map(normalize_lang_code)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "en".to_string());
+        let forced = job
+            .detail_json
+            .get("forced")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let hearing_impaired = job
+            .detail_json
+            .get("hearing_impaired")
+            .or_else(|| job.detail_json.get("hi"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let decoded = match decode_subtitle_bytes_to_utf8(&raw_bytes, Some(&lang)) {
+            Ok(v) => v,
+            Err(e) => {
+                return JobOutcome::PermanentFail {
+                    reason: format!("manual_upload encoding decode failed: {e}"),
+                };
+            }
+        };
+        let utf8_content = decoded.content;
+        let detected_enc = decoded.detected_encoding;
+
+        let fmt = job
+            .detail_json
+            .get("format")
+            .and_then(Value::as_str)
+            .and_then(SidecarSubtitleFormat::parse_extension)
+            .or_else(|| {
+                if utf8_content.trim_start().starts_with("WEBVTT") {
+                    Some(SidecarSubtitleFormat::Vtt)
+                } else if utf8_content.contains("[Script Info]") {
+                    Some(SidecarSubtitleFormat::Ass)
+                } else {
+                    Some(SidecarSubtitleFormat::Srt)
+                }
+            })
+            .unwrap_or(SidecarSubtitleFormat::Srt);
+
+        if let Err(e) = validate_subtitle_content(&utf8_content, fmt) {
+            return JobOutcome::PermanentFail {
+                reason: format!("invalid uploaded subtitle content: {e}"),
+            };
+        }
+
+        let video_stem = ctx_data
+            .video_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let parent = ctx_data
+            .video_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let fname = canonical_sidecar_filename(
+            video_stem,
+            &lang,
+            forced,
+            hearing_impaired,
+            fmt.as_str(),
+        );
+        let dest = parent.join(&fname);
+        if let Err(e) = write_sidecar_atomic(&ctx_data.video_path, &dest, &utf8_content) {
+            return JobOutcome::Retry {
+                reason: format!("manual_upload sidecar write failed: {e}"),
+                retry_after: Some(Duration::from_secs(10)),
+            };
+        }
+
+        let track_id = format!("{media_file_id}:{fname}");
+        let now = Utc::now();
+        let _ = upsert_subtitle_track(
+            &self.db,
+            &SubtitleTrackRow {
+                id: track_id.clone(),
+                media_file_id: media_file_id.to_string(),
+                catalog_item_id: ctx_data.catalog_item_id.clone(),
+                path: dest.to_string_lossy().to_string(),
+                language: lang.clone(),
+                format: fmt.as_str().to_string(),
+                forced,
+                hearing_impaired,
+                provider: Some("manual_upload".to_string()),
+                provider_sub_id: Some(job.id.clone()),
+                release_name: job
+                    .detail_json
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                score: Some(100),
+                hash_matched: false,
+                synced: false,
+                sync_engine: "none".to_string(),
+                sync_offset_ms: None,
+                sync_error: None,
+                size_bytes: utf8_content.len() as i64,
+                sha256: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await;
+
+        let _ = record_subtitle_history(
+            &self.db,
+            &SubtitleHistoryRow {
+                id: format!("sh-up-{}-{}", track_id, now.timestamp_millis()),
+                catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
+                media_file_id: Some(media_file_id.to_string()),
+                action: "uploaded".into(),
+                language: lang.clone(),
+                forced,
+                hearing_impaired,
+                provider: Some("manual_upload".into()),
+                provider_sub_id: Some(job.id.clone()),
+                score: Some(100),
+                sync_engine: Some("none".into()),
+                detail_json: json!({
+                    "path": dest,
+                    "encoding": detected_enc,
+                    "bytes": utf8_content.len(),
+                }),
+                created_at: now,
+            },
+        )
+        .await;
+
+        if auto_sync_enabled {
+            let embedded = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default();
+            let _ = self
+                .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded)
+                .await;
+        }
+
+        JobOutcome::Succeeded {
+            result_json: json!({
+                "uploaded": true,
+                "track_id": track_id,
+                "path": dest,
+                "language": lang,
+                "format": fmt.as_str(),
+            }),
+        }
+    }
+
+    async fn execute_manual_candidate(
+        &self,
+        job: &PostProcessJobRecord,
+        media_file_id: &str,
+        ctx_data: &LoadedMediaContext,
+        cand_val: &Value,
+        auto_sync_enabled: bool,
+    ) -> JobOutcome {
+        let cand: SubtitleCandidate = match serde_json::from_value(cand_val.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                return JobOutcome::PermanentFail {
+                    reason: format!("invalid detail_json.candidate payload: {e}"),
+                };
+            }
+        };
+        let Some(prov) = self.providers.iter().find(|p| p.id() == cand.provider) else {
+            return JobOutcome::PermanentFail {
+                reason: format!("subtitle provider '{}' not registered", cand.provider),
+            };
+        };
+
+        let season = job
+            .detail_json
+            .get("season")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .or(cand.season)
+            .or(ctx_data.season);
+        let episode = job
+            .detail_json
+            .get("episode")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .or(cand.episode)
+            .or(ctx_data.episode);
+
+        let dl = match prov.download(&cand, season, episode).await {
+            Ok(d) => d,
+            Err(e) => {
+                return JobOutcome::Retry {
+                    reason: format!("manual candidate download failed ({}): {e}", cand.provider),
+                    retry_after: None,
+                };
+            }
+        };
+
+        let video_stem = ctx_data
+            .video_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let parent = ctx_data
+            .video_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let norm_lang = normalize_lang_code(&cand.language);
+        let fname = canonical_sidecar_filename(
+            video_stem,
+            &norm_lang,
+            cand.forced,
+            cand.hearing_impaired,
+            dl.format.as_str(),
+        );
+        let dest = parent.join(&fname);
+        if let Err(e) = write_sidecar_atomic(&ctx_data.video_path, &dest, &dl.content) {
+            return JobOutcome::Retry {
+                reason: format!("manual candidate sidecar write failed: {e}"),
+                retry_after: Some(Duration::from_secs(10)),
+            };
+        }
+
+        let track_id = format!("{media_file_id}:{fname}");
+        let now = Utc::now();
+        let _ = upsert_subtitle_track(
+            &self.db,
+            &SubtitleTrackRow {
+                id: track_id.clone(),
+                media_file_id: media_file_id.to_string(),
+                catalog_item_id: ctx_data.catalog_item_id.clone(),
+                path: dest.to_string_lossy().to_string(),
+                language: norm_lang.clone(),
+                format: dl.format.as_str().to_string(),
+                forced: cand.forced,
+                hearing_impaired: cand.hearing_impaired,
+                provider: Some(dl.provider.clone()),
+                provider_sub_id: Some(dl.provider_sub_id.clone()),
+                release_name: Some(cand.release_name.clone()),
+                score: None,
+                hash_matched: cand.moviehash_match,
+                synced: false,
+                sync_engine: "none".to_string(),
+                sync_offset_ms: None,
+                sync_error: None,
+                size_bytes: dl.content.len() as i64,
+                sha256: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await;
+
+        let _ = record_subtitle_history(
+            &self.db,
+            &SubtitleHistoryRow {
+                id: format!("sh-man-{}-{}", track_id, now.timestamp_millis()),
+                catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
+                media_file_id: Some(media_file_id.to_string()),
+                action: "downloaded".into(),
+                language: norm_lang.clone(),
+                forced: cand.forced,
+                hearing_impaired: cand.hearing_impaired,
+                provider: Some(dl.provider.clone()),
+                provider_sub_id: Some(dl.provider_sub_id.clone()),
+                score: None,
+                sync_engine: Some("none".into()),
+                detail_json: json!({ "path": dest, "manual_candidate": true }),
+                created_at: now,
+            },
+        )
+        .await;
+
+        if auto_sync_enabled {
+            let embedded = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default();
+            let _ = self
+                .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded)
+                .await;
+        }
+
+        JobOutcome::Succeeded {
+            result_json: json!({
+                "acquired": [fname],
+                "track_id": track_id,
+                "provider": dl.provider,
+                "manual_candidate": true,
+            }),
+        }
+    }
+
     async fn execute_fetch(&self, ctx: &JobContext, job: &PostProcessJobRecord) -> JobOutcome {
+        if job
+            .detail_json
+            .get("blacklist_track_id")
+            .and_then(Value::as_str)
+            .is_some()
+            || job
+                .detail_json
+                .get("action")
+                .and_then(Value::as_str)
+                == Some("blacklist_track")
+        {
+            return self.execute_blacklist_track(job).await;
+        }
+
         let Some(ref media_file_id) = job.media_file_id else {
             return JobOutcome::PermanentFail {
                 reason: "subtitle_fetch job missing media_file_id".into(),
@@ -787,34 +1367,34 @@ impl SubtitlePostProcessHandler {
             }
         };
 
-        let (
-            catalog_item_id,
-            video_path,
-            media_kind,
-            title,
-            year,
-            quality_label,
-            release_group,
-            scene_name,
-            edition,
-            tmdb_id,
-            mut audio_plus_imdb,
-        ) = ctx_data;
+        if job.detail_json.get("source").and_then(Value::as_str) == Some("manual_upload")
+            || job.detail_json.get("action").and_then(Value::as_str) == Some("manual_upload")
+        {
+            let auto_sync = resolve_effective_profile_for_item(&self.db, &ctx_data.catalog_item_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.auto_sync_enabled);
+            return self
+                .execute_manual_upload(job, media_file_id, &ctx_data, auto_sync)
+                .await;
+        }
 
-        let mut imdb_id = None;
-        audio_plus_imdb.retain(|s| {
-            if let Some(im) = s.strip_prefix("__imdb:") {
-                imdb_id = Some(im.to_string());
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(cand_val) = job.detail_json.get("candidate") {
+            let auto_sync = resolve_effective_profile_for_item(&self.db, &ctx_data.catalog_item_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.auto_sync_enabled);
+            return self
+                .execute_manual_candidate(job, media_file_id, &ctx_data, cand_val, auto_sync)
+                .await;
+        }
 
         // Skip ChannelFeed unless item explicitly has a non-disabled profile.
-        if media_kind == MediaKind::ChannelFeed {
+        if ctx_data.media_kind == MediaKind::ChannelFeed {
             let item_prof =
-                crate::providers::get_item_subtitle_profile(&self.db, &catalog_item_id)
+                crate::providers::get_item_subtitle_profile(&self.db, &ctx_data.catalog_item_id)
                     .await
                     .ok()
                     .flatten();
@@ -825,7 +1405,7 @@ impl SubtitlePostProcessHandler {
             }
         }
 
-        let Some(profile) = resolve_effective_profile_for_item(&self.db, &catalog_item_id)
+        let Some(profile) = resolve_effective_profile_for_item(&self.db, &ctx_data.catalog_item_id)
             .await
             .ok()
             .flatten()
@@ -835,7 +1415,7 @@ impl SubtitlePostProcessHandler {
             };
         };
 
-        let embedded_res = probe_embedded_tracks_cached(&self.db, media_file_id, &video_path)
+        let embedded_res = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
             .await
             .ok();
         let embedded_tracks = embedded_res
@@ -844,7 +1424,7 @@ impl SubtitlePostProcessHandler {
             .unwrap_or_default();
 
         // Reconcile disk sidecars into subtitle_tracks.
-        let path_for_scan = video_path.clone();
+        let path_for_scan = ctx_data.video_path.clone();
         let disk_sidecars = tokio::task::spawn_blocking(move || discover_all_sidecars(&path_for_scan))
             .await
             .unwrap_or_default();
@@ -862,7 +1442,7 @@ impl SubtitlePostProcessHandler {
                 &SubtitleTrackRow {
                     id,
                     media_file_id: media_file_id.clone(),
-                    catalog_item_id: catalog_item_id.clone(),
+                    catalog_item_id: ctx_data.catalog_item_id.clone(),
                     path: path_s,
                     language: lang,
                     format: sc.format.as_str().to_string(),
@@ -889,10 +1469,10 @@ impl SubtitlePostProcessHandler {
         let sidecars = list_subtitle_tracks_for_file(&self.db, media_file_id)
             .await
             .unwrap_or_default();
-        let is_movie = matches!(media_kind, MediaKind::Movie);
+        let is_movie = matches!(ctx_data.media_kind, MediaKind::Movie);
         let wanted = evaluate_profile_for_file(
             &profile,
-            &audio_plus_imdb,
+            &ctx_data.audio_languages,
             &embedded_tracks,
             &sidecars,
             is_movie,
@@ -904,7 +1484,7 @@ impl SubtitlePostProcessHandler {
             };
         }
 
-        let hash_path = video_path.clone();
+        let hash_path = ctx_data.video_path.clone();
         let (moviehash, moviebytesize) =
             tokio::task::spawn_blocking(move || compute_opensubtitles_moviehash(&hash_path))
                 .await
@@ -915,15 +1495,30 @@ impl SubtitlePostProcessHandler {
 
         let mut acquired = Vec::new();
         let mut errors = Vec::new();
-        let video_stem = video_path
+        let video_stem = ctx_data
+            .video_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("video")
             .to_string();
-        let parent = video_path
+        let parent = ctx_data
+            .video_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+
+        let eff_season = job
+            .detail_json
+            .get("season")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .or(ctx_data.season);
+        let eff_episode = job
+            .detail_json
+            .get("episode")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .or(ctx_data.episode);
 
         for (slot_idx, slot) in wanted.iter().enumerate() {
             if ctx.cancel.is_cancelled() {
@@ -943,33 +1538,25 @@ impl SubtitlePostProcessHandler {
 
             let q = SubtitleSearchQuery {
                 media_file_id: media_file_id.clone(),
-                catalog_item_id: catalog_item_id.clone(),
-                media_kind,
-                title: title.clone(),
-                year,
-                season: job
-                    .detail_json
-                    .get("season")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                episode: job
-                    .detail_json
-                    .get("episode")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok()),
-                imdb_id: imdb_id.clone(),
-                tmdb_id,
-                tvdb_id: None,
+                catalog_item_id: ctx_data.catalog_item_id.clone(),
+                media_kind: ctx_data.media_kind,
+                title: ctx_data.title.clone(),
+                year: ctx_data.year,
+                season: eff_season,
+                episode: eff_episode,
+                imdb_id: ctx_data.imdb_id.clone(),
+                tmdb_id: ctx_data.tmdb_id,
+                tvdb_id: ctx_data.tvdb_id,
                 language: slot.lang.clone(),
                 forced: slot.forced,
                 hi_policy: slot.hi,
                 moviehash: moviehash.clone(),
                 moviebytesize,
-                video_path: Some(video_path.clone()),
-                release_name: scene_name.clone(),
-                release_group: release_group.clone(),
-                edition: edition.clone(),
-                quality_label: quality_label.clone(),
+                video_path: Some(ctx_data.video_path.clone()),
+                release_name: ctx_data.scene_name.clone(),
+                release_group: ctx_data.release_group.clone(),
+                edition: ctx_data.edition.clone(),
+                quality_label: ctx_data.quality_label.clone(),
             };
 
             let (scored, diags) =
@@ -1010,14 +1597,14 @@ impl SubtitlePostProcessHandler {
                             dl.format.as_str(),
                         );
                         let dest = parent.join(&fname);
-                        if write_sidecar_atomic(&video_path, &dest, &dl.content).is_ok() {
+                        if write_sidecar_atomic(&ctx_data.video_path, &dest, &dl.content).is_ok() {
                             let track_id = format!("{media_file_id}:{fname}");
                             let _ = upsert_subtitle_track(
                                 &self.db,
                                 &SubtitleTrackRow {
                                     id: track_id.clone(),
                                     media_file_id: media_file_id.clone(),
-                                    catalog_item_id: catalog_item_id.clone(),
+                                    catalog_item_id: ctx_data.catalog_item_id.clone(),
                                     path: dest.to_string_lossy().to_string(),
                                     language: normalize_lang_code(&slot.lang),
                                     format: dl.format.as_str().to_string(),
@@ -1043,7 +1630,7 @@ impl SubtitlePostProcessHandler {
                                 &self.db,
                                 &SubtitleHistoryRow {
                                     id: format!("sh-{}-{}", track_id, Utc::now().timestamp_millis()),
-                                    catalog_item_id: Some(catalog_item_id.clone()),
+                                    catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
                                     media_file_id: Some(media_file_id.clone()),
                                     action: if slot.is_upgrade {
                                         "upgraded".into()
@@ -1065,7 +1652,7 @@ impl SubtitlePostProcessHandler {
 
                             if profile.auto_sync_enabled {
                                 let _ = self
-                                    .run_sync_for_track(&video_path, &dest, &track_id, &embedded_tracks)
+                                    .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded_tracks)
                                     .await;
                             }
                             acquired.push(fname);
@@ -1154,15 +1741,45 @@ impl SubtitlePostProcessHandler {
                 };
             }
         };
-        let Some(video_path) = job
+        let video_path = if let Some(vp) = job
             .detail_json
             .get("video_path")
             .and_then(Value::as_str)
-            .map(PathBuf::from)
-        else {
-            return JobOutcome::PermanentFail {
-                reason: "subtitle_sync job missing detail_json.video_path".into(),
-            };
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            PathBuf::from(vp)
+        } else {
+            let mfid = track.media_file_id.clone();
+            match self
+                .db
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT path FROM media_files WHERE id = ?1",
+                        params![mfid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await
+            {
+                Ok(Some(p)) => PathBuf::from(p),
+                Ok(None) => {
+                    return JobOutcome::PermanentFail {
+                        reason: format!(
+                            "subtitle_sync could not resolve media_files.path for media_file_id '{}'",
+                            track.media_file_id
+                        ),
+                    };
+                }
+                Err(e) => {
+                    return JobOutcome::Retry {
+                        reason: e.to_string(),
+                        retry_after: None,
+                    };
+                }
+            }
         };
 
         let embedded = probe_embedded_tracks_cached(&self.db, &track.media_file_id, &video_path)
@@ -1511,5 +2128,184 @@ Copy that, standing by.
             .unwrap();
         assert_eq!(j0.status, PostProcessJobStatus::Succeeded);
         assert_eq!(j0.result_json["handled_kind"], "kometa_overlay_render");
+    }
+
+    #[tokio::test]
+    async fn subtitle_handler_supports_manual_upload_sync_from_track_id_and_blacklist() {
+        use crate::providers::{
+            get_subtitle_track, list_subtitle_blacklist_for_file, SubtitleLanguageProfile,
+        };
+        use crate::worker::{EnqueuePostprocessJob, PostProcessJobStatus, PostProcessWorker};
+        use monarr_core::config::PostProcessWorkerConfig;
+        use monarr_core::{CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, NodeStatus};
+        use monarr_db::MediaFileEntry;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subs.db")).unwrap();
+        let now = Utc::now();
+        let video_path = dir.path().join("Severance.S02E01.mkv");
+        std::fs::write(&video_path, b"video-bytes").unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-1".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:371980".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: "tv-1".into(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "371980".into(),
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-tv-1".into(),
+            catalog_item_id: "tv-1".into(),
+            path: video_path.clone(),
+            size_bytes: 11,
+            dev: 1,
+            ino: 2,
+            quality_label: "1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_node(&CatalogNode {
+            id: "tv-1:s02e01".into(),
+            catalog_item_id: "tv-1".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(2),
+            secondary_index: Some(1),
+            title: "Hello Ms Cobel".into(),
+            monitored: true,
+            air_or_release_at: Some(now),
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: json!({ "episode_file_id": "mf-tv-1" }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        crate::providers::upsert_subtitle_language_profile(
+            &db,
+            &SubtitleLanguageProfile::default(),
+        )
+        .await
+        .unwrap();
+
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let sync_engine = SubtitleSyncEngine::new(
+            admission.clone(),
+            budget.clone(),
+            &SubtitlesModuleConfig::default(),
+            "ffmpeg",
+        )
+        .with_bins("nonexistent-alass", "nonexistent-ffsubsync");
+        let handler = SubtitlePostProcessHandler::new(
+            db.clone(),
+            Vec::new(),
+            sync_engine,
+            admission.clone(),
+            "ffmpeg",
+        );
+
+        let ctx_loaded = handler.load_media_context("mf-tv-1").await.unwrap().unwrap();
+        assert_eq!(ctx_loaded.season, Some(2));
+        assert_eq!(ctx_loaded.episode, Some(1));
+        assert_eq!(ctx_loaded.tvdb_id, Some(371980));
+
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            admission,
+            budget,
+        );
+        worker.register_handler(Arc::new(handler));
+
+        // 1. manual_upload writes sidecar and records subtitle_tracks
+        let mut up_job = EnqueuePostprocessJob::new(
+            "job-upload-1",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        up_job.catalog_item_id = Some("tv-1".into());
+        up_job.media_file_id = Some("mf-tv-1".into());
+        up_job.detail_json = json!({
+            "source": "manual_upload",
+            "language": "en",
+            "format": "srt",
+            "content": "1\n00:00:01,000 --> 00:00:03,000\nManual line\n"
+        });
+        worker.enqueue(&up_job).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let done_up = crate::worker::get_postprocess_job(&db, "job-upload-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_up.status, PostProcessJobStatus::Succeeded);
+        let track_id = done_up.result_json["track_id"].as_str().unwrap().to_string();
+        let sidecar_path = PathBuf::from(done_up.result_json["path"].as_str().unwrap());
+        assert!(sidecar_path.exists());
+
+        // 2. subtitle_sync resolves media_files.path from track_id when video_path is omitted
+        let mut sync_job = EnqueuePostprocessJob::new(
+            "job-sync-1",
+            "subtitles",
+            PostProcessJobKind::SubtitleSync,
+            false,
+        );
+        sync_job.detail_json = json!({ "track_id": track_id });
+        worker.enqueue(&sync_job).await.unwrap();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let done_sync = crate::worker::get_postprocess_job(&db, "job-sync-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_sync.status, PostProcessJobStatus::Succeeded);
+
+        // 3. blacklist_track inserts into subtitle_blacklist, deletes subtitle_tracks & removes sidecar
+        let mut bl_job = EnqueuePostprocessJob::new(
+            "job-bl-1",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        bl_job.detail_json = json!({ "blacklist_track_id": track_id });
+        worker.enqueue(&bl_job).await.unwrap();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let done_bl = crate::worker::get_postprocess_job(&db, "job-bl-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_bl.status, PostProcessJobStatus::Succeeded);
+        assert!(get_subtitle_track(&db, &track_id).await.unwrap().is_none());
+        assert!(!sidecar_path.exists());
+        assert_eq!(
+            list_subtitle_blacklist_for_file(&db, "mf-tv-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

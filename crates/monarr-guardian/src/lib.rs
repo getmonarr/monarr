@@ -1230,6 +1230,11 @@ impl Module for GuardianEngine {
             Duration::from_secs(6 * 3600),
         );
         btn_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut orphan_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(120),
+            Duration::from_secs(self.config().check_interval_secs.max(300)),
+        );
+        orphan_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -1247,6 +1252,19 @@ impl Module for GuardianEngine {
                     if self.has_btn_rpc_client().await {
                         if let Err(e) = self.sync_btn_account_state().await {
                             warn!(error = %e, "scheduled BTN account/snatchlist sync failed");
+                        }
+                    }
+                }
+                _ = orphan_ticker.tick() => {
+                    if self.config().orphan_cleanup_enabled {
+                        if let Err(e) = self.scan_orphans_full(&[]).await {
+                            warn!(error = %e, "scheduled guardian orphan scan failed");
+                        }
+                        if let Err(e) = self.stage_orphans(None, None).await {
+                            warn!(error = %e, "scheduled guardian orphan staging failed");
+                        }
+                        if let Err(e) = self.purge_expired_orphans(None).await {
+                            warn!(error = %e, "scheduled guardian orphan purge failed");
                         }
                     }
                 }

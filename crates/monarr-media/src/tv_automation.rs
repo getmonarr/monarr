@@ -5,6 +5,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_arr::domains::sonarr::{
     SeriesStatus, SeriesType, SonarrDomain, SonarrSeriesMeta, TvHuntTarget,
 };
+use monarr_core::irc_locator::AnnounceDownloadResolver;
 use monarr_core::{
     mediainfo_fingerprint, CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef,
     ExternalIdScheme, IndexerSearchIntent, MediaAudioTrack, MediaInfoSummary, MediaKind,
@@ -18,8 +19,10 @@ use monarr_db::{
 };
 use monarr_kernel::{AdmissionKind, SharedAdmissionController};
 use monarr_scoring::{
-    canonical_title_matches, normalize_search_title, parse_episode_title, ArrQuality, CustomFormat,
-    DelayProfile, QualityModel, ReleaseProfile,
+    canonical_title_matches, evaluate_candidate_canonical, normalize_search_title,
+    parse_episode_title, parse_release, ArrQuality, ArrQualityProfile, CustomFormat,
+    CustomFormatHit, DelayProfile, DownloadDecision, QualityModel, ReleaseProfile,
+    ScoreExplanation, UpgradableSpecification,
 };
 use monarr_storage::StorageEngine;
 use reqwest::Url;
@@ -32,6 +35,49 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+#[cfg(feature = "tv")]
+pub fn score_explanation_from_sonarr_decision(
+    release_title: &str,
+    decision: &DownloadDecision,
+    profile: &ArrQualityProfile,
+) -> ScoreExplanation {
+    let mut parsed = parse_release(release_title);
+    let ep_parsed = parse_episode_title(release_title);
+    parsed.quality_label = decision.quality.quality.title().to_string();
+    parsed.quality = Some(decision.quality.clone());
+    if parsed.release_group.is_none() {
+        parsed.release_group = ep_parsed.release_group;
+    }
+    let q_idx = profile.get_index(decision.quality.quality, true).index;
+    let base_quality_score = q_idx.saturating_mul(100);
+    let meets_cutoff =
+        !UpgradableSpecification::quality_cutoff_not_met(profile, &decision.quality, None);
+    let hits: Vec<CustomFormatHit> = decision
+        .matched_custom_formats
+        .iter()
+        .map(|(name, score)| CustomFormatHit {
+            name: name.clone(),
+            score: *score,
+        })
+        .collect();
+    let reject_reasons: Vec<String> = decision
+        .rejections
+        .iter()
+        .map(|r| r.message.clone())
+        .collect();
+    ScoreExplanation {
+        parsed,
+        profile: profile.name.clone(),
+        accepted: decision.approved,
+        meets_cutoff,
+        base_quality_score,
+        custom_format_score: decision.custom_format_score,
+        total_score: base_quality_score.saturating_add(decision.custom_format_score),
+        hits,
+        reject_reasons,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TvRssSyncReport {
@@ -822,11 +868,11 @@ impl MediaManager {
                     continue;
                 }
 
-                let mut eval = monarr_scoring::evaluate_release(
+                let eval = score_explanation_from_sonarr_decision(
                     &dec.candidate.title,
-                    &self.resolve_profile(&item.quality_profile).await,
+                    &dec.decision,
+                    &profile,
                 );
-                eval.custom_format_score = dec.decision.custom_format_score;
 
                 let entry = json!({
                     "catalog_item_id": item.id,
@@ -835,7 +881,7 @@ impl MediaManager {
                     "indexer": dec.candidate.indexer_name,
                     "quality": dec.decision.quality.quality.title(),
                     "custom_format_score": dec.decision.custom_format_score,
-                    "total_score": eval.total_score + dec.decision.custom_format_score,
+                    "total_score": eval.total_score,
                     "target_node_ids": dec.target_node_ids,
                     "category": cfg.tv_download_category,
                 });
@@ -1025,12 +1071,38 @@ impl MediaManager {
         is_freeleech: bool,
         at: DateTime<Utc>,
     ) -> Result<Option<TransferBinding>> {
+        self.handle_irc_announce_tv_with_options(
+            source,
+            tracker,
+            title,
+            download_url,
+            size_bytes,
+            is_freeleech,
+            None,
+            at,
+        )
+        .await
+    }
+
+    #[cfg(feature = "tv")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_irc_announce_tv_with_options(
+        &self,
+        source: &str,
+        tracker: &str,
+        title: &str,
+        download_url: &str,
+        size_bytes: u64,
+        is_freeleech: bool,
+        category_override: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<TransferBinding>> {
         const RETRY_DELAYS: [Duration; 3] = [
             Duration::from_millis(250),
             Duration::from_secs(3),
             Duration::from_secs(10),
         ];
-        self.handle_irc_announce_tv_with_delays(
+        self.handle_irc_announce_tv_with_delays_and_category(
             source,
             tracker,
             title,
@@ -1039,6 +1111,7 @@ impl MediaManager {
             is_freeleech,
             at,
             &RETRY_DELAYS,
+            category_override,
         )
         .await
     }
@@ -1058,7 +1131,23 @@ impl MediaManager {
         Ok(None)
     }
 
-    #[cfg(feature = "tv")]
+    #[cfg(not(feature = "tv"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_irc_announce_tv_with_options(
+        &self,
+        _source: &str,
+        _tracker: &str,
+        _title: &str,
+        _download_url: &str,
+        _size_bytes: u64,
+        _is_freeleech: bool,
+        _category_override: Option<&str>,
+        _at: DateTime<Utc>,
+    ) -> Result<Option<TransferBinding>> {
+        Ok(None)
+    }
+
+    #[cfg(all(feature = "tv", test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_irc_announce_tv_with_delays(
         &self,
@@ -1070,6 +1159,34 @@ impl MediaManager {
         is_freeleech: bool,
         at: DateTime<Utc>,
         retry_delays: &[Duration],
+    ) -> Result<Option<TransferBinding>> {
+        self.handle_irc_announce_tv_with_delays_and_category(
+            source,
+            tracker,
+            title,
+            download_url,
+            size_bytes,
+            is_freeleech,
+            at,
+            retry_delays,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "tv")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_irc_announce_tv_with_delays_and_category(
+        &self,
+        source: &str,
+        tracker: &str,
+        title: &str,
+        download_url: &str,
+        size_bytes: u64,
+        is_freeleech: bool,
+        at: DateTime<Utc>,
+        retry_delays: &[Duration],
+        category_override: Option<&str>,
     ) -> Result<Option<TransferBinding>> {
         let parsed = parse_episode_title(title);
         if parsed.clean_series_title.is_empty() {
@@ -1297,10 +1414,31 @@ impl MediaManager {
             return Ok(None);
         }
 
-        // Resolve synthetic `irc://` references to authenticated Torznab / BTN indexer candidates.
+        // Resolve `irc://` locators directly via AnnounceDownloadResolver (or IndexerHub's resolver)
+        // instead of burning indexer search quota in [250ms, 3s, 10s] retries; only fall back to
+        // indexer search if no AnnounceDownloadResolver is wired and direct irc:// resolution fails.
+        let direct_irc_resolved = if download_url.starts_with("irc://") {
+            let injected = self
+                .announce_resolver
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(resolver) = injected {
+                resolver.resolve_announced_download_url(download_url).await.is_ok()
+            } else {
+                self.indexers
+                    .resolve_announced_download_url(download_url)
+                    .await
+                    .is_ok()
+            }
+        } else {
+            false
+        };
+
         let mut resolved_cand = if download_url.starts_with("http://")
             || download_url.starts_with("https://")
             || download_url.starts_with("magnet:")
+            || direct_irc_resolved
         {
             synthetic
         } else {
@@ -1401,11 +1539,16 @@ impl MediaManager {
             return Ok(None);
         }
 
-        let mut eval = monarr_scoring::evaluate_release(
+        let eval = score_explanation_from_sonarr_decision(
             &dec.candidate.title,
-            &self.resolve_profile(&item.quality_profile).await,
+            &dec.decision,
+            &profile,
         );
-        eval.custom_format_score = dec.decision.custom_format_score;
+        let effective_category = category_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(cfg.tv_download_category);
 
         let binding = self
             .grab_candidate_for_item(
@@ -1413,7 +1556,7 @@ impl MediaManager {
                 dec.target_node_ids.clone(),
                 &dec.candidate,
                 &eval,
-                Some(cfg.tv_download_category),
+                Some(effective_category),
             )
             .await?;
 
@@ -3712,9 +3855,15 @@ impl MediaManager {
             )
             .await?;
         if let Some(best) = rep.results.into_iter().find(|r| r.approved) {
-            let profile = self.resolve_profile(&rep.item.quality_profile).await;
-            let mut eval = monarr_scoring::evaluate_release(&best.candidate.title, &profile);
+            let (_, mut eval) = evaluate_candidate_canonical(
+                &self.db,
+                &rep.item,
+                &best.candidate.title,
+                best.candidate.size_bytes,
+            )
+            .await?;
             eval.custom_format_score = best.custom_format_score;
+            eval.total_score = eval.base_quality_score.saturating_add(best.custom_format_score);
             let binding = self
                 .grab_candidate_for_item(
                     &rep.item.id,
@@ -4010,11 +4159,7 @@ impl MediaManager {
                 .collect();
             return Ok(json!([{ "approved": false, "rejections": rejs }]));
         }
-        let mut eval = monarr_scoring::evaluate_release(
-            &cand.title,
-            &self.resolve_profile(&item.quality_profile).await,
-        );
-        eval.custom_format_score = dec.decision.custom_format_score;
+        let eval = score_explanation_from_sonarr_decision(&cand.title, &dec.decision, &profile);
         let binding = self
             .grab_candidate_for_item(
                 &item.id,
@@ -5267,7 +5412,7 @@ fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
     normalize_path_lexical(&base)
 }
 
-fn is_path_strictly_inside_roots(target: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn is_path_strictly_inside_roots(target: &Path, roots: &[PathBuf]) -> bool {
     if target
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -6901,7 +7046,7 @@ impl MediaManager {
     // Unified Catalog Delete, File Delete & Option B Shadow Read-Only Gating
     // -------------------------------------------------------------------------
 
-    fn configured_media_roots(&self, kind: MediaKind) -> Vec<PathBuf> {
+    pub(crate) fn configured_media_roots(&self, kind: MediaKind) -> Vec<PathBuf> {
         let cfg = self.media_cfg();
         let mut roots = vec![
             self.default_root_for(kind),
@@ -8101,10 +8246,11 @@ impl MediaManager {
                 );
                 if let Some(best) = decisions.into_iter().find(|d| d.decision.approved) {
                     if !dry_run {
-                        let legacy_profile = self.resolve_profile(&item.quality_profile).await;
-                        let mut eval =
-                            monarr_scoring::evaluate_release(&best.candidate.title, &legacy_profile);
-                        eval.custom_format_score = best.decision.custom_format_score;
+                        let eval = score_explanation_from_sonarr_decision(
+                            &best.candidate.title,
+                            &best.decision,
+                            &profile,
+                        );
                         match self
                             .grab_candidate_for_item(
                                 &item.id,

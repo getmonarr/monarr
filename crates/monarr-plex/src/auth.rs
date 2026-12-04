@@ -61,6 +61,29 @@ pub struct PlexDiscoveredServer {
     pub connections: Vec<PlexConnectionUri>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexUserInfo {
+    pub id: u64,
+    pub uuid: String,
+    pub username: String,
+    pub title: Option<String>,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub home: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexSharedFriend {
+    pub id: u64,
+    pub uuid: Option<String>,
+    pub username: String,
+    pub title: Option<String>,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub home: bool,
+    pub restricted: bool,
+}
+
 #[derive(Clone)]
 pub struct PlexAuthClient {
     base_url: String,
@@ -282,6 +305,163 @@ impl PlexAuthClient {
         }
         Ok(servers)
     }
+
+    /// Fetch the authenticated Plex.tv user profile (`GET /api/v2/user`).
+    pub async fn get_user(
+        &self,
+        client_id: &str,
+        auth_token: &SecretString,
+    ) -> Result<PlexUserInfo> {
+        let url = format!("{}/api/v2/user", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Product", "Monarr")
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Client-Identifier", client_id)
+            .header("X-Plex-Token", auth_token.expose_secret())
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("plex.tv get_user failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(MonarrError::Policy("plex.tv token rejected (401)".into()));
+        }
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "plex.tv get_user HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("plex.tv user JSON error: {e}")))?;
+        let id = val
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| MonarrError::Parse("plex.tv user response missing id".into()))?;
+        let uuid = val
+            .get("uuid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let username = val
+            .get("username")
+            .or_else(|| val.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("plex.tv user response missing username".into()))?
+            .to_string();
+        Ok(PlexUserInfo {
+            id,
+            uuid,
+            username,
+            title: val
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            email: val
+                .get("email")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            thumb: val
+                .get("thumb")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            home: val.get("home").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// Verify that the user's Plex token has access to the configured server `machine_id`.
+    pub async fn verify_server_access(
+        &self,
+        client_id: &str,
+        auth_token: &SecretString,
+        target_machine_id: &str,
+    ) -> Result<bool> {
+        let target = target_machine_id.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let servers = self.discover_servers(client_id, auth_token).await?;
+        Ok(servers
+            .iter()
+            .any(|s| s.machine_id.eq_ignore_ascii_case(target)))
+    }
+
+    /// List shared Plex friends (`GET /api/v2/friends`).
+    pub async fn list_shared_friends(
+        &self,
+        client_id: &str,
+        auth_token: &SecretString,
+    ) -> Result<Vec<PlexSharedFriend>> {
+        let url = format!("{}/api/v2/friends", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Product", "Monarr")
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Client-Identifier", client_id)
+            .header("X-Plex-Token", auth_token.expose_secret())
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("plex.tv friends failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(MonarrError::Policy("plex.tv token rejected (401)".into()));
+        }
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "plex.tv friends HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let rows: Vec<Value> = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("plex.tv friends JSON error: {e}")))?;
+        let mut friends = Vec::with_capacity(rows.len());
+        for r in rows {
+            let Some(id) = r.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let username = r
+                .get("username")
+                .or_else(|| r.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if username.is_empty() {
+                continue;
+            }
+            friends.push(PlexSharedFriend {
+                id,
+                uuid: r.get("uuid").and_then(Value::as_str).map(ToOwned::to_owned),
+                username,
+                title: r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                email: r
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                thumb: r
+                    .get("thumb")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                home: r.get("home").and_then(Value::as_bool).unwrap_or(false),
+                restricted: r
+                    .get("restricted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        Ok(friends)
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +523,70 @@ mod tests {
         let auth2 = PlexAuthClient::new(Some(&format!("http://{addr2}"))).unwrap();
         let err = auth2.check_pin("cid", 2).await.unwrap_err();
         assert!(err.to_string().contains("502"));
+    }
+
+    #[tokio::test]
+    async fn get_user_verify_server_access_and_list_shared_friends() {
+        let app = Router::new()
+            .route(
+                "/api/v2/user",
+                get(|| async {
+                    Json(json!({
+                        "id": 77,
+                        "uuid": "uuid-77",
+                        "username": "alice",
+                        "title": "Alice",
+                        "email": "alice@example.org",
+                        "home": true
+                    }))
+                }),
+            )
+            .route(
+                "/api/v2/resources",
+                get(|| async {
+                    Json(json!([{
+                        "name": "HomeNAS",
+                        "clientIdentifier": "machine-xyz",
+                        "provides": "server",
+                        "owned": true,
+                        "connections": []
+                    }]))
+                }),
+            )
+            .route(
+                "/api/v2/friends",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "id": 88,
+                            "uuid": "uuid-88",
+                            "username": "bob",
+                            "title": "Bob",
+                            "email": "bob@example.org",
+                            "home": false,
+                            "restricted": false
+                        }
+                    ]))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = PlexAuthClient::new(Some(&format!("http://{addr}"))).unwrap();
+        let tok = SecretString::new("plex-tok-123");
+        let user = auth.get_user("cid", &tok).await.unwrap();
+        assert_eq!(user.id, 77);
+        assert_eq!(user.username, "alice");
+        assert!(user.home);
+
+        assert!(auth.verify_server_access("cid", &tok, "machine-xyz").await.unwrap());
+        assert!(!auth.verify_server_access("cid", &tok, "other-machine").await.unwrap());
+
+        let friends = auth.list_shared_friends("cid", &tok).await.unwrap();
+        assert_eq!(friends.len(), 1);
+        assert_eq!(friends[0].username, "bob");
     }
 }

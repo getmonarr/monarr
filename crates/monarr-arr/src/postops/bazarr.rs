@@ -189,6 +189,7 @@ pub struct BazarrEngine {
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     gestdown_show_cache: Arc<Mutex<LruCache<u64, String>>>,
     admission: Option<SharedAdmissionController>,
+    wakeup_notify: Arc<RwLock<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl BazarrEngine {
@@ -217,6 +218,26 @@ impl BazarrEngine {
             jwt_cache: Arc::new(RwLock::new(None)),
             gestdown_show_cache: Arc::new(Mutex::new(LruCache::new(GESTDOWN_SHOW_LRU_CAP))),
             admission: None,
+            wakeup_notify: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn with_wakeup_notify(self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.set_wakeup_notify(notify);
+        self
+    }
+
+    pub fn set_wakeup_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        if let Ok(mut g) = self.wakeup_notify.write() {
+            *g = Some(notify);
+        }
+    }
+
+    fn notify_wakeup(&self) {
+        if let Ok(g) = self.wakeup_notify.read() {
+            if let Some(ref n) = *g {
+                n.notify_one();
+            }
         }
     }
 
@@ -872,14 +893,59 @@ impl BazarrEngine {
         let mut missing_count = 0usize;
         let mut jobs_to_enqueue: Vec<(String, String, String, Value)> = Vec::new();
 
+        let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> = if scanned
+            .iter()
+            .any(|(_, _, missing)| !missing.is_empty())
+        {
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT json_extract(domain_meta, '$.episode_file_id'), season, episode
+                             FROM catalog_nodes
+                             WHERE node_kind = 'episode'
+                               AND json_extract(domain_meta, '$.episode_file_id') IS NOT NULL",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?
+                                    .and_then(|v| i32::try_from(v).ok()),
+                                r.get::<_, Option<i64>>(2)?
+                                    .and_then(|v| i32::try_from(v).ok()),
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut map = HashMap::new();
+                    for row in rows.flatten() {
+                        map.insert(row.0, (row.1, row.2));
+                    }
+                    Ok(map)
+                })
+                .await
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
         for (f, present, missing_languages) in scanned {
             if !missing_languages.is_empty() {
                 missing_count += 1;
+                let (season, episode) = ep_coords_by_mf
+                    .get(&f.id)
+                    .copied()
+                    .unwrap_or((None, None));
                 jobs_to_enqueue.push((
                     format!("bazarr:fetch:{}", f.id),
                     f.catalog_item_id.clone(),
                     f.id.clone(),
-                    json!({ "missing_languages": missing_languages }),
+                    json!({
+                        "missing_languages": missing_languages,
+                        "season": season,
+                        "episode": episode,
+                    }),
                 ));
             }
             items.push(SubtitleFileStatus {
@@ -893,7 +959,7 @@ impl BazarrEngine {
 
         if !jobs_to_enqueue.is_empty() {
             let status_s = if dry_run { "planned" } else { "queued" };
-            let _ = self
+            let enqueued_ok = self
                 .db
                 .with_conn(move |conn| {
                     let tx = conn
@@ -927,7 +993,11 @@ impl BazarrEngine {
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     Ok(())
                 })
-                .await;
+                .await
+                .is_ok();
+            if enqueued_ok && !dry_run {
+                self.notify_wakeup();
+            }
         }
 
         let report = SubtitleScanReport {
@@ -1621,11 +1691,42 @@ impl BazarrEngine {
         let now_s = fmt_utc(Utc::now());
         let cid = catalog_item_id.to_string();
         let mfid = media_file_id.to_string();
-        let detail_s = json!({ "season": season, "episode": episode }).to_string();
 
-        let _ = self
+        let ok = self
             .db
             .with_conn(move |conn| {
+                let (mut eff_s, mut eff_e) = (season, episode);
+                if eff_s.is_none() || eff_e.is_none() {
+                    if let Ok(Some((s_opt, e_opt))) = conn
+                        .query_row(
+                            "SELECT season, episode
+                             FROM catalog_nodes
+                             WHERE catalog_item_id = ?1
+                               AND node_kind = 'episode'
+                               AND (json_extract(domain_meta, '$.episode_file_id') = ?2
+                                    OR json_extract(domain_meta, '$.media_file_id') = ?2)
+                             LIMIT 1",
+                            params![cid, mfid],
+                            |r| {
+                                Ok((
+                                    r.get::<_, Option<i64>>(0)?
+                                        .and_then(|v| i32::try_from(v).ok()),
+                                    r.get::<_, Option<i64>>(1)?
+                                        .and_then(|v| i32::try_from(v).ok()),
+                                ))
+                            },
+                        )
+                        .optional()
+                    {
+                        if eff_s.is_none() {
+                            eff_s = s_opt;
+                        }
+                        if eff_e.is_none() {
+                            eff_e = e_opt;
+                        }
+                    }
+                }
+                let detail_s = json!({ "season": eff_s, "episode": eff_e }).to_string();
                 conn.execute(
                     "INSERT INTO postprocess_jobs (
                         id, module_id, catalog_item_id, media_file_id, job_kind, status,
@@ -1637,6 +1738,10 @@ impl BazarrEngine {
                             WHEN postprocess_jobs.status IN ('queued', 'running') THEN postprocess_jobs.status
                             ELSE excluded.status
                         END,
+                        dry_run = CASE
+                            WHEN postprocess_jobs.status IN ('queued', 'running') THEN postprocess_jobs.dry_run
+                            ELSE excluded.dry_run
+                        END,
                         detail_json = excluded.detail_json,
                         updated_at = excluded.updated_at",
                     params![job_id, cid, mfid, status, now_s, i64::from(dry_run), detail_s],
@@ -1644,7 +1749,11 @@ impl BazarrEngine {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(())
             })
-            .await;
+            .await
+            .is_ok();
+        if ok && !dry_run {
+            self.notify_wakeup();
+        }
     }
 }
 

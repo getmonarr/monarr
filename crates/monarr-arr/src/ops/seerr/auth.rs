@@ -1,3 +1,5 @@
+use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
@@ -195,6 +197,116 @@ pub trait PasswordHasher: Send + Sync {
     fn algorithm_id(&self) -> &'static str;
     async fn hash_password(&self, password: &str) -> Result<String>;
     async fn verify_password(&self, password: &str, encoded_hash: &str) -> Result<bool>;
+}
+
+/// Serialized Argon2id PHC password hasher backed by `argon2` and bounded by `Semaphore(1)`
+/// (19 MiB memory cost for 256 MiB container safety). Seamlessly verifies legacy `$pbkdf2-sha256$`
+/// PHC hashes on login so existing accounts upgrade transparently without lockout.
+#[derive(Clone)]
+pub struct Argon2idPasswordHasher {
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    sem: Arc<Semaphore>,
+    rng: SystemRandom,
+}
+
+impl Default for Argon2idPasswordHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Argon2idPasswordHasher {
+    pub fn new() -> Self {
+        Self {
+            mem_kib: 19_456,
+            iterations: 2,
+            parallelism: 1,
+            sem: Arc::new(Semaphore::new(1)),
+            rng: SystemRandom::new(),
+        }
+    }
+
+    /// Lightweight Argon2id preset strictly for fast unit tests.
+    pub fn for_tests() -> Self {
+        Self {
+            mem_kib: 256,
+            iterations: 1,
+            parallelism: 1,
+            sem: Arc::new(Semaphore::new(1)),
+            rng: SystemRandom::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl PasswordHasher for Argon2idPasswordHasher {
+    fn algorithm_id(&self) -> &'static str {
+        "argon2id"
+    }
+
+    async fn hash_password(&self, password: &str) -> Result<String> {
+        validate_password_bounds(password)?;
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
+            Arc::clone(&self.sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| MonarrError::Policy("password hashing busy; retry shortly".into()))?
+        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+
+        let pw = password.as_bytes().to_vec();
+        let mem_kib = self.mem_kib;
+        let iterations = self.iterations;
+        let parallelism = self.parallelism;
+        let rng = self.rng.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut salt_bytes = [0u8; SALT_LEN];
+            rng.fill(&mut salt_bytes)
+                .map_err(|_| MonarrError::Internal("CSPRNG failure generating salt".into()))?;
+            let salt = SaltString::encode_b64(&salt_bytes)
+                .map_err(|e| MonarrError::Internal(format!("argon2 salt encode: {e}")))?;
+            let params = Params::new(mem_kib, iterations, parallelism, None)
+                .map_err(|e| MonarrError::Internal(format!("argon2 params: {e}")))?;
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            argon2
+                .hash_password(&pw, &salt)
+                .map(|h| h.to_string())
+                .map_err(|e| MonarrError::Internal(format!("argon2 hash: {e}")))
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("password hashing task panicked: {e}")))?
+    }
+
+    async fn verify_password(&self, password: &str, encoded_hash: &str) -> Result<bool> {
+        if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+            return Ok(false);
+        }
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
+            Arc::clone(&self.sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| MonarrError::Policy("password verification busy; retry shortly".into()))?
+        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+
+        let pw = password.as_bytes().to_vec();
+        let encoded = encoded_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if encoded.starts_with("$pbkdf2-sha256$") {
+                return verify_pbkdf2_phc(&pw, &encoded);
+            }
+            let Ok(parsed) = PasswordHash::new(&encoded) else {
+                return Ok(false);
+            };
+            Ok(Argon2::default().verify_password(&pw, &parsed).is_ok())
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("password verify task panicked: {e}")))?
+    }
 }
 
 /// Serialized PBKDF2-HMAC-SHA256 PHC password hasher backed by `ring` and bounded by `Semaphore(1)`.
@@ -581,7 +693,7 @@ impl AuthService {
         Self {
             db,
             vault,
-            hasher: Arc::new(Pbkdf2PasswordHasher::default()),
+            hasher: Arc::new(Argon2idPasswordHasher::default()),
             session_cfg: SessionConfig::default(),
             rng: SystemRandom::new(),
         }
@@ -2003,4 +2115,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn argon2id_hasher_hashes_and_verifies_argon2id_and_legacy_pbkdf2() {
+        let argon = Argon2idPasswordHasher::for_tests();
+        let pbkdf2 = Pbkdf2PasswordHasher::for_tests();
+
+        let h_argon = argon.hash_password("CorrectHorseBatteryStaple!").await.unwrap();
+        assert!(h_argon.starts_with("$argon2id$"));
+        assert!(argon
+            .verify_password("CorrectHorseBatteryStaple!", &h_argon)
+            .await
+            .unwrap());
+        assert!(!argon.verify_password("wrong-password", &h_argon).await.unwrap());
+
+        let h_pbkdf2 = pbkdf2
+            .hash_password("LegacyAccountPassword!1")
+            .await
+            .unwrap();
+        assert!(h_pbkdf2.starts_with("$pbkdf2-sha256$"));
+        assert!(argon
+            .verify_password("LegacyAccountPassword!1", &h_pbkdf2)
+            .await
+            .unwrap());
+        assert!(!argon
+            .verify_password("wrong-password", &h_pbkdf2)
+            .await
+            .unwrap());
+    }
 }
