@@ -494,15 +494,34 @@ impl GuardianEngine {
         if let Some(cached) = self.last_report.read().await.clone() {
             return Ok(cached);
         }
-        self.run_audit_fresh_locked().await
+        self.run_audit_fresh_locked(true).await
     }
 
     pub async fn audit_fresh(&self) -> Result<GuardianAuditReport> {
         let _guard = self.audit_lock.lock().await;
-        self.run_audit_fresh_locked().await
+        self.run_audit_fresh_locked(true).await
     }
 
-    async fn run_audit_fresh_locked(&self) -> Result<GuardianAuditReport> {
+    async fn audit_for_prune(&self, dry_run: bool) -> Result<GuardianAuditReport> {
+        if dry_run {
+            if let Some(cached) = self.last_report.read().await.clone() {
+                if (Utc::now() - cached.generated_at).num_seconds() < 120 {
+                    return Ok(cached);
+                }
+            }
+        }
+        let _guard = self.audit_lock.lock().await;
+        if dry_run {
+            if let Some(cached) = self.last_report.read().await.clone() {
+                if (Utc::now() - cached.generated_at).num_seconds() < 120 {
+                    return Ok(cached);
+                }
+            }
+        }
+        self.run_audit_fresh_locked(false).await
+    }
+
+    async fn run_audit_fresh_locked(&self, include_orphans: bool) -> Result<GuardianAuditReport> {
         let started = Instant::now();
         let now = Utc::now();
 
@@ -590,11 +609,15 @@ impl GuardianEngine {
                 })
                 .collect();
 
-            let active_paths: HashSet<PathBuf> = transfers
-                .iter()
-                .flat_map(|t| t.files.iter().map(|f| f.path.clone()))
-                .collect();
-            let orphan_files = engine.scan_orphans(&active_paths);
+            let orphan_files = if include_orphans {
+                let active_paths: HashSet<PathBuf> = transfers
+                    .iter()
+                    .flat_map(|t| t.files.iter().map(|f| f.path.clone()))
+                    .collect();
+                engine.scan_orphans(&active_paths)
+            } else {
+                Vec::new()
+            };
             (entries, orphan_files)
         })
         .await
@@ -689,7 +712,9 @@ impl GuardianEngine {
             generated_at: Utc::now(),
         };
 
-        *self.last_report.write().await = Some(report.clone());
+        if include_orphans {
+            *self.last_report.write().await = Some(report.clone());
+        }
         Ok(report)
     }
 
@@ -766,7 +791,7 @@ impl GuardianEngine {
             dry_run_override.unwrap_or(cfg.dry_run)
         };
         let default_policy = policy_override.unwrap_or(cfg.default_delete_policy);
-        let report = self.audit_fresh().await?;
+        let report = self.audit_for_prune(dry_run).await?;
         let rules = self.rule_set();
         let live_transfers: HashMap<String, TransferInfo> = if !dry_run {
             self.transfers
