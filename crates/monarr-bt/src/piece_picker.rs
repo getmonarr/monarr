@@ -1329,7 +1329,6 @@ mod tests {
     #[test]
     fn endgame_waits_for_bounded_tail_and_caps_duplicates_per_pump() {
         let now = Instant::now();
-        let later_1600 = now + Duration::from_millis(1600);
         let later_2000 = now + Duration::from_millis(2000);
 
         // > 12 in-flight pieces (all opened): wide-tail age gate (2800ms) blocks duplicates at +2000ms.
@@ -1366,15 +1365,16 @@ mod tests {
                 .len(),
             0
         );
+        let later_2100 = now + Duration::from_millis(2100);
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 64 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_2100, 64 * 1024)
                 .len(),
             0
         );
         assert_eq!(
             tail_picker
-                .next_requests_with_rate(2, &tail_bf, 16, later_1600, 2 * 1024 * 1024)
+                .next_requests_with_rate(2, &tail_bf, 16, later_2100, 2 * 1024 * 1024)
                 .len(),
             1
         );
@@ -1409,11 +1409,11 @@ mod tests {
         }
         let now = Instant::now();
         assert_eq!(picker.next_requests(1, &bf, 3, now).len(), 3);
-        // Past 900ms tight-tail age gate (piece_sizes.len() == 3 > 2), Peer 2 duplicates all 3 blocks (tail_budget=2 per call).
-        let t_med = now + Duration::from_millis(1000);
+        // Past 1500ms tight-tail age gate (piece_sizes.len() == 3 > 2), Peer 2 duplicates all 3 blocks (tail_budget=2 per call).
+        let t_med = now + Duration::from_millis(1600);
         assert_eq!(picker.next_requests(2, &bf, 2, t_med).len(), 2);
         assert_eq!(picker.next_requests(2, &bf, 2, t_med).len(), 1);
-        // At +1000ms, max_fanout is still 2 -> peer 3 gets 0.
+        // At +1600ms, max_fanout is still 2 -> peer 3 gets 0.
         assert_eq!(picker.next_requests(3, &bf, 2, t_med).len(), 0);
         // At +2300ms (>=2200ms, <2500ms expiry), in_flight.len() == 3 <= 4 allows max_fanout=3 -> peer 3 gets all 3 blocks.
         let t_esc = now + Duration::from_millis(2300);
@@ -1623,14 +1623,19 @@ mod tests {
     fn wide_tail_does_not_silently_expire_blocks_at_5s_without_cancel() {
         let now = Instant::now();
 
-        // Wide tail (28 > 24): 6s (> 5s endgame expiry, < 30s normal timeout) must NOT expire blocks silently.
+        // Wide tail (28 > 24): 8.5s (> 8s endgame expiry, < 30s normal timeout) must NOT expire blocks silently.
         let wide_map = dummy_map(28, 16_384, 28 * 16_384);
         let mut wide_picker = PiecePicker::new(Bitfield::new(28), &wide_map);
         let wide_bf = Bitfield::full(28);
         wide_picker.on_peer_bitfield(&wide_bf);
         assert_eq!(wide_picker.next_requests(1, &wide_bf, 28, now).len(), 28);
-        let _ =
-            wide_picker.next_requests_with_rate(2, &wide_bf, 4, now + Duration::from_secs(6), 0);
+        let _ = wide_picker.next_requests_with_rate(
+            2,
+            &wide_bf,
+            4,
+            now + Duration::from_millis(8500),
+            0,
+        );
         assert_eq!(wide_picker.request_timeouts, 0);
         assert!(wide_picker.take_timeout_cancels().is_empty());
         assert!(wide_picker
@@ -1638,14 +1643,19 @@ mod tests {
             .values()
             .all(|p| p.unrequested_blocks == 0));
 
-        // Tight tail (20 <= 24): 6s (> 5s endgame expiry) MUST expire blocks cleanly AND emit BEP-3 Cancel tuples.
+        // Tight tail (20 <= 24): 8.5s (> 8s endgame expiry) MUST expire blocks cleanly AND emit BEP-3 Cancel tuples.
         let tight_map = dummy_map(20, 16_384, 20 * 16_384);
         let mut tight_picker = PiecePicker::new(Bitfield::new(20), &tight_map);
         let tight_bf = Bitfield::full(20);
         tight_picker.on_peer_bitfield(&tight_bf);
         assert_eq!(tight_picker.next_requests(1, &tight_bf, 20, now).len(), 20);
-        let _ =
-            tight_picker.next_requests_with_rate(2, &tight_bf, 4, now + Duration::from_secs(6), 0);
+        let _ = tight_picker.next_requests_with_rate(
+            2,
+            &tight_bf,
+            4,
+            now + Duration::from_millis(8500),
+            0,
+        );
         assert!(tight_picker.request_timeouts > 0);
         let cancels = tight_picker.take_timeout_cancels();
         assert_eq!(cancels.len(), 20);
@@ -1865,14 +1875,15 @@ mod tests {
         picker.on_peer_bitfield(&bf);
 
         let swarm_bps = 20 * 1024 * 1024;
-        // Slow peer @ 200 KiB/s has max_total_blocks = (200 KiB/s * 3.0s) / 16 KiB = 37 blocks,
-        // and cannot open a whole 1 MiB piece (64 blocks -> 5120ms > 3000ms horizon).
+        // With T_finish=1000ms + 5000ms margin = 6000ms horizon, slow peer @ 120 KiB/s
+        // has max_total_blocks = (120 KiB/s * 6.0s) / 16 KiB = 45 blocks, and cannot open
+        // a whole 1 MiB piece (64 blocks -> 8533ms > 6000ms horizon).
         let slow_reqs = picker.next_requests_with_swarm_context(
             1,
             &bf,
             64,
             now,
-            200 * 1024,
+            120 * 1024,
             swarm_bps,
             Some(0),
         );
@@ -1880,7 +1891,7 @@ mod tests {
         assert!(tel.eft_slow_peer_gated_hits.load(Ordering::Relaxed) >= 1);
 
         // Fast peer @ 20 MiB/s is NOT gated and opens a piece immediately; then slow peer assists
-        // up to its 37-block (16 KiB) horizon slice!
+        // up to its 45-block (16 KiB) horizon slice!
         let fast_reqs =
             picker.next_requests_with_swarm_context(2, &bf, 16, now, swarm_bps, swarm_bps, Some(0));
         assert_eq!(fast_reqs.len(), 16);
@@ -1890,12 +1901,12 @@ mod tests {
             &bf,
             64,
             now,
-            200 * 1024,
+            120 * 1024,
             swarm_bps,
             Some(0),
         );
         assert!(
-            !slow_assist.is_empty() && slow_assist.len() <= 37,
+            !slow_assist.is_empty() && slow_assist.len() <= 45,
             "slow peer must assist only blocks fitting in horizon (got {})",
             slow_assist.len()
         );
@@ -1904,7 +1915,7 @@ mod tests {
     #[test]
     fn eft_predictive_preemption_trims_straggler_with_bep3_cancel_into_window() {
         let now = Instant::now();
-        // 4 pieces x 256 KiB = 1 MiB (64 blocks total). T_finish @ 10 MiB/s = 100ms, horizon = 2100ms.
+        // 4 pieces x 256 KiB = 1 MiB (64 blocks total). T_finish @ 10 MiB/s = 100ms, horizon = 5100ms.
         let piece_sz = 256 * 1024usize;
         let map = dummy_map(4, piece_sz as u64, 4 * piece_sz as u64);
         let mut picker = PiecePicker::new(Bitfield::new(4), &map);
@@ -1919,26 +1930,25 @@ mod tests {
         picker.on_peer_bitfield(&bf);
         picker.on_peer_bitfield(&bf);
 
-        // Slow peer @ 200 KiB/s opens all 64 blocks before fast peer ramps (ETA = 5120ms > 2100ms).
-        // With 1 MiB at 200 KiB/s, T_finish=5000ms so slow peer is not initially gated.
+        // Slow peer @ 100 KiB/s opens all 64 blocks before fast peer ramps (ETA = 10240ms > 5100ms).
         let initial = picker.next_requests_with_swarm_context(
             1,
             &bf,
             64,
             now,
-            200 * 1024,
-            200 * 1024,
+            100 * 1024,
+            100 * 1024,
             Some(0),
         );
         assert_eq!(initial.len(), 64);
 
-        // 1.1s later (> 1000ms eft_preempt_min_age_ms), fast peer @ 10 MiB/s enters (T_finish=100ms, horizon=2100ms).
-        // Fast peer preempts slow peer's excess blocks down until slow peer's remaining ETA <= 2100ms (~26 blocks).
+        // 2.1s later (> 2000ms eft_preempt_min_age_ms), fast peer @ 10 MiB/s enters (T_finish=100ms, horizon=5100ms).
+        // Fast peer preempts slow peer's excess blocks cleanly (capped at 32 per pump) with BEP-3 Cancel!
         let fast_reqs = picker.next_requests_with_swarm_context(
             2,
             &bf,
             64,
-            now + Duration::from_millis(1100),
+            now + Duration::from_millis(2100),
             10 * 1024 * 1024,
             10 * 1024 * 1024,
             Some(0),

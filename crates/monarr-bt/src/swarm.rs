@@ -1,10 +1,10 @@
 use crate::bencode::decode_with_raw_info;
 use crate::dials::BtTuningDials;
-use crate::metainfo::TorrentMetainfo;
 use crate::metadata_exchange::{
     build_ut_metadata_response, encode_ut_metadata, parse_ut_metadata, UtMetadataMessage,
     MAX_METADATA_SIZE, OUR_UT_METADATA_ID,
 };
+use crate::metainfo::TorrentMetainfo;
 use crate::pex::{
     encode_ext_handshake_with_caps, encode_ut_pex, parse_ext_handshake, parse_ut_pex,
     MAX_PEX_PEERS_PER_MSG, OUR_UT_PEX_ID,
@@ -40,8 +40,6 @@ use tracing::{debug, info, warn};
 
 const MIN_PIPELINE_DEPTH: usize = 48;
 const MAX_PIPELINE_DEPTH: usize = 1024;
-const MAX_PENDING_UPLOADS_PER_PEER: usize = 64;
-const MAX_UNCHOKED_PEERS: usize = 5;
 const STRIKES_BEFORE_BAN: u32 = 3;
 const MAX_INBOUND_CONNS_PER_IP: usize = 4;
 
@@ -1395,13 +1393,13 @@ impl SwarmCoordinator {
         let err_str = last_err.unwrap_or_else(|| "unknown".into());
         let latency_ms = t_start.elapsed().as_millis() as u64;
         let stale_stopped = prepared.event == AnnounceEvent::Stopped
-            && (expected_epoch.is_some_and(|exp| {
-                entry.lifecycle_epoch.load(Ordering::Acquire) != exp
-            }) || entry
-                .swarm_cancel
-                .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false));
+            && (expected_epoch
+                .is_some_and(|exp| entry.lifecycle_epoch.load(Ordering::Acquire) != exp)
+                || entry
+                    .swarm_cancel
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false));
         if !stale_stopped {
             if let Ok(mut tr) = entry.tracker.lock() {
                 tr.commit_announce_failure(
@@ -1482,7 +1480,12 @@ impl SwarmCoordinator {
                 Duration::from_millis(50)
             });
             dial_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut choke_ticker = tokio::time::interval(Duration::from_secs(10));
+            let mut choke_period_secs = coord
+                .dials
+                .choke_rotation_secs
+                .load(Ordering::Relaxed)
+                .clamp(5, 30);
+            let mut choke_ticker = tokio::time::interval(Duration::from_secs(choke_period_secs));
             choke_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut announce_ticker = tokio::time::interval(Duration::from_secs(5));
             announce_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1524,6 +1527,12 @@ impl SwarmCoordinator {
                     _ = choke_ticker.tick() => {
                         opt_idx = opt_idx.wrapping_add(1);
                         coord.run_choker(&entry, opt_idx);
+                        let cur_choke_secs = coord.dials.choke_rotation_secs.load(Ordering::Relaxed).clamp(5, 30);
+                        if cur_choke_secs != choke_period_secs {
+                            choke_period_secs = cur_choke_secs;
+                            choke_ticker = tokio::time::interval(Duration::from_secs(choke_period_secs));
+                            choke_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        }
                     }
                     _ = announce_ticker.tick() => {
                         let due_ev = {
@@ -1613,7 +1622,13 @@ impl SwarmCoordinator {
         if flush_stopped {
             let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let _ = self
-                .announce_event_with_guard(entry, AnnounceEvent::Stopped, true, Some(stop_epoch), None)
+                .announce_event_with_guard(
+                    entry,
+                    AnnounceEvent::Stopped,
+                    true,
+                    Some(stop_epoch),
+                    None,
+                )
                 .await;
         }
     }
@@ -1639,7 +1654,9 @@ impl SwarmCoordinator {
             let entry = Arc::clone(entry);
             tokio::spawn(async move {
                 let _guard = guard;
-                if stop_tok.is_cancelled() || entry.lifecycle_epoch.load(Ordering::Acquire) != stop_epoch {
+                if stop_tok.is_cancelled()
+                    || entry.lifecycle_epoch.load(Ordering::Acquire) != stop_epoch
+                {
                     return;
                 }
                 let _ = coord
@@ -2145,14 +2162,16 @@ impl SwarmCoordinator {
                 .collect();
             interested.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+            let max_unchoked =
+                (self.dials.max_unchoked_peers.load(Ordering::Relaxed) as usize).clamp(2, 32);
             let mut unchoke_set: HashSet<u64> = interested
                 .iter()
-                .take(MAX_UNCHOKED_PEERS.saturating_sub(1))
+                .take(max_unchoked.saturating_sub(1))
                 .map(|(k, _)| *k)
                 .collect();
             let remaining: Vec<u64> = interested
                 .iter()
-                .skip(MAX_UNCHOKED_PEERS.saturating_sub(1))
+                .skip(max_unchoked.saturating_sub(1))
                 .map(|(k, _)| *k)
                 .collect();
             if !remaining.is_empty() {
@@ -2704,12 +2723,11 @@ impl SwarmCoordinator {
                                 None => UtMetadataMessage::Reject { piece },
                             };
                             if let Ok(resp_payload) = encode_ut_metadata(&resp_msg) {
-                                let _ = tx.try_send(OutboundWireItem::control(
-                                    PeerMessage::Extended {
+                                let _ =
+                                    tx.try_send(OutboundWireItem::control(PeerMessage::Extended {
                                         ext_id: remote_meta_id,
                                         payload: resp_payload,
-                                    },
-                                ));
+                                    }));
                             }
                         }
                     }
@@ -2828,12 +2846,15 @@ impl SwarmCoordinator {
                     let Ok(mut peers) = entry.peers.lock() else {
                         return false;
                     };
+                    let max_unchoked = (self.dials.max_unchoked_peers.load(Ordering::Relaxed)
+                        as usize)
+                        .clamp(2, 32);
                     let unchoked_now = peers.values().filter(|p| !p.am_choking).count();
                     let Some(p) = peers.get_mut(&peer_key) else {
                         return false;
                     };
                     p.peer_interested = true;
-                    if p.am_choking && unchoked_now < MAX_UNCHOKED_PEERS {
+                    if p.am_choking && unchoked_now < max_unchoked {
                         p.am_choking = false;
                         true
                     } else {
@@ -2893,11 +2914,16 @@ impl SwarmCoordinator {
                     return true;
                 }
                 let req_cancel = peer_cancel.child_token();
+                let max_pending_uploads = (self
+                    .dials
+                    .max_pending_uploads_per_peer
+                    .load(Ordering::Relaxed) as usize)
+                    .clamp(16, 256);
                 let inserted = {
                     let Ok(mut pending) = pending_uploads.lock() else {
                         return true;
                     };
-                    if pending.len() >= MAX_PENDING_UPLOADS_PER_PEER {
+                    if pending.len() >= max_pending_uploads {
                         false
                     } else {
                         if let Some(old) = pending.insert((index, begin), req_cancel.clone()) {

@@ -2,8 +2,24 @@ use monarr_core::config::BtNativeConfig;
 use monarr_core::{MonarrError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Dial keys derived from node configuration / tracker safety policies that must NEVER be overridden by learned RL state.
+pub const CONFIG_LEASHED_DIAL_KEYS: &[&str] = &[
+    "connection_speed_per_sec",
+    "max_half_open_connections",
+    "dht_upload_rate_limit_bps",
+    "peer_turnover_interval_secs",
+    "max_peers_per_torrent",
+    "max_global_peers",
+];
+
+/// Returns `true` if `key` is a registered live dial safe for autonomous RL optimization.
+pub fn is_rl_tunable(key: &str) -> bool {
+    DIAL_SPECS.iter().any(|s| s.key == key) && !CONFIG_LEASHED_DIAL_KEYS.contains(&key)
+}
 
 /// Self-describing metadata for a single live-tunable `monarr_bt` performance dial.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -515,7 +531,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_tail_age_gate_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 900,
+        default: 1500,
         hard_min: 100,
         hard_max: 2000,
         regime: "endgame",
@@ -551,7 +567,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "endgame_in_flight_expiry_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 5000,
+        default: 8000,
         hard_min: 2000,
         hard_max: 10_000,
         regime: "endgame",
@@ -575,7 +591,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "eft_convergence_margin_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 2000,
+        default: 5000,
         hard_min: 500,
         hard_max: 8000,
         regime: "endgame",
@@ -587,7 +603,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "eft_preempt_min_age_ms",
         subsystem: "picker",
         unit: "ms",
-        default: 1000,
+        default: 2000,
         hard_min: 400,
         hard_max: 4000,
         regime: "endgame",
@@ -599,7 +615,7 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         key: "eft_preempt_speed_ratio",
         subsystem: "picker",
         unit: "ratio",
-        default: 3,
+        default: 4,
         hard_min: 2,
         hard_max: 8,
         regime: "endgame",
@@ -618,6 +634,43 @@ pub const DIAL_SPECS: &[DialSpec] = &[
         tier: "advanced",
         paired_sensors: &["eft_slow_peer_gated_hits", "pipeline_empty_stalls"],
         description: "Minimum aggregate torrent download rate before EFT peer ETA gating activates.",
+    },
+    // --- Seedbox Upload & Seeding ---
+    DialSpec {
+        key: "max_unchoked_peers",
+        subsystem: "seeding",
+        unit: "peers",
+        default: 5,
+        hard_min: 2,
+        hard_max: 32,
+        regime: "seeding",
+        tier: "macro",
+        paired_sensors: &["total_pieces_served"],
+        description: "Maximum simultaneously unchoked upload peer slots per torrent.",
+    },
+    DialSpec {
+        key: "max_pending_uploads_per_peer",
+        subsystem: "seeding",
+        unit: "blocks",
+        default: 64,
+        hard_min: 16,
+        hard_max: 256,
+        regime: "seeding",
+        tier: "advanced",
+        paired_sensors: &["total_pieces_served", "tx_channel_full_drops"],
+        description: "Maximum queued inbound 16 KiB upload block requests buffered per peer.",
+    },
+    DialSpec {
+        key: "choke_rotation_secs",
+        subsystem: "seeding",
+        unit: "s",
+        default: 10,
+        hard_min: 5,
+        hard_max: 30,
+        regime: "seeding",
+        tier: "advanced",
+        paired_sensors: &["total_pieces_served"],
+        description: "Tit-for-tat unchoke and optimistic-unchoke rotation interval.",
     },
     // --- Storage & Disk I/O ---
     DialSpec {
@@ -720,6 +773,11 @@ pub struct BtTuningDials {
     pub eft_preempt_speed_ratio: AtomicU64,
     pub eft_min_swarm_rate_kib: AtomicU64,
 
+    // Seedbox Upload & Seeding
+    pub max_unchoked_peers: AtomicU64,
+    pub max_pending_uploads_per_peer: AtomicU64,
+    pub choke_rotation_secs: AtomicU64,
+
     // Storage
     pub write_queue_max_mib: AtomicU64,
     pub write_workers_target: AtomicU64,
@@ -778,15 +836,18 @@ impl BtTuningDials {
             ttfb_rescue_max_blocks: AtomicU64::new(16),
             endgame_piece_threshold: AtomicU64::new(12),
             endgame_age_gate_ms: AtomicU64::new(1500),
-            endgame_tail_age_gate_ms: AtomicU64::new(900),
+            endgame_tail_age_gate_ms: AtomicU64::new(1500),
             endgame_max_fanout: AtomicU64::new(3),
             endgame_budget_tail: AtomicU64::new(2),
-            endgame_in_flight_expiry_ms: AtomicU64::new(5000),
+            endgame_in_flight_expiry_ms: AtomicU64::new(8000),
             endgame_wide_age_gate_ms: AtomicU64::new(2800),
-            eft_convergence_margin_ms: AtomicU64::new(2000),
-            eft_preempt_min_age_ms: AtomicU64::new(1000),
-            eft_preempt_speed_ratio: AtomicU64::new(3),
+            eft_convergence_margin_ms: AtomicU64::new(5000),
+            eft_preempt_min_age_ms: AtomicU64::new(2000),
+            eft_preempt_speed_ratio: AtomicU64::new(4),
             eft_min_swarm_rate_kib: AtomicU64::new(512),
+            max_unchoked_peers: AtomicU64::new(5),
+            max_pending_uploads_per_peer: AtomicU64::new(64),
+            choke_rotation_secs: AtomicU64::new(10),
             write_queue_max_mib: AtomicU64::new(48),
             write_workers_target: AtomicU64::new(4),
             disk_backpressure_threshold_mib: AtomicU64::new(32),
@@ -862,6 +923,9 @@ impl BtTuningDials {
             "eft_preempt_min_age_ms" => &self.eft_preempt_min_age_ms,
             "eft_preempt_speed_ratio" => &self.eft_preempt_speed_ratio,
             "eft_min_swarm_rate_kib" => &self.eft_min_swarm_rate_kib,
+            "max_unchoked_peers" => &self.max_unchoked_peers,
+            "max_pending_uploads_per_peer" => &self.max_pending_uploads_per_peer,
+            "choke_rotation_secs" => &self.choke_rotation_secs,
             "write_queue_max_mib" => &self.write_queue_max_mib,
             "write_workers_target" => &self.write_workers_target,
             "disk_backpressure_threshold_mib" => &self.disk_backpressure_threshold_mib,
@@ -1019,6 +1083,94 @@ impl BtTuningDials {
         }
         Ok(())
     }
+
+    /// Persist all non-leashed learned dial values atomically to `resume_dir/dials_learned.json` with 0600 permissions.
+    pub fn save_learned(&self, resume_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(resume_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(resume_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let filtered: BTreeMap<String, u64> = self
+            .snapshot()
+            .into_iter()
+            .filter(|(k, _)| is_rl_tunable(k))
+            .collect();
+        let payload = serde_json::json!({
+            "version": 1,
+            "dials": filtered,
+        });
+        let raw = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| MonarrError::Internal(format!("serialize dials_learned: {e}")))?;
+        let tmp = resume_dir.join("dials_learned.json.tmp");
+        let dst = resume_dir.join("dials_learned.json");
+        std::fs::write(&tmp, &raw)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    }
+
+    /// Load previously persisted learned dial values from `resume_dir/dials_learned.json`,
+    /// ignoring unknown or config-leashed keys and clamping safely to `[hard_min, hard_max]`.
+    pub fn load_learned(&self, resume_dir: &Path) -> Result<usize> {
+        let path = resume_dir.join("dials_learned.json");
+        if !path.exists() {
+            return Ok(0);
+        }
+        let Ok(raw) = std::fs::read(&path) else {
+            return Ok(0);
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return Ok(0);
+        };
+        let Some(map) = val.get("dials").and_then(|v| v.as_object()) else {
+            return Ok(0);
+        };
+        let mut to_apply = BTreeMap::new();
+        for (k, v) in map {
+            if !is_rl_tunable(k) {
+                continue;
+            }
+            let Some(num) = v.as_u64() else {
+                continue;
+            };
+            if let Some(spec) = DIAL_SPECS.iter().find(|s| s.key == k) {
+                to_apply.insert(k.clone(), num.clamp(spec.hard_min, spec.hard_max));
+            }
+        }
+        // Preserve coupled invariants even if persisted JSON had stale pairs.
+        if let (Some(&min_p), Some(&max_p)) = (
+            to_apply.get("min_pipeline_depth"),
+            to_apply.get("max_pipeline_depth"),
+        ) {
+            if min_p > max_p {
+                to_apply.remove("min_pipeline_depth");
+                to_apply.remove("max_pipeline_depth");
+            }
+        }
+        if let (Some(&b_min), Some(&b_max)) = (
+            to_apply.get("bdp_window_min_ms"),
+            to_apply.get("bdp_window_max_ms"),
+        ) {
+            if b_min > b_max {
+                to_apply.remove("bdp_window_min_ms");
+                to_apply.remove("bdp_window_max_ms");
+            }
+        }
+        let mut applied = 0usize;
+        for (k, num) in to_apply {
+            if let Some(slot) = self.slot_by_key(&k) {
+                slot.store(num, Ordering::Release);
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
 }
 
 #[cfg(test)]
@@ -1112,5 +1264,55 @@ mod tests {
         allowed.insert("connection_speed_per_sec".to_string(), 25);
         allowed.insert("peer_turnover_interval_secs".to_string(), 300);
         assert_eq!(dials.apply_patch(&allowed).unwrap(), 2);
+    }
+
+    #[test]
+    fn learned_dials_persist_0600_and_never_override_config_leashed_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            connection_speed_per_sec: 30,
+            max_half_open_connections: 30,
+            dht_upload_rate_limit_bps: 8000,
+            peer_turnover_interval_secs: 300,
+            max_peers_per_torrent: 50,
+            ..BtNativeConfig::default()
+        };
+        let dials = BtTuningDials::from_config(&cfg);
+        let mut patch = BTreeMap::new();
+        patch.insert("eft_convergence_margin_ms".to_string(), 4500);
+        patch.insert("max_unchoked_peers".to_string(), 12);
+        dials.apply_patch(&patch).unwrap();
+        dials.save_learned(dir.path()).unwrap();
+
+        let learned_path = dir.path().join("dials_learned.json");
+        assert!(learned_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&learned_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Inject a malicious/tampered config-leashed dial override into JSON and ensure loader ignores it.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&learned_path).unwrap()).unwrap();
+        raw["dials"]["connection_speed_per_sec"] = serde_json::json!(499);
+        raw["dials"]["max_peers_per_torrent"] = serde_json::json!(450);
+        std::fs::write(&learned_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let fresh = BtTuningDials::from_config(&cfg);
+        let restored = fresh.load_learned(dir.path()).unwrap();
+        assert_eq!(restored, 48);
+        assert_eq!(
+            fresh.eft_convergence_margin_ms.load(Ordering::Relaxed),
+            4500
+        );
+        assert_eq!(fresh.max_unchoked_peers.load(Ordering::Relaxed), 12);
+        assert_eq!(fresh.connection_speed_per_sec.load(Ordering::Relaxed), 30);
+        assert_eq!(fresh.max_peers_per_torrent.load(Ordering::Relaxed), 50);
     }
 }

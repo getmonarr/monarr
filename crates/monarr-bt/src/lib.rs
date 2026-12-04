@@ -1,3 +1,4 @@
+pub mod bandit;
 pub mod bencode;
 pub mod controller;
 #[cfg(feature = "bt-public-discovery")]
@@ -89,6 +90,16 @@ impl NativeBtEngine {
         let telemetry = Arc::new(BtTelemetryCounters::default());
         let dials = Arc::new(dials::BtTuningDials::from_config(&cfg));
         let controller = Arc::new(controller::BtTuningController::new(Arc::clone(&dials)));
+        if let Ok((restored_dials, restored_bandit)) =
+            controller.load_persisted_state(&cfg.resume_dir)
+        {
+            if restored_dials > 0 || restored_bandit {
+                info!(
+                    restored_dials,
+                    restored_bandit, "restored persisted native_bt learned dials & RL bandit"
+                );
+            }
+        }
         let disk = DiskIoEngine::with_counters(16 * 1024 * 1024, Arc::clone(&telemetry));
         let global_dl_limit = Arc::new(BandwidthLimiter::new(0));
         let global_ul_limit = Arc::new(BandwidthLimiter::new(0));
@@ -158,7 +169,9 @@ impl NativeBtEngine {
     }
 
     pub fn commit_dials_canary(&self) -> Result<serde_json::Value> {
-        self.controller.commit_canary()
+        let res = self.controller.commit_canary()?;
+        let _ = self.controller.save_persisted_state(&self.cfg.resume_dir);
+        Ok(res)
     }
 
     pub fn rollback_dials_canary(&self) -> Result<serde_json::Value> {
@@ -657,9 +670,10 @@ impl NativeBtEngine {
             );
             let resume_dir = self.cfg.resume_dir.clone();
             let snapshot = entry.to_compact_state();
-            if let Err(e) = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
-                .await
-                .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
+            if let Err(e) =
+                tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                    .await
+                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))
             {
                 warn!(error = %e, "failed to save compact bt resume state on shutdown");
             }
@@ -1144,9 +1158,10 @@ impl TransferBackend for NativeBtEngine {
                 self.coordinator.stop_swarm_detached(&entry, true);
                 let resume_dir = self.cfg.resume_dir.clone();
                 let snapshot = entry.to_compact_state();
-                let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
-                    .await
-                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
+                let _ =
+                    tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                        .await
+                        .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
                 let _ = self
                     .db
                     .upsert_transfer(&Self::to_transfer_info(&entry))
@@ -1179,9 +1194,10 @@ impl TransferBackend for NativeBtEngine {
                 self.coordinator.start_swarm(Arc::clone(&entry)).await;
                 let resume_dir = self.cfg.resume_dir.clone();
                 let snapshot = entry.to_compact_state();
-                let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
-                    .await
-                    .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
+                let _ =
+                    tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                        .await
+                        .unwrap_or_else(|e| Err(MonarrError::Internal(e.to_string())))?;
             }
             TransferAction::Recheck => {
                 let entry = {
@@ -1250,7 +1266,10 @@ impl TransferBackend for NativeBtEngine {
                         coordinator.start_swarm(Arc::clone(&entry)).await;
                     }
                     let snapshot = entry.to_compact_state();
-                    let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        save_compact_state(&resume_dir, &snapshot)
+                    })
+                    .await;
                     let _ = db.upsert_transfer(&Self::to_transfer_info(&entry)).await;
                 });
             }
@@ -1279,9 +1298,7 @@ impl TransferBackend for NativeBtEngine {
                 tokio::spawn(async move {
                     if delete_policy != DeletePolicy::TorrentOnly {
                         for path in &resolved_paths {
-                            let _ = storage
-                                .delete_with_policy(path, delete_policy, false)
-                                .await;
+                            let _ = storage.delete_with_policy(path, delete_policy, false).await;
                         }
                         if removed.metainfo.files.len() > 1 {
                             let root_dir = removed.save_path.join(&removed.metainfo.name);
@@ -1292,8 +1309,10 @@ impl TransferBackend for NativeBtEngine {
                         }
                         disk.invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
                     }
-                    let _ = tokio::task::spawn_blocking(move || delete_compact_state(&resume_dir, &key))
-                        .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        delete_compact_state(&resume_dir, &key)
+                    })
+                    .await;
                 });
             }
         }
@@ -1413,6 +1432,11 @@ impl Module for NativeBtEngine {
                             reason = %decision.reason,
                             "bt tuning controller updated dials"
                         );
+                        let ctrl = Arc::clone(&self.controller);
+                        let resume_dir = self.cfg.resume_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = ctrl.save_persisted_state(&resume_dir);
+                        });
                     }
                 }
                 _ = telemetry_ticker.tick() => {
@@ -1676,10 +1700,7 @@ mod tests {
                 move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
                     let seen_srv = Arc::clone(&seen_srv);
                     async move {
-                        let ev = q
-                            .get("event")
-                            .cloned()
-                            .unwrap_or_else(|| "periodic".into());
+                        let ev = q.get("event").cloned().unwrap_or_else(|| "periodic".into());
                         if ev == "stopped" {
                             // Simulate a sluggish 2.5s tracker response on stopped announce
                             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -1735,7 +1756,11 @@ mod tests {
         // Pause must return well under 250ms despite slow 2.5s tracker
         let t_pause = Instant::now();
         engine
-            .control_transfer(&added.info_hash, TransferAction::Pause, DeletePolicy::TorrentOnly)
+            .control_transfer(
+                &added.info_hash,
+                TransferAction::Pause,
+                DeletePolicy::TorrentOnly,
+            )
             .await
             .unwrap();
         assert!(
@@ -1746,14 +1771,22 @@ mod tests {
 
         // Immediately Resume -> cancels pending stale `stopped` before it completes
         engine
-            .control_transfer(&added.info_hash, TransferAction::Resume, DeletePolicy::TorrentOnly)
+            .control_transfer(
+                &added.info_hash,
+                TransferAction::Resume,
+                DeletePolicy::TorrentOnly,
+            )
             .await
             .unwrap();
 
         // Recheck must also return fast without blocking caller
         let t_recheck = Instant::now();
         engine
-            .control_transfer(&added.info_hash, TransferAction::Recheck, DeletePolicy::TorrentOnly)
+            .control_transfer(
+                &added.info_hash,
+                TransferAction::Recheck,
+                DeletePolicy::TorrentOnly,
+            )
             .await
             .unwrap();
         assert!(
@@ -1771,6 +1804,9 @@ mod tests {
         assert!(events.contains(&"stopped".to_string()));
         // Only the final shutdown `stopped` (not the cancelled rapid Pause->Resume stopped) should commit
         let stopped_count = events.iter().filter(|e| e.as_str() == "stopped").count();
-        assert_eq!(stopped_count, 1, "expected exactly 1 stopped announce, got {events:?}");
+        assert_eq!(
+            stopped_count, 1,
+            "expected exactly 1 stopped announce, got {events:?}"
+        );
     }
 }

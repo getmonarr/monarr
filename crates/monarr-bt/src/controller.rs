@@ -1,3 +1,4 @@
+use crate::bandit::{classify_context, ContextualDialBandit};
 use crate::dials::{BtTuningDials, DialSpec, LeashEnvelope};
 use crate::telemetry::{BtEngineTelemetry, BtGlobalCountersSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -5,6 +6,7 @@ use monarr_core::{MonarrError, Result, TransferState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ pub struct TelemetryWindowSample {
     pub tuning_epoch: u64,
     pub regime: String,
     pub goodput_bps: u64,
+    #[serde(default)]
+    pub upload_goodput_bps: u64,
     pub wire_rx_bps: u64,
     pub wire_overhead_pct: f64,
     pub duplicate_bytes_delta: u64,
@@ -86,6 +90,7 @@ struct ControllerState {
     prev_counters: Option<(Instant, BtGlobalCountersSnapshot)>,
     last_auto_tune_at: Option<Instant>,
     canary: Option<ActiveCanary>,
+    bandit: ContextualDialBandit,
 }
 
 /// Deterministic inner tuning controller, causal window ring buffer, and 5% canary watchdog.
@@ -114,8 +119,26 @@ impl BtTuningController {
         self.auto_tune_enabled.swap(enabled, Ordering::Relaxed)
     }
 
+    pub fn load_persisted_state(&self, resume_dir: &Path) -> Result<(usize, bool)> {
+        let dials_count = self.dials.load_learned(resume_dir)?;
+        let bandit_loaded = if let Ok(mut g) = self.state.lock() {
+            g.bandit.load(resume_dir)?
+        } else {
+            false
+        };
+        Ok((dials_count, bandit_loaded))
+    }
+
+    pub fn save_persisted_state(&self, resume_dir: &Path) -> Result<()> {
+        self.dials.save_learned(resume_dir)?;
+        if let Ok(g) = self.state.lock() {
+            g.bandit.save(resume_dir)?;
+        }
+        Ok(())
+    }
+
     /// Process a telemetry snapshot, append a causal window, enforce active canary safety,
-    /// and optionally emit one deterministic dial adjustment.
+    /// and optionally emit one deterministic safety or contextual-bandit RL dial adjustment.
     pub fn tick(&self, snap: &BtEngineTelemetry, now: Instant) -> Option<ControllerDecision> {
         let mut g = self.state.lock().ok()?;
         let (dt, has_prev, sample) = Self::build_window(snap, g.prev_counters.as_ref(), now);
@@ -145,27 +168,54 @@ impl BtTuningController {
         if !self.is_auto_tune_enabled() {
             return None;
         }
-        if !matches!(sample.regime.as_str(), "steady_state" | "endgame") {
-            return None;
-        }
-        if g.last_auto_tune_at.is_some_and(|prev_t| {
-            now.saturating_duration_since(prev_t) < Duration::from_secs(CONTROLLER_COOLDOWN_SECS)
-        }) {
-            return None;
+
+        // 1. Acute deterministic safety guard (backpressure / severe endgame duplicate bursts).
+        if matches!(sample.regime.as_str(), "steady_state" | "endgame")
+            && g.last_auto_tune_at.is_none_or(|prev_t| {
+                now.saturating_duration_since(prev_t)
+                    >= Duration::from_secs(CONTROLLER_COOLDOWN_SECS)
+            })
+        {
+            if let Some((patch, reason)) = self.propose_deterministic_patch(&sample) {
+                if let Ok(new_epoch) = self.dials.apply_patch(&patch) {
+                    g.last_auto_tune_at = Some(now);
+                    let decision = ControllerDecision {
+                        ts_utc: Utc::now(),
+                        tuning_epoch: new_epoch,
+                        source: "deterministic".to_string(),
+                        reason,
+                        patch,
+                    };
+                    Self::push_decision(&mut g.decisions, decision.clone());
+                    return Some(decision);
+                }
+            }
         }
 
-        let (patch, reason) = self.propose_deterministic_patch(&sample)?;
-        if let Ok(new_epoch) = self.dials.apply_patch(&patch) {
-            g.last_auto_tune_at = Some(now);
-            let decision = ControllerDecision {
-                ts_utc: Utc::now(),
-                tuning_epoch: new_epoch,
-                source: "deterministic".to_string(),
-                reason,
-                patch,
-            };
-            Self::push_decision(&mut g.decisions, decision.clone());
-            return Some(decision);
+        // 2. Contextual UCB1 Bandit RL over the 48 safe dials across LargeFast/SmallSwarm/SlowRare/Seeding.
+        if let Some(ctx) = classify_context(snap, sample.goodput_bps) {
+            let reward = ContextualDialBandit::compute_reward(
+                ctx,
+                sample.goodput_bps,
+                sample.upload_goodput_bps,
+                sample.wire_overhead_pct,
+                sample.pipeline_empty_stalls_delta,
+                sample.rss_bytes,
+                sample.corrupt_pieces_delta,
+                sample.protocol_errors_delta,
+            );
+            let tripwire = sample.corrupt_pieces_delta > 0 || sample.protocol_errors_delta > 0;
+            if let Some(act) = g.bandit.step(&self.dials, ctx, reward, tripwire, now) {
+                let decision = ControllerDecision {
+                    ts_utc: Utc::now(),
+                    tuning_epoch: self.dials.epoch(),
+                    source: act.source.to_string(),
+                    reason: act.reason,
+                    patch: act.patch,
+                };
+                Self::push_decision(&mut g.decisions, decision.clone());
+                return Some(decision);
+            }
         }
         None
     }
@@ -297,24 +347,30 @@ impl BtTuningController {
         Ok(self.dials_status_json())
     }
 
-    /// Return current dial values, specs, active leash envelope, canary state, and recent decisions.
+    /// Return current dial values, specs, active leash envelope, canary state, RL state, and recent decisions.
     pub fn dials_status_json(&self) -> Value {
         let leash: LeashEnvelope = self.dials.leash_snapshot();
-        let (canary, decisions) = if let Ok(g) = self.state.lock() {
+        let (canary, decisions, reward_ema, rl_bandit) = if let Ok(g) = self.state.lock() {
             (
                 g.canary.as_ref().map(|c| c.state.clone()),
                 g.decisions.iter().cloned().collect::<Vec<_>>(),
+                g.bandit
+                    .current_reward_ema()
+                    .map(|v| (v * 1000.0).round() / 1000.0),
+                g.bandit.status_json(),
             )
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), None, json!({}))
         };
         json!({
             "tuning_epoch": self.dials.epoch(),
             "auto_tune_enabled": self.is_auto_tune_enabled(),
+            "reward_ema": reward_ema,
             "leash": leash,
             "dials": self.dials.snapshot(),
             "specs": BtTuningDials::describe_all(),
             "canary": canary,
+            "rl_bandit": rl_bandit,
             "recent_decisions": decisions,
         })
     }
@@ -384,7 +440,7 @@ impl BtTuningController {
         // Priority 1: Guard duplicate wire waste during endgame only (steady-state has unverified in-flight pieces).
         if sample.regime == "endgame"
             && sample.wire_overhead_pct > 0.50
-            && sample.duplicate_bytes_delta >= 400_000
+            && sample.duplicate_bytes_delta >= 256_000
             && sample.pipeline_empty_stalls_delta < 100
         {
             if let (Some(&wide_cur), Some(wide_spec)) = (
@@ -405,6 +461,15 @@ impl BtTuningController {
                     patch.insert("endgame_age_gate_ms".to_string(), next);
                 }
             }
+            if let (Some(&tail_cur), Some(tail_spec)) = (
+                current.get("endgame_tail_age_gate_ms"),
+                spec_by_key("endgame_tail_age_gate_ms"),
+            ) {
+                let next = tail_cur.saturating_add(150).min(tail_spec.hard_max);
+                if next != tail_cur {
+                    patch.insert("endgame_tail_age_gate_ms".to_string(), next);
+                }
+            }
             if sample.eft_straggler_preemptions_delta > 0 {
                 if let (Some(&pre_cur), Some(pre_spec)) = (
                     current.get("eft_preempt_min_age_ms"),
@@ -413,6 +478,26 @@ impl BtTuningController {
                     let next = pre_cur.saturating_add(200).min(pre_spec.hard_max);
                     if next != pre_cur {
                         patch.insert("eft_preempt_min_age_ms".to_string(), next);
+                    }
+                }
+                if let (Some(&margin_cur), Some(margin_spec)) = (
+                    current.get("eft_convergence_margin_ms"),
+                    spec_by_key("eft_convergence_margin_ms"),
+                ) {
+                    let next = margin_cur.saturating_add(500).min(margin_spec.hard_max);
+                    if next != margin_cur {
+                        patch.insert("eft_convergence_margin_ms".to_string(), next);
+                    }
+                }
+                if sample.wire_overhead_pct > 1.50 {
+                    if let (Some(&ratio_cur), Some(ratio_spec)) = (
+                        current.get("eft_preempt_speed_ratio"),
+                        spec_by_key("eft_preempt_speed_ratio"),
+                    ) {
+                        let next = ratio_cur.saturating_add(1).min(ratio_spec.hard_max);
+                        if next != ratio_cur {
+                            patch.insert("eft_preempt_speed_ratio".to_string(), next);
+                        }
                     }
                 }
             }
@@ -427,7 +512,7 @@ impl BtTuningController {
             }
         }
 
-        // Priority 1b: Tighten EFT convergence window cleanly when peers drain empty in endgame with low waste.
+        // Priority 1b: Tighten EFT convergence/preempt gates cleanly when peers drain empty in endgame with low waste.
         if sample.regime == "endgame"
             && sample.pipeline_empty_stalls_delta > 25
             && sample.wire_overhead_pct < 0.20
@@ -441,14 +526,31 @@ impl BtTuningController {
                 let next = eft_cur.saturating_sub(250).max(floor);
                 if next != eft_cur {
                     patch.insert("eft_convergence_margin_ms".to_string(), next);
-                    return Some((
-                        patch,
-                        format!(
-                            "pipeline_empty_stalls={} in endgame with low waste: tightening eft_convergence_margin_ms",
-                            sample.pipeline_empty_stalls_delta
-                        ),
-                    ));
                 }
+            }
+            if sample.pipeline_empty_stalls_delta > 40
+                && sample.wire_overhead_pct < 0.15
+                && sample.eft_straggler_preemptions_delta == 0
+            {
+                if let (Some(&pre_cur), Some(pre_spec)) = (
+                    current.get("eft_preempt_min_age_ms"),
+                    spec_by_key("eft_preempt_min_age_ms"),
+                ) {
+                    let floor = pre_spec.hard_min.max(1000);
+                    let next = pre_cur.saturating_sub(150).max(floor);
+                    if next != pre_cur {
+                        patch.insert("eft_preempt_min_age_ms".to_string(), next);
+                    }
+                }
+            }
+            if !patch.is_empty() {
+                return Some((
+                    patch,
+                    format!(
+                        "pipeline_empty_stalls={} in endgame with low waste: tightening eft convergence/preempt gates",
+                        sample.pipeline_empty_stalls_delta
+                    ),
+                ));
             }
         }
 
@@ -523,12 +625,14 @@ impl BtTuningController {
         let regime = classify_regime(snap);
         let Some((prev_t, prev_c)) = prev else {
             let rate_sum: u64 = snap.torrents.iter().map(|t| t.download_rate_bps).sum();
+            let ul_sum: u64 = snap.torrents.iter().map(|t| t.upload_rate_bps).sum();
             let sample = TelemetryWindowSample {
                 ts_utc: Utc::now(),
                 window_secs: 0.0,
                 tuning_epoch: snap.tuning_epoch,
                 regime,
                 goodput_bps: rate_sum,
+                upload_goodput_bps: ul_sum,
                 wire_rx_bps: rate_sum,
                 wire_overhead_pct: 0.0,
                 duplicate_bytes_delta: 0,
@@ -554,6 +658,9 @@ impl BtTuningController {
         let ver_d = cur
             .total_verified_downloaded_bytes
             .saturating_sub(prev_c.total_verified_downloaded_bytes);
+        let ul_d = cur
+            .total_flushed_uploaded_bytes
+            .saturating_sub(prev_c.total_flushed_uploaded_bytes);
         let wire_d = cur
             .total_wire_rx_bytes
             .saturating_sub(prev_c.total_wire_rx_bytes);
@@ -626,6 +733,7 @@ impl BtTuningController {
             tuning_epoch: snap.tuning_epoch,
             regime,
             goodput_bps: ((ver_d as f64) / safe_dt).round() as u64,
+            upload_goodput_bps: ((ul_d as f64) / safe_dt).round() as u64,
             wire_rx_bps: ((wire_d as f64) / safe_dt).round() as u64,
             wire_overhead_pct: (wire_overhead_pct * 1000.0).round() / 1000.0,
             duplicate_bytes_delta: dup_d,
