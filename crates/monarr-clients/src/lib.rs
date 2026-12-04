@@ -277,11 +277,11 @@ impl QbittorrentBackend {
     }
 
     pub(crate) fn cfg(&self) -> QbittorrentConfig {
-        self.cfg.read().expect("qbit cfg read").clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn update_config(&self, next: QbittorrentConfig) {
-        let mut g = self.cfg.write().expect("qbit cfg write");
+        let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         if g.url != next.url
             || g.username != next.username
             || g.password.expose_secret() != next.password.expose_secret()
@@ -894,7 +894,7 @@ impl TransferBackend for QbittorrentBackend {
 
         self.ensure_auth().await?;
 
-        let concurrency = self.cfg().audit_concurrency.clamp(1, 8);
+        let concurrency = self.cfg().audit_concurrency.clamp(1, 4);
         let results = stream::iter(items)
             .map(|(idx, info_hash, save_path, progress)| async move {
                 let files = if progress >= 1.0 {
@@ -903,15 +903,29 @@ impl TransferBackend for QbittorrentBackend {
                     if let Some(files) = cached {
                         Some(files)
                     } else {
-                        self.fetch_and_cache_files(&info_hash, &save_path, progress)
-                            .await
+                        tokio::time::timeout(
+                            Duration::from_secs(3),
+                            self.fetch_and_cache_files(&info_hash, &save_path, progress),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
                     }
                 } else {
-                    self.fetch_and_cache_files(&info_hash, &save_path, progress)
-                        .await
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.fetch_and_cache_files(&info_hash, &save_path, progress),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
                 };
-                let (fallback_domain, tracker_status) =
-                    self.fetch_tracker_details(&info_hash).await;
+                let (fallback_domain, tracker_status) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.fetch_tracker_details(&info_hash),
+                )
+                .await
+                .unwrap_or((None, None));
                 (idx, files, fallback_domain, tracker_status)
             })
             .buffer_unordered(concurrency)
@@ -1421,11 +1435,15 @@ impl TransmissionBackend {
 
 // ---- Unified TransferRouter (Dual-Mode Native BT + External Adapters + Usenet) ----
 
+const ROUTER_VERSION_CACHE_TTL: Duration = Duration::from_secs(5);
+const ROUTER_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
     approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
+    version_cache: Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>,
 }
 
 impl TransferRouter {
@@ -1434,6 +1452,7 @@ impl TransferRouter {
             cfg: Arc::new(StdRwLock::new(cfg)),
             backends: Arc::new(RwLock::new(Vec::new())),
             approved_native_trackers: Arc::new(StdRwLock::new(Vec::new())),
+            version_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -1441,14 +1460,14 @@ impl TransferRouter {
         let mut guard = self
             .approved_native_trackers
             .write()
-            .expect("transfer router approved trackers lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         *guard = domains;
     }
 
     pub fn approved_native_trackers(&self) -> Vec<String> {
         self.approved_native_trackers
             .read()
-            .expect("transfer router approved trackers lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -1456,14 +1475,14 @@ impl TransferRouter {
         let guard = self
             .approved_native_trackers
             .read()
-            .expect("transfer router approved trackers lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         domain_matches_allowlist(domain, &guard)
     }
 
     pub fn cfg_snapshot(&self) -> ExternalClientsConfig {
         self.cfg
             .read()
-            .expect("transfer router config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -1471,7 +1490,7 @@ impl TransferRouter {
         let cfg = self
             .cfg
             .read()
-            .expect("transfer router config lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         (cfg.default_backend, cfg.tracker_routes.clone())
     }
 
@@ -1500,7 +1519,7 @@ impl TransferRouter {
         let mut cfg = self
             .cfg
             .write()
-            .expect("transfer router config lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         cfg.tracker_routes.insert(key, kind);
         Ok(())
     }
@@ -1510,7 +1529,7 @@ impl TransferRouter {
         let mut cfg = self
             .cfg
             .write()
-            .expect("transfer router config lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         cfg.tracker_routes.remove(&key).is_some()
     }
 
@@ -1518,7 +1537,7 @@ impl TransferRouter {
         let mut cfg = self
             .cfg
             .write()
-            .expect("transfer router config lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         cfg.default_backend = kind;
     }
 
@@ -1561,15 +1580,18 @@ impl TransferRouter {
     }
 
     pub async fn register_backend(&self, backend: Arc<dyn TransferBackend>) {
-        let mut guard = self.backends.write().await;
-        if let Some(slot) = guard
-            .iter_mut()
-            .find(|b| b.kind() == backend.kind() && b.name() == backend.name())
         {
-            *slot = backend;
-        } else {
-            guard.push(backend);
+            let mut guard = self.backends.write().await;
+            if let Some(slot) = guard
+                .iter_mut()
+                .find(|b| b.kind() == backend.kind() && b.name() == backend.name())
+            {
+                *slot = backend;
+            } else {
+                guard.push(backend);
+            }
         }
+        *self.version_cache.write().await = None;
     }
 
     pub async fn registered_kinds(&self) -> Vec<TransferBackendKind> {
@@ -1585,13 +1607,52 @@ impl TransferRouter {
     }
 
     pub async fn client_versions(&self) -> Vec<ClientVersionInfo> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
-        let mut versions = Vec::new();
-        for b in backends {
-            if let Some(info) = b.client_version().await {
-                versions.push(info);
+        let prev_cached = {
+            let guard = self.version_cache.read().await;
+            if let Some((cached_at, versions)) = guard.as_ref() {
+                if cached_at.elapsed() < ROUTER_VERSION_CACHE_TTL {
+                    return versions.clone();
+                }
+                versions.clone()
+            } else {
+                Vec::new()
             }
-        }
+        };
+
+        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let futs = backends.into_iter().map(|b| {
+            let prev = prev_cached.clone();
+            async move {
+                let b_kind = b.kind();
+                let b_name = b.name().to_string();
+                match tokio::time::timeout(ROUTER_VERSION_TIMEOUT, b.client_version()).await {
+                    Ok(info) => info,
+                    Err(_) => {
+                        warn!(backend = %b_name, "backend client_version timed out after 2s; using fallback");
+                        prev.into_iter()
+                            .find(|c| c.backend == b_kind)
+                            .or_else(|| {
+                                Some(ClientVersionInfo {
+                                    backend: b_kind,
+                                    client_name: b_name,
+                                    app_version: "unknown".into(),
+                                    api_version: None,
+                                    engine_version: None,
+                                    read_only: false,
+                                    reachable: false,
+                                    error: Some("client_version timed out".into()),
+                                })
+                            })
+                    }
+                }
+            }
+        });
+        let versions: Vec<ClientVersionInfo> = futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        *self.version_cache.write().await = Some((Instant::now(), versions.clone()));
         versions
     }
 
@@ -1632,7 +1693,7 @@ impl TransferRouter {
         let cfg = self
             .cfg
             .read()
-            .expect("transfer router config lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(domain) = tracker_domain {
             let d_low = domain.to_ascii_lowercase();
             for (pattern, kind) in &cfg.tracker_routes {
@@ -1700,7 +1761,7 @@ impl TransferBackend for TransferRouter {
     fn kind(&self) -> TransferBackendKind {
         self.cfg
             .read()
-            .expect("transfer router config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .default_backend
     }
 
@@ -4022,5 +4083,78 @@ mod tests {
         assert!(router
             .try_set_tracker_route("passthepopcorn.me".into(), TransferBackendKind::NativeBt)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn router_client_versions_times_out_at_2s_and_uses_5s_cache() {
+        struct SlowBackend {
+            delay: Duration,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for SlowBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "slow-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn client_version(&self) -> Option<ClientVersionInfo> {
+                self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                Some(ClientVersionInfo {
+                    backend: TransferBackendKind::Qbittorrent,
+                    client_name: "qBittorrent".into(),
+                    app_version: "5.2.3".into(),
+                    api_version: None,
+                    engine_version: None,
+                    read_only: false,
+                    reachable: true,
+                    error: None,
+                })
+            }
+        }
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        router
+            .register_backend(Arc::new(SlowBackend {
+                delay: Duration::from_secs(4),
+                calls: Arc::clone(&calls),
+            }))
+            .await;
+
+        let t0 = Instant::now();
+        let v1 = router.client_versions().await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "must not stall 4s");
+        assert_eq!(v1.len(), 1);
+        assert!(!v1[0].reachable);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Within 5s TTL, second call hits router version_cache immediately.
+        let v2 = router.client_versions().await;
+        assert_eq!(v2.len(), 1);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
     }
 }

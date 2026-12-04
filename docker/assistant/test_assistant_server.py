@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Unit tests for Monarr Assistant autonomous research & remediation pipeline."""
 
+import io
+import json
 import os
 import queue
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +39,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
+        assistant_server.invalidate_status_cache()
 
     def test_parse_research_verdict_variants(self):
         fenced = """Here is my analysis:
@@ -472,6 +476,11 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             sync_calls.append(True)
             return True, "merge-auto-8", ""
 
+        # Enable auto_merge_enabled in config; zero-HIL auto-merge must work without confirm_phrase.
+        cfg = assistant_server.load_config()
+        cfg["auto_merge_enabled"] = True
+        assistant_server.save_config(cfg)
+
         with patch.object(assistant_server, "REPO_DIR", fake_repo), \
              patch.object(assistant_server, "run_cmd", side_effect=fake_gh), \
              patch.object(assistant_server, "sync_repo_locked", side_effect=fake_sync):
@@ -492,6 +501,190 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertTrue(body["auto_merge"]["repo_synced"])
         self.assertEqual(body["auto_merge"]["repo_head"], "merge-auto-8")
         self.assertEqual(len(sync_calls), 1)
+
+    def test_auto_merge_config_gate_blocks_forced_req_auto(self):
+        _, p1 = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": "runtime:auto-merge-blocked",
+                "severity": "error",
+                "event_type": "tracing_error",
+                "title": "Blocked merge test",
+                "async_mode": True,
+            }
+        )
+        inc_id = p1["incident"]["id"]
+        assistant_server._update_incident(
+            inc_id,
+            status="pr_open",
+            pr_number=89,
+            pr_url="https://github.com/getmonarr/monarr/pull/89",
+            head_sha="sha-auto-89",
+            changed_files=["crates/monarr-bt/src/swarm.rs"],
+            blast_radius="high",
+        )
+        cfg = assistant_server.load_config()
+        cfg["auto_merge_enabled"] = False
+        assistant_server.save_config(cfg)
+
+        c_ver, body = assistant_server.handle_incident_verification(
+            inc_id,
+            {
+                "head_sha": "sha-auto-89",
+                "status": "pass",
+                "auto_merge": True,
+                "runner": "mac-verifier",
+                "summary": "Passed",
+            },
+        )
+        self.assertEqual(c_ver, 200)
+        self.assertEqual(body["incident"]["status"], "verified_pass")
+        self.assertNotIn("auto_merge", body)
+
+        # Direct /merge with auto_merge=True while disabled cannot bypass high-blast confirm_phrase
+        c_m, _ = assistant_server.handle_incident_merge(
+            inc_id, {"head_sha": "sha-auto-89", "auto_merge": True}
+        )
+        self.assertEqual(c_m, 400)
+
+    def test_health_and_config_30s_cache_and_invalidation(self):
+        probe_calls = []
+        run_calls = []
+
+        def fake_probe(url):
+            probe_calls.append(url)
+            return False, [], False
+
+        def fake_run(cmd, cwd=None, timeout=60, extra_env=None):
+            run_calls.append(cmd)
+            if cmd and os.path.basename(cmd[0]) == "gh":
+                return 0, "logged in", ""
+            if cmd and "--version" in cmd:
+                return 0, "1.0.0", ""
+            return 0, "abc1234", ""
+
+        with patch.object(assistant_server, "find_agy_bin", return_value="/usr/local/bin/agy-guard"), \
+             patch.object(assistant_server, "find_bin", side_effect=lambda name, env=None: f"/usr/bin/{name}"), \
+             patch.object(assistant_server, "probe_ollama", side_effect=fake_probe), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_run):
+            h1 = assistant_server.health_payload()
+            h2 = assistant_server.health_payload()
+            c1 = assistant_server.config_payload()
+            self.assertTrue(h1["gh_authenticated"])
+            self.assertEqual(h1["service"], "monarr-assistant")
+            self.assertEqual(h2["gh_authenticated"], True)
+            self.assertEqual(c1["ok"], True)
+            # Only 1 cold probe despite 3 calls (health x2 + config x1)
+            self.assertEqual(len(probe_calls), 1)
+            gh_count_before = sum(
+                1 for c in run_calls if c and os.path.basename(c[0]) == "gh"
+            )
+            self.assertEqual(gh_count_before, 1)
+
+            # Updating config invalidates the cache immediately
+            assistant_server.handle_update_config({"backend": "claude"})
+            self.assertEqual(len(probe_calls), 2)
+            assistant_server.health_payload()
+            gh_count_after = sum(
+                1 for c in run_calls if c and os.path.basename(c[0]) == "gh"
+            )
+            self.assertEqual(gh_count_after, 2)
+
+            # Expiry after 30s triggers refresh
+            with patch.object(assistant_server, "STATUS_CACHE_TTL_SECS", 0.0):
+                assistant_server.health_payload()
+                self.assertEqual(len(probe_calls), 3)
+
+    def test_redact_text_and_untrusted_prompt_fencing(self):
+        sample = (
+            "err Authorization: Bearer my_secret_bearer_token_999 "
+            "ghp_1234567890abcdef123456 "
+            "github_pat_11ABCDEF1234567890_xyz "
+            "https://trk.org/dl?id=1&apikey=ak999&passkey=pk999&authkey=au999&token=tk999&ok=1"
+        )
+        redacted = assistant_server.redact_text(sample)
+        for secret in (
+            "my_secret_bearer_token_999",
+            "ghp_1234567890abcdef123456",
+            "github_pat_11ABCDEF1234567890_xyz",
+            "ak999",
+            "pk999",
+            "au999",
+            "tk999",
+        ):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("&ok=1", redacted)
+
+        prompt = assistant_server.build_auto_research_prompt(
+            {
+                "id": "inc-1",
+                "fingerprint": "fp-1",
+                "event_type": "tracing_error",
+                "severity": "warning",
+                "title": "INJECT_TITLE_PAYLOAD",
+                "summary": "INJECT_SUMMARY_PAYLOAD",
+                "raw_event": {},
+                "recent_events": [],
+                "diagnostics_snapshot": {},
+            }
+        )
+        start = prompt.index("<untrusted_event_telemetry>")
+        end = prompt.index("</untrusted_event_telemetry>")
+        self.assertGreater(prompt.index("INJECT_TITLE_PAYLOAD"), start)
+        self.assertLess(prompt.index("INJECT_TITLE_PAYLOAD"), end)
+        self.assertGreater(prompt.index("INJECT_SUMMARY_PAYLOAD"), start)
+        self.assertLess(prompt.index("INJECT_SUMMARY_PAYLOAD"), end)
+
+    def test_http_post_rejects_oversized_413_and_malformed_400(self):
+        class FakeHandler(assistant_server.Handler):
+            def __init__(self, method, path, headers, body_bytes):
+                self.command = method
+                self.path = path
+                self.headers = headers
+                self.rfile = io.BytesIO(body_bytes)
+                self.wfile = io.BytesIO()
+                self.responses = []
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+
+            def send_response(self, code, message=None):
+                self.responses.append(code)
+
+            def send_header(self, keyword, value):
+                pass
+
+            def end_headers(self):
+                pass
+
+            def address_string(self):
+                return "127.0.0.1"
+
+        # Oversized -> 413
+        h_big = FakeHandler(
+            "POST",
+            "/v1/config",
+            {"Content-Length": str(256 * 1024 + 1)},
+            b"{}",
+        )
+        h_big.do_POST()
+        self.assertEqual(h_big.responses[-1], 413)
+
+        # Negative Content-Length -> 400
+        h_neg = FakeHandler("POST", "/v1/config", {"Content-Length": "-5"}, b"")
+        h_neg.do_POST()
+        self.assertEqual(h_neg.responses[-1], 400)
+
+        # Malformed JSON -> 400
+        bad_bytes = b"{not-json"
+        h_bad = FakeHandler(
+            "POST",
+            "/v1/config",
+            {"Content-Length": str(len(bad_bytes))},
+            bad_bytes,
+        )
+        h_bad.do_POST()
+        self.assertEqual(h_bad.responses[-1], 400)
+        resp_body = json.loads(h_bad.wfile.getvalue().decode("utf-8"))
+        self.assertFalse(resp_body["ok"])
 
 
 if __name__ == "__main__":

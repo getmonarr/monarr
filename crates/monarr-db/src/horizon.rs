@@ -1354,6 +1354,7 @@ impl Database {
                 "t.curation_state != 'ignored'".to_string(),
                 "e.release_time_utc >= ?1".to_string(),
                 "e.release_time_utc < ?2".to_string(),
+                "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)".to_string(),
             ];
             let mut sql_params: Vec<rusqlite::types::Value> = vec![
                 rusqlite::types::Value::Text(start_utc.to_rfc3339()),

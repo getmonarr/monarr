@@ -193,7 +193,10 @@ impl EventBus {
         }
     }
 
-    pub fn publish(&self, event: MonarrEvent) {
+    pub fn publish(&self, mut event: MonarrEvent) {
+        if let MonarrEvent::ReleaseAnnounced { download_url, .. } = &mut event {
+            *download_url = crate::secret::redact_url_secrets(download_url);
+        }
         if let Ok(mut buf) = self.recent.write() {
             while buf.len() >= RECENT_HISTORY_CAP {
                 buf.pop_front();
@@ -258,5 +261,34 @@ mod tests {
 
         assert_eq!(bus.recent(5).len(), 5);
         assert!(bus.recent(0).is_empty());
+    }
+
+    #[test]
+    fn release_announced_redacts_download_url_on_publish_and_recent() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        bus.publish(MonarrEvent::ReleaseAnnounced {
+            source: "racer:btn".into(),
+            tracker: "btn".into(),
+            title: "Show.S01E01".into(),
+            download_url: "https://tracker.example/dl?id=1&passkey=secret_pk_123&authkey=ak999"
+                .into(),
+            size_bytes: 1024,
+            is_freeleech: true,
+            at: Utc::now(),
+        });
+
+        let ev_rx = rx.try_recv().unwrap();
+        let ev_recent = bus.recent(1).into_iter().next().unwrap();
+        for ev in [ev_rx, ev_recent] {
+            match ev {
+                MonarrEvent::ReleaseAnnounced { download_url, .. } => {
+                    assert!(!download_url.contains("secret_pk_123"));
+                    assert!(!download_url.contains("ak999"));
+                    assert!(download_url.contains("passkey=REDACTED"));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
     }
 }

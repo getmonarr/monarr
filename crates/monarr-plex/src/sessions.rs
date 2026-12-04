@@ -5,6 +5,7 @@ use futures::StreamExt;
 use monarr_core::{EventBus, MonarrError, MonarrEvent, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -173,6 +174,9 @@ pub async fn pump_plex_sse(
                 buf.extend_from_slice(&chunk);
                 if buf.len() > 256 * 1024 {
                     buf.clear();
+                    return Err(MonarrError::Network(
+                        "plex SSE frame exceeded 256 KiB buffer limit; reconnecting".into(),
+                    ));
                 }
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
@@ -180,11 +184,32 @@ pub async fn pump_plex_sse(
                     let trimmed = line.trim();
                     if let Some(data) = trimmed.strip_prefix("data:") {
                         let d = data.trim();
-                        if d.contains("\"playing\"") || d.contains("\"state\":\"stopped\"") {
-                            let is_stop = d.contains("\"stopped\"");
+                        let Ok(val) = serde_json::from_str::<Value>(d) else {
+                            continue;
+                        };
+                        let container = val.get("NotificationContainer").unwrap_or(&val);
+                        let notif_type = container
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let has_play_sessions = container
+                            .get("PlaySessionStateNotification")
+                            .and_then(Value::as_array)
+                            .is_some();
+                        if notif_type == "playing" || has_play_sessions {
+                            let is_stop = container
+                                .get("PlaySessionStateNotification")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|n| {
+                                        n.get("state").and_then(Value::as_str) == Some("stopped")
+                                    })
+                                })
+                                || container.get("state").and_then(Value::as_str)
+                                    == Some("stopped");
                             debug!("plex SSE playing notification (stop={is_stop})");
                             on_activity(is_stop);
-                        } else if d.contains("\"timeline\"") {
+                        } else if notif_type == "timeline" {
                             on_activity(false);
                         }
                     }
@@ -269,7 +294,7 @@ pub async fn run_sse_supervisor_step(
                     }
                 }
             }
-            _ = fallback_tick.tick() => {
+                _ = fallback_tick.tick() => {
                 if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
                     let wait = mark_client_error(live, &e);
                     sse_cancel.cancel();
@@ -278,5 +303,64 @@ pub async fn run_sse_supervisor_step(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Uri, response::Response, Router};
+    use monarr_core::SecretString;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn pump_plex_sse_parses_json_events_and_errors_on_oversized_frame() {
+        let app = Router::new().fallback(|uri: Uri| async move {
+            if uri.path().starts_with("/big/") {
+                let huge = vec![b'a'; 270 * 1024];
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(huge))
+                    .unwrap()
+            } else {
+                let body = concat!(
+                    "data: {\"NotificationContainer\":{\"type\":\"playing\",\"PlaySessionStateNotification\":[{\"state\":\"playing\"}]}}\n\n",
+                    "data: {\"NotificationContainer\":{\"type\":\"playing\",\"PlaySessionStateNotification\":[{\"state\":\"stopped\"}]}}\n\n",
+                    "data: {\"NotificationContainer\":{\"type\":\"timeline\"}}\n\n",
+                    "data: {\"NotificationContainer\":{\"type\":\"noise\",\"note\":\"\\\"playing\\\"\"}}\n\n"
+                );
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let c_ok = PlexClient::new(
+            &format!("http://{addr}/ok"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let mut events = Vec::new();
+        pump_plex_sse(&c_ok, &cancel, |is_stop| events.push(is_stop))
+            .await
+            .unwrap();
+        assert_eq!(events, vec![false, true, false]);
+
+        let c_big = PlexClient::new(
+            &format!("http://{addr}/big"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let err = pump_plex_sse(&c_big, &cancel, |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("256 KiB"));
     }
 }

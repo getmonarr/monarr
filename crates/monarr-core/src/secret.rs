@@ -96,20 +96,39 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("REDACTED"));
     }
+    let uname = parsed.username();
+    if !uname.is_empty()
+        && (parsed.password().is_some()
+            || (uname.len() >= 12
+                && uname
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && (uname.len() >= 16
+                    || uname.bytes().any(|b| b.is_ascii_digit())
+                    || uname.contains('_')
+                    || uname.contains('-'))))
+    {
+        let _ = parsed.set_username("REDACTED");
+    }
 
     // Redact sensitive query parameters.
     let sensitive_keys = [
         "apikey",
         "api_key",
+        "apiuser",
+        "api_user",
         "passkey",
         "authkey",
         "torrent_pass",
         "irckey",
         "irc_key",
+        "rsskey",
+        "rss_key",
         "cableguy",
         "token",
         "key",
         "secret",
+        "client_secret",
         "password",
         "pid",
         "auth",
@@ -125,6 +144,13 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
                     || kl.contains("irckey")
                     || kl.contains("authkey")
                     || kl.contains("torrent_pass")
+                    || kl.contains("rsskey")
+                    || kl.contains("rss_key")
+                    || kl.contains("apikey")
+                    || kl.contains("api_key")
+                    || kl.contains("apiuser")
+                    || kl.contains("api_user")
+                    || kl.contains("client_secret")
             }) {
                 (k.into_owned(), "REDACTED".to_string())
             } else {
@@ -140,13 +166,17 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
         }
     }
 
-    // Redact long hex/alnum passkey path segments common in private tracker announce URLs:
-    // e.g. https://tracker.example/announce/<32+ hex chars> or /<32+ hex>/announce
+    // Redact long hex/alnum/token passkey path segments common in private tracker announce URLs:
+    // e.g. https://tracker.example/announce/<20+ token chars> or /<20+ token chars>/announce
     let redacted_segments: Vec<String> = parsed
         .path_segments()
         .map(|segs| {
             segs.map(|seg| {
-                if seg.len() >= 24 && seg.chars().all(|c| c.is_ascii_alphanumeric()) {
+                if seg.len() >= 20
+                    && seg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
                     "REDACTED_KEY".to_string()
                 } else {
                     seg.to_string()
@@ -198,11 +228,16 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         "authkey",
         "api_key",
         "apikey",
+        "apiuser",
+        "api_user",
         "irc_key",
         "irckey",
+        "rss_key",
+        "rsskey",
         "cableguy",
         "password",
         "secret",
+        "client_secret",
         "token",
         "nickserv_password",
         "invite_command",
@@ -217,6 +252,11 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
                     || kl.contains("torrent_pass")
                     || kl.contains("irckey")
                     || kl.contains("irc_key")
+                    || kl.contains("rsskey")
+                    || kl.contains("rss_key")
+                    || kl.contains("apiuser")
+                    || kl.contains("api_user")
+                    || kl.contains("client_secret")
                     || kl.ends_with("_secret")
                     || kl.ends_with("_password")
                     || kl.ends_with("_token");
@@ -252,6 +292,11 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
                 || lower.contains("authkey=")
                 || lower.contains("torrent_pass=")
                 || lower.contains("apikey=")
+                || lower.contains("rsskey=")
+                || lower.contains("rss_key=")
+                || lower.contains("apiuser=")
+                || lower.contains("api_user=")
+                || lower.contains("client_secret=")
             {
                 *s = redact_url_secrets(s);
             }
@@ -303,5 +348,37 @@ mod tests {
         assert!(!serialized.contains("0123456789abcdef"));
         assert!(!serialized.contains("user@example.com"));
         assert!(serialized.contains("Show.S01E01.1080p.WEB-DL"));
+    }
+
+    #[test]
+    fn url_and_json_redaction_covers_userinfo_rsskey_apiuser_client_secret_and_20char_tokens() {
+        let u1 = redact_url_secrets(
+            "https://user:s3cr3t@tracker.example.org/announce/abc123_def456-ghi78901?rsskey=r1&apiuser=u1&client_secret=cs1&q=ok",
+        );
+        assert!(!u1.contains("user:s3cr3t"));
+        assert!(!u1.contains("s3cr3t"));
+        assert!(!u1.contains("abc123_def456-ghi78901"));
+        assert!(!u1.contains("r1"));
+        assert!(!u1.contains("u1"));
+        assert!(!u1.contains("cs1"));
+        assert!(u1.contains("REDACTED_KEY"));
+        assert!(u1.contains("q=ok"));
+
+        let u2 = redact_url_secrets("https://token_abc123456789@indexer.example/api");
+        assert!(!u2.contains("token_abc123456789"));
+
+        let mut j = serde_json::json!({
+            "rss_key": "rss_secret",
+            "apiuser": "apiuser_val_secret",
+            "client_secret": "oauth_cs",
+            "url": "https://ex.org/rss?rss_key=rk123&api_user=au123"
+        });
+        redact_json_secrets(&mut j);
+        let s = j.to_string();
+        assert!(!s.contains("rss_secret"));
+        assert!(!s.contains("apiuser_val_secret"));
+        assert!(!s.contains("oauth_cs"));
+        assert!(!s.contains("rk123"));
+        assert!(!s.contains("au123"));
     }
 }

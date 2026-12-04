@@ -151,77 +151,96 @@ impl StorageEngine {
         mode: ImportMode,
         source_transfer_hash: Option<String>,
     ) -> Result<ImportOutcome> {
-        if !source.exists() {
-            return Err(MonarrError::NotFound(format!(
-                "source file '{}' does not exist",
-                source.display()
-            )));
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let src_owned = source.to_path_buf();
+        let dst_owned = dest.to_path_buf();
+        let has_transfer_hash = source_transfer_hash.is_some();
 
-        let tmp_dest = dest.with_extension(format!(
-            "{}.monarr-tmp",
-            dest.extension().and_then(|e| e.to_str()).unwrap_or("part")
-        ));
-        if tmp_dest.exists() {
-            let _ = fs::remove_file(&tmp_dest);
-        }
-
-        let effective_mode = if mode == ImportMode::Move && source_transfer_hash.is_some() {
-            warn!(
-                source = %source.display(),
-                dest = %dest.display(),
-                "refusing ImportMode::Move for active transfer source (BTN/private H&R protection); falling back to HardlinkOrCopy"
-            );
-            ImportMode::HardlinkOrCopy
-        } else {
-            mode
-        };
-
-        let (mut hardlinked, mut copied, mut moved) = (false, false, false);
-        match effective_mode {
-            ImportMode::Hardlink => {
-                fs::hard_link(source, &tmp_dest).map_err(|e| {
-                    MonarrError::Storage(format!(
-                        "hardlink '{}' -> '{}' failed (ensure same filesystem): {e}",
-                        source.display(),
-                        dest.display()
-                    ))
-                })?;
-                fs::rename(&tmp_dest, dest)?;
-                hardlinked = true;
-            }
-            ImportMode::HardlinkOrCopy => match fs::hard_link(source, &tmp_dest) {
-                Ok(()) => {
-                    fs::rename(&tmp_dest, dest)?;
-                    hardlinked = true;
+        let (hardlinked, copied, moved, identity, fp, src_identity_opt) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                if !src_owned.exists() {
+                    return Err(MonarrError::NotFound(format!(
+                        "source file '{}' does not exist",
+                        src_owned.display()
+                    )));
                 }
-                Err(_) => {
-                    fs::copy(source, &tmp_dest)?;
-                    fs::rename(&tmp_dest, dest)?;
-                    copied = true;
+                if let Some(parent) = dst_owned.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-            },
-            ImportMode::Copy => {
-                fs::copy(source, &tmp_dest)?;
-                fs::rename(&tmp_dest, dest)?;
-                copied = true;
-            }
-            ImportMode::Move => match fs::rename(source, dest) {
-                Ok(()) => moved = true,
-                Err(_) => {
-                    fs::copy(source, &tmp_dest)?;
-                    fs::rename(&tmp_dest, dest)?;
-                    fs::remove_file(source)?;
-                    moved = true;
-                }
-            },
-        }
 
-        let identity = Self::inspect_file(dest)?;
-        let fp = Self::partial_fingerprint(dest).ok();
+                let tmp_dest = dst_owned.with_extension(format!(
+                    "{}.monarr-tmp",
+                    dst_owned
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("part")
+                ));
+                if tmp_dest.exists() {
+                    let _ = fs::remove_file(&tmp_dest);
+                }
+
+                let effective_mode = if mode == ImportMode::Move && has_transfer_hash {
+                    warn!(
+                        source = %src_owned.display(),
+                        dest = %dst_owned.display(),
+                        "refusing ImportMode::Move for active transfer source (BTN/private H&R protection); falling back to HardlinkOrCopy"
+                    );
+                    ImportMode::HardlinkOrCopy
+                } else {
+                    mode
+                };
+
+                let (mut hardlinked, mut copied, mut moved) = (false, false, false);
+                match effective_mode {
+                    ImportMode::Hardlink => {
+                        fs::hard_link(&src_owned, &tmp_dest).map_err(|e| {
+                            MonarrError::Storage(format!(
+                                "hardlink '{}' -> '{}' failed (ensure same filesystem): {e}",
+                                src_owned.display(),
+                                dst_owned.display()
+                            ))
+                        })?;
+                        fs::rename(&tmp_dest, &dst_owned)?;
+                        hardlinked = true;
+                    }
+                    ImportMode::HardlinkOrCopy => match fs::hard_link(&src_owned, &tmp_dest) {
+                        Ok(()) => {
+                            fs::rename(&tmp_dest, &dst_owned)?;
+                            hardlinked = true;
+                        }
+                        Err(_) => {
+                            fs::copy(&src_owned, &tmp_dest)?;
+                            fs::rename(&tmp_dest, &dst_owned)?;
+                            copied = true;
+                        }
+                    },
+                    ImportMode::Copy => {
+                        fs::copy(&src_owned, &tmp_dest)?;
+                        fs::rename(&tmp_dest, &dst_owned)?;
+                        copied = true;
+                    }
+                    ImportMode::Move => match fs::rename(&src_owned, &dst_owned) {
+                        Ok(()) => moved = true,
+                        Err(_) => {
+                            fs::copy(&src_owned, &tmp_dest)?;
+                            fs::rename(&tmp_dest, &dst_owned)?;
+                            fs::remove_file(&src_owned)?;
+                            moved = true;
+                        }
+                    },
+                }
+
+                let identity = Self::inspect_file(&dst_owned)?;
+                let fp = Self::partial_fingerprint(&dst_owned).ok();
+                let src_identity = if src_owned.exists() {
+                    Self::inspect_file(&src_owned).ok()
+                } else {
+                    None
+                };
+                Ok((hardlinked, copied, moved, identity, fp, src_identity))
+            })
+            .await
+            .map_err(|e| MonarrError::Storage(format!("import_file blocking task failed: {e}")))??;
+
         self.db
             .upsert_inode(&InodeRecord {
                 path: dest.to_path_buf(),
@@ -235,22 +254,20 @@ impl StorageEngine {
             })
             .await?;
 
-        if source.exists() {
-            if let Ok(src_id) = Self::inspect_file(source) {
-                let _ = self
-                    .db
-                    .upsert_inode(&InodeRecord {
-                        path: source.to_path_buf(),
-                        dev: src_id.dev,
-                        ino: src_id.ino,
-                        nlink: src_id.nlink,
-                        size_bytes: src_id.size_bytes,
-                        partial_hash: fp,
-                        modified_at: src_id.modified_at,
-                        source_transfer_hash,
-                    })
-                    .await;
-            }
+        if let Some(src_id) = src_identity_opt {
+            let _ = self
+                .db
+                .upsert_inode(&InodeRecord {
+                    path: source.to_path_buf(),
+                    dev: src_id.dev,
+                    ino: src_id.ino,
+                    nlink: src_id.nlink,
+                    size_bytes: src_id.size_bytes,
+                    partial_hash: fp,
+                    modified_at: src_id.modified_at,
+                    source_transfer_hash,
+                })
+                .await;
         }
 
         Ok(ImportOutcome {
@@ -272,7 +289,17 @@ impl StorageEngine {
         policy: DeletePolicy,
         dry_run: bool,
     ) -> Result<DeleteOutcome> {
-        if !path.exists() {
+        let path_owned = path.to_path_buf();
+        let id_opt = tokio::task::spawn_blocking(move || -> Result<Option<FileIdentity>> {
+            if !path_owned.exists() {
+                return Ok(None);
+            }
+            Self::inspect_file(&path_owned).map(Some)
+        })
+        .await
+        .map_err(|e| MonarrError::Storage(format!("delete_with_policy stat task failed: {e}")))??;
+
+        let Some(id) = id_opt else {
             let _ = self.db.remove_inode(path).await;
             return Ok(DeleteOutcome {
                 path: path.to_path_buf(),
@@ -281,9 +308,8 @@ impl StorageEngine {
                 reason: "file already absent".into(),
                 nlink_before: 0,
             });
-        }
+        };
 
-        let id = Self::inspect_file(path)?;
         match policy {
             DeletePolicy::TorrentOnly => Ok(DeleteOutcome {
                 path: path.to_path_buf(),
@@ -320,7 +346,12 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                fs::remove_file(path)?;
+                let rm_path = path.to_path_buf();
+                tokio::task::spawn_blocking(move || fs::remove_file(&rm_path))
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
+                    })??;
                 self.db.remove_inode(path).await?;
                 Ok(DeleteOutcome {
                     path: path.to_path_buf(),
@@ -343,7 +374,12 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                fs::remove_file(path)?;
+                let rm_path = path.to_path_buf();
+                tokio::task::spawn_blocking(move || fs::remove_file(&rm_path))
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
+                    })??;
                 self.db.remove_inode(path).await?;
                 Ok(DeleteOutcome {
                     path: path.to_path_buf(),
