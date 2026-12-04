@@ -166,7 +166,7 @@ pub fn router() -> Router<WebAppState> {
         )
         .route(
             "/api/v1/youtube/import-ytdl-sub",
-            post(api_youtube_import_ytdl_sub),
+            post(api_youtube_import_ytdl_sub).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route("/api/v1/youtube/progress", get(api_youtube_progress))
         .route("/api/v1/feeds/presets", get(api_youtube_presets_list))
@@ -218,7 +218,7 @@ pub fn router() -> Router<WebAppState> {
         )
         .route(
             "/api/v1/crossseed/season-packs/migrate",
-            post(api_crossseed_season_packs_plan),
+            post(api_crossseed_season_packs_migrate),
         )
         .route(
             "/api/v1/crossseed/config",
@@ -283,6 +283,14 @@ pub fn router() -> Router<WebAppState> {
                 .delete(api_subtitles_profiles_delete),
         )
         .route("/api/v1/subtitles/providers", get(api_subtitles_providers))
+        .route(
+            "/api/v1/subtitles/providers/{id}",
+            put(api_subtitles_provider_update).patch(api_subtitles_provider_update),
+        )
+        .route(
+            "/api/v1/subtitles/providers/{id}/test",
+            post(api_subtitles_provider_test),
+        )
         .route("/api/v1/subtitles/items/{id}", get(api_subtitles_item_tracks))
         .route(
             "/api/v1/subtitles/items/{id}/profile",
@@ -394,6 +402,17 @@ struct WallQuery {
     kind: Option<String>,
 }
 
+fn strip_leading_article(title: &str) -> &str {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["the ", "a ", "an "] {
+        if lower.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
 async fn api_library_wall(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -402,9 +421,86 @@ async fn api_library_wall(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let kind_str = q.kind.as_deref().unwrap_or("tv");
-    let Some(kind) = MediaKind::parse(kind_str) else {
-        return json_err(StatusCode::BAD_REQUEST, format!("invalid kind '{kind_str}'"));
+    let raw_kind = q.kind.as_deref().map(str::trim).unwrap_or("");
+    if raw_kind.is_empty() || raw_kind.eq_ignore_ascii_case("all") {
+        let (r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc) = tokio::join!(
+            st.control.list_catalog_wall_items(MediaKind::Tv),
+            st.control.list_catalog_wall_items(MediaKind::Movie),
+            st.control.list_catalog_wall_items(MediaKind::Music),
+            st.control.list_catalog_wall_items(MediaKind::Book),
+            st.control.list_catalog_wall_items(MediaKind::Subtitle),
+            st.control.list_catalog_wall_items(MediaKind::Audiobook),
+            st.control.list_catalog_wall_items(MediaKind::Comic),
+            st.control.list_catalog_wall_items(MediaKind::Manga),
+            st.control.list_catalog_wall_items(MediaKind::Adult),
+            st.control.list_catalog_wall_items(MediaKind::ChannelFeed),
+            st.control.list_catalog_wall_items(MediaKind::LiveChannel),
+        );
+        let results = [r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc];
+        let mut merged: Vec<Value> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::<String>::new();
+        let mut first_err: Option<MonarrError> = None;
+        let mut any_ok = false;
+        for res in results {
+            match res {
+                Ok(v) => {
+                    any_ok = true;
+                    if let Some(arr) = v.get("items").and_then(Value::as_array) {
+                        for item in arr {
+                            let dedup_key = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| item.to_string());
+                            if seen_ids.insert(dedup_key) {
+                                merged.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                Err(MonarrError::ModuleUnavailable(_)) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !any_ok {
+            if let Some(e) = first_err {
+                return json_err(err_status(&e), e.to_string());
+            }
+        }
+        merged.sort_by(|a, b| {
+            let ta = a
+                .get("sort_title")
+                .or_else(|| a.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tb = b
+                .get("sort_title")
+                .or_else(|| b.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ka = strip_leading_article(ta).to_ascii_lowercase();
+            let kb = strip_leading_article(tb).to_ascii_lowercase();
+            ka.cmp(&kb).then_with(|| {
+                let ida = a.get("id").and_then(Value::as_str).unwrap_or("");
+                let idb = b.get("id").and_then(Value::as_str).unwrap_or("");
+                ida.cmp(idb)
+            })
+        });
+        let total = merged.len();
+        return Json(json!({
+            "kind": "all",
+            "count": total,
+            "total": total,
+            "items": merged,
+        }))
+        .into_response();
+    }
+    let Some(kind) = MediaKind::parse(raw_kind) else {
+        return json_err(StatusCode::BAD_REQUEST, format!("invalid kind '{raw_kind}'"));
     };
     json_control_result(st.control.list_catalog_wall_items(kind).await)
 }
@@ -1035,7 +1131,9 @@ async fn api_policy_bundle_sync(
     let dry_run = payload.get("dry_run").and_then(Value::as_bool);
     match st.control.sync_policy_bundle(&id, dry_run).await {
         Ok(v) => {
-            cache.invalidate_arr_compat().await;
+            if dry_run != Some(true) {
+                cache.invalidate_arr_compat().await;
+            }
             Json(v).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1192,6 +1290,30 @@ fn normalize_racer_action(
                 .unwrap_or("action");
             obj.insert("name".to_string(), json!(at));
         }
+        let mut cfg_obj = obj
+            .get("config_json")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for key in [
+            "category",
+            "tags",
+            "max_ratio",
+            "max_seeding_time_mins",
+            "external_url",
+            "webhook_url",
+            "channel_ids",
+            "payload_override",
+        ] {
+            if let Some(val) = obj.get(key) {
+                if !val.is_null() {
+                    cfg_obj.entry(key.to_string()).or_insert_with(|| val.clone());
+                }
+            }
+        }
+        if !cfg_obj.is_empty() || obj.contains_key("config_json") {
+            obj.insert("config_json".to_string(), Value::Object(cfg_obj));
+        }
     }
     body
 }
@@ -1259,10 +1381,15 @@ async fn api_racer_actions_test(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     match st.control.racer_list_actions().await {
         Ok(v) => {
             let found = v
@@ -1272,14 +1399,17 @@ async fn api_racer_actions_test(
                     arr.iter()
                         .any(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
                 });
-            if found {
-                Json(json!({ "ok": true, "id": id, "tested": true })).into_response()
-            } else {
-                json_err(StatusCode::NOT_FOUND, format!("racer action '{id}' not found"))
+            if !found {
+                return json_err(StatusCode::NOT_FOUND, format!("racer action '{id}' not found"));
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
     }
+    let probe_req = json!({
+        "__probe_action_id": id,
+        "payload": payload,
+    });
+    json_control_result(st.control.racer_test_filter(probe_req).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1631,16 +1761,134 @@ async fn api_crossseed_inject(
     json_control_result(st.control.crossseed_webhook(body).await)
 }
 
+#[derive(Debug)]
+struct MultipartPart {
+    name: Option<String>,
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_header_param(headers_str: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    if let Some(pos) = headers_str.find(&needle) {
+        let rest = &headers_str[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+fn parse_multipart_parts(headers: &HeaderMap, body: &[u8]) -> Option<Vec<MultipartPart>> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())?;
+    let ct_lower = ct.to_ascii_lowercase();
+    if !ct_lower.contains("multipart/form-data") {
+        return None;
+    }
+    let boundary_idx = ct_lower.find("boundary=")?;
+    let raw_boundary = ct[boundary_idx + "boundary=".len()..].trim();
+    let boundary = raw_boundary
+        .split(';')
+        .next()?
+        .trim()
+        .trim_matches('"')
+        .trim();
+    if boundary.is_empty() {
+        return None;
+    }
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut pos = find_subslice(body, &delim)? + delim.len();
+    while pos < body.len() {
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let next_delim = find_subslice(&body[pos..], &delim).map(|i| pos + i)?;
+        let part_raw = &body[pos..next_delim];
+        let (hdr_bytes, mut payload) = if let Some(sep) = find_subslice(part_raw, b"\r\n\r\n") {
+            (&part_raw[..sep], &part_raw[sep + 4..])
+        } else if let Some(sep) = find_subslice(part_raw, b"\n\n") {
+            (&part_raw[..sep], &part_raw[sep + 2..])
+        } else {
+            pos = next_delim + delim.len();
+            continue;
+        };
+        if payload.ends_with(b"\r\n") {
+            payload = &payload[..payload.len() - 2];
+        } else if payload.ends_with(b"\n") {
+            payload = &payload[..payload.len() - 1];
+        }
+        let hdr_str = String::from_utf8_lossy(hdr_bytes);
+        parts.push(MultipartPart {
+            name: extract_header_param(&hdr_str, "name"),
+            filename: extract_header_param(&hdr_str, "filename"),
+            data: payload.to_vec(),
+        });
+        pos = next_delim + delim.len();
+    }
+    Some(parts)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CrossSeedUploadQuery {
+    dry_run: Option<bool>,
+}
+
 async fn api_crossseed_upload(
     State(st): State<WebAppState>,
     headers: HeaderMap,
+    Query(q): Query<CrossSeedUploadQuery>,
     body: Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if let Some(parts) = parse_multipart_parts(&headers, &body) {
+        let mut dry_run_field: Option<bool> = None;
+        let mut file_bytes: Option<Vec<u8>> = None;
+        for part in parts {
+            let pname = part.name.as_deref().unwrap_or("");
+            if pname == "dry_run" {
+                let s = String::from_utf8_lossy(&part.data).trim().to_ascii_lowercase();
+                dry_run_field = match s.as_str() {
+                    "false" | "0" | "no" => Some(false),
+                    "true" | "1" | "yes" => Some(true),
+                    _ => None,
+                };
+            } else if matches!(pname, "torrent" | "file" | "upload")
+                || part.filename.is_some()
+                || file_bytes.is_none()
+            {
+                if !part.data.is_empty() {
+                    file_bytes = Some(part.data);
+                }
+            }
+        }
+        let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
+            return json_err(StatusCode::BAD_REQUEST, "missing .torrent file in multipart payload");
+        };
+        let dry_run = q.dry_run.or(dry_run_field).unwrap_or(true);
+        return json_control_result(st.control.crossseed_scan(bytes, dry_run).await);
+    }
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-        let dry_run = v.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+        let dry_run = q
+            .dry_run
+            .or_else(|| v.get("dry_run").and_then(Value::as_bool))
+            .unwrap_or(true);
         if let Some(b64) = v
             .get("torrent_b64")
             .or_else(|| v.get("torrent_base64"))
@@ -1655,7 +1903,8 @@ async fn api_crossseed_upload(
     if body.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "empty .torrent payload");
     }
-    json_control_result(st.control.crossseed_scan(body.to_vec(), true).await)
+    let dry_run = q.dry_run.unwrap_or(true);
+    json_control_result(st.control.crossseed_scan(body.to_vec(), dry_run).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1663,44 +1912,77 @@ struct WebhookAuthQuery {
     apikey: Option<String>,
 }
 
-async fn check_crossseed_webhook_auth(
-    st: &WebAppState,
-    headers: &HeaderMap,
-    query_apikey: Option<&str>,
-) -> bool {
-    if check_auth(&st.cfg, headers) {
-        if st.cfg.auth_token.is_some() {
-            return true;
-        }
-        // When `web.auth_token` is unset, check if `crossseed.webhook_secret` is configured in config.
-        let has_secret = st
-            .control
-            .get_redacted_config()
-            .await
-            .ok()
-            .and_then(|c| c.get("crossseed")?.get("webhook_secret").cloned())
-            .is_some_and(|v| !v.is_null());
-        if !has_secret {
-            return true;
-        }
-    }
-    let supplied = headers
+enum WebhookAuthVerdict {
+    Authorized,
+    DelegateSecretCheck(String),
+    Unauthorized,
+}
+
+fn extract_webhook_supplied_token<'a>(
+    headers: &'a HeaderMap,
+    query_apikey: Option<&'a str>,
+) -> Option<&'a str> {
+    headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| query_apikey.map(str::trim).filter(|s| !s.is_empty()));
-    let Some(supplied_key) = supplied else {
-        return false;
-    };
-    if let Some(ref expected) = st.cfg.auth_token {
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| query_apikey.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+async fn check_crossseed_webhook_auth(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> WebhookAuthVerdict {
+    if check_auth(&st.cfg, headers) && st.cfg.auth_token.is_some() {
+        return WebhookAuthVerdict::Authorized;
+    }
+    let supplied = extract_webhook_supplied_token(headers, query_apikey);
+    if let (Some(supplied_key), Some(ref expected)) = (supplied, &st.cfg.auth_token) {
         if !expected.expose_secret().trim().is_empty()
             && SecretString::new(supplied_key.to_string()) == *expected
         {
-            return true;
+            return WebhookAuthVerdict::Authorized;
         }
     }
-    false
+    let has_secret = st
+        .control
+        .get_redacted_config()
+        .await
+        .ok()
+        .and_then(|c| c.get("crossseed")?.get("webhook_secret").cloned())
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+    if !has_secret && st.cfg.auth_token.is_none() && check_auth(&st.cfg, headers) {
+        return WebhookAuthVerdict::Authorized;
+    }
+    if has_secret {
+        if let Some(tok) = supplied {
+            return WebhookAuthVerdict::DelegateSecretCheck(tok.to_string());
+        }
+    }
+    WebhookAuthVerdict::Unauthorized
+}
+
+fn map_webhook_result(res: monarr_core::Result<Value>) -> Response {
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(MonarrError::Policy(msg))
+            if msg.to_ascii_lowercase().contains("unauthorized")
+                || msg.to_ascii_lowercase().contains("webhook") =>
+        {
+            json_err(StatusCode::UNAUTHORIZED, msg)
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 async fn api_crossseed_webhook(
@@ -1709,10 +1991,16 @@ async fn api_crossseed_webhook(
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    json_control_result(st.control.crossseed_webhook(body).await)
+    let payload = match check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
+        WebhookAuthVerdict::Authorized => body,
+        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+            json!({ "_auth_token": tok, "payload": body })
+        }
+        WebhookAuthVerdict::Unauthorized => {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    };
+    map_webhook_result(st.control.crossseed_webhook(payload).await)
 }
 
 async fn api_crossseed_announce(
@@ -1721,10 +2009,16 @@ async fn api_crossseed_announce(
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    json_control_result(st.control.crossseed_announce(body).await)
+    let payload = match check_crossseed_webhook_auth(&st, &headers, q.apikey.as_deref()).await {
+        WebhookAuthVerdict::Authorized => body,
+        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+            json!({ "_auth_token": tok, "payload": body })
+        }
+        WebhookAuthVerdict::Unauthorized => {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    };
+    map_webhook_result(st.control.crossseed_announce(payload).await)
 }
 
 async fn api_crossseed_season_packs_list(
@@ -1742,12 +2036,45 @@ async fn api_crossseed_season_packs_list(
         Ok(v) => {
             let cands = v
                 .get("matches")
+                .or_else(|| v.get("candidates"))
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            Json(json!({ "candidates": cands })).into_response()
+            let total = v
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| cands.as_array().map_or(0, |a| a.len() as u64));
+            Json(json!({
+                "total": total,
+                "candidates": cands,
+                "matches": cands,
+            }))
+            .into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+fn normalize_season_pack_req(mut body: Value, default_dry_run: bool) -> Value {
+    if let Some(obj) = body.as_object_mut() {
+        if !obj.contains_key("torrent_base64") {
+            if let Some(b64) = obj.get("torrent_b64").cloned() {
+                obj.insert("torrent_base64".to_string(), b64);
+            }
+        }
+        if !obj.contains_key("info_hash") {
+            if let Some(ih) = obj
+                .get("hash")
+                .or_else(|| obj.get("infoHash"))
+                .cloned()
+            {
+                obj.insert("info_hash".to_string(), ih);
+            }
+        }
+        if !obj.contains_key("dry_run") {
+            obj.insert("dry_run".to_string(), json!(default_dry_run));
+        }
+    }
+    body
 }
 
 async fn api_crossseed_season_packs_plan(
@@ -1758,7 +2085,20 @@ async fn api_crossseed_season_packs_plan(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.crossseed_plan_season_pack(body).await)
+    let req = normalize_season_pack_req(body, true);
+    json_control_result(st.control.crossseed_plan_season_pack(req).await)
+}
+
+async fn api_crossseed_season_packs_migrate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let req = normalize_season_pack_req(body, false);
+    json_control_result(st.control.crossseed_plan_season_pack(req).await)
 }
 
 async fn api_crossseed_config_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -2095,18 +2435,37 @@ async fn api_subtitles_wanted(
         Ok(k) => k,
         Err(r) => return r,
     };
-    match st.control.wanted_missing(kind).await {
+    let wanted_key = match kind {
+        Some(k) => format!("__wanted__:{}", k.as_str()),
+        None => "__wanted__".to_string(),
+    };
+    let res = match st.control.subtitles_item_tracks(&wanted_key).await {
+        Ok(v) if v.get("items").and_then(Value::as_array).is_some()
+            || v.get("wanted").and_then(Value::as_array).is_some() =>
+        {
+            Ok(v)
+        }
+        Ok(_) | Err(MonarrError::ModuleUnavailable(_)) => st.control.wanted_missing(kind).await,
+        Err(e) => Err(e),
+    };
+    match res {
         Ok(v) => {
             let items = v
                 .get("items")
+                .or_else(|| v.get("wanted"))
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let total = items.len();
+            let total = v
+                .get("total")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(items.len());
             let offset = q.offset.unwrap_or(0);
             let limit = q.limit.unwrap_or(50).clamp(1, 200);
             let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
-            Json(json!({ "total": total, "items": page })).into_response()
+            Json(json!({ "total": total, "items": page, "offset": offset, "limit": limit }))
+                .into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -2201,7 +2560,12 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let secrets = st.control.secrets_list().await.unwrap_or_else(|_| json!({}));
+    let (secrets, cfg) = tokio::join!(
+        st.control.secrets_list(),
+        st.control.get_redacted_config(),
+    );
+    let secrets = secrets.unwrap_or_else(|_| json!({}));
+    let cfg = cfg.unwrap_or_else(|_| json!({}));
     let is_configured = |key: &str| {
         secrets
             .get("secrets")
@@ -2213,15 +2577,169 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
                 })
             })
     };
+    let sub_cfg = cfg
+        .get("subtitles")
+        .or_else(|| cfg.get("arr").and_then(|a| a.get("subtitles")));
+    let provider_enabled = |id: &str, default_enabled: bool| {
+        sub_cfg
+            .and_then(|s| s.get("providers"))
+            .and_then(|p| p.get(id))
+            .and_then(|p| p.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(default_enabled)
+    };
     Json(json!({
         "providers": [
-            { "provider": "opensubtitles", "name": "OpenSubtitles v1", "enabled": is_configured("media.opensubtitles_api_key") },
-            { "provider": "subdl", "name": "SubDL", "enabled": is_configured("media.subdl_api_key") },
-            { "provider": "podnapisi", "name": "Podnapisi", "enabled": true },
-            { "provider": "gestdown", "name": "Gestdown (Addic7ed)", "enabled": true },
+            {
+                "provider": "opensubtitles",
+                "name": "OpenSubtitles v1",
+                "enabled": provider_enabled("opensubtitles", is_configured("media.opensubtitles_api_key")),
+                "configured": is_configured("media.opensubtitles_api_key"),
+            },
+            {
+                "provider": "subdl",
+                "name": "SubDL",
+                "enabled": provider_enabled("subdl", is_configured("media.subdl_api_key")),
+                "configured": is_configured("media.subdl_api_key"),
+            },
+            {
+                "provider": "podnapisi",
+                "name": "Podnapisi",
+                "enabled": provider_enabled("podnapisi", true),
+                "configured": true,
+            },
+            {
+                "provider": "gestdown",
+                "name": "Gestdown (Addic7ed)",
+                "enabled": provider_enabled("gestdown", true),
+                "configured": true,
+            },
         ]
     }))
     .into_response()
+}
+
+async fn api_subtitles_provider_update(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let provider = id.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "opensubtitles" | "subdl" | "podnapisi" | "gestdown"
+    ) {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("unknown subtitle provider '{id}'"),
+        );
+    }
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(api_key) = obj
+            .remove("api_key")
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let secret_key = match provider.as_str() {
+                "opensubtitles" => Some("media.opensubtitles_api_key"),
+                "subdl" => Some("media.subdl_api_key"),
+                _ => None,
+            };
+            if let Some(sk) = secret_key {
+                if let Err(e) = st
+                    .control
+                    .secrets_set(sk, json!({ "value": api_key }))
+                    .await
+                {
+                    return json_err(err_status(&e), e.to_string());
+                }
+            }
+        }
+        if provider == "opensubtitles" {
+            if let Some(u) = obj
+                .remove("username")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Err(e) = st
+                    .control
+                    .secrets_set("media.opensubtitles_username", json!({ "value": u }))
+                    .await
+                {
+                    return json_err(err_status(&e), e.to_string());
+                }
+            }
+            if let Some(p) = obj
+                .remove("password")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Err(e) = st
+                    .control
+                    .secrets_set("media.opensubtitles_password", json!({ "value": p }))
+                    .await
+                {
+                    return json_err(err_status(&e), e.to_string());
+                }
+            }
+        }
+    }
+    let mut prov_map = serde_json::Map::new();
+    prov_map.insert(provider.clone(), body.clone());
+    let patch_body = json!({ "subtitles": { "providers": Value::Object(prov_map) } });
+    let req = json!({
+        "action": "upsert_provider",
+        "provider": provider,
+        "config": body,
+    });
+    match st.control.subtitles_download(req).await {
+        Ok(v) => {
+            let _ = st.control.patch_config(patch_body).await;
+            Json(json!({ "ok": true, "provider": provider, "result": v })).into_response()
+        }
+        Err(MonarrError::ModuleUnavailable(_)) => {
+            json_control_result(st.control.patch_config(patch_body).await)
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_subtitles_provider_test(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let provider = id.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "opensubtitles" | "subdl" | "podnapisi" | "gestdown"
+    ) {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("unknown subtitle provider '{id}'"),
+        );
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(
+        st.control
+            .subtitles_download(json!({
+                "action": "test_provider",
+                "provider": provider,
+                "config": payload,
+            }))
+            .await,
+    )
 }
 
 async fn api_subtitles_item_profile(
@@ -2233,11 +2751,27 @@ async fn api_subtitles_item_profile(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let profile_id = body
+    let profile_id_opt = body
         .get("profile_id")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    json_control_result(st.control.subtitles_set_item_profile(&id, profile_id).await)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let disabled_opt = body.get("disabled").and_then(Value::as_bool);
+    let encoded_arg = if disabled_opt.is_some() || profile_id_opt.is_none() {
+        json!({
+            "profile_id": profile_id_opt,
+            "disabled": disabled_opt,
+        })
+        .to_string()
+    } else {
+        profile_id_opt.unwrap_or_default()
+    };
+    json_control_result(
+        st.control
+            .subtitles_set_item_profile(&id, &encoded_arg)
+            .await,
+    )
 }
 
 async fn api_subtitles_item_tracks(
@@ -2285,7 +2819,7 @@ async fn api_subtitles_file_search(
         .get("catalog_item_id")
         .or_else(|| payload.get("item_id"))
         .and_then(Value::as_str)
-        .unwrap_or(&file_id);
+        .unwrap_or("");
     json_control_result(
         st.control
             .subtitles_search_item(item_id, Some(&file_id))
@@ -2320,19 +2854,126 @@ async fn api_subtitles_file_download(
     json_control_result(st.control.subtitles_download(body).await)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SubtitleUploadQuery {
+    lang: Option<String>,
+    language: Option<String>,
+    forced: Option<bool>,
+    hi: Option<bool>,
+    filename: Option<String>,
+}
+
 async fn api_subtitles_file_upload(
     State(st): State<WebAppState>,
     headers: HeaderMap,
     AxumPath(file_id): AxumPath<String>,
+    Query(q): Query<SubtitleUploadQuery>,
     body: Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let mut lang = q.lang.or(q.language);
+    let mut forced = q.forced;
+    let mut hi = q.hi;
+    let mut filename = q.filename;
+    let raw_bytes: Vec<u8> = if let Some(parts) = parse_multipart_parts(&headers, &body) {
+        let mut sub_data: Option<Vec<u8>> = None;
+        for part in parts {
+            let pname = part.name.as_deref().unwrap_or("");
+            let parse_bool_field = |data: &[u8]| {
+                let s = String::from_utf8_lossy(data).trim().to_ascii_lowercase();
+                matches!(s.as_str(), "true" | "1" | "yes")
+            };
+            match pname {
+                "lang" | "language" => {
+                    let s = String::from_utf8_lossy(&part.data).trim().to_string();
+                    if !s.is_empty() {
+                        lang = Some(s);
+                    }
+                }
+                "forced" => {
+                    forced = Some(parse_bool_field(&part.data));
+                }
+                "hi" | "hearing_impaired" => {
+                    hi = Some(parse_bool_field(&part.data));
+                }
+                _ if matches!(pname, "file" | "subtitle" | "subtitles")
+                    || part.filename.is_some()
+                    || sub_data.is_none() =>
+                {
+                    if part.filename.is_some() {
+                        filename = part.filename;
+                    }
+                    if !part.data.is_empty() {
+                        sub_data = Some(part.data);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(bytes) = sub_data.filter(|b| !b.is_empty()) else {
+            return json_err(StatusCode::BAD_REQUEST, "missing subtitle file in multipart payload");
+        };
+        bytes
+    } else if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+        if lang.is_none() {
+            lang = v
+                .get("lang")
+                .or_else(|| v.get("language"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if forced.is_none() {
+            forced = v.get("forced").and_then(Value::as_bool);
+        }
+        if hi.is_none() {
+            hi = v
+                .get("hi")
+                .or_else(|| v.get("hearing_impaired"))
+                .and_then(Value::as_bool);
+        }
+        if filename.is_none() {
+            filename = v
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if let Some(b64) = v
+            .get("content_base64")
+            .or_else(|| v.get("data_base64"))
+            .and_then(Value::as_str)
+        {
+            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(b) => b,
+                Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid base64 subtitle payload"),
+            }
+        } else if let Some(txt) = v
+            .get("content")
+            .or_else(|| v.get("subtitle_text"))
+            .and_then(Value::as_str)
+        {
+            txt.as_bytes().to_vec()
+        } else {
+            return json_err(StatusCode::BAD_REQUEST, "missing subtitle content");
+        }
+    } else {
+        body.to_vec()
+    };
+    if raw_bytes.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "empty subtitle payload");
+    }
+    let content_base64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
     let req = json!({
-        "media_file_id": file_id,
-        "upload_size_bytes": body.len(),
+        "action": "manual_upload",
         "source": "manual_upload",
+        "media_file_id": file_id,
+        "filename": filename.unwrap_or_else(|| "uploaded.srt".to_string()),
+        "lang": lang.unwrap_or_else(|| "en".to_string()),
+        "forced": forced.unwrap_or(false),
+        "hi": hi.unwrap_or(false),
+        "content_base64": content_base64,
+        "upload_size_bytes": raw_bytes.len(),
     });
     json_control_result(st.control.subtitles_download(req).await)
 }
@@ -2364,15 +3005,7 @@ async fn api_subtitles_track_sync(
     if let Some(obj) = payload.as_object_mut() {
         obj.entry("track_id".to_string()).or_insert_with(|| json!(id));
     }
-    if payload.get("video_path").is_some() && payload.get("sidecar_path").is_some() {
-        return json_control_result(st.control.subtitles_sync(payload).await);
-    }
-    let job = json!({
-        "module_id": "subtitles",
-        "job_kind": "subtitle_sync",
-        "detail_json": payload,
-    });
-    json_control_result(st.control.postprocess_enqueue_job(job).await)
+    json_control_result(st.control.subtitles_sync(payload).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2404,12 +3037,15 @@ async fn api_subtitles_track_blacklist(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let job = json!({
-        "module_id": "subtitles",
-        "job_kind": "subtitle_fetch",
-        "detail_json": { "blacklist_track_id": id, "options": payload },
-    });
-    json_control_result(st.control.postprocess_enqueue_job(job).await)
+    json_control_result(
+        st.control
+            .subtitles_download(json!({
+                "action": "blacklist_track",
+                "track_id": id,
+                "options": payload,
+            }))
+            .await,
+    )
 }
 
 async fn api_subtitles_track_delete(
@@ -2420,7 +3056,14 @@ async fn api_subtitles_track_delete(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    Json(json!({ "deleted": true, "track_id": id })).into_response()
+    json_control_result(
+        st.control
+            .subtitles_download(json!({
+                "action": "delete_track",
+                "track_id": id,
+            }))
+            .await,
+    )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2718,6 +3361,12 @@ async fn api_kometa_overlay_preview_id(
 #[derive(Debug, Default, Deserialize)]
 struct PosterQuery {
     overlay_preview: Option<u8>,
+    original: Option<String>,
+}
+
+fn is_truthy_param(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 async fn api_kometa_poster_get(
@@ -2728,6 +3377,29 @@ async fn api_kometa_poster_get(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if is_truthy_param(q.original.as_deref()) {
+        if let Ok(v) = st
+            .control
+            .kometa_overlay_preview(&id, json!({ "__fetch_original": true }))
+            .await
+        {
+            if let Some(b64) = v
+                .get("bytes_base64")
+                .or_else(|| v.get("image_base64"))
+                .or_else(|| v.get("jpeg_base64"))
+                .and_then(Value::as_str)
+            {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    let ct = v
+                        .get("content_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/jpeg")
+                        .to_string();
+                    return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
+                }
+            }
+        }
     }
     if q.overlay_preview == Some(1) {
         if let Ok(v) = st.control.kometa_overlay_preview(&id, json!({})).await {
