@@ -180,6 +180,113 @@ enum Commands {
         #[command(subcommand)]
         action: DbCommands,
     },
+    /// YouTube / ytdl-sub presets, YAML import, and RSS feed polling
+    Feeds {
+        #[command(subcommand)]
+        action: FeedsCommands,
+    },
+    /// Kometa smart collections, YAML import, Plex sync, and poster overlays
+    Collections {
+        #[command(subcommand)]
+        action: CollectionsCommands,
+    },
+    /// Recyclarr policy & custom format YAML synchronization
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
+    /// Cross-seed proactive torrent search and verification
+    CrossSeed {
+        #[command(subcommand)]
+        action: CrossSeedCommands,
+    },
+    /// Guardian safety, orphan staging, and Cleanuperr audit
+    Guardian {
+        #[command(subcommand)]
+        action: GuardianCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedsCommands {
+    /// Import a ytdl-sub configuration YAML (dry-run by default; pass --apply to persist)
+    ImportYtdlSub {
+        /// Path to ytdl-sub config.yaml
+        file: PathBuf,
+        /// Optional path to subscriptions/tvdl YAML
+        #[arg(long)]
+        tvdl: Option<PathBuf>,
+        /// Persist imported presets/subscriptions (omit for dry-run preview)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List YouTube / ytdl-sub presets as JSON
+    Presets,
+    /// List RSS feeds, inspect items (--feed-id), or poll a feed (--poll)
+    Rss {
+        #[arg(long)]
+        feed_id: Option<String>,
+        #[arg(long)]
+        poll: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollectionsCommands {
+    /// Import a Kometa YAML collections/overlays file (dry-run by default; pass --apply to persist)
+    ImportYaml {
+        file: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Sync Kometa collection rules to Plex (dry-run by default; pass --apply to write)
+    Sync {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long = "rule")]
+        rule_ids: Vec<String>,
+    },
+    /// Render and upload Kometa poster overlays (dry-run by default; pass --apply to apply)
+    OverlaysApply {
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Restore original posters and reset Kometa overlay state
+    OverlaysReset {
+        #[arg(long)]
+        item_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommands {
+    /// Import a Recyclarr YAML policy configuration (dry-run by default; pass --apply to persist)
+    ImportYaml {
+        file: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CrossSeedCommands {
+    /// Run a proactive cross-seed search scan (dry-run by default; pass --apply to grab)
+    Search {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        tracker: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardianCommands {
+    /// Run read-only Guardian audit as JSON
+    Audit,
 }
 
 #[derive(Subcommand)]
@@ -1105,6 +1212,116 @@ async fn async_main() -> Result<()> {
                     );
                 }
             }
+            return Ok(());
+        }
+        Commands::Feeds { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                FeedsCommands::ImportYtdlSub { file, tvdl, apply } => {
+                    let yaml = tokio::fs::read_to_string(&file).await?;
+                    let tvdl_yaml = match tvdl {
+                        Some(p) => Some(tokio::fs::read_to_string(&p).await?),
+                        None => None,
+                    };
+                    rt.youtube_import_ytdl_sub(serde_json::json!({
+                        "yaml": yaml,
+                        "tvdl_yaml": tvdl_yaml,
+                        "dry_run": !apply,
+                    }))
+                    .await?
+                }
+                FeedsCommands::Presets => rt.youtube_list_presets().await?,
+                FeedsCommands::Rss { feed_id, poll } => {
+                    if let Some(id) = poll {
+                        rt.rss_poll_feed(&id).await?
+                    } else if let Some(id) = feed_id {
+                        rt.rss_list_items(&id, None).await?
+                    } else {
+                        rt.rss_list_feeds().await?
+                    }
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Collections { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                CollectionsCommands::ImportYaml { file, apply } => {
+                    let yaml = tokio::fs::read_to_string(&file).await?;
+                    rt.kometa_import_yaml(&yaml, !apply).await?
+                }
+                CollectionsCommands::Sync { apply, rule_ids } => {
+                    let rules_opt = if rule_ids.is_empty() {
+                        None
+                    } else {
+                        Some(rule_ids)
+                    };
+                    if apply {
+                        rt.kometa_sync_plex(serde_json::json!({
+                            "dry_run": false,
+                            "rule_ids": rules_opt,
+                        }))
+                        .await?
+                    } else {
+                        rt.kometa_dry_run(rules_opt).await?
+                    }
+                }
+                CollectionsCommands::OverlaysApply { item_id, apply } => {
+                    rt.kometa_overlay_apply(serde_json::json!({
+                        "catalog_item_id": item_id,
+                        "dry_run": !apply,
+                    }))
+                    .await?
+                }
+                CollectionsCommands::OverlaysReset { item_id } => {
+                    rt.kometa_overlay_reset(item_id.as_deref()).await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Policy { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                PolicyCommands::ImportYaml { file, apply } => {
+                    let yaml = tokio::fs::read_to_string(&file).await?;
+                    rt.import_recyclarr_yaml(&yaml, !apply).await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::CrossSeed { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                CrossSeedCommands::Search {
+                    apply,
+                    limit,
+                    tracker,
+                } => {
+                    rt.crossseed_search_scan(serde_json::json!({
+                        "dry_run": !apply,
+                        "limit": limit,
+                        "tracker": tracker,
+                    }))
+                    .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        Commands::Guardian { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                GuardianCommands::Audit => rt.guardian_audit().await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
     }
