@@ -750,6 +750,10 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="globe-seg-btn" type="button" data-gdir="we_feed">Outbound</button>
 <button class="globe-seg-btn" type="button" data-gdir="choked">Idle</button>
 </div>
+<div class="globe-seg compact" role="group" aria-label="Route geometry">
+<button class="globe-seg-btn active" type="button" data-groute="fiber" title="Route traffic over global undersea and overland fiberoptic cables (F)">Fiber</button>
+<button class="globe-seg-btn" type="button" data-groute="arc" title="Classic elevated geodesic arcs through the air (F)">Arcs</button>
+</div>
 </div>
 
 <!-- Zone 3: Contextual Diagnostic & Setup Callouts -->
@@ -830,6 +834,10 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="subbox view-stack" style="gap:6px;">
 <div class="small" style="font-weight:600;">Cartographic Layers</div>
 <div class="flex" style="gap:10px;flex-wrap:wrap;">
+<label class="check-label"><input type="checkbox" checked data-glayer="subseaCables" /> Undersea Cables</label>
+<label class="check-label"><input type="checkbox" checked data-glayer="overlandCables" /> Overland Backbones</label>
+<label class="check-label"><input type="checkbox" checked data-glayer="satellites" /> Starlink LEO Satellites</label>
+<label class="check-label"><input type="checkbox" data-glayer="homeStarlink" /> Home on Starlink</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="borders" /> Country Borders</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="geoLabels" /> Country &amp; Continent Names</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="pulses" /> Flow Pulses</label>
@@ -839,6 +847,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <label class="check-label"><input type="checkbox" checked data-glayer="terminator" /> Day/Night</label>
 <label class="check-label"><input type="checkbox" checked data-glayer="labels" /> Peer City Labels</label>
 </div>
+<div class="small muted">Subsea cables: TeleGeography (CC BY-NC-SA 3.0) · Terrestrial: Topology Zoo / OFDS</div>
 </div>
 </div>
 

@@ -305,6 +305,16 @@
       const s = Math.log10(1 + rateBps / 1024) / Math.log10(1 + 100000);
       return this.clamp(s, 0.16, 1.0);
     },
+    greatCircleKm(lat1, lon1, lat2, lon2) {
+      const p1 = lat1 * DEG;
+      const p2 = lat2 * DEG;
+      const dp = p2 - p1;
+      const dl = (lon2 - lon1) * DEG;
+      const sp = Math.sin(dp * 0.5);
+      const sl = Math.sin(dl * 0.5);
+      const a = sp * sp + Math.cos(p1) * Math.cos(p2) * sl * sl;
+      return 12742.0 * Math.asin(Math.min(1.0, Math.sqrt(Math.max(0.0, a))));
+    },
   };
 
   function fmtBytes(bytes) {
@@ -344,6 +354,14 @@
       borderCol: light ? [0.56, 0.65, 0.76] : [0.30, 0.45, 0.63],
       graticule: light ? [0.46, 0.56, 0.70, 0.22] : [0.22, 0.34, 0.48, 0.22],
       rim: light ? [0.08, 0.52, 0.82] : [0.22, 0.74, 0.97],
+      subseaCol: light ? [0.05, 0.44, 0.58, 0.34] : [0.10, 0.56, 0.68, 0.36],
+      overlandCol: light ? [0.38, 0.46, 0.56, 0.26] : [0.42, 0.54, 0.70, 0.26],
+      subseaHex2d: light ? 'rgba(14, 116, 144, 0.36)' : 'rgba(34, 180, 210, 0.34)',
+      overlandHex2d: light ? 'rgba(100, 116, 139, 0.28)' : 'rgba(125, 155, 195, 0.26)',
+      satBeamRgb: light ? [0.02, 0.58, 0.85] : [0.45, 0.88, 1.0],
+      satBeamHex2d: light ? '#0284c7' : '#7dd3fc',
+      satDotRgb: light ? [0.24, 0.34, 0.48] : [0.80, 0.88, 0.96],
+      satActiveRgb: light ? [0.02, 0.52, 0.80] : [0.90, 0.97, 1.0],
       inbound: light ? '#0284c7' : '#38bdf8',
       outbound: light ? '#d97706' : '#f59e0b',
       both: light ? '#7c3aed' : '#a78bfa',
@@ -414,6 +432,540 @@
     const intlLines = readGroup();
     const stateLines = readGroup();
     return { intlLines, stateLines };
+  }
+
+  // Parse MWFB v1 global undersea + overland fiber topology binary asset
+  function parseWorldFiber(buf) {
+    const dv = new DataView(buf);
+    if (buf.byteLength < 12) return null;
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== 'MWFB') return null;
+    const version = dv.getUint16(4, true);
+    if (version !== 1) return null;
+    const nodeCount = dv.getUint16(6, true);
+    const edgeCount = dv.getUint16(8, true);
+    const nameCount = dv.getUint16(10, true);
+    let off = 12;
+    const dec = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+    const readStr = (len) => {
+      if (len === 0) return '';
+      const slice = new Uint8Array(buf, off, len);
+      off += len;
+      if (dec) return dec.decode(slice);
+      let s = '';
+      for (let i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
+      return s;
+    };
+
+    const cableNames = [];
+    for (let i = 0; i < nameCount && off < buf.byteLength; i++) {
+      const len = dv.getUint8(off++);
+      cableNames.push(readStr(len));
+    }
+
+    const nodes = [];
+    for (let i = 0; i < nodeCount && off + 6 <= buf.byteLength; i++) {
+      const lon = dv.getInt16(off, true) / 100;
+      const lat = dv.getInt16(off + 2, true) / 100;
+      const kind = dv.getUint8(off + 4);
+      const nlen = dv.getUint8(off + 5);
+      off += 6;
+      const name = readStr(nlen);
+      nodes.push({ lat, lon, kind, name, vec: GlobeMath.latLonToVec(lat, lon) });
+    }
+
+    const edges = [];
+    const adj = Array.from({ length: nodes.length }, () => []);
+    for (let i = 0; i < edgeCount && off + 11 <= buf.byteLength; i++) {
+      const u = dv.getUint16(off, true);
+      const v = dv.getUint16(off + 2, true);
+      const kind = dv.getUint8(off + 4);
+      const nameIdx = dv.getUint16(off + 5, true);
+      const distKm = dv.getUint16(off + 7, true);
+      const ptCount = dv.getUint16(off + 9, true);
+      off += 11;
+      const pts = [];
+      if (u < nodes.length) pts.push([nodes[u].lat, nodes[u].lon]);
+      for (let k = 0; k < ptCount && off + 4 <= buf.byteLength; k++) {
+        const lon = dv.getInt16(off, true) / 100;
+        const lat = dv.getInt16(off + 2, true) / 100;
+        off += 4;
+        pts.push([lat, lon]);
+      }
+      if (v < nodes.length) pts.push([nodes[v].lat, nodes[v].lon]);
+      const eIdx = edges.length;
+      const cableName = cableNames[nameIdx] || '';
+      edges.push({ u, v, kind, name: cableName, distKm, pts });
+      if (u < nodes.length && v < nodes.length && u !== v) {
+        const w = distKm * (kind === 0 ? 1.0 : 1.06);
+        adj[u].push({ to: v, edgeIdx: eIdx, weight: w });
+        adj[v].push({ to: u, edgeIdx: eIdx, weight: w });
+      }
+    }
+    return { nodes, edges, cableNames, adj };
+  }
+
+  // ---- Starlink LEO Orbital Constellation Helper ----
+  const StarlinkShell = {
+    ORBIT_R: 1.105,
+    INCLINATION: 53.2 * DEG,
+    isStarlinkNetwork(label) {
+      return /\bAS14593\b|\bstarlink\b|\bspacex\b/i.test(label || '');
+    },
+    computeSatellites(nowSec) {
+      const planes = 6;
+      const perPlane = 6;
+      const inc = this.INCLINATION;
+      const sinI = Math.sin(inc);
+      const cosI = Math.cos(inc);
+      const r = this.ORBIT_R;
+      const sats = [];
+      const phaseSpin = (nowSec || 0) * 0.022;
+      for (let p = 0; p < planes; p++) {
+        const raan = (p * Math.PI) / 3;
+        const cosO = Math.cos(raan);
+        const sinO = Math.sin(raan);
+        for (let s = 0; s < perPlane; s++) {
+          const u = (s * 2 * Math.PI) / perPlane + p * (Math.PI / 6) + phaseSpin;
+          const x0 = Math.cos(u);
+          const su = Math.sin(u);
+          const y0 = su * sinI;
+          const z0 = su * cosI;
+          const ux = x0 * cosO - z0 * sinO;
+          const uy = y0;
+          const uz = x0 * sinO + z0 * cosO;
+          const ll = GlobeMath.vecToLatLon(ux, uy, uz);
+          sats.push({
+            id: `SL-${p + 1}.${s + 1}`,
+            unitVec: [ux, uy, uz],
+            vec: [ux * r, uy * r, uz * r],
+            lat: ll.lat,
+            lon: ll.lon,
+            synth: false,
+          });
+        }
+      }
+      return sats;
+    },
+    pickOverheadSatellite(sats, targetUnitVec) {
+      let best = null;
+      let bestDot = -1;
+      if (sats && sats.length > 0) {
+        for (let i = 0; i < sats.length; i++) {
+          const d = GlobeMath.dot(sats[i].unitVec, targetUnitVec);
+          if (d > bestDot) {
+            bestDot = d;
+            best = sats[i];
+          }
+        }
+      }
+      if (best && bestDot > 0.90) return best;
+      const u = GlobeMath.norm(targetUnitVec);
+      const ll = GlobeMath.vecToLatLon(u[0], u[1], u[2]);
+      return {
+        id: 'SL-ZENITH',
+        unitVec: u,
+        vec: [u[0] * this.ORBIT_R, u[1] * this.ORBIT_R, u[2] * this.ORBIT_R],
+        lat: ll.lat,
+        lon: ll.lon,
+        synth: true,
+      };
+    },
+  };
+
+  // ---- Shortest-Path Global Fiber Router (Single-Source Dijkstra from Home) ----
+  class FiberRouter {
+    constructor(fiber) {
+      this.fiber = fiber;
+      this.ready = Boolean(fiber && fiber.nodes && fiber.nodes.length > 0);
+      this.homeKey = '';
+      this.homeLat = 0;
+      this.homeLon = 0;
+      const n = this.ready ? fiber.nodes.length : 0;
+      this.distToNode = new Float64Array(n);
+      this.prevNode = new Int32Array(n);
+      this.prevEdge = new Int32Array(n);
+      this.routeCache = new Map();
+    }
+
+    _nearestNodes(lat, lon, maxCount = 6, maxKm = 1800) {
+      const nodes = this.fiber.nodes;
+      const within = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (Math.abs(n.lat - lat) > maxKm / 90) continue;
+        const d = GlobeMath.greatCircleKm(lat, lon, n.lat, n.lon);
+        if (d <= maxKm) within.push({ idx: i, distKm: d });
+      }
+      if (within.length > 0) {
+        within.sort((a, b) => a.distKm - b.distKm);
+        return within.slice(0, maxCount);
+      }
+      const fallback = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        fallback.push({ idx: i, distKm: GlobeMath.greatCircleKm(lat, lon, n.lat, n.lon) });
+      }
+      fallback.sort((a, b) => a.distKm - b.distKm);
+      return fallback.slice(0, Math.min(3, maxCount));
+    }
+
+    setHome(lat, lon) {
+      if (!this.ready) return;
+      const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+      if (key === this.homeKey) return;
+      this.homeKey = key;
+      this.homeLat = lat;
+      this.homeLon = lon;
+      this.routeCache.clear();
+
+      const adj = this.fiber.adj;
+      const dist = this.distToNode;
+      const prevN = this.prevNode;
+      const prevE = this.prevEdge;
+      dist.fill(Infinity);
+      prevN.fill(-1);
+      prevE.fill(-1);
+
+      const heap = [];
+      const push = (w, node) => {
+        heap.push([w, node]);
+        let i = heap.length - 1;
+        while (i > 0) {
+          const p = (i - 1) >> 1;
+          if (heap[p][0] <= heap[i][0]) break;
+          const tmp = heap[p];
+          heap[p] = heap[i];
+          heap[i] = tmp;
+          i = p;
+        }
+      };
+      const pop = () => {
+        const top = heap[0];
+        const last = heap.pop();
+        if (heap.length > 0) {
+          heap[0] = last;
+          let i = 0;
+          const len = heap.length;
+          while (true) {
+            let s = i;
+            const l = i * 2 + 1;
+            const r = l + 1;
+            if (l < len && heap[l][0] < heap[s][0]) s = l;
+            if (r < len && heap[r][0] < heap[s][0]) s = r;
+            if (s === i) break;
+            const tmp = heap[i];
+            heap[i] = heap[s];
+            heap[s] = tmp;
+            i = s;
+          }
+        }
+        return top;
+      };
+
+      const seeds = this._nearestNodes(lat, lon, 6, 1800);
+      for (const s of seeds) {
+        const w0 = s.distKm * 1.35;
+        if (w0 < dist[s.idx]) {
+          dist[s.idx] = w0;
+          push(w0, s.idx);
+        }
+      }
+
+      while (heap.length > 0) {
+        const [d, cur] = pop();
+        if (d > dist[cur]) continue;
+        const nbrs = adj[cur];
+        for (let i = 0; i < nbrs.length; i++) {
+          const nb = nbrs[i];
+          const nd = d + nb.weight;
+          if (nd < dist[nb.to]) {
+            dist[nb.to] = nd;
+            prevN[nb.to] = cur;
+            prevE[nb.to] = nb.edgeIdx;
+            push(nd, nb.to);
+          }
+        }
+      }
+    }
+
+    _densify3D(ptsLatLon, r = 1.0045) {
+      const pts3D = [];
+      const cumLen = [];
+      let totalLen = 0;
+      const pushPt = (v) => {
+        const p = [v[0] * r, v[1] * r, v[2] * r];
+        if (pts3D.length > 0) {
+          const prev = pts3D[pts3D.length - 1];
+          const seg = Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]);
+          if (seg < 1e-5) return;
+          totalLen += seg;
+        }
+        pts3D.push(p);
+        cumLen.push(totalLen);
+      };
+
+      for (let i = 0; i < ptsLatLon.length; i++) {
+        const v1 = GlobeMath.latLonToVec(ptsLatLon[i][0], ptsLatLon[i][1]);
+        if (i === 0) {
+          pushPt(v1);
+          continue;
+        }
+        const v0 = GlobeMath.latLonToVec(ptsLatLon[i - 1][0], ptsLatLon[i - 1][1]);
+        const dot = GlobeMath.clamp(GlobeMath.dot(v0, v1), -1, 1);
+        const theta = Math.acos(dot);
+        const steps = Math.max(1, Math.ceil(theta / (1.5 * DEG)));
+        if (steps === 1) {
+          pushPt(v1);
+        } else {
+          const sinT = Math.sin(theta) || 1;
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps;
+            const w0 = Math.sin((1 - t) * theta) / sinT;
+            const w1 = Math.sin(t * theta) / sinT;
+            pushPt([
+              v0[0] * w0 + v1[0] * w1,
+              v0[1] * w0 + v1[1] * w1,
+              v0[2] * w0 + v1[2] * w1,
+            ]);
+          }
+        }
+      }
+      return { pts3D, cumLen: new Float32Array(cumLen), totalLen };
+    }
+
+    _directRoute(peerLat, peerLon, directKm) {
+      const ptsLatLon = [[this.homeLat, this.homeLon], [peerLat, peerLon]];
+      const geom = this._densify3D(ptsLatLon, 1.0045);
+      return {
+        ptsLatLon,
+        pts3D: geom.pts3D,
+        cumLen: geom.cumLen,
+        totalLen: geom.totalLen,
+        totalKm: Math.round(directKm),
+        subseaKm: 0,
+        overlandKm: Math.round(directKm),
+        cables: [],
+        landings: [],
+        junctionVecs: [],
+      };
+    }
+
+    routeTo(peerLat, peerLon, cacheKey) {
+      if (!this.ready) return null;
+      const cKey = cacheKey || `${peerLat.toFixed(2)},${peerLon.toFixed(2)}`;
+      const cached = this.routeCache.get(cKey);
+      if (cached) return cached;
+
+      const directKm = GlobeMath.greatCircleKm(this.homeLat, this.homeLon, peerLat, peerLon);
+      let route = null;
+      if (directKm < 160) {
+        route = this._directRoute(peerLat, peerLon, directKm);
+      } else {
+        const ends = this._nearestNodes(peerLat, peerLon, 6, 1800);
+        let bestIdx = -1;
+        let bestCost = Infinity;
+        for (const e of ends) {
+          const d = this.distToNode[e.idx];
+          if (!Number.isFinite(d)) continue;
+          const tot = d + e.distKm * 1.35;
+          if (tot < bestCost) {
+            bestCost = tot;
+            bestIdx = e.idx;
+          }
+        }
+        if (bestIdx < 0 || bestCost > Math.max(4500, directKm * 3.2)) {
+          route = this._directRoute(peerLat, peerLon, directKm);
+        } else {
+          const edgeSeq = [];
+          let cur = bestIdx;
+          while (this.prevEdge[cur] !== -1) {
+            edgeSeq.push({ edgeIdx: this.prevEdge[cur], toNode: cur, fromNode: this.prevNode[cur] });
+            cur = this.prevNode[cur];
+          }
+          edgeSeq.reverse();
+
+          const nodes = this.fiber.nodes;
+          const edges = this.fiber.edges;
+          const startNode = cur;
+          const firstMileKm = GlobeMath.greatCircleKm(this.homeLat, this.homeLon, nodes[startNode].lat, nodes[startNode].lon);
+          const lastMileKm = GlobeMath.greatCircleKm(nodes[bestIdx].lat, nodes[bestIdx].lon, peerLat, peerLon);
+          let subseaKm = 0;
+          let overlandKm = firstMileKm + lastMileKm;
+          const cables = [];
+          const cableSet = new Set();
+          const landings = [];
+          const landingSet = new Set();
+          const junctionVecs = [];
+
+          const ptsLatLon = [[this.homeLat, this.homeLon]];
+          const pushLatLon = (pt) => {
+            const last = ptsLatLon[ptsLatLon.length - 1];
+            if (!last || Math.abs(last[0] - pt[0]) > 1e-4 || Math.abs(last[1] - pt[1]) > 1e-4) {
+              ptsLatLon.push(pt);
+            }
+          };
+
+          if (edgeSeq.length === 0) {
+            pushLatLon([nodes[startNode].lat, nodes[startNode].lon]);
+          } else {
+            for (const step of edgeSeq) {
+              const e = edges[step.edgeIdx];
+              const forward = e.u === step.fromNode;
+              const ePts = e.pts;
+              if (forward) {
+                for (let k = 0; k < ePts.length; k++) pushLatLon(ePts[k]);
+              } else {
+                for (let k = ePts.length - 1; k >= 0; k--) pushLatLon(ePts[k]);
+              }
+              if (e.kind === 0) {
+                subseaKm += e.distKm;
+                if (e.name && !cableSet.has(e.name)) {
+                  cableSet.add(e.name);
+                  cables.push(e.name);
+                }
+                for (const nid of [step.fromNode, step.toNode]) {
+                  const nd = nodes[nid];
+                  if (nd && nd.kind === 0) {
+                    const jKey = `${nd.lat.toFixed(2)},${nd.lon.toFixed(2)}`;
+                    if (!landingSet.has(jKey)) {
+                      landingSet.add(jKey);
+                      if (nd.name) landings.push(nd.name);
+                      junctionVecs.push(nd.vec);
+                    }
+                  }
+                }
+              } else {
+                overlandKm += e.distKm;
+              }
+            }
+          }
+          pushLatLon([peerLat, peerLon]);
+
+          const geom = this._densify3D(ptsLatLon, 1.0045);
+          route = {
+            ptsLatLon,
+            pts3D: geom.pts3D,
+            cumLen: geom.cumLen,
+            totalLen: geom.totalLen,
+            totalKm: Math.round(subseaKm + overlandKm),
+            subseaKm: Math.round(subseaKm),
+            overlandKm: Math.round(overlandKm),
+            cables,
+            landings,
+            junctionVecs,
+          };
+        }
+      }
+
+      if (this.routeCache.size >= 2048) this.routeCache.clear();
+      this.routeCache.set(cKey, route);
+      return route;
+    }
+
+    buildHybridPath(route, homeVec, peerVec, homeSat, peerSat) {
+      const fPts = route.pts3D;
+      const beamSegs3D = [];
+      const fullPts3D = [];
+      const fullPtsLatLon = [];
+      const push3D = (pt) => {
+        fullPts3D.push(pt);
+      };
+
+      const startGround = fPts.length >= 2 ? fPts[1] : fPts[0];
+      const endGround = fPts.length >= 2 ? fPts[fPts.length - 2] : fPts[fPts.length - 1];
+      const homeSurface = [homeVec[0] * 1.006, homeVec[1] * 1.006, homeVec[2] * 1.006];
+      const peerSurface = [peerVec[0] * 1.006, peerVec[1] * 1.006, peerVec[2] * 1.006];
+
+      let fibStartIdx = 0;
+      let fibEndIdx = fPts.length - 1;
+
+      if (homeSat) {
+        push3D(homeSurface);
+        push3D(homeSat.vec);
+        beamSegs3D.push([homeSurface, homeSat.vec]);
+        beamSegs3D.push([homeSat.vec, startGround]);
+        fibStartIdx = fPts.length >= 2 ? 1 : 0;
+        fullPtsLatLon.push([this.homeLat, this.homeLon], [homeSat.lat, homeSat.lon]);
+      }
+
+      const llStart = homeSat && route.ptsLatLon.length >= 2 ? 1 : 0;
+      const llEnd = peerSat && route.ptsLatLon.length >= 2 ? route.ptsLatLon.length - 2 : route.ptsLatLon.length - 1;
+      for (let i = llStart; i <= llEnd; i++) {
+        fullPtsLatLon.push(route.ptsLatLon[i]);
+      }
+
+      if (peerSat && fPts.length >= 2) {
+        fibEndIdx = fPts.length - 2;
+      }
+
+      const fiberPts3D = [];
+      for (let i = fibStartIdx; i <= fibEndIdx; i++) {
+        push3D(fPts[i]);
+        fiberPts3D.push(fPts[i]);
+      }
+
+      if (peerSat) {
+        push3D(peerSat.vec);
+        push3D(peerSurface);
+        beamSegs3D.push([endGround, peerSat.vec]);
+        beamSegs3D.push([peerSat.vec, peerSurface]);
+        fullPtsLatLon.push([peerSat.lat, peerSat.lon], route.ptsLatLon[route.ptsLatLon.length - 1]);
+      }
+
+      const cumLen = new Float32Array(fullPts3D.length);
+      let totalLen = 0;
+      for (let i = 1; i < fullPts3D.length; i++) {
+        const a = fullPts3D[i - 1];
+        const b = fullPts3D[i];
+        totalLen += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        cumLen[i] = totalLen;
+      }
+      return { fiberPts3D, beamSegs3D, fullPts3D, cumLen, totalLen, fullPtsLatLon };
+    }
+
+    samplePolyline3D(pts, cum, totalLen, frac, lateralOff = 0, clampToSurface = true) {
+      if (!pts || pts.length === 0) return [0, 0, 0];
+      if (pts.length === 1 || totalLen <= 1e-6) return pts[0];
+      const target = GlobeMath.clamp(frac, 0, 1) * totalLen;
+      let lo = 0;
+      let hi = cum.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= target) lo = mid;
+        else hi = mid;
+      }
+      const l0 = cum[lo];
+      const l1 = cum[hi];
+      const segT = l1 > l0 ? (target - l0) / (l1 - l0) : 0;
+      const a = pts[lo];
+      const b = pts[hi];
+      let px = a[0] + (b[0] - a[0]) * segT;
+      let py = a[1] + (b[1] - a[1]) * segT;
+      let pz = a[2] + (b[2] - a[2]) * segT;
+      const pos = GlobeMath.norm([px, py, pz]);
+      if (clampToSurface) {
+        const r = 1.0065;
+        px = pos[0] * r;
+        py = pos[1] * r;
+        pz = pos[2] * r;
+      }
+      if (lateralOff !== 0) {
+        const tan = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        const latVec = GlobeMath.cross(pos, tan);
+        const ll = Math.hypot(latVec[0], latVec[1], latVec[2]);
+        if (ll > 1e-6) {
+          px += (latVec[0] / ll) * lateralOff;
+          py += (latVec[1] / ll) * lateralOff;
+          pz += (latVec[2] / ll) * lateralOff;
+        }
+      }
+      return [px, py, pz];
+    }
+
+    samplePointAtFraction(route, frac, lateralOff = 0) {
+      return this.samplePolyline3D(route.pts3D, route.cumLen, route.totalLen, frac, lateralOff, true);
+    }
   }
 
   // Build 4096x2048 equirectangular RGB mask texture from MWLD landmass rings & MWBD borders:
@@ -510,14 +1062,17 @@
 
   // ---- WebGL2 3D Cartographic Renderer ----
   class GlobeRendererWebGL2 {
-    constructor(canvas, landRings, borders) {
+    constructor(canvas, landRings, borders, fiber) {
       this.canvas = canvas;
       this.rings = landRings;
       this.borders = borders;
+      this.fiber = fiber || null;
       this.gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
       this.lost = false;
+      this.fiberVertCount = 0;
       if (!this.gl) throw new Error('WebGL2 unavailable');
       this._init();
+      if (this.fiber) this.setFiberData(this.fiber);
     }
 
     _compile(type, src) {
@@ -804,7 +1359,10 @@
          out float v_vis;
          void main() {
            vec4 w = u_model * vec4(a_center, 1.0);
-           v_vis = smoothstep(0.04, 0.16, w.z);
+           float isOrbit = step(1.04, length(a_center));
+           float surfVis = smoothstep(0.04, 0.16, w.z);
+           float orbVis = w.z >= 0.0 ? 1.0 : smoothstep(0.99, 1.03, length(w.xy));
+           v_vis = mix(surfVis, orbVis, isOrbit);
            vec4 clip = u_mvp * vec4(a_center, 1.0);
            vec2 px = a_quad * a_size * 2.0 / u_res;
            gl_Position = clip + vec4(px * clip.w, 0.0, 0.0);
@@ -871,7 +1429,106 @@
       gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 32);
       gl.vertexAttribDivisor(4, 1);
 
+      // 6. Global Undersea & Overland Fiberoptic Cable Network (Static GL_LINES)
+      this.fiberProg = this._prog(
+        `#version 300 es
+         layout(location=0) in vec3 a_pos;
+         layout(location=1) in float a_kind;
+         uniform mat4 u_mvp;
+         uniform mat4 u_model;
+         out float v_kind;
+         out float v_vis;
+         void main() {
+           vec4 w = u_model * vec4(a_pos, 1.0);
+           v_vis = smoothstep(-0.02, 0.14, w.z);
+           v_kind = a_kind;
+           gl_Position = u_mvp * vec4(a_pos, 1.0);
+         }`,
+        `#version 300 es
+         precision highp float;
+         in float v_kind;
+         in float v_vis;
+         uniform vec4 u_subseaCol;
+         uniform vec4 u_overlandCol;
+         uniform float u_showSubsea;
+         uniform float u_showOverland;
+         out vec4 fragColor;
+         void main() {
+           if (v_vis <= 0.01) discard;
+           float isLand = step(0.5, v_kind);
+           float visFlag = mix(u_showSubsea, u_showOverland, isLand);
+           if (visFlag <= 0.5) discard;
+           vec4 col = mix(u_subseaCol, u_overlandCol, isLand);
+           fragColor = vec4(col.rgb, col.a * v_vis);
+         }`
+      );
+      this.uFiber = {
+        mvp: gl.getUniformLocation(this.fiberProg, 'u_mvp'),
+        model: gl.getUniformLocation(this.fiberProg, 'u_model'),
+        subseaCol: gl.getUniformLocation(this.fiberProg, 'u_subseaCol'),
+        overlandCol: gl.getUniformLocation(this.fiberProg, 'u_overlandCol'),
+        showSubsea: gl.getUniformLocation(this.fiberProg, 'u_showSubsea'),
+        showOverland: gl.getUniformLocation(this.fiberProg, 'u_showOverland'),
+      };
+      this.fiberVao = gl.createVertexArray();
+      this.fiberVbo = gl.createBuffer();
+      gl.bindVertexArray(this.fiberVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.fiberVbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
+
       gl.bindVertexArray(null);
+    }
+
+    setFiberData(fiber) {
+      this.fiber = fiber;
+      const gl = this.gl;
+      if (!gl || !fiber || !fiber.edges || fiber.edges.length === 0) {
+        this.fiberVertCount = 0;
+        return;
+      }
+      const verts = [];
+      const r = 1.0018;
+      const pushSeg = (a, b, kind) => {
+        verts.push(a[0] * r, a[1] * r, a[2] * r, kind, b[0] * r, b[1] * r, b[2] * r, kind);
+      };
+      for (let ei = 0; ei < fiber.edges.length; ei++) {
+        const e = fiber.edges[ei];
+        const pts = e.pts;
+        const kind = e.kind === 0 ? 0.0 : 1.0;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const v0 = GlobeMath.latLonToVec(pts[i][0], pts[i][1]);
+          const v1 = GlobeMath.latLonToVec(pts[i + 1][0], pts[i + 1][1]);
+          const dot = GlobeMath.clamp(GlobeMath.dot(v0, v1), -1, 1);
+          const theta = Math.acos(dot);
+          const steps = Math.max(1, Math.ceil(theta / (2.0 * DEG)));
+          if (steps === 1) {
+            pushSeg(v0, v1, kind);
+          } else {
+            const sinT = Math.sin(theta) || 1;
+            let prev = v0;
+            for (let s = 1; s <= steps; s++) {
+              const t = s / steps;
+              const w0 = Math.sin((1 - t) * theta) / sinT;
+              const w1 = Math.sin(t * theta) / sinT;
+              const cur = [
+                v0[0] * w0 + v1[0] * w1,
+                v0[1] * w0 + v1[1] * w1,
+                v0[2] * w0 + v1[2] * w1,
+              ];
+              pushSeg(prev, cur, kind);
+              prev = cur;
+            }
+          }
+        }
+      }
+      const arr = new Float32Array(verts);
+      this.fiberVertCount = arr.length / 4;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.fiberVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
 
     render(scene) {
@@ -935,11 +1592,24 @@
       gl.uniform4fv(this.uSphere.grat, pal.graticule);
       gl.drawElements(gl.TRIANGLES, this.sphereIdxCount, gl.UNSIGNED_SHORT, 0);
 
-      // 3. Geodesic Arc Ribbons (depth-tested against sphere, depthMask false)
+      // 2b. Global Undersea & Overland Fiberoptic Cable Network
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
       gl.disable(gl.CULL_FACE);
+      if (this.fiberVertCount > 0 && (scene.showSubsea || scene.showOverland)) {
+        gl.useProgram(this.fiberProg);
+        gl.bindVertexArray(this.fiberVao);
+        gl.uniformMatrix4fv(this.uFiber.mvp, false, mvp);
+        gl.uniformMatrix4fv(this.uFiber.model, false, model);
+        gl.uniform4fv(this.uFiber.subseaCol, pal.subseaCol);
+        gl.uniform4fv(this.uFiber.overlandCol, pal.overlandCol);
+        gl.uniform1f(this.uFiber.showSubsea, scene.showSubsea ? 1.0 : 0.0);
+        gl.uniform1f(this.uFiber.showOverland, scene.showOverland ? 1.0 : 0.0);
+        gl.drawArrays(gl.LINES, 0, this.fiberVertCount);
+      }
+
+      // 3. Geodesic Arc / Fiber Ribbons (depth-tested against sphere, depthMask false)
       if (scene.arcVerts.length > 0) {
         gl.useProgram(this.arcProg);
         gl.bindVertexArray(this.arcVao);
@@ -1012,11 +1682,16 @@
 
   // ---- Canvas 2D Fallback & Equal Earth 2D Renderer ----
   class GlobeRenderer2D {
-    constructor(canvas, landRings, borders) {
+    constructor(canvas, landRings, borders, fiber) {
       this.canvas = canvas;
       this.rings = landRings;
       this.borders = borders;
+      this.fiber = fiber || null;
       this.ctx = canvas.getContext('2d');
+    }
+
+    setFiberData(fiber) {
+      this.fiber = fiber;
     }
 
     _mapLayout(w, h) {
@@ -1151,6 +1826,32 @@
       ctx.strokeStyle = pal.light ? 'rgba(51,65,85,0.65)' : 'rgba(98,162,224,0.72)';
       ctx.lineWidth = 1.0;
       ctx.stroke();
+
+      // Global undersea & overland fiberoptic cable backdrop
+      if (this.fiber && this.fiber.edges && (scene.showSubsea || scene.showOverland)) {
+        const strokeFiberKind = (kindVal, strokeStyle, lw) => {
+          ctx.beginPath();
+          for (const e of this.fiber.edges) {
+            if (e.kind !== kindVal) continue;
+            const pts = e.pts;
+            let prevX = 0;
+            for (let i = 0; i < pts.length; i++) {
+              const p = this.project2D(pts[i][0], pts[i][1], w, h);
+              if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) {
+                ctx.moveTo(p.x, p.y);
+              } else {
+                ctx.lineTo(p.x, p.y);
+              }
+              prevX = p.x;
+            }
+          }
+          ctx.strokeStyle = strokeStyle;
+          ctx.lineWidth = lw;
+          ctx.stroke();
+        };
+        if (scene.showSubsea) strokeFiberKind(0, pal.subseaHex2d, 0.85);
+        if (scene.showOverland) strokeFiberKind(1, pal.overlandHex2d, 0.75);
+      }
       ctx.restore();
 
       const hp = this.project2D(homeAnchor.lat, homeAnchor.lon, w, h);
@@ -1159,27 +1860,80 @@
         const pp = this.project2D(it.lat, it.lon, w, h);
         const dim = scene.selectedKey && scene.selectedKey !== it.key ? 0.14 : 1.0;
         if (it.showArc) {
-          const mx = (hp.x + pp.x) * 0.5;
-          const my = (hp.y + pp.y) * 0.5 - Math.hypot(pp.x - hp.x, pp.y - hp.y) * 0.18;
-          ctx.beginPath();
-          ctx.moveTo(hp.x, hp.y);
-          ctx.quadraticCurveTo(mx, my, pp.x, pp.y);
-          ctx.strokeStyle = it.colorHex;
-          ctx.globalAlpha = it.alpha * dim;
-          ctx.lineWidth = it.width;
-          ctx.stroke();
-
-          if (!scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle) {
-            const phase = (nowSec * it.pulseSpeed + it.phaseOffset) % 1;
-            const t = it.pulseDir > 0 ? 1 - phase : phase;
-            const omt = 1 - t;
-            const px = omt * omt * hp.x + 2 * omt * t * mx + t * t * pp.x;
-            const py = omt * omt * hp.y + 2 * omt * t * my + t * t * pp.y;
+          const routePts =
+            scene.routeMode === 'fiber' && it.hybrid && it.hybrid.fullPtsLatLon
+              ? it.hybrid.fullPtsLatLon
+              : scene.routeMode === 'fiber' && it.route && it.route.ptsLatLon
+              ? it.route.ptsLatLon
+              : null;
+          if (routePts && routePts.length >= 2) {
+            const pts2 = [];
+            const cum2 = [0];
+            let prevP = null;
+            for (const ll of routePts) {
+              const pt = this.project2D(ll[0], ll[1], w, h);
+              const prevLen = cum2[cum2.length - 1];
+              const jump = prevP && Math.abs(pt.x - prevP.x) > scale * 0.8;
+              const seg = prevP && !jump ? Math.hypot(pt.x - prevP.x, pt.y - prevP.y) : 0;
+              pts2.push({ x: pt.x, y: pt.y, jump: Boolean(jump) });
+              if (pts2.length > 1) cum2.push(prevLen + seg);
+              prevP = pt;
+            }
             ctx.beginPath();
-            ctx.arc(px, py, 2.6, 0, Math.PI * 2);
-            ctx.fillStyle = it.colorHex;
-            ctx.globalAlpha = 0.95 * dim;
-            ctx.fill();
+            for (let i = 0; i < pts2.length; i++) {
+              if (i === 0 || pts2[i].jump) ctx.moveTo(pts2[i].x, pts2[i].y);
+              else ctx.lineTo(pts2[i].x, pts2[i].y);
+            }
+            ctx.strokeStyle = it.hybrid ? pal.satBeamHex2d : it.colorHex;
+            ctx.globalAlpha = it.alpha * dim;
+            ctx.lineWidth = it.width;
+            ctx.stroke();
+
+            const total2 = cum2[cum2.length - 1];
+            if (!scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle && total2 > 2) {
+              const phase = (nowSec * it.pulseSpeed + it.phaseOffset) % 1;
+              const t = it.pulseDir > 0 ? phase : 1 - phase;
+              const target = t * total2;
+              let lo = 0;
+              let hi = cum2.length - 1;
+              while (lo + 1 < hi) {
+                const mid = (lo + hi) >> 1;
+                if (cum2[mid] <= target) lo = mid;
+                else hi = mid;
+              }
+              const span = cum2[hi] - cum2[lo];
+              const st = span > 0 ? (target - cum2[lo]) / span : 0;
+              const px = pts2[lo].x + (pts2[hi].x - pts2[lo].x) * st;
+              const py = pts2[lo].y + (pts2[hi].y - pts2[lo].y) * st;
+              ctx.beginPath();
+              ctx.arc(px, py, 2.6, 0, Math.PI * 2);
+              ctx.fillStyle = it.colorHex;
+              ctx.globalAlpha = 0.95 * dim;
+              ctx.fill();
+            }
+          } else {
+            const mx = (hp.x + pp.x) * 0.5;
+            const my = (hp.y + pp.y) * 0.5 - Math.hypot(pp.x - hp.x, pp.y - hp.y) * 0.18;
+            ctx.beginPath();
+            ctx.moveTo(hp.x, hp.y);
+            ctx.quadraticCurveTo(mx, my, pp.x, pp.y);
+            ctx.strokeStyle = it.colorHex;
+            ctx.globalAlpha = it.alpha * dim;
+            ctx.lineWidth = it.width;
+            ctx.stroke();
+
+            if (!scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle) {
+              const phase = (nowSec * it.pulseSpeed + it.phaseOffset) % 1;
+              const t = it.pulseDir > 0 ? 1 - phase : phase;
+              const omt = 1 - t;
+              const px = omt * omt * hp.x + 2 * omt * t * mx + t * t * pp.x;
+              const py = omt * omt * hp.y + 2 * omt * t * my + t * t * pp.y;
+              ctx.beginPath();
+              ctx.arc(px, py, 2.6, 0, Math.PI * 2);
+              ctx.fillStyle = it.colorHex;
+              ctx.globalAlpha = 0.95 * dim;
+              ctx.fill();
+            }
           }
         }
         ctx.beginPath();
@@ -1187,6 +1941,26 @@
         ctx.fillStyle = it.colorHex;
         ctx.globalAlpha = (it.isCluster ? 0.94 : 0.88) * dim;
         ctx.fill();
+      }
+
+      // Starlink LEO satellites (2D projection)
+      if (scene.showSatellites && scene.starlinkSats) {
+        for (const sat of scene.starlinkSats) {
+          const sp = this.project2D(sat.lat, sat.lon, w, h);
+          const active = scene.activeSatIds && scene.activeSatIds.has(sat.id);
+          ctx.globalAlpha = active ? 0.95 : 0.48;
+          ctx.fillStyle = active ? pal.satBeamHex2d : (pal.light ? '#475569' : '#cbd5e1');
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, active ? 3.2 : 1.7, 0, Math.PI * 2);
+          ctx.fill();
+          if (active) {
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, 6.0, 0, Math.PI * 2);
+            ctx.strokeStyle = pal.satBeamHex2d;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
+        }
       }
 
       // Home beacon
@@ -1214,16 +1988,23 @@
       this.ws = null;
       this.landRings = [];
       this.borders = { intlLines: [], stateLines: [] };
+      this.fiberData = null;
+      this.fiberRouter = null;
       this.landLoaded = false;
 
       this.mode = 'live'; // live | timelapse | cumulative
       this.proj = '3d'; // 3d | 2d
+      this.routeMode = 'fiber'; // fiber | arc
       this.backendFilter = 'all'; // all | qbittorrent | native_bt
       this.dirFilter = 'all'; // all | feeding_us | we_feed | choked
       this.hashFilter = '';
       this.cumLens = 'net'; // net | sources | destinations
       this.historyRange = '24h';
       this.layers = {
+        subseaCables: true,
+        overlandCables: true,
+        satellites: true,
+        homeStarlink: false,
         borders: true,
         geoLabels: true,
         pulses: true,
@@ -1463,9 +2244,10 @@
     async _ensureLand() {
       if (this.landLoaded) return;
       try {
-        const [landRes, borderRes] = await Promise.all([
+        const [landRes, borderRes, fiberRes] = await Promise.all([
           fetch('/assets/world-land.bin', { headers: this._authHeader() }),
           fetch('/assets/world-borders.bin', { headers: this._authHeader() }).catch(() => null),
+          fetch('/assets/world-fiber.bin', { headers: this._authHeader() }).catch(() => null),
         ]);
         if (landRes && landRes.ok) {
           const buf = await landRes.arrayBuffer();
@@ -1475,6 +2257,15 @@
           const bBuf = await borderRes.arrayBuffer();
           this.borders = parseWorldBorders(bBuf);
         }
+        if (fiberRes && fiberRes.ok) {
+          const fBuf = await fiberRes.arrayBuffer();
+          this.fiberData = parseWorldFiber(fBuf);
+          if (this.fiberData) {
+            this.fiberRouter = new FiberRouter(this.fiberData);
+            if (this.glRenderer) this.glRenderer.setFiberData(this.fiberData);
+            if (this.c2dRenderer) this.c2dRenderer.setFiberData(this.fiberData);
+          }
+        }
       } catch (_) {}
       this.landLoaded = true;
     }
@@ -1483,12 +2274,12 @@
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
       if (c2dCanvas && !this.c2dRenderer) {
-        this.c2dRenderer = new GlobeRenderer2D(c2dCanvas, this.landRings, this.borders);
+        this.c2dRenderer = new GlobeRenderer2D(c2dCanvas, this.landRings, this.borders, this.fiberData);
       }
       if (glCanvas) {
         try {
           if (!this.glRenderer && !this.use2DFallback) {
-            this.glRenderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders);
+            this.glRenderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders, this.fiberData);
             glCanvas.addEventListener('webglcontextlost', (e) => {
               e.preventDefault();
               if (this.glRenderer) this.glRenderer.lost = true;
@@ -1534,6 +2325,9 @@
         });
         section.querySelectorAll('[data-gdir]').forEach((b) => {
           b.addEventListener('click', () => this.setDirFilter(b.dataset.gdir));
+        });
+        section.querySelectorAll('[data-groute]').forEach((b) => {
+          b.addEventListener('click', () => this.setRouteMode(b.dataset.groute));
         });
         section.querySelectorAll('[data-grange]').forEach((b) => {
           b.addEventListener('click', () => this.setHistoryRange(b.dataset.grange));
@@ -1737,6 +2531,8 @@
             this.flyHome(); break;
           case 'm': case 'M':
             this.toggleProjection(); break;
+          case 'f': case 'F':
+            this.setRouteMode(this.routeMode === 'fiber' ? 'arc' : 'fiber'); break;
           case 'p': case 'P':
             this.togglePrivacy(); break;
           case 'Escape': {
@@ -1891,6 +2687,13 @@
       this._markDirty();
       this._syncControls();
       this._renderTable();
+    }
+
+    setRouteMode(mode) {
+      this.routeMode = mode === 'arc' ? 'arc' : 'fiber';
+      this._markDirty();
+      this._syncControls();
+      if (this.selectedKey) this._renderInspector(true);
     }
 
     setHistoryRange(range) {
@@ -2483,6 +3286,7 @@
               score: b.dl + b.ul + b.peers.length,
               showArc,
               isClusterIdle: state === 'choked',
+              isStarlink: b.peers.some((p) => StarlinkShell.isStarlinkNetwork(p.network_label)),
               nodeSize: Math.min(18, 9 + Math.sqrt(b.peers.length) * 2.2),
               ...style,
             });
@@ -2533,6 +3337,7 @@
         state: p.state,
         score: (p.dl_bps || 0) + (p.ul_bps || 0) + (p.downloaded_bytes || 0) * 0.001 + (p.uploaded_bytes || 0) * 0.001 + 1,
         showArc: !isIdle || this.layers.idleTethers || this.selectedKey === key,
+        isStarlink: StarlinkShell.isStarlinkNetwork(p.network_label),
         nodeSize: isIdle ? 6.2 : 7.0 + style.strength * 4.5,
         isHistory: Boolean(p.isHistory),
         ...style,
@@ -2619,9 +3424,10 @@
       const termBucket = this.layers.terminator ? Math.floor(Date.now() / 15000) : -1;
       const hasRipples = Boolean(this.layers.ripples && this.ripples.length > 0);
       const hasPulses = Boolean(this.layers.pulses && !this.reducedMotion && this._hasActivePulses);
+      const hasSats = Boolean(this.layers.satellites && !this.reducedMotion);
       const envChanged = pal.light !== this._lastThemeLight || termBucket !== this._lastTermBucket;
 
-      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !envChanged) {
+      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !hasSats && !envChanged) {
         return;
       }
 
@@ -2630,6 +3436,43 @@
       this._dirty = false;
 
       const { items, sunEpoch } = this._buildDisplayItems();
+      const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
+      const sats = this.layers.satellites ? StarlinkShell.computeSatellites(now * 0.001) : [];
+      const homeSat = (this.layers.satellites && this.layers.homeStarlink)
+        ? StarlinkShell.pickOverheadSatellite(sats, homeVec)
+        : null;
+      const activeSatMap = new Map();
+      if (homeSat) activeSatMap.set(homeSat.id, homeSat);
+
+      if (this.routeMode === 'fiber' && this.fiberRouter && this.fiberRouter.ready) {
+        this.fiberRouter.setHome(this.home.lat, this.home.lon);
+        const cap = Math.min(items.length, MAX_ARCS);
+        for (let i = 0; i < cap; i++) {
+          const it = items[i];
+          if (it.showArc) {
+            it.route = this.fiberRouter.routeTo(
+              it.lat,
+              it.lon,
+              `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`
+            );
+            const peerSat = (this.layers.satellites && it.isStarlink)
+              ? StarlinkShell.pickOverheadSatellite(sats, GlobeMath.latLonToVec(it.lat, it.lon))
+              : null;
+            if (peerSat) activeSatMap.set(peerSat.id, peerSat);
+            if ((homeSat || peerSat) && it.route) {
+              it.hybrid = this.fiberRouter.buildHybridPath(
+                it.route,
+                homeVec,
+                GlobeMath.latLonToVec(it.lat, it.lon),
+                homeSat,
+                peerSat
+              );
+            } else {
+              it.hybrid = null;
+            }
+          }
+        }
+      }
       this.renderedItems = items;
 
       const scene = {
@@ -2638,6 +3481,13 @@
         sunDir: this.layers.terminator ? GlobeMath.subsolarDir(sunEpoch) : [0.5, 0.3, 0.8],
         useTerminator: this.layers.terminator,
         showBorders: this.layers.borders,
+        showSubsea: this.layers.subseaCables,
+        showOverland: this.layers.overlandCables,
+        showSatellites: this.layers.satellites,
+        routeMode: this.routeMode,
+        starlinkSats: sats,
+        activeSatIds: new Set(activeSatMap.keys()),
+        activeSats: Array.from(activeSatMap.values()),
         palette: pal,
         selectedKey: this.selectedKey,
         reducedMotion: this.reducedMotion,
@@ -2730,40 +3580,154 @@
         }
 
         if (idx < arcCap && it.showArc) {
-          const h = GlobeMath.arcHeight(homeVec, pVec);
-          const lanes = it.state === 'bidirectional' ? [-0.009, 0.009] : [0];
-          const halfW = it.width * 0.72;
-          for (let li = 0; li < lanes.length; li++) {
-            const laneOff = lanes[li];
-            const rgb = lanes.length === 2
-              ? (li === 0 ? pal.inboundRgb : pal.outboundRgb)
-              : it.colorRgb;
-            for (let s = 0; s < segs; s++) {
-              const t0 = s / segs;
-              const t1 = (s + 1) / segs;
-              const a = GlobeMath.slerpArcPoint(homeVec, pVec, t0, h, laneOff);
-              const b = GlobeMath.slerpArcPoint(homeVec, pVec, t1, h, laneOff);
-              const env = 0.42 + 0.58 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
-              const al = it.alpha * env * dim;
-              this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
+          if (this.routeMode === 'fiber' && it.route && it.route.pts3D && it.route.pts3D.length >= 2) {
+            const lanes = it.state === 'bidirectional' ? [-0.0024, 0.0024] : [0];
+            const halfW = it.width * 0.72;
+            const offsetSurfacePt = (p, tan, off) => {
+              if (off === 0) return p;
+              const latV = GlobeMath.cross(p, tan);
+              const ll = Math.hypot(latV[0], latV[1], latV[2]);
+              if (ll <= 1e-6) return p;
+              return [
+                p[0] + (latV[0] / ll) * off,
+                p[1] + (latV[1] / ll) * off,
+                p[2] + (latV[2] / ll) * off,
+              ];
+            };
+            const fPts = it.hybrid ? it.hybrid.fiberPts3D : it.route.pts3D;
+            const beams = it.hybrid ? it.hybrid.beamSegs3D : [];
+            for (let li = 0; li < lanes.length; li++) {
+              const laneOff = lanes[li];
+              const rgb = lanes.length === 2
+                ? (li === 0 ? pal.inboundRgb : pal.outboundRgb)
+                : it.colorRgb;
+              const al = it.alpha * 0.92 * dim;
+              for (let s = 0; s < fPts.length - 1; s++) {
+                const p0 = fPts[s];
+                const p1 = fPts[s + 1];
+                const tan = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                const a = offsetSurfacePt(p0, tan, laneOff);
+                const b = offsetSurfacePt(p1, tan, laneOff);
+                this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
+              }
+              for (let bi = 0; bi < beams.length; bi++) {
+                const p0 = beams[bi][0];
+                const p1 = beams[bi][1];
+                const tan = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                const a = offsetSurfacePt(p0, tan, laneOff);
+                const b = offsetSurfacePt(p1, tan, laneOff);
+                this._pushRibbonSegment(arcFloats, a, b, Math.max(1.1, halfW * 0.85), pal.satBeamRgb, Math.min(1, al * 1.1));
+              }
+              if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
+                anyActivePulses = true;
+                const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
+                const numPulses = it.strength > 0.6 ? 2 : 1;
+                for (let k = 0; k < numPulses; k++) {
+                  const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / numPulses) % 1;
+                  const t = dir > 0 ? ph : 1 - ph;
+                  const pt = it.hybrid
+                    ? this.fiberRouter.samplePolyline3D(it.hybrid.fullPts3D, it.hybrid.cumLen, it.hybrid.totalLen, t, laneOff, false)
+                    : this.fiberRouter.samplePointAtFraction(it.route, t, laneOff);
+                  nodeFloats.push(
+                    pt[0], pt[1], pt[2],
+                    4.8 + it.strength * 2.6,
+                    rgb[0], rgb[1], rgb[2], 0.96 * dim,
+                    0.0
+                  );
+                }
+              }
             }
-
-            if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
-              anyActivePulses = true;
-              const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
-              const numPulses = it.strength > 0.6 ? 2 : 1;
-              for (let k = 0; k < numPulses; k++) {
-                const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / numPulses) % 1;
-                const t = dir > 0 ? ph : 1 - ph;
-                const pt = GlobeMath.slerpArcPoint(homeVec, pVec, t, h, laneOff);
+            if ((this.selectedKey === it.key || this.hoverKey === it.key) && it.route.junctionVecs) {
+              for (const jv of it.route.junctionVecs) {
                 nodeFloats.push(
-                  pt[0], pt[1], pt[2],
-                  4.8 + it.strength * 2.6,
-                  rgb[0], rgb[1], rgb[2], 0.96 * dim,
-                  0.0
+                  jv[0] * 1.006, jv[1] * 1.006, jv[2] * 1.006,
+                  6.5,
+                  pal.haveRgb[0], pal.haveRgb[1], pal.haveRgb[2], 0.92,
+                  1.0
                 );
               }
             }
+          } else {
+            const h = GlobeMath.arcHeight(homeVec, pVec);
+            const lanes = it.state === 'bidirectional' ? [-0.009, 0.009] : [0];
+            const halfW = it.width * 0.72;
+            for (let li = 0; li < lanes.length; li++) {
+              const laneOff = lanes[li];
+              const rgb = lanes.length === 2
+                ? (li === 0 ? pal.inboundRgb : pal.outboundRgb)
+                : it.colorRgb;
+              for (let s = 0; s < segs; s++) {
+                const t0 = s / segs;
+                const t1 = (s + 1) / segs;
+                const a = GlobeMath.slerpArcPoint(homeVec, pVec, t0, h, laneOff);
+                const b = GlobeMath.slerpArcPoint(homeVec, pVec, t1, h, laneOff);
+                const env = 0.42 + 0.58 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
+                const al = it.alpha * env * dim;
+                this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
+              }
+
+              if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
+                anyActivePulses = true;
+                const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
+                const numPulses = it.strength > 0.6 ? 2 : 1;
+                for (let k = 0; k < numPulses; k++) {
+                  const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / numPulses) % 1;
+                  const t = dir > 0 ? ph : 1 - ph;
+                  const pt = GlobeMath.slerpArcPoint(homeVec, pVec, t, h, laneOff);
+                  nodeFloats.push(
+                    pt[0], pt[1], pt[2],
+                    4.8 + it.strength * 2.6,
+                    rgb[0], rgb[1], rgb[2], 0.96 * dim,
+                    0.0
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Starlink LEO satellites in space (r = 1.105)
+      if (scene.showSatellites && scene.starlinkSats) {
+        for (const sat of scene.starlinkSats) {
+          const isActive = scene.activeSatIds && scene.activeSatIds.has(sat.id);
+          if (isActive) {
+            nodeFloats.push(
+              sat.vec[0], sat.vec[1], sat.vec[2],
+              6.2,
+              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 0.98,
+              0.0
+            );
+            nodeFloats.push(
+              sat.vec[0], sat.vec[1], sat.vec[2],
+              11.5,
+              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.85,
+              1.0
+            );
+          } else {
+            nodeFloats.push(
+              sat.vec[0], sat.vec[1], sat.vec[2],
+              3.2,
+              pal.satDotRgb[0], pal.satDotRgb[1], pal.satDotRgb[2], 0.62,
+              0.0
+            );
+          }
+        }
+        if (scene.activeSats) {
+          for (const sat of scene.activeSats) {
+            if (!sat.synth) continue;
+            nodeFloats.push(
+              sat.vec[0], sat.vec[1], sat.vec[2],
+              6.2,
+              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 0.98,
+              0.0
+            );
+            nodeFloats.push(
+              sat.vec[0], sat.vec[1], sat.vec[2],
+              11.5,
+              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.85,
+              1.0
+            );
           }
         }
       }
@@ -3018,6 +3982,16 @@
         lines.push(`${p.client || 'Peer'} · ↓ ${fmtRate(p.dl_bps)} · ↑ ${fmtRate(p.ul_bps)}`);
         lines.push(`${Math.round((p.progress || 0) * 100)}% · ${p.rtt_ms != null ? p.rtt_ms + ' ms' : p.flags || 'Connected'}`);
       }
+      if (this.routeMode === 'fiber' && hit.route) {
+        const cList = hit.route.cables || [];
+        const satTag = (this.layers.satellites && (hit.isStarlink || this.layers.homeStarlink)) ? ' + Starlink LEO' : '';
+        if (cList.length > 0) {
+          const cTop = cList.slice(0, 2).join(', ') + (cList.length > 2 ? ` +${cList.length - 2}` : '');
+          lines.push(`Fiber: ~${hit.route.totalKm.toLocaleString()} km · ${cTop}${satTag}`);
+        } else {
+          lines.push(`Fiber: ~${hit.route.totalKm.toLocaleString()} km · Overland${satTag}`);
+        }
+      }
       tip.textContent = lines.join('\n');
       tip.style.left = Math.min(window.innerWidth - 270, clientX + 14) + 'px';
       tip.style.top = Math.min(window.innerHeight - 120, clientY + 14) + 'px';
@@ -3145,7 +4119,35 @@
         addRow('Session Down / Up', `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.uploaded_bytes)}`);
         addRow('RTT / Flags', `${p.rtt_ms != null ? p.rtt_ms + ' ms' : '-'} · ${p.flags || '-'}`);
         addRow('HAVE Ripples', String(p.have_rx_count || 0));
+      }
 
+      if (this.routeMode === 'fiber' && this.fiberRouter && this.fiberRouter.ready) {
+        this.fiberRouter.setHome(this.home.lat, this.home.lon);
+        const route = it.route || this.fiberRouter.routeTo(it.lat, it.lon, `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`);
+        if (route) {
+          addRow(
+            'Est. Fiber Path',
+            `${route.totalKm.toLocaleString()} km (${route.subseaKm.toLocaleString()} km subsea · ${route.overlandKm.toLocaleString()} km overland)`
+          );
+          const cables = route.cables || [];
+          const cableTxt = cables.length
+            ? cables.slice(0, 4).join(' → ') + (cables.length > 4 ? ` (+${cables.length - 4})` : '')
+            : 'Overland Backbone';
+          addRow('Subsea Cables', cableTxt);
+          const landings = route.landings || [];
+          if (landings.length > 0) {
+            const landTxt = landings.slice(0, 4).join(' → ') + (landings.length > 4 ? ` (+${landings.length - 4})` : '');
+            addRow('Cable Landings', landTxt);
+          }
+          if (this.layers.satellites && (it.isStarlink || (it.peer && StarlinkShell.isStarlinkNetwork(it.peer.network_label)) || this.layers.homeStarlink)) {
+            addRow('Satellite Hop', 'Starlink LEO (53° shell · AS14593)');
+          }
+          addRow('Path Model', 'Shortest-path physical cable estimate (Zero-IP)');
+        }
+      }
+
+      if (!it.isCluster && !it.isHistory && it.peer) {
+        const p = it.peer;
         const actions = document.createElement('div');
         actions.className = 'flex';
         actions.style.gap = '8px';
@@ -3442,6 +4444,12 @@
       });
       document.querySelectorAll('[data-gdir]').forEach((b) => {
         b.classList.toggle('active', b.dataset.gdir === this.dirFilter);
+      });
+      document.querySelectorAll('[data-groute]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.groute === this.routeMode);
+      });
+      document.querySelectorAll('[data-glayer]').forEach((cb) => {
+        if (cb.dataset.glayer in this.layers) cb.checked = Boolean(this.layers[cb.dataset.glayer]);
       });
       document.querySelectorAll('[data-grange]').forEach((b) => {
         b.classList.toggle('active', b.dataset.grange === this.historyRange);

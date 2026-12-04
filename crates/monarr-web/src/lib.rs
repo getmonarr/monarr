@@ -2587,6 +2587,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/youtube/queue/run", post(api_youtube_queue_run))
         .route("/assets/world-land.bin", get(globe::asset_world_land))
         .route("/assets/world-borders.bin", get(globe::asset_world_borders))
+        .route("/assets/world-fiber.bin", get(globe::asset_world_fiber))
         .route("/assets/globe.js", get(globe::asset_globe_js))
         .route("/api/v1/globe/status", get(globe::api_globe_status))
         .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
