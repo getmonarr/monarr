@@ -724,25 +724,83 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
         announce_url: &str,
         max_bytes: usize,
     ) -> Result<ResolvedTorrentBytes> {
+        const MAX_REDIRECT_HOPS: usize = 3;
         let spec = self.resolve_announced_download_url(announce_url).await?;
-        let url = validate_http_url(spec.download_url.expose_secret(), self.allow_private_urls)?;
-        if spec.tracker_key == "btn" || url.host_str().is_some_and(|h| h.contains("broadcasthe.net")) {
-            assert_safe_btn_download_url(url.as_str())?;
+        let initial_url = validate_http_url(spec.download_url.expose_secret(), self.allow_private_urls)?;
+        if spec.tracker_key == "btn"
+            || initial_url
+                .host_str()
+                .is_some_and(|h| h.contains("broadcasthe.net") || h.contains("landof.tv"))
+        {
+            assert_safe_btn_download_url(initial_url.as_str())?;
         }
         let cap = max_bytes.clamp(1, DEFAULT_MAX_TORRENT_BYTES);
-        let client = if spec.no_proxy {
-            self.http.no_proxy()
-        } else {
-            self.http.standard()
-        };
-        let mut req = client.get(url).timeout(Duration::from_secs(15));
-        for (k, v) in &spec.extra_headers {
-            req = req.header(k.as_str(), v.expose_secret());
+        let client = self.http.no_redirect();
+        let initial_origin = (
+            initial_url.scheme().to_ascii_lowercase(),
+            initial_url.host_str().unwrap_or_default().to_ascii_lowercase(),
+            initial_url.port_or_known_default().unwrap_or(0),
+        );
+        let mut current_url = initial_url;
+        let mut resp_opt = None;
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let same_origin = (
+                current_url.scheme().to_ascii_lowercase(),
+                current_url.host_str().unwrap_or_default().to_ascii_lowercase(),
+                current_url.port_or_known_default().unwrap_or(0),
+            ) == initial_origin;
+            let mut req = client.get(current_url.clone()).timeout(Duration::from_secs(15));
+            if same_origin {
+                for (k, v) in &spec.extra_headers {
+                    req = req.header(k.as_str(), v.expose_secret());
+                }
+            }
+            let r = req
+                .send()
+                .await
+                .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
+            if r.status().is_redirection() {
+                if hop >= MAX_REDIRECT_HOPS {
+                    return Err(MonarrError::Network(format!(
+                        "tracker '{}' download exceeded {MAX_REDIRECT_HOPS} redirect hops",
+                        spec.tracker_key
+                    )));
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        MonarrError::Network(format!(
+                            "tracker '{}' redirect HTTP {} missing Location header",
+                            spec.tracker_key,
+                            r.status()
+                        ))
+                    })?;
+                let joined = current_url.join(loc.trim()).map_err(|e| {
+                    MonarrError::Policy(format!("invalid tracker redirect location: {e}"))
+                })?;
+                let validated_next =
+                    validate_http_url(joined.as_str(), self.allow_private_urls)?;
+                if spec.tracker_key == "btn"
+                    || validated_next
+                        .host_str()
+                        .is_some_and(|h| h.contains("broadcasthe.net") || h.contains("landof.tv"))
+                {
+                    assert_safe_btn_download_url(validated_next.as_str())?;
+                }
+                current_url = validated_next;
+                continue;
+            }
+            resp_opt = Some(r);
+            break;
         }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
+        let mut resp = resp_opt.ok_or_else(|| {
+            MonarrError::Network(format!(
+                "tracker '{}' download failed after redirects",
+                spec.tracker_key
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(

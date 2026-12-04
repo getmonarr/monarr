@@ -1327,7 +1327,7 @@ impl MediaManager {
                             let tracker_owned = tracker.clone();
                             let title_owned = title.clone();
                             let download_url_owned = download_url.clone();
-                            let _cat_override = category_override.clone();
+                            let cat_override = category_override.clone();
                             tokio::spawn(async move {
                                 match target.as_deref() {
                                     Some("movie") => {
@@ -1348,13 +1348,14 @@ impl MediaManager {
                                     Some("tv") => {
                                         if tv_enabled {
                                             if let Err(err) = mgr
-                                                .handle_irc_announce_tv(
+                                                .handle_irc_announce_tv_with_options(
                                                     &source_owned,
                                                     &tracker_owned,
                                                     &title_owned,
                                                     &download_url_owned,
                                                     size_bytes,
                                                     is_freeleech,
+                                                    cat_override.as_deref(),
                                                     at,
                                                 )
                                                 .await
@@ -1371,13 +1372,14 @@ impl MediaManager {
                                     _ => {
                                         if tv_enabled {
                                             if let Err(err) = mgr
-                                                .handle_irc_announce_tv(
+                                                .handle_irc_announce_tv_with_options(
                                                     &source_owned,
                                                     &tracker_owned,
                                                     &title_owned,
                                                     &download_url_owned,
                                                     size_bytes,
                                                     is_freeleech,
+                                                    cat_override.as_deref(),
                                                     at,
                                                 )
                                                 .await

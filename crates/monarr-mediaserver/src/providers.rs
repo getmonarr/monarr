@@ -25,6 +25,8 @@ const DEFAULT_OPENSUBTITLES_BASE: &str = "https://api.opensubtitles.com/api/v1";
 const DEFAULT_SUBDL_API_BASE: &str = "https://api.subdl.com/api/v1";
 const DEFAULT_SUBDL_DL_BASE: &str = "https://dl.subdl.com";
 const DEFAULT_PODNAPISI_BASE: &str = "https://www.podnapisi.net";
+const DEFAULT_GESTDOWN_BASE: &str = "https://api.gestdown.info";
+const GESTDOWN_SHOW_CACHE_CAP: usize = 512;
 const MAX_API_JSON_BYTES: usize = 512 * 1024;
 const PROVIDER_SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 const MOVIEHASH_CHUNK_BYTES: usize = 65_536;
@@ -3080,6 +3082,368 @@ impl SubtitleProvider for PodnapisiProvider {
 }
 
 // ---------------------------------------------------------------------------
+// Provider 4: Gestdown (Addic7ed mirror)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct GestdownProvider {
+    pool: HttpClientPool,
+    rate_limiter: HostRateLimiter,
+    base_url: String,
+    allow_private_endpoints: bool,
+    show_cache: Arc<std::sync::Mutex<monarr_kernel::memory::LruCache<u64, String>>>,
+}
+
+impl GestdownProvider {
+    pub fn new(pool: HttpClientPool) -> Self {
+        Self {
+            pool,
+            rate_limiter: HostRateLimiter::new(60, 10),
+            base_url: DEFAULT_GESTDOWN_BASE.to_string(),
+            allow_private_endpoints: false,
+            show_cache: Arc::new(std::sync::Mutex::new(monarr_kernel::memory::LruCache::new(
+                GESTDOWN_SHOW_CACHE_CAP,
+            ))),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>, allow_private: bool) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self.allow_private_endpoints = allow_private;
+        self
+    }
+
+    async fn resolve_show_uuid(
+        &self,
+        tvdb_id: u64,
+    ) -> std::result::Result<Option<String>, ProviderError> {
+        if let Ok(mut guard) = self.show_cache.lock() {
+            if let Some(cached) = guard.get(&tvdb_id) {
+                return Ok(Some(cached.clone()));
+            }
+        }
+        let url = format!("{}/shows/external/tvdb/{tvdb_id}", self.base_url);
+        let validated = validate_http_url(&url, self.allow_private_endpoints)
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        self.rate_limiter.acquire_for_url(&validated).await;
+
+        let resp = self
+            .pool
+            .no_proxy()
+            .get(validated)
+            .header(ACCEPT, "application/json")
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+        if resp.status().as_u16() == 429 {
+            return Err(ProviderError::RateLimited {
+                provider: "gestdown".into(),
+                retry_after: Some(Duration::from_secs(60)),
+                daily_reset_at: None,
+                message: "HTTP 429".into(),
+            });
+        }
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(ProviderError::Network(format!(
+                "Gestdown show lookup HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = read_response_capped(resp, MAX_API_JSON_BYTES).await?;
+        let val: Value =
+            serde_json::from_slice(&body).map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+        let show_uuid = val
+            .pointer("/shows/0/id")
+            .or_else(|| val.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref uuid) = show_uuid {
+            if let Ok(mut guard) = self.show_cache.lock() {
+                guard.insert(tvdb_id, uuid.clone());
+            }
+        }
+        Ok(show_uuid)
+    }
+}
+
+fn gestdown_iso3_lang(lang: &str) -> &str {
+    match normalize_lang_code(lang).as_str() {
+        "en" => "eng",
+        "es" => "spa",
+        "fr" => "fre",
+        "de" => "ger",
+        "it" => "ita",
+        "pt" => "por",
+        "nl" => "dut",
+        "pl" => "pol",
+        "ru" => "rus",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" => "chi",
+        "sv" => "swe",
+        "no" => "nor",
+        "da" => "dan",
+        "fi" => "fin",
+        "cs" => "cze",
+        "hu" => "hun",
+        "ro" => "rum",
+        "tr" => "tur",
+        "ar" => "ara",
+        "he" => "heb",
+        "el" => "gre",
+        _ => lang.trim(),
+    }
+}
+
+#[async_trait]
+impl SubtitleProvider for GestdownProvider {
+    fn id(&self) -> &'static str {
+        "gestdown"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Gestdown (Addic7ed)"
+    }
+
+    fn supports_movies(&self) -> bool {
+        false
+    }
+
+    fn supports_episodes(&self) -> bool {
+        true
+    }
+
+    async fn search(
+        &self,
+        q: &SubtitleSearchQuery,
+    ) -> std::result::Result<ProviderSearchOutput, ProviderError> {
+        let (Some(tvdb_id), Some(season), Some(episode)) = (q.tvdb_id, q.season, q.episode) else {
+            return Ok(ProviderSearchOutput {
+                provider: "gestdown".to_string(),
+                candidates: Vec::new(),
+                rate_limited_until: None,
+            });
+        };
+        let Some(show_uuid) = self.resolve_show_uuid(tvdb_id).await? else {
+            return Ok(ProviderSearchOutput {
+                provider: "gestdown".to_string(),
+                candidates: Vec::new(),
+                rate_limited_until: None,
+            });
+        };
+        let lang_code = gestdown_iso3_lang(&q.language);
+        let url = format!(
+            "{}/subtitles/get/{show_uuid}/{season}/{episode}/{}",
+            self.base_url, lang_code
+        );
+        let validated = validate_http_url(&url, self.allow_private_endpoints)
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        self.rate_limiter.acquire_for_url(&validated).await;
+
+        let resp = self
+            .pool
+            .no_proxy()
+            .get(validated)
+            .header(ACCEPT, "application/json")
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+        if resp.status().as_u16() == 429 {
+            return Err(ProviderError::RateLimited {
+                provider: "gestdown".into(),
+                retry_after: Some(Duration::from_secs(60)),
+                daily_reset_at: None,
+                message: "HTTP 429".into(),
+            });
+        }
+        if resp.status().as_u16() == 404 {
+            return Ok(ProviderSearchOutput {
+                provider: "gestdown".to_string(),
+                candidates: Vec::new(),
+                rate_limited_until: None,
+            });
+        }
+        if !resp.status().is_success() {
+            return Err(ProviderError::Network(format!(
+                "Gestdown subtitle search HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body = read_response_capped(resp, MAX_API_JSON_BYTES).await?;
+        let val: Value =
+            serde_json::from_slice(&body).map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+        let rows = val
+            .get("matchingSubtitles")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let sub_id = row
+                .get("subtitleId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    row.get("subtitleId")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_default();
+            if sub_id.is_empty() {
+                continue;
+            }
+            let dl_uri = row
+                .get("downloadUri")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("/subtitles/download/{sub_id}"));
+            let version = row
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&q.title)
+                .to_string();
+            let hi = row
+                .get("hearingImpaired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let lang = row
+                .get("language")
+                .and_then(Value::as_str)
+                .map(normalize_lang_code)
+                .unwrap_or_else(|| normalize_lang_code(&q.language));
+            let dl_count = row
+                .get("downloadCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            candidates.push(SubtitleCandidate {
+                provider: "gestdown".to_string(),
+                provider_sub_id: sub_id,
+                language: lang,
+                format: "srt".to_string(),
+                forced: false,
+                hearing_impaired: hi,
+                release_name: version,
+                uploader: Some("Addic7ed".to_string()),
+                download_count: dl_count,
+                moviehash_match: false,
+                imdb_match: false,
+                tmdb_match: false,
+                season: Some(season),
+                episode: Some(episode),
+                year: q.year,
+                download_ref: dl_uri,
+                metadata_json: row,
+            });
+        }
+
+        Ok(ProviderSearchOutput {
+            provider: "gestdown".to_string(),
+            candidates,
+            rate_limited_until: None,
+        })
+    }
+
+    async fn download(
+        &self,
+        candidate: &SubtitleCandidate,
+        target_season: Option<i32>,
+        target_episode: Option<i32>,
+    ) -> std::result::Result<DownloadedSubtitle, ProviderError> {
+        let dl_url = if candidate.download_ref.starts_with("http://")
+            || candidate.download_ref.starts_with("https://")
+        {
+            candidate.download_ref.clone()
+        } else {
+            format!(
+                "{}/{}",
+                self.base_url,
+                candidate.download_ref.trim_start_matches('/')
+            )
+        };
+        let validated = validate_http_url(&dl_url, self.allow_private_endpoints)
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        self.rate_limiter.acquire_for_url(&validated).await;
+
+        let resp = self
+            .pool
+            .no_proxy()
+            .get(validated)
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        if resp.status().as_u16() == 429 {
+            return Err(ProviderError::RateLimited {
+                provider: "gestdown".into(),
+                retry_after: Some(Duration::from_secs(60)),
+                daily_reset_at: None,
+                message: "HTTP 429".into(),
+            });
+        }
+        if !resp.status().is_success() {
+            return Err(ProviderError::Network(format!(
+                "Gestdown download HTTP {}",
+                resp.status()
+            )));
+        }
+        let raw_bytes = read_response_capped(resp, MAX_SUBTITLE_BYTES).await?;
+        let (content, fmt, enc) = extract_subtitle_payload(
+            &raw_bytes,
+            Some(&candidate.language),
+            target_season,
+            target_episode,
+        )?;
+        Ok(DownloadedSubtitle {
+            content,
+            format: fmt,
+            detected_encoding: enc,
+            provider: "gestdown".to_string(),
+            provider_sub_id: candidate.provider_sub_id.clone(),
+        })
+    }
+
+    async fn test_connection(&self) -> std::result::Result<ProviderHealth, ProviderError> {
+        let url = format!("{}/shows/external/tvdb/81189", self.base_url);
+        let validated = validate_http_url(&url, self.allow_private_endpoints)
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let resp = self
+            .pool
+            .no_proxy()
+            .get(validated)
+            .header(ACCEPT, "application/json")
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let ok = resp.status().is_success() || resp.status().as_u16() == 404;
+        Ok(ProviderHealth {
+            provider: "gestdown".to_string(),
+            ok,
+            detail: format!("Gestdown API HTTP {}", resp.status().as_u16()),
+            authenticated: false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Embedded Track Extractor Provider (gated by SharedAdmissionController)
 // ---------------------------------------------------------------------------
 
@@ -3894,6 +4258,85 @@ mod tests {
         assert_eq!(p_out.candidates.len(), 1);
         let p_dl = pod.download(&p_out.candidates[0], None, None).await.unwrap();
         assert!(p_dl.content.contains("Zip Hello"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn gestdown_provider_searches_caches_show_uuid_and_downloads_srt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.contains("/shows/external/tvdb/371980") {
+                    (
+                        "application/json",
+                        r#"{"shows":[{"id":"show-uuid-1","name":"Severance"}]}"#.to_string(),
+                    )
+                } else if req.contains("/subtitles/get/show-uuid-1/2/1/eng") {
+                    (
+                        "application/json",
+                        r#"{"matchingSubtitles":[{"subtitleId":"sub-99","language":"en","version":"Severance.S02E01.WEB-DL-GRP","hearingImpaired":false,"downloadUri":"/subtitles/download/sub-99","downloadCount":42}]}"#.to_string(),
+                    )
+                } else if req.contains("/subtitles/download/sub-99") {
+                    (
+                        "text/plain",
+                        "1\n00:00:01,000 --> 00:00:03,000\nGestdown Hello\n".to_string(),
+                    )
+                } else {
+                    ("application/json", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let pool = HttpClientPool::new().unwrap();
+        let gest = GestdownProvider::new(pool).with_base_url(format!("http://{addr}"), true);
+        let q = SubtitleSearchQuery {
+            media_file_id: "mf-g".into(),
+            catalog_item_id: "ci-g".into(),
+            media_kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            season: Some(2),
+            episode: Some(1),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: Some(371980),
+            language: "en".into(),
+            forced: false,
+            hi_policy: HearingImpairedPolicy::Exclude,
+            moviehash: None,
+            moviebytesize: None,
+            video_path: None,
+            release_name: None,
+            release_group: None,
+            edition: None,
+            quality_label: None,
+        };
+
+        let out = gest.search(&q).await.unwrap();
+        assert_eq!(out.candidates.len(), 1);
+        assert_eq!(out.candidates[0].provider, "gestdown");
+        assert_eq!(out.candidates[0].provider_sub_id, "sub-99");
+        let dl = gest
+            .download(&out.candidates[0], Some(2), Some(1))
+            .await
+            .unwrap();
+        assert!(dl.content.contains("Gestdown Hello"));
 
         srv.abort();
     }

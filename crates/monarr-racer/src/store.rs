@@ -135,6 +135,31 @@ fn default_source_ui() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RacerFilterWithActions {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub filter_json: Value,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub actions: Vec<RacerActionRow>,
+}
+
+impl From<RacerFilterWithActions> for RacerFilterRow {
+    fn from(v: RacerFilterWithActions) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            enabled: v.enabled,
+            priority: v.priority,
+            filter_json: v.filter_json,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RacerActionRow {
     pub id: String,
     pub filter_id: String,
@@ -614,9 +639,30 @@ impl RacerStore {
 
     // ---- racer_filters CRUD (delegates to Database + ascending priority helper) ----
 
-    pub async fn list_filters(&self) -> Result<Vec<RacerFilterRow>> {
+    pub async fn list_filters(&self) -> Result<Vec<RacerFilterWithActions>> {
         self.db
             .with_conn(|conn| {
+                let mut actions_stmt = conn
+                    .prepare(
+                        "SELECT id, filter_id, name, action_type, enabled, priority,
+                                continue_on_error, delay_secs, max_grabs_per_hour,
+                                retry_max, retry_backoff_secs, config_json, updated_at
+                         FROM racer_actions
+                         ORDER BY filter_id ASC, priority ASC, id ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let action_rows = actions_stmt
+                    .query_map([], map_action_row)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut actions_by_filter: BTreeMap<String, Vec<RacerActionRow>> = BTreeMap::new();
+                for ar in action_rows {
+                    let act = ar.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    actions_by_filter
+                        .entry(act.filter_id.clone())
+                        .or_default()
+                        .push(act);
+                }
+
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, name, enabled, priority, filter_json, updated_at
@@ -627,8 +673,9 @@ impl RacerStore {
                     .query_map([], |row| {
                         let fj_s: String = row.get(4)?;
                         let u_s: String = row.get(5)?;
-                        Ok(RacerFilterRow {
-                            id: row.get(0)?,
+                        let id: String = row.get(0)?;
+                        Ok(RacerFilterWithActions {
+                            id,
                             name: row.get(1)?,
                             enabled: row.get::<_, i64>(2)? != 0,
                             priority: i32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
@@ -637,12 +684,17 @@ impl RacerStore {
                             updated_at: DateTime::parse_from_rfc3339(&u_s)
                                 .map(|d| d.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
+                            actions: Vec::new(),
                         })
                     })
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let mut out = Vec::new();
                 for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    let mut filter = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(acts) = actions_by_filter.remove(&filter.id) {
+                        filter.actions = acts;
+                    }
+                    out.push(filter);
                 }
                 Ok(out)
             })

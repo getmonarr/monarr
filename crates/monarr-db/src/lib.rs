@@ -169,6 +169,62 @@ pub struct PostprocessJobRow {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Full `0021` `postprocess_jobs` schema row including nullable `catalog_item_id`,
+/// priority, retry backoff, lease columns, error, and structured `result_json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostprocessJobV2Row {
+    pub id: String,
+    pub module_id: String,
+    pub catalog_item_id: Option<String>,
+    pub media_file_id: Option<String>,
+    pub job_kind: String,
+    pub status: String,
+    pub priority: i32,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub next_run_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub inode_lock_checked: bool,
+    pub dry_run: bool,
+    pub detail_json: serde_json::Value,
+    pub result_json: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<PostprocessJobRow> for PostprocessJobV2Row {
+    fn from(r: PostprocessJobRow) -> Self {
+        let cat_id = (!r.catalog_item_id.trim().is_empty()).then_some(r.catalog_item_id);
+        Self {
+            id: r.id,
+            module_id: r.module_id,
+            catalog_item_id: cat_id,
+            media_file_id: r.media_file_id,
+            job_kind: r.job_kind,
+            status: r.status,
+            priority: 50,
+            attempts: 0,
+            max_attempts: 5,
+            next_run_at: r.created_at,
+            started_at: None,
+            finished_at: None,
+            lease_owner: None,
+            lease_expires_at: None,
+            last_error: None,
+            inode_lock_checked: r.inode_lock_checked,
+            dry_run: r.dry_run,
+            detail_json: r.detail_json,
+            result_json: serde_json::json!({}),
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QualityProfileRow {
     pub id: String,
@@ -3678,29 +3734,87 @@ impl Database {
     }
 
     pub async fn insert_postprocess_job(&self, job: &PostprocessJobRow) -> Result<()> {
+        let v2 = PostprocessJobV2Row::from(job.clone());
+        self.insert_postprocess_job_v2(&v2).await
+    }
+
+    pub async fn insert_postprocess_jobs_batch(&self, jobs: &[PostprocessJobRow]) -> Result<usize> {
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let v2_batch: Vec<PostprocessJobV2Row> =
+            jobs.iter().cloned().map(PostprocessJobV2Row::from).collect();
+        self.insert_postprocess_jobs_v2_batch(&v2_batch).await
+    }
+
+    pub async fn insert_postprocess_job_v2(&self, job: &PostprocessJobV2Row) -> Result<()> {
         let j = job.clone();
         self.with_conn(move |conn| {
             let detail_s = serde_json::to_string(&j.detail_json)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let result_s = serde_json::to_string(&j.result_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let cat_id = j
+                .catalog_item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             conn.execute(
                 "INSERT INTO postprocess_jobs (
-                    id, module_id, catalog_item_id, media_file_id, job_kind,
-                    status, inode_lock_checked, dry_run, detail_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                    priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                    lease_owner, lease_expires_at, last_error,
+                    inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20, ?21
+                 )
                  ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
+                    dry_run = excluded.dry_run,
+                    priority = excluded.priority,
+                    next_run_at = CASE
+                        WHEN excluded.status IN ('queued', 'planned') THEN excluded.next_run_at
+                        ELSE postprocess_jobs.next_run_at
+                    END,
+                    lease_owner = CASE
+                        WHEN excluded.status IN ('queued', 'planned') THEN NULL
+                        ELSE postprocess_jobs.lease_owner
+                    END,
+                    lease_expires_at = CASE
+                        WHEN excluded.status IN ('queued', 'planned') THEN NULL
+                        ELSE postprocess_jobs.lease_expires_at
+                    END,
+                    last_error = CASE
+                        WHEN excluded.status = 'queued' THEN NULL
+                        ELSE postprocess_jobs.last_error
+                    END,
                     detail_json = excluded.detail_json,
+                    result_json = excluded.result_json,
                     updated_at = excluded.updated_at",
                 params![
                     j.id,
                     j.module_id,
-                    j.catalog_item_id,
+                    cat_id,
                     j.media_file_id,
                     j.job_kind,
                     j.status,
+                    j.priority,
+                    j.attempts,
+                    j.max_attempts.max(1),
+                    j.next_run_at.to_rfc3339(),
+                    j.started_at.map(|d| d.to_rfc3339()),
+                    j.finished_at.map(|d| d.to_rfc3339()),
+                    j.lease_owner,
+                    j.lease_expires_at.map(|d| d.to_rfc3339()),
+                    j.last_error,
                     i64::from(j.inode_lock_checked),
                     i64::from(j.dry_run),
                     detail_s,
+                    result_s,
                     j.created_at.to_rfc3339(),
                     j.updated_at.to_rfc3339(),
                 ],
@@ -3711,7 +3825,10 @@ impl Database {
         .await
     }
 
-    pub async fn insert_postprocess_jobs_batch(&self, jobs: &[PostprocessJobRow]) -> Result<usize> {
+    pub async fn insert_postprocess_jobs_v2_batch(
+        &self,
+        jobs: &[PostprocessJobV2Row],
+    ) -> Result<usize> {
         if jobs.is_empty() {
             return Ok(0);
         }
@@ -3725,28 +3842,72 @@ impl Database {
                 let mut stmt = tx
                     .prepare_cached(
                         "INSERT INTO postprocess_jobs (
-                            id, module_id, catalog_item_id, media_file_id, job_kind,
-                            status, inode_lock_checked, dry_run, detail_json, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                            id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                            lease_owner, lease_expires_at, last_error,
+                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                         ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, ?6,
+                            ?7, ?8, ?9, ?10, ?11, ?12,
+                            ?13, ?14, ?15,
+                            ?16, ?17, ?18, ?19, ?20, ?21
+                         )
                          ON CONFLICT(id) DO UPDATE SET
                             status = excluded.status,
+                            dry_run = excluded.dry_run,
+                            priority = excluded.priority,
+                            next_run_at = CASE
+                                WHEN excluded.status IN ('queued', 'planned') THEN excluded.next_run_at
+                                ELSE postprocess_jobs.next_run_at
+                            END,
+                            lease_owner = CASE
+                                WHEN excluded.status IN ('queued', 'planned') THEN NULL
+                                ELSE postprocess_jobs.lease_owner
+                            END,
+                            lease_expires_at = CASE
+                                WHEN excluded.status IN ('queued', 'planned') THEN NULL
+                                ELSE postprocess_jobs.lease_expires_at
+                            END,
+                            last_error = CASE
+                                WHEN excluded.status = 'queued' THEN NULL
+                                ELSE postprocess_jobs.last_error
+                            END,
                             detail_json = excluded.detail_json,
+                            result_json = excluded.result_json,
                             updated_at = excluded.updated_at",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 for j in &batch {
                     let detail_s = serde_json::to_string(&j.detail_json)
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let result_s = serde_json::to_string(&j.result_json)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let cat_id = j
+                        .catalog_item_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
                     stmt.execute(params![
                         j.id,
                         j.module_id,
-                        j.catalog_item_id,
+                        cat_id,
                         j.media_file_id,
                         j.job_kind,
                         j.status,
+                        j.priority,
+                        j.attempts,
+                        j.max_attempts.max(1),
+                        j.next_run_at.to_rfc3339(),
+                        j.started_at.map(|d| d.to_rfc3339()),
+                        j.finished_at.map(|d| d.to_rfc3339()),
+                        j.lease_owner,
+                        j.lease_expires_at.map(|d| d.to_rfc3339()),
+                        j.last_error,
                         i64::from(j.inode_lock_checked),
                         i64::from(j.dry_run),
                         detail_s,
+                        result_s,
                         j.created_at.to_rfc3339(),
                         j.updated_at.to_rfc3339(),
                     ])
@@ -3765,33 +3926,84 @@ impl Database {
         &self,
         item_filter: Option<String>,
     ) -> Result<Vec<PostprocessJobRow>> {
+        let v2 = self.list_postprocess_jobs_v2(item_filter).await?;
+        Ok(v2
+            .into_iter()
+            .map(|r| PostprocessJobRow {
+                id: r.id,
+                module_id: r.module_id,
+                catalog_item_id: r.catalog_item_id.unwrap_or_default(),
+                media_file_id: r.media_file_id,
+                job_kind: r.job_kind,
+                status: r.status,
+                inode_lock_checked: r.inode_lock_checked,
+                dry_run: r.dry_run,
+                detail_json: r.detail_json,
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+            })
+            .collect())
+    }
+
+    pub async fn list_postprocess_jobs_v2(
+        &self,
+        item_filter: Option<String>,
+    ) -> Result<Vec<PostprocessJobV2Row>> {
         self.with_conn(move |conn| {
             let sql = if item_filter.is_some() {
-                "SELECT id, module_id, COALESCE(catalog_item_id, ''), media_file_id, job_kind, status,
-                        inode_lock_checked, dry_run, detail_json, created_at, updated_at
-                 FROM postprocess_jobs WHERE catalog_item_id = ?1 ORDER BY updated_at DESC"
+                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                        lease_owner, lease_expires_at, last_error,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                 FROM postprocess_jobs WHERE catalog_item_id = ?1
+                 ORDER BY priority DESC, updated_at DESC"
             } else {
-                "SELECT id, module_id, COALESCE(catalog_item_id, ''), media_file_id, job_kind, status,
-                        inode_lock_checked, dry_run, detail_json, created_at, updated_at
-                 FROM postprocess_jobs ORDER BY updated_at DESC"
+                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                        lease_owner, lease_expires_at, last_error,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                 FROM postprocess_jobs
+                 ORDER BY priority DESC, updated_at DESC"
             };
             let mut stmt = conn
                 .prepare(sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PostprocessJobRow> {
-                let detail_s: String = row.get(8)?;
-                let created_s: String = row.get(9)?;
-                let updated_s: String = row.get(10)?;
-                Ok(PostprocessJobRow {
+            let parse_dt_opt = |s: Option<String>| -> Option<DateTime<Utc>> {
+                s.and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
+                    .map(|d| d.with_timezone(&Utc))
+            };
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PostprocessJobV2Row> {
+                let next_s: String = row.get(9)?;
+                let started_s: Option<String> = row.get(10)?;
+                let finished_s: Option<String> = row.get(11)?;
+                let lease_exp_s: Option<String> = row.get(13)?;
+                let detail_s: String = row.get(17)?;
+                let result_s: String = row.get(18)?;
+                let created_s: String = row.get(19)?;
+                let updated_s: String = row.get(20)?;
+                Ok(PostprocessJobV2Row {
                     id: row.get(0)?,
                     module_id: row.get(1)?,
                     catalog_item_id: row.get(2)?,
                     media_file_id: row.get(3)?,
                     job_kind: row.get(4)?,
                     status: row.get(5)?,
-                    inode_lock_checked: row.get::<_, i64>(6)? != 0,
-                    dry_run: row.get::<_, i64>(7)? != 0,
+                    priority: row.get(6)?,
+                    attempts: row.get(7)?,
+                    max_attempts: row.get(8)?,
+                    next_run_at: DateTime::parse_from_rfc3339(&next_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    started_at: parse_dt_opt(started_s),
+                    finished_at: parse_dt_opt(finished_s),
+                    lease_owner: row.get(12)?,
+                    lease_expires_at: parse_dt_opt(lease_exp_s),
+                    last_error: row.get(14)?,
+                    inode_lock_checked: row.get::<_, i64>(15)? != 0,
+                    dry_run: row.get::<_, i64>(16)? != 0,
                     detail_json: serde_json::from_str(&detail_s)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    result_json: serde_json::from_str(&result_s)
                         .unwrap_or_else(|_| serde_json::json!({})),
                     created_at: DateTime::parse_from_rfc3339(&created_s)
                         .map(|d| d.with_timezone(&Utc))

@@ -36,7 +36,8 @@ pub use webhook::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_bt::merkle::compute_piece_merkle_root;
+use monarr_bt::metainfo::{TorrentMetainfo, TorrentVersion};
 use monarr_clients::{is_strict_whitelist_tracker_domain, TransferRouter};
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
@@ -612,6 +613,7 @@ impl CrossSeedEngine {
         trigger_source: TriggerSource,
     ) -> Result<CrossSeedMatchReport> {
         let cfg = self.config_snapshot().await;
+        let dry_run = dry_run || cfg.dry_run;
         let meta = TorrentMetainfo::from_bytes(torrent_bytes)?;
         let tracker = meta
             .tracker_domain()
@@ -750,7 +752,12 @@ impl CrossSeedEngine {
         }
 
         let mut chosen_paths = plan.matched_paths.clone();
-        let piece_verified = if cfg.verify_pieces_before_inject && !meta.pieces_v1.is_empty() {
+        let has_v1_pieces = !meta.pieces_v1.is_empty();
+        let has_v2_pieces = meta.pieces_v1.is_empty()
+            && meta.protocol_version == TorrentVersion::V2
+            && (!meta.piece_layers.is_empty()
+                || meta.files.iter().any(|f| f.pieces_root.is_some()));
+        let piece_verified = if cfg.verify_pieces_before_inject && (has_v1_pieces || has_v2_pieces) {
             let _permit = self
                 .verify_sem
                 .clone()
@@ -768,7 +775,32 @@ impl CrossSeedEngine {
             for candidate_paths in attempts {
                 let meta_c = meta.clone();
                 let paths_c = candidate_paths.clone();
-                if !is_partial {
+                if has_v2_pieces {
+                    let res = tokio::task::spawn_blocking(move || {
+                        verify_v2_piece_layers(&meta_c, &paths_c, is_partial)
+                    })
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Internal(format!("BEP-52 piece verification task failed: {e}"))
+                    })?;
+                    match res {
+                        Ok((ok_pieces, total_pieces))
+                            if total_pieces > 0 && ok_pieces == total_pieces =>
+                        {
+                            verified_paths = Some(candidate_paths);
+                            break;
+                        }
+                        Ok((ok_pieces, total_pieces)) => {
+                            last_failure_reason = format!(
+                                "BEP-52 piece_layers verification failed ({ok_pieces}/{total_pieces} pieces matched)"
+                            );
+                        }
+                        Err(e) => {
+                            last_failure_reason =
+                                format!("BEP-52 piece_layers verification failed: {e}");
+                        }
+                    }
+                } else if !is_partial {
                     let concrete: Vec<PathBuf> = paths_c.iter().flatten().cloned().collect();
                     let res = tokio::task::spawn_blocking(move || {
                         meta_c.verify_pieces_against_paths(&concrete)
@@ -1253,8 +1285,8 @@ impl Module for CrossSeedEngine {
                                     }
                                 }
 
-                                debug!(title = %title, url = %redact_url_secrets(&download_url), "evaluating announced release for cross-seed");
-                                if let Err(e) = self.handle_announce_url_with_source(&download_url, false, TriggerSource::Announce).await {
+                                debug!(title = %title, url = %redact_url_secrets(&download_url), dry_run = cfg.dry_run, "evaluating announced release for cross-seed");
+                                if let Err(e) = self.handle_announce_url_with_source(&download_url, cfg.dry_run, TriggerSource::Announce).await {
                                     warn!(title = %title, error = %redact_embedded_urls(&e.to_string()), "announce-triggered cross-seed failed");
                                 }
                             }
@@ -1305,6 +1337,74 @@ impl Module for CrossSeedEngine {
         }
         Ok(())
     }
+}
+
+/// Verify BEP-52 v2-only `piece_layers` SHA-256 Merkle roots against matched files on disk.
+/// Supports both full and partial matches (skipping unmatched `None` files during partial verification).
+fn verify_v2_piece_layers(
+    meta: &TorrentMetainfo,
+    matched_paths: &[Option<PathBuf>],
+    is_partial: bool,
+) -> Result<(usize, usize)> {
+    use std::io::Read;
+
+    if matched_paths.len() != meta.files.len() {
+        return Err(MonarrError::Storage(format!(
+            "file count mismatch: expected {}, got {}",
+            meta.files.len(),
+            matched_paths.len()
+        )));
+    }
+    let piece_len = meta.piece_length as usize;
+    if piece_len == 0 {
+        return Err(MonarrError::Parse("invalid zero piece_length in BEP-52 torrent".into()));
+    }
+    let mut verified = 0usize;
+    let mut total = 0usize;
+    let mut buf = vec![0u8; piece_len];
+    for (idx, f) in meta.files.iter().enumerate() {
+        if f.is_padding || f.length == 0 {
+            continue;
+        }
+        let Some(ref path) = matched_paths[idx] else {
+            if !is_partial {
+                return Err(MonarrError::Storage(format!(
+                    "missing matched path for BEP-52 file '{}'",
+                    f.relative_path.display()
+                )));
+            }
+            continue;
+        };
+        let fs_meta = std::fs::metadata(path).map_err(|e| {
+            MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
+        })?;
+        if fs_meta.len() != f.length {
+            return Err(MonarrError::Storage(format!(
+                "size mismatch on '{}': expected {}, got {}",
+                path.display(),
+                f.length,
+                fs_meta.len()
+            )));
+        }
+        let layer = f.pieces_root.and_then(|r| meta.piece_layers.get(&r));
+        let file_pieces = f.length.div_ceil(meta.piece_length) as usize;
+        total += file_pieces;
+        let mut file = std::fs::File::open(path)?;
+        for p_i in 0..file_pieces {
+            let expected_read =
+                ((f.length - (p_i as u64 * meta.piece_length)) as usize).min(piece_len);
+            file.read_exact(&mut buf[..expected_read])?;
+            let got_root = compute_piece_merkle_root(&buf[..expected_read], piece_len);
+            if let Some(hashes) = layer {
+                if hashes.get(p_i) == Some(&got_root) {
+                    verified += 1;
+                }
+            } else if file_pieces == 1 && f.pieces_root == Some(got_root) {
+                verified += 1;
+            }
+        }
+    }
+    Ok((verified, total))
 }
 
 

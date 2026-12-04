@@ -1059,6 +1059,10 @@ impl PostProcessWorker {
         &self.admission
     }
 
+    pub fn wakeup_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
     pub fn memory_budget(&self) -> &ContainerMemoryBudget {
         self.memory_monitor.budget()
     }

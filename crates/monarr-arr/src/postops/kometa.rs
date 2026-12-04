@@ -4632,6 +4632,8 @@ pub struct CollectionsEngine {
     events: Option<EventBus>,
     metadata_provider: Option<Arc<dyn connectors::CollectionMetadataProvider>>,
     missing_adder: Option<Arc<dyn connectors::MissingMediaAdder>>,
+    external_builder_cfg: Arc<RwLock<connectors::ExternalBuilderConfig>>,
+    wakeup_notify: Arc<RwLock<Option<Arc<tokio::sync::Notify>>>>,
     compositor: overlays::OverlayCompositor,
 }
 
@@ -4655,7 +4657,46 @@ impl CollectionsEngine {
             events: None,
             metadata_provider: None,
             missing_adder: None,
+            external_builder_cfg: Arc::new(RwLock::new(connectors::ExternalBuilderConfig::default())),
+            wakeup_notify: Arc::new(RwLock::new(None)),
             compositor,
+        }
+    }
+
+    pub fn with_external_builder_config(self, ext_cfg: connectors::ExternalBuilderConfig) -> Self {
+        self.update_external_builder_config(ext_cfg);
+        self
+    }
+
+    pub fn update_external_builder_config(&self, ext_cfg: connectors::ExternalBuilderConfig) {
+        if let Ok(mut g) = self.external_builder_cfg.write() {
+            *g = ext_cfg;
+        }
+    }
+
+    pub fn current_external_builder_config(&self) -> connectors::ExternalBuilderConfig {
+        self.external_builder_cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn with_wakeup_notify(self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.set_wakeup_notify(notify);
+        self
+    }
+
+    pub fn set_wakeup_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        if let Ok(mut g) = self.wakeup_notify.write() {
+            *g = Some(notify);
+        }
+    }
+
+    fn notify_wakeup(&self) {
+        if let Ok(g) = self.wakeup_notify.read() {
+            if let Some(ref n) = *g {
+                n.notify_one();
+            }
         }
     }
 
@@ -5116,7 +5157,9 @@ impl CollectionsEngine {
                             desired_items.push(item.clone());
                         }
                     }
-                } else if rule.builder_type == "import_list" {
+                } else if rule.builder_type == "import_list"
+                    && rule.builder_config_json.get("provider").is_none()
+                {
                     if let Some(lid) = rule
                         .builder_config_json
                         .get("list_id")
@@ -5126,51 +5169,40 @@ impl CollectionsEngine {
                             let _ = prov.sync_import_list(lid).await;
                         }
                         let list_items = db::load_import_list_items(&self.db, lid).await?;
-                        let mut ext_to_cat: HashMap<(String, String), &CatalogItem> = HashMap::new();
-                        for it in &items {
-                            if it.kind == MediaKind::ChannelFeed && !rule.include_channel_feeds {
-                                continue;
-                            }
-                            if let Some(tid) = it.metadata_json.get("tmdb_id").and_then(Value::as_u64) {
-                                ext_to_cat.insert(("tmdb".into(), tid.to_string()), it);
-                            }
-                            if let Some(iid) = it.metadata_json.get("imdb_id").and_then(Value::as_str) {
-                                ext_to_cat.insert(("imdb".into(), iid.to_ascii_lowercase()), it);
-                            }
-                        }
-                        for er in &ext_ids {
-                            if let Some(it) = items.iter().find(|i| i.id == er.catalog_item_id) {
-                                if it.kind == MediaKind::ChannelFeed && !rule.include_channel_feeds {
-                                    continue;
-                                }
-                                let sch = match er.scheme {
-                                    ExternalIdScheme::Imdb => "imdb",
-                                    ExternalIdScheme::Tmdb => "tmdb",
-                                    ExternalIdScheme::Tvdb => "tvdb",
-                                    _ => continue,
-                                };
-                                ext_to_cat
-                                    .insert((sch.to_string(), er.value.to_ascii_lowercase()), it);
-                            }
-                        }
-                        for li in list_items {
-                            if let Some(it) = ext_to_cat.get(&(
-                                li.scheme.to_ascii_lowercase(),
-                                li.external_id.to_ascii_lowercase(),
-                            )) {
-                                desired_items.push((*it).clone());
-                            } else if pres.radarr_add_missing || pres.sonarr_add_missing {
-                                report.missing_candidates.push(connectors::ExternalMediaCandidate {
-                                    scheme: li.scheme,
-                                    external_id: li.external_id,
-                                    kind: MediaKind::parse(&li.kind).unwrap_or(target_kind),
-                                    title: li.title,
-                                    year: li.year,
-                                    rank: li.rank.unwrap_or(0).max(0) as usize,
-                                });
-                            }
-                        }
+                        let ext_cands: Vec<connectors::ExternalMediaCandidate> = list_items
+                            .into_iter()
+                            .map(|li| connectors::ExternalMediaCandidate {
+                                scheme: li.scheme,
+                                external_id: li.external_id,
+                                kind: MediaKind::parse(&li.kind).unwrap_or(target_kind),
+                                title: li.title,
+                                year: li.year,
+                                rank: li.rank.unwrap_or(0).max(0) as usize,
+                            })
+                            .collect();
+                        Self::match_external_candidates_to_catalog(
+                            &ext_cands,
+                            target_kind,
+                            rule.include_channel_feeds,
+                            &items,
+                            &ext_ids,
+                            &pres,
+                            &mut desired_items,
+                            &mut report.missing_candidates,
+                        );
                     }
+                } else if Self::is_external_list_builder(rule) {
+                    let ext_cands = self.fetch_external_builder_candidates(rule, target_kind).await?;
+                    Self::match_external_candidates_to_catalog(
+                        &ext_cands,
+                        target_kind,
+                        rule.include_channel_feeds,
+                        &items,
+                        &ext_ids,
+                        &pres,
+                        &mut desired_items,
+                        &mut report.missing_candidates,
+                    );
                 } else if matches!(
                     rule.builder_type.as_str(),
                     "tmdb_chart" | "tmdb_discover" | "tmdb_list"
@@ -5207,29 +5239,64 @@ impl CollectionsEngine {
                             }
                             _ => Vec::new(),
                         };
-                        for (idx, tid) in tmdb_ids.into_iter().enumerate() {
-                            let found = items.iter().find(|it| {
-                                (it.kind == target_kind)
-                                    && (it.metadata_json.get("tmdb_id").and_then(Value::as_u64)
-                                        == Some(tid)
-                                        || ext_ids.iter().any(|er| {
-                                            er.catalog_item_id == it.id
-                                                && er.scheme == ExternalIdScheme::Tmdb
-                                                && er.value == tid.to_string()
-                                        }))
-                            });
-                            if let Some(it) = found {
-                                desired_items.push(it.clone());
-                            } else if pres.radarr_add_missing || pres.sonarr_add_missing {
-                                report.missing_candidates.push(connectors::ExternalMediaCandidate {
-                                    scheme: "tmdb".to_string(),
-                                    external_id: tid.to_string(),
-                                    kind: target_kind,
-                                    title: String::new(),
-                                    year: None,
-                                    rank: idx + 1,
-                                });
-                            }
+                        let ext_cands: Vec<connectors::ExternalMediaCandidate> = tmdb_ids
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, tid)| connectors::ExternalMediaCandidate {
+                                scheme: "tmdb".to_string(),
+                                external_id: tid.to_string(),
+                                kind: target_kind,
+                                title: String::new(),
+                                year: None,
+                                rank: idx + 1,
+                            })
+                            .collect();
+                        Self::match_external_candidates_to_catalog(
+                            &ext_cands,
+                            target_kind,
+                            rule.include_channel_feeds,
+                            &items,
+                            &ext_ids,
+                            &pres,
+                            &mut desired_items,
+                            &mut report.missing_candidates,
+                        );
+                    } else {
+                        let ext_cfg = self.effective_external_builder_config(rule);
+                        if ext_cfg.tmdb_api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                            let client = connectors::ExternalBuilderClient::new(
+                                self.http_pool.clone(),
+                                ext_cfg,
+                            );
+                            let ext_cands = match rule.builder_type.as_str() {
+                                "tmdb_chart" => {
+                                    let chart = rule
+                                        .builder_config_json
+                                        .get("chart")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("popular");
+                                    client.fetch_tmdb_chart(target_kind, chart, 2).await?
+                                }
+                                "tmdb_list" => {
+                                    let lid = rule
+                                        .builder_config_json
+                                        .get("list_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    client.fetch_tmdb_list(lid).await?
+                                }
+                                _ => Vec::new(),
+                            };
+                            Self::match_external_candidates_to_catalog(
+                                &ext_cands,
+                                target_kind,
+                                rule.include_channel_feeds,
+                                &items,
+                                &ext_ids,
+                                &pres,
+                                &mut desired_items,
+                                &mut report.missing_candidates,
+                            );
                         }
                     }
                 }
@@ -5529,14 +5596,41 @@ impl Module for CollectionsEngine {
                     let cfg = self.current_cfg();
                     if let Some(ts) = last_event_at {
                         if ts.elapsed() >= Duration::from_secs(cfg.debounce_import_secs) {
-                            let count = pending_items.len();
-                            pending_items.clear();
+                            let drained_ids: Vec<String> = pending_items.drain().collect();
+                            let count = drained_ids.len();
                             last_event_at = None;
                             debug!(debounced_items = count, "kometa debounce window elapsed");
+                            if let Err(e) = self
+                                .enqueue_postprocess_sync_jobs(
+                                    cfg.dry_run,
+                                    "debounce_import",
+                                    cfg.apply_overlays,
+                                    &drained_ids,
+                                )
+                                .await
+                            {
+                                warn!(error = %e, "kometa debounce postprocess job enqueue failed");
+                            }
+                            if self.wakeup_notify.read().ok().and_then(|g| g.clone()).is_none() {
+                                if let Err(e) = self.evaluate_collections(None).await {
+                                    warn!(error = %e, "kometa debounce collection evaluation failed");
+                                }
+                            }
                         }
                     }
                     if let Ok(sched) = rules::KometaSchedule::parse(&cfg.schedule_cron) {
                         if sched.is_due_at(Utc::now()) {
+                            if let Err(e) = self
+                                .enqueue_postprocess_sync_jobs(
+                                    cfg.dry_run,
+                                    "cron_schedule",
+                                    cfg.apply_overlays,
+                                    &[],
+                                )
+                                .await
+                            {
+                                warn!(error = %e, "kometa scheduled postprocess job enqueue failed");
+                            }
                             if let Err(e) = self.evaluate_collections(None).await {
                                 warn!(error = %e, "kometa scheduled collection evaluation failed");
                             }
@@ -5544,6 +5638,325 @@ impl Module for CollectionsEngine {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl CollectionsEngine {
+    fn is_external_list_builder(rule: &db::KometaRuleRow) -> bool {
+        let prov = rule
+            .builder_config_json
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(rule.builder_type.as_str());
+        matches!(
+            prov,
+            "trakt_trending"
+                | "trakt_popular"
+                | "trakt_watched"
+                | "trakt_list"
+                | "trakt_userlist"
+                | "trakt_watchlist"
+                | "trakt"
+                | "imdb_list"
+                | "imdb_chart"
+                | "imdb_search"
+                | "imdb"
+                | "mdblist_list"
+                | "mdblist"
+                | "tautulli_popular"
+                | "tautulli_watched"
+                | "tautulli"
+        )
+    }
+
+    fn effective_external_builder_config(
+        &self,
+        rule: &db::KometaRuleRow,
+    ) -> connectors::ExternalBuilderConfig {
+        let mut cfg = self.current_external_builder_config();
+        let bc = &rule.builder_config_json;
+        let pick = |key: &str| {
+            bc.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        if let Some(v) = pick("tmdb_api_key") {
+            cfg.tmdb_api_key = Some(v);
+        }
+        if let Some(v) = pick("tmdb_base_url") {
+            cfg.tmdb_base_url = Some(v);
+        }
+        if let Some(v) = pick("trakt_client_id") {
+            cfg.trakt_client_id = Some(v);
+        }
+        if let Some(v) = pick("trakt_base_url") {
+            cfg.trakt_base_url = Some(v);
+        }
+        if let Some(v) = pick("mdblist_api_key") {
+            cfg.mdblist_api_key = Some(v);
+        }
+        if let Some(v) = pick("mdblist_base_url") {
+            cfg.mdblist_base_url = Some(v);
+        }
+        if let Some(v) = pick("imdb_base_url") {
+            cfg.imdb_base_url = Some(v);
+        }
+        if let Some(v) = pick("tautulli_url") {
+            cfg.tautulli_url = Some(v);
+        }
+        if let Some(v) = pick("tautulli_api_key") {
+            cfg.tautulli_api_key = Some(v);
+        }
+        if let Some(allow) = bc.get("allow_private_urls").and_then(Value::as_bool) {
+            cfg.allow_private_urls = allow;
+        }
+        cfg
+    }
+
+    async fn fetch_external_builder_candidates(
+        &self,
+        rule: &db::KometaRuleRow,
+        target_kind: MediaKind,
+    ) -> Result<Vec<connectors::ExternalMediaCandidate>> {
+        let provider = rule
+            .builder_config_json
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(rule.builder_type.as_str());
+        let ext_cfg = self.effective_external_builder_config(rule);
+        let client = connectors::ExternalBuilderClient::new(self.http_pool.clone(), ext_cfg);
+        let spec_val = rule
+            .builder_config_json
+            .get("spec")
+            .unwrap_or(&rule.builder_config_json);
+        let limit = spec_val
+            .as_u64()
+            .or_else(|| rule.builder_config_json.get("limit").and_then(Value::as_u64))
+            .map(|n| n as usize)
+            .unwrap_or(40);
+        let spec_str = spec_val
+            .as_str()
+            .or_else(|| rule.builder_config_json.get("list_id").and_then(Value::as_str))
+            .unwrap_or("");
+
+        match provider {
+            "trakt_trending" => client.fetch_trakt_chart(target_kind, "trending", limit).await,
+            "trakt_popular" => client.fetch_trakt_chart(target_kind, "popular", limit).await,
+            "trakt_watched" => client.fetch_trakt_chart(target_kind, "watched", limit).await,
+            "trakt" => {
+                let chart = rule
+                    .builder_config_json
+                    .get("chart")
+                    .and_then(Value::as_str)
+                    .unwrap_or("trending");
+                client.fetch_trakt_chart(target_kind, chart, limit).await
+            }
+            "trakt_list" | "trakt_userlist" | "trakt_watchlist" => {
+                let (user, slug) = if let Some(obj) = spec_val.as_object() {
+                    (
+                        obj.get("user")
+                            .or_else(|| obj.get("username"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("me"),
+                        obj.get("list")
+                            .or_else(|| obj.get("slug"))
+                            .and_then(Value::as_str),
+                    )
+                } else if let Some((u, s)) = spec_str.split_once('/') {
+                    (u.trim(), Some(s.trim()))
+                } else {
+                    (
+                        spec_str.trim(),
+                        if provider == "trakt_watchlist" {
+                            None
+                        } else {
+                            rule.builder_config_json.get("slug").and_then(Value::as_str)
+                        },
+                    )
+                };
+                client.fetch_trakt_user_list(user, slug, target_kind).await
+            }
+            "imdb_list" | "imdb_chart" | "imdb_search" | "imdb" => {
+                let chart_or_id = if spec_str.is_empty() {
+                    if target_kind == MediaKind::Tv {
+                        "top_shows"
+                    } else {
+                        "top_250"
+                    }
+                } else {
+                    spec_str
+                };
+                client
+                    .fetch_imdb_chart_or_list(chart_or_id, target_kind)
+                    .await
+            }
+            "mdblist_list" | "mdblist" => client.fetch_mdblist(spec_str).await,
+            "tautulli_popular" | "tautulli_watched" | "tautulli" => {
+                let days = spec_val
+                    .get("list_days")
+                    .or_else(|| rule.builder_config_json.get("days"))
+                    .and_then(Value::as_u64)
+                    .map(|d| d as u32)
+                    .unwrap_or(30);
+                let count = spec_val
+                    .get("list_size")
+                    .or_else(|| rule.builder_config_json.get("limit"))
+                    .and_then(Value::as_u64)
+                    .map(|c| c as usize)
+                    .unwrap_or(limit);
+                client
+                    .fetch_tautulli_most_watched(Some(&self.db), target_kind, days, count)
+                    .await
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_external_candidates_to_catalog(
+        candidates: &[connectors::ExternalMediaCandidate],
+        target_kind: MediaKind,
+        include_channel_feeds: bool,
+        items: &[CatalogItem],
+        ext_ids: &[monarr_core::ExternalIdRef],
+        pres: &rules::CollectionPresentationConfig,
+        desired_items: &mut Vec<CatalogItem>,
+        missing_candidates: &mut Vec<connectors::ExternalMediaCandidate>,
+    ) {
+        let mut ext_to_cat: HashMap<(String, String), &CatalogItem> = HashMap::new();
+        let mut by_id: HashMap<&str, &CatalogItem> = HashMap::new();
+        for it in items {
+            if it.kind == MediaKind::ChannelFeed && !include_channel_feeds {
+                continue;
+            }
+            by_id.insert(it.id.as_str(), it);
+            if it.kind != target_kind {
+                continue;
+            }
+            if let Some(tid) = it.metadata_json.get("tmdb_id").and_then(Value::as_u64) {
+                ext_to_cat.insert(("tmdb".into(), tid.to_string()), it);
+            }
+            if let Some(iid) = it.metadata_json.get("imdb_id").and_then(Value::as_str) {
+                ext_to_cat.insert(("imdb".into(), iid.to_ascii_lowercase()), it);
+            }
+            if let Some(tvdb) = it.metadata_json.get("tvdb_id").and_then(Value::as_u64) {
+                ext_to_cat.insert(("tvdb".into(), tvdb.to_string()), it);
+            }
+        }
+        for er in ext_ids {
+            if let Some(&it) = by_id.get(er.catalog_item_id.as_str()) {
+                if it.kind != target_kind {
+                    continue;
+                }
+                let sch = match er.scheme {
+                    ExternalIdScheme::Imdb => "imdb",
+                    ExternalIdScheme::Tmdb => "tmdb",
+                    ExternalIdScheme::Tvdb => "tvdb",
+                    _ => continue,
+                };
+                ext_to_cat.insert((sch.to_string(), er.value.to_ascii_lowercase()), it);
+            }
+        }
+
+        let mut seen_ids: HashSet<String> = desired_items.iter().map(|i| i.id.clone()).collect();
+        for cand in candidates {
+            let key = (
+                cand.scheme.to_ascii_lowercase(),
+                cand.external_id.to_ascii_lowercase(),
+            );
+            let matched = if cand.scheme.eq_ignore_ascii_case("catalog") {
+                by_id.get(cand.external_id.as_str()).copied()
+            } else {
+                ext_to_cat.get(&key).copied().or_else(|| {
+                    (!cand.title.is_empty()).then(|| {
+                        items.iter().find(|it| {
+                            it.kind == target_kind
+                                && it.title.eq_ignore_ascii_case(cand.title.trim())
+                                && (cand.year.is_none() || it.year == cand.year)
+                        })
+                    })?
+                })
+            };
+            if let Some(it) = matched {
+                if seen_ids.insert(it.id.clone()) {
+                    desired_items.push(it.clone());
+                }
+            } else if pres.radarr_add_missing || pres.sonarr_add_missing {
+                missing_candidates.push(cand.clone());
+            }
+        }
+    }
+
+    async fn enqueue_postprocess_sync_jobs(
+        &self,
+        dry_run: bool,
+        trigger: &str,
+        overlays_enabled: bool,
+        item_ids: &[String],
+    ) -> Result<()> {
+        let now = Utc::now();
+        let status = if dry_run { "planned" } else { "queued" }.to_string();
+        let mut jobs = vec![monarr_db::PostprocessJobV2Row {
+            id: "kometa:collection_sync".to_string(),
+            module_id: "collections".to_string(),
+            catalog_item_id: None,
+            media_file_id: None,
+            job_kind: "kometa_collection_sync".to_string(),
+            status: status.clone(),
+            priority: 40,
+            attempts: 0,
+            max_attempts: 3,
+            next_run_at: now,
+            started_at: None,
+            finished_at: None,
+            lease_owner: None,
+            lease_expires_at: None,
+            last_error: None,
+            inode_lock_checked: true,
+            dry_run,
+            detail_json: json!({
+                "trigger": trigger,
+                "catalog_item_ids": item_ids,
+            }),
+            result_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        }];
+        if overlays_enabled {
+            jobs.push(monarr_db::PostprocessJobV2Row {
+                id: "kometa:overlay_render".to_string(),
+                module_id: "collections".to_string(),
+                catalog_item_id: None,
+                media_file_id: None,
+                job_kind: "kometa_overlay_render".to_string(),
+                status,
+                priority: 30,
+                attempts: 0,
+                max_attempts: 3,
+                next_run_at: now,
+                started_at: None,
+                finished_at: None,
+                lease_owner: None,
+                lease_expires_at: None,
+                last_error: None,
+                inode_lock_checked: true,
+                dry_run,
+                detail_json: json!({
+                    "trigger": trigger,
+                    "catalog_item_ids": item_ids,
+                }),
+                result_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        self.db.insert_postprocess_jobs_v2_batch(&jobs).await?;
+        if !dry_run {
+            self.notify_wakeup();
         }
         Ok(())
     }

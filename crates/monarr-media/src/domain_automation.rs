@@ -2493,110 +2493,42 @@ impl MediaManager {
         };
         let rows = self.db.list_quality_profiles(Some(kind)).await?;
         let cf_rows = self.db.list_custom_formats(Some(kind)).await.unwrap_or_default();
-        let cf_id_by_key: HashMap<String, (u64, String)> = cf_rows
+        let parsed_cfs: Vec<(u64, CustomFormat)> = cf_rows
             .iter()
             .enumerate()
-            .flat_map(|(idx, r)| {
+            .map(|(idx, r)| {
                 let cid = r
                     .id
                     .rsplit(':')
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(idx as u64 + 1);
-                vec![
-                    (r.id.to_ascii_lowercase(), (cid, r.name.clone())),
-                    (r.name.to_ascii_lowercase(), (cid, r.name.clone())),
-                ]
+                let specs: Vec<CustomFormatSpecification> =
+                    serde_json::from_value(r.specs_json.clone()).unwrap_or_default();
+                let cf = CustomFormat {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    include_when_renaming: r.include_when_renaming,
+                    specifications: specs,
+                    default_score: None,
+                };
+                (cid, cf)
             })
             .collect();
+        let cf_refs: Vec<(u64, &CustomFormat)> =
+            parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rows.len());
         for (idx, row) in rows.iter().enumerate() {
             let pid = compat_quality_profile_id(&row.id, prefix, idx);
-            let qp: ArrQualityProfile =
-                serde_json::from_value(row.profile_json.clone())
-                    .unwrap_or_else(|_| ArrQualityProfile::preset(&row.name, kind));
-            let qid_for = |q: ArrQuality| match kind {
-                MediaKind::Movie => q.radarr_id(),
-                _ => q.sonarr_id(),
-            };
-            let items: Vec<Value> = qp
-                .items
-                .iter()
-                .map(|it| {
-                    if let Some(ref name) = it.name {
-                        let sub: Vec<Value> = it
-                            .items
-                            .iter()
-                            .map(|q| {
-                                json!({
-                                    "quality": { "id": qid_for(*q), "name": q.title() },
-                                    "items": [],
-                                    "allowed": it.allowed
-                                })
-                            })
-                            .collect();
-                        json!({
-                            "id": it.id,
-                            "name": name,
-                            "items": sub,
-                            "allowed": it.allowed,
-                        })
-                    } else {
-                        let q = it.quality.unwrap_or(ArrQuality::Unknown);
-                        json!({
-                            "quality": { "id": qid_for(q), "name": q.title() },
-                            "items": [],
-                            "allowed": it.allowed,
-                        })
-                    }
-                })
-                .collect();
-            let mut format_items: Vec<Value> = Vec::new();
-            let mut seen_cf_ids = HashSet::new();
-            for (k, score) in &qp.format_scores {
-                if let Some((cid, name)) = cf_id_by_key.get(&k.to_ascii_lowercase()) {
-                    if seen_cf_ids.insert(*cid) {
-                        format_items.push(json!({
-                            "format": cid,
-                            "name": name,
-                            "score": score,
-                        }));
-                    }
-                }
-            }
-            for (cidx, cf) in cf_rows.iter().enumerate() {
-                let cid = cf
-                    .id
-                    .rsplit(':')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(cidx as u64 + 1);
-                if seen_cf_ids.insert(cid) {
-                    let score = qp
-                        .format_scores
-                        .get(&cf.id)
-                        .or_else(|| qp.format_scores.get(&cf.name))
-                        .copied()
-                        .unwrap_or(0);
-                    format_items.push(json!({
-                        "format": cid,
-                        "name": cf.name,
-                        "score": score,
-                    }));
-                }
-            }
-            out.push(json!({
-                "id": pid,
-                "name": row.name,
-                "upgradeAllowed": qp.upgrade_allowed,
-                "cutoff": qp.cutoff_id,
-                "items": items,
-                "minFormatScore": qp.min_format_score,
-                "cutoffFormatScore": qp.cutoff_format_score,
-                "minUpgradeFormatScore": qp.min_upgrade_format_score,
-                "formatItems": format_items,
-            }));
+            let qp = ArrQualityProfile::from_canonical_or_legacy_json(
+                &row.profile_json,
+                &row.id,
+                &row.name,
+                kind,
+            )
+            .unwrap_or_else(|_| ArrQualityProfile::preset(&row.name, kind));
+            out.push(qp.to_arr_v3_json(pid, &cf_refs));
         }
         Ok(Value::Array(out))
     }
@@ -4359,9 +4291,17 @@ impl MediaManager {
                 verdict.reasons.join("; ")
             )));
         }
+        let roots = self.configured_media_roots(MediaKind::Movie);
+        if !crate::tv_automation::is_path_strictly_inside_roots(&mf.path, &roots) {
+            return Err(MonarrError::Policy(format!(
+                "refusing movie file delete outside configured media roots: '{}'",
+                mf.path.display()
+            )));
+        }
         if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
             let _ = tokio::fs::remove_file(&mf.path).await;
         }
+        let _ = self.db.remove_inode(&mf.path).await;
         self.db.delete_media_file(&mf.id).await?;
         if let Some(mut item) = self.db.get_catalog_item(&mf.catalog_item_id).await? {
             let _ = recompute_movie_status(&self.db, &mut item, Utc::now()).await?;
@@ -4413,10 +4353,19 @@ impl MediaManager {
                 .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
         });
         let verdict = build_safety_verdict(nlink, hnr_locked);
+        let roots = self.configured_media_roots(MediaKind::Movie);
+        let inside_roots = crate::tv_automation::is_path_strictly_inside_roots(&mf.path, &roots);
         if verdict.safe_to_delete_file {
+            if !inside_roots {
+                return Err(MonarrError::Policy(format!(
+                    "refusing movie file delete outside configured media roots: '{}'",
+                    mf.path.display()
+                )));
+            }
             if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
                 let _ = tokio::fs::remove_file(&mf.path).await;
             }
+            let _ = self.db.remove_inode(&mf.path).await;
             self.db.delete_media_file(&mf.id).await?;
         } else {
             self.db.mark_media_file_superseded(&mf.id).await?;

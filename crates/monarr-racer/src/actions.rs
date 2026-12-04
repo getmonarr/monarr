@@ -571,10 +571,53 @@ impl ActionExecutor {
                     serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
                 });
                 if job.dry_run {
+                    if channel_ids.is_empty() && webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                        return Ok(Some("would post direct webhook".to_string()));
+                    }
                     return Ok(Some(format!(
                         "would dispatch webhook to {} channels",
                         channel_ids.len()
                     )));
+                }
+                let has_direct_url = webhook_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty());
+                if channel_ids.is_empty() && has_direct_url {
+                    let url_raw = webhook_url.expect("checked non-empty");
+                    let url = validate_http_url(&url_raw, allow_private_url)?;
+                    let body = payload_override.unwrap_or_else(|| {
+                        json!({
+                            "announce_id": job.announce_id,
+                            "tracker": job.tracker_key,
+                            "title": job.announce.title,
+                            "size_bytes": job.announce.size_bytes,
+                            "filter_name": job.filter_name,
+                            "is_freeleech": job.announce.is_freeleech,
+                        })
+                    });
+                    let serialized = serde_json::to_vec(&body)
+                        .map_err(|e| MonarrError::Parse(e.to_string()))?;
+                    if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+                        return Err(MonarrError::Policy("webhook body > 64 KiB".into()));
+                    }
+                    let resp = self
+                        .deps
+                        .http
+                        .no_redirect()
+                        .post(url)
+                        .timeout(Duration::from_secs(10))
+                        .header("Content-Type", "application/json")
+                        .body(serialized)
+                        .send()
+                        .await
+                        .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
+                    if !resp.status().is_success() {
+                        return Err(MonarrError::Network(format!(
+                            "webhook HTTP {}",
+                            resp.status()
+                        )));
+                    }
+                    return Ok(Some("posted direct webhook".to_string()));
                 }
                 if let Some(ref sink) = self.deps.notification_sink {
                     sink.dispatch_webhook(RacerWebhookDispatch {
@@ -609,12 +652,10 @@ impl ActionExecutor {
                     if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
                         return Err(MonarrError::Policy("webhook body > 64 KiB".into()));
                     }
-                    let client = if allow_private_url {
-                        self.deps.http.no_proxy()
-                    } else {
-                        self.deps.http.standard()
-                    };
-                    let resp = client
+                    let resp = self
+                        .deps
+                        .http
+                        .no_redirect()
                         .post(url)
                         .timeout(Duration::from_secs(10))
                         .header("Content-Type", "application/json")
@@ -852,5 +893,94 @@ impl ActionPipeline {
 
     pub fn executor(&self) -> &ActionExecutor {
         &self.executor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct StubSink(Arc<AtomicUsize>);
+    #[async_trait]
+    impl RacerNotificationSink for StubSink {
+        async fn dispatch_webhook(&self, _req: RacerWebhookDispatch) -> Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_webhook_url_fires_http_post_when_channel_ids_empty_even_with_sink() {
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&direct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let db = Arc::new(monarr_db::Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(db));
+        let deps = ActionExecutionDeps {
+            http: HttpClientPool::new().unwrap(),
+            store: Some(store),
+            notification_sink: Some(Arc::new(StubSink(Arc::clone(&sink_hits)))),
+            ..Default::default()
+        };
+        let exec = ActionExecutor::new(deps);
+        let row = RacerActionRow {
+            id: "act-wh-1".into(),
+            filter_id: "f-1".into(),
+            name: "Direct Webhook".into(),
+            action_type: "webhook".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({
+                "channel_ids": [],
+                "webhook_url": format!("http://{addr}/hook"),
+                "allow_private_url": true,
+            }),
+            updated_at: Utc::now(),
+        };
+        let job = ActionJob {
+            announce_id: "ann-1".into(),
+            filter_id: "f-1".into(),
+            filter_name: "Movies".into(),
+            tracker_key: "ptp".into(),
+            announce: IrcAnnounce {
+                tracker: "ptp".into(),
+                title: "Movie.2025.1080p".into(),
+                download_url: "irc://ptp/torrent/1".into(),
+                size_bytes: 1000,
+                is_freeleech: false,
+                metadata: None,
+            },
+            actions: vec![row],
+            dry_run: false,
+        };
+
+        let summary = exec.execute_job(job).await;
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].status, "succeeded");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }
