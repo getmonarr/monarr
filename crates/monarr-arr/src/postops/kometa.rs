@@ -3887,6 +3887,15 @@ pub mod overlays {
             })
         }
 
+        /// Construct without touching the filesystem until `write_atomic` is called,
+        /// safe for `--read-only` root filesystems prior to `.with_originals_dir(...)`.
+        pub fn new_lazy(dir: PathBuf, max_mb: u64) -> Self {
+            Self {
+                dir,
+                max_bytes: max_mb.max(16) * 1024 * 1024,
+            }
+        }
+
         pub fn dir(&self) -> &Path {
             &self.dir
         }
@@ -3916,6 +3925,12 @@ pub mod overlays {
                 .ok_or_else(|| MonarrError::Parse("refusing to backup invalid poster bytes".into()))?;
             let _ = ct;
             let target = self.resolve_path(rel_path)?;
+            std::fs::create_dir_all(&self.dir).map_err(|e| {
+                MonarrError::Storage(format!(
+                    "failed to create overlay originals dir '{}': {e}",
+                    self.dir.display()
+                ))
+            })?;
             let tmp = self.dir.join(format!(".tmp-{}", Uuid::new_v4()));
             std::fs::write(&tmp, bytes)?;
             std::fs::rename(&tmp, &target)?;
@@ -4642,11 +4657,7 @@ impl CollectionsEngine {
         let http_pool = HttpClientPool::default();
         let http = http_pool.standard().clone();
         let originals_dir = std::env::temp_dir().join("monarr-kometa-originals");
-        let originals = overlays::OverlayOriginalsStore::new(originals_dir, cfg.originals_max_mb)
-            .unwrap_or_else(|_| {
-                overlays::OverlayOriginalsStore::new(PathBuf::from("/tmp/monarr-kometa-originals"), 64)
-                    .expect("fallback originals dir")
-            });
+        let originals = overlays::OverlayOriginalsStore::new_lazy(originals_dir, cfg.originals_max_mb);
         let admission = SharedAdmissionController::detect();
         let compositor = overlays::OverlayCompositor::new(originals, admission);
         Self {
