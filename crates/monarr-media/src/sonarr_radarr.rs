@@ -3,20 +3,26 @@ use chrono::{DateTime, Duration, Utc};
 #[cfg(feature = "movies")]
 use monarr_arr::domains::radarr::{MovieStatusType, RadarrDomain, RadarrMovieMeta};
 #[cfg(feature = "tv")]
-use monarr_arr::domains::sonarr::{RenamePreviewItem, SonarrDomain, SonarrSeriesMeta};
+use monarr_arr::domains::sonarr::{
+    RenamePreviewItem, SeriesType, SonarrDomain, SonarrSeriesMeta,
+};
 use monarr_core::config::ArrSourceConfig;
 use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, MediaKind,
-    MonarrError, NodeStatus, ReleaseCandidate, Result, SearchQuery, TransferBackend,
+    MonarrError, MonarrEvent, NodeStatus, ReleaseCandidate, Result, SearchQuery, TransferBackend,
 };
 use monarr_db::{
     BlocklistEntryRow, CustomFormatRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow,
     MediaFileEntry, MovieCollectionRow, QualityDefinitionRow, QualityProfileRow, ReleaseProfileRow,
 };
 use monarr_scoring::{
-    parse_episode_title, parse_movie_title, ArrQuality, ArrQualityProfile, CustomFormat,
-    DelayProfile, DownloadRejection, QualityDefinition, QualityModel, RadarrNamingConfig,
-    ReleaseProfile, Revision, SonarrNamingConfig, UpgradableSpecification,
+    build_sonarr_episode_path_with_mediainfo, calculate_matching_custom_formats,
+    custom_format_names_for_renaming, list_canonical_custom_formats, normalize_search_title,
+    parse_episode_title, parse_movie_title, resolve_quality_profile_identifier, ArrQuality,
+    ArrQualityProfile, CustomFormat, CustomFormatInput, DelayProfile, DownloadRejection,
+    IndexerFlags, MediaInfoTokens, QualityDefinition, QualityModel, RadarrNamingConfig,
+    ReleaseProfile, ReleaseType, Revision, SonarrNamingConfig, SonarrRenameContext,
+    UpgradableSpecification,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
@@ -75,8 +81,13 @@ impl MediaManager {
             .iter()
             .find(|p| p.name.to_ascii_lowercase() == target || p.id.to_ascii_lowercase() == target)
         {
-            serde_json::from_value::<ArrQualityProfile>(row.profile_json.clone())
-                .unwrap_or_else(|_| ArrQualityProfile::preset(profile_name, kind))
+            ArrQualityProfile::from_canonical_or_legacy_json(
+                &row.profile_json,
+                &row.id,
+                &row.name,
+                kind,
+            )
+            .unwrap_or_else(|_| ArrQualityProfile::preset(profile_name, kind))
         } else {
             ArrQualityProfile::preset(profile_name, kind)
         };
@@ -96,26 +107,40 @@ impl MediaManager {
         kind: MediaKind,
         profile_name: &str,
     ) -> ArrQualityProfile {
-        let profiles = self.db.list_quality_profiles(Some(kind)).await.unwrap_or_default();
+        let mut qp = match resolve_quality_profile_identifier(&self.db, kind, profile_name).await {
+            Ok(Some(row)) => row.profile,
+            _ => ArrQualityProfile::preset(profile_name, kind),
+        };
         let def_rows = self.db.list_quality_definitions(kind).await.unwrap_or_default();
-        Self::resolve_arr_quality_profile_from_rows(kind, profile_name, &profiles, &def_rows)
+        if !def_rows.is_empty() {
+            let defs: Vec<QualityDefinition> = def_rows
+                .into_iter()
+                .map(|r| quality_def_row_to_scoring(r, kind))
+                .collect();
+            qp.apply_quality_definitions(&defs);
+        }
+        qp
     }
 
     pub async fn load_custom_formats_for(&self, kind: MediaKind) -> Vec<CustomFormat> {
+        if let Ok(rows) = list_canonical_custom_formats(&self.db, Some(kind)).await {
+            return rows.into_iter().map(|r| r.to_custom_format()).collect();
+        }
         self.db
             .list_custom_formats(Some(kind))
             .await
             .unwrap_or_default()
             .into_iter()
             .filter_map(|row| {
-                let specs = serde_json::from_value(row.specs_json).ok()?;
-                Some(CustomFormat {
-                    id: row.id,
-                    name: row.name,
-                    include_when_renaming: row.include_when_renaming,
-                    specifications: specs,
-                    default_score: None,
-                })
+                let raw = json!({
+                    "id": row.id,
+                    "name": row.name,
+                    "include_when_renaming": row.include_when_renaming,
+                    "specifications": row.specs_json,
+                });
+                CustomFormat::from_canonical_or_arr_json(&raw, kind)
+                    .ok()
+                    .map(|c| c.format)
             })
             .collect()
     }
@@ -725,22 +750,32 @@ impl MediaManager {
                 )));
             }
             let target_pid = qp_id as u64;
-            let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
-            let matched = profiles
-                .iter()
-                .enumerate()
-                .find(|(idx, p)| {
-                    crate::domain_automation::compat_quality_profile_id(&p.id, "radarr:", *idx)
-                        == target_pid
-                        || p.id == target_pid.to_string()
-                        || p.profile_json.get("id").and_then(Value::as_u64) == Some(target_pid)
-                })
-                .map(|(_, p)| p)
-                .ok_or_else(|| {
-                    MonarrError::NotFound(format!("movie quality profile {qp_id} not found"))
-                })?;
-            if item.quality_profile != matched.name {
-                item.quality_profile = matched.name.clone();
+            let resolved_name = if let Ok(Some(row)) = resolve_quality_profile_identifier(
+                &self.db,
+                MediaKind::Movie,
+                &target_pid.to_string(),
+            )
+            .await
+            {
+                row.name
+            } else {
+                let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
+                profiles
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, p)| {
+                        crate::domain_automation::compat_quality_profile_id(&p.id, "radarr:", *idx)
+                            == target_pid
+                            || p.id == target_pid.to_string()
+                            || p.profile_json.get("id").and_then(Value::as_u64) == Some(target_pid)
+                    })
+                    .map(|(_, p)| p.name.clone())
+                    .ok_or_else(|| {
+                        MonarrError::NotFound(format!("movie quality profile {qp_id} not found"))
+                    })?
+            };
+            if item.quality_profile != resolved_name {
+                item.quality_profile = resolved_name;
                 changed = true;
             }
         }
@@ -1040,7 +1075,15 @@ impl MediaManager {
                 let f = row.media_file;
                 let profile = row
                     .profile_json
-                    .and_then(|pj| serde_json::from_value::<ArrQualityProfile>(pj).ok())
+                    .and_then(|pj| {
+                        ArrQualityProfile::from_canonical_or_legacy_json(
+                            &pj,
+                            &m.quality_profile,
+                            &m.quality_profile,
+                            MediaKind::Movie,
+                        )
+                        .ok()
+                    })
                     .unwrap_or_else(|| ArrQualityProfile::preset(&m.quality_profile, MediaKind::Movie));
                 let parsed = parse_movie_title(&f.path.to_string_lossy());
                 let qm = row
@@ -1249,6 +1292,31 @@ impl MediaManager {
         let nodes = self.db.list_catalog_nodes(item_id).await?;
         let tv_naming = self.load_sonarr_naming().await;
         let mv_naming = self.load_radarr_naming().await;
+        let custom_formats = self.load_custom_formats_for(item.kind).await;
+
+        #[cfg(feature = "tv")]
+        let (tv_use_scene, scene_mappings) = if item.kind == MediaKind::Tv {
+            let meta = SonarrSeriesMeta::from_catalog_item(&item);
+            let tvdb_id = match meta.tvdb_id {
+                Some(id) => Some(id),
+                None => self
+                    .db
+                    .list_external_ids(item_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|e| e.scheme == ExternalIdScheme::Tvdb)
+                    .and_then(|e| e.value.parse::<u64>().ok()),
+            };
+            let sms = self
+                .db
+                .list_scene_mappings(tvdb_id)
+                .await
+                .unwrap_or_default();
+            (meta.use_scene_numbering, sms)
+        } else {
+            (false, Vec::new())
+        };
 
         let file_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
@@ -1269,17 +1337,74 @@ impl MediaManager {
             });
             let safety = build_safety_verdict(nlink, hnr_locked);
             let det = details.iter().find(|d| d.media_file_id == f.id);
-            let cfs: Vec<String> = det
-                .and_then(|d| d.custom_formats_json.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
             let release_hint = det
                 .and_then(|d| d.scene_name.as_deref())
                 .unwrap_or_else(|| f.path.to_str().unwrap_or(""));
+
+            let rename_cf_names: Vec<String> = if custom_formats.is_empty() {
+                det.and_then(|d| d.custom_formats_json.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                let parsed_q = det
+                    .and_then(|d| {
+                        serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok()
+                    })
+                    .unwrap_or_else(|| {
+                        if item.kind == MediaKind::Movie {
+                            parse_movie_title(release_hint).quality
+                        } else {
+                            parse_episode_title(release_hint).quality
+                        }
+                    });
+                let parsed_ep = parse_episode_title(release_hint);
+                let parsed_mv = parse_movie_title(release_hint);
+                let cf_input = CustomFormatInput {
+                    release_title: release_hint.to_string(),
+                    release_group: det.and_then(|d| d.release_group.clone()).or_else(|| {
+                        if item.kind == MediaKind::Movie {
+                            parsed_mv.release_group.clone()
+                        } else {
+                            parsed_ep.release_group.clone()
+                        }
+                    }),
+                    quality: parsed_q,
+                    edition: det
+                        .and_then(|d| d.edition.clone())
+                        .or(parsed_mv.edition.clone()),
+                    languages: if item.kind == MediaKind::Movie {
+                        parsed_mv.languages
+                    } else {
+                        parsed_ep.languages
+                    },
+                    original_language: None,
+                    indexer_flags: IndexerFlags::default(),
+                    size_bytes: f.size_bytes,
+                    release_type: if item.kind == MediaKind::Movie {
+                        ReleaseType::Unknown
+                    } else {
+                        parsed_ep.release_type
+                    },
+                    year: parsed_mv.year,
+                };
+                let matched_cfs = calculate_matching_custom_formats(&custom_formats, &cf_input);
+                custom_format_names_for_renaming(matched_cfs.iter().copied())
+            };
+
+            let mediainfo = match self.get_media_file_mediainfo(&f.id).await {
+                Ok(Some((summary, _, _))) => Some(summary),
+                _ if f.path.exists() => self
+                    .probe_and_cache_mediainfo(&f.id, &item.id, item.kind, &f.path, None)
+                    .await
+                    .ok(),
+                _ => None,
+            };
+            #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
+            let mi_tokens = mediainfo.as_ref().map(MediaInfoTokens::from_summary);
 
             let proposed = match item.kind {
                 #[cfg(feature = "tv")]
@@ -1294,33 +1419,39 @@ impl MediaManager {
                         })
                         .unwrap_or_else(|| {
                             let parsed = parse_episode_title(release_hint);
-                            let ids =
-                                SonarrDomain::resolve_file_to_episodes(&parsed, &nodes, &[], false);
+                            let ids = SonarrDomain::resolve_file_to_episodes(
+                                &parsed,
+                                &nodes,
+                                &scene_mappings,
+                                tv_use_scene,
+                            );
                             nodes
                                 .iter()
                                 .filter(|n| ids.contains(&n.id))
                                 .cloned()
                                 .collect()
                         });
-                    SonarrDomain::plan_sonarr_import_path(
+                    plan_sonarr_import_path_with_mediainfo(
                         &item,
                         &target_eps,
                         &f.path,
                         &tv_naming,
                         release_hint,
-                        &cfs,
+                        &rename_cf_names,
+                        mi_tokens.as_ref(),
                     )
                 }
                 #[cfg(feature = "movies")]
-                MediaKind::Movie => RadarrDomain::plan_radarr_import_path(
+                MediaKind::Movie => RadarrDomain::plan_radarr_import_path_with_mediainfo(
                     &item,
                     &f.path,
                     &mv_naming,
                     release_hint,
-                    &cfs,
+                    &rename_cf_names,
+                    mediainfo.as_ref(),
                 ),
                 _ => {
-                    let _ = (&tv_naming, &mv_naming, &nodes);
+                    let _ = (&tv_naming, &mv_naming, &nodes, &rename_cf_names, &mediainfo);
                     f.path.clone()
                 }
             };
@@ -1412,10 +1543,25 @@ impl MediaManager {
             }
             tokio::fs::rename(&cur, &prop).await?;
             let _ = self.db.update_media_file_path(&mf_id, &prop).await?;
+            let cur_clone = cur.clone();
+            let prop_clone = prop.clone();
+            let sidecars_moved = tokio::task::spawn_blocking(move || {
+                rename_sidecars_for_media_file_sync(&cur_clone, &prop_clone)
+            })
+            .await
+            .unwrap_or_default();
+            self.events.publish(MonarrEvent::FileRenamed {
+                catalog_item_id: item_id.to_string(),
+                media_file_id: mf_id.clone(),
+                old_path: cur.to_string_lossy().to_string(),
+                new_path: prop.to_string_lossy().to_string(),
+                at: Utc::now(),
+            });
             renamed.push(json!({
                 "media_file_id": mf_id,
                 "from": cur,
                 "to": prop,
+                "sidecars_renamed": sidecars_moved.len(),
                 "dry_run": false,
             }));
         }
@@ -1469,7 +1615,8 @@ impl MediaManager {
                 ) {
                     cf_name_map.insert(id, name.to_string());
                 }
-                if let Some(cf) = CustomFormat::from_arr_or_trash_json(cf_val, is_movie) {
+                if let Ok(ccf) = CustomFormat::from_canonical_or_arr_json(cf_val, kind) {
+                    let cf = ccf.format;
                     let id = format!("{}:{}", src.id, cf.id);
                     cf_batch.push(CustomFormatRow {
                         id,
@@ -1488,16 +1635,33 @@ impl MediaManager {
             let qp_batch: Vec<QualityProfileRow> = arr
                 .iter()
                 .filter_map(|qp_val| {
-                    ArrQualityProfile::from_arr_v3_json(qp_val, kind, &cf_name_map, &src.id).map(
-                        |qp| QualityProfileRow {
+                    ArrQualityProfile::from_arr_v3_json(qp_val, kind, &cf_name_map, &src.id)
+                        .or_else(|| {
+                            let raw_id = qp_val
+                                .get("id")
+                                .and_then(Value::as_u64)
+                                .map(|n| format!("{}:{n}", src.id))
+                                .unwrap_or_default();
+                            let raw_name = qp_val
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Default");
+                            ArrQualityProfile::from_canonical_or_legacy_json(
+                                qp_val,
+                                &raw_id,
+                                raw_name,
+                                kind,
+                            )
+                            .ok()
+                        })
+                        .map(|qp| QualityProfileRow {
                             id: qp.id.clone(),
                             name: qp.name.clone(),
                             kind,
                             source_app: Some(src.id.clone()),
                             profile_json: serde_json::to_value(&qp).unwrap_or_default(),
                             updated_at: now,
-                        },
-                    )
+                        })
                 })
                 .collect();
             self.db.upsert_quality_profiles_batch(&qp_batch).await?;
@@ -2153,140 +2317,170 @@ impl MediaManager {
         source_info_hash: Option<String>,
         explicit_node_ids: &[String],
     ) -> Result<crate::MediaImportResult> {
-        let item =
+        let mut item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
+
+        #[cfg(feature = "movies")]
+        if item.kind == MediaKind::Movie {
+            return Box::pin(self.import_movie_file_canonical(
+                item_id,
+                source_path,
+                release_title,
+                source_info_hash,
+                None,
+            ))
+            .await;
+        }
+
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
-        let nodes = self.db.list_catalog_nodes(item_id).await?;
+        let mut nodes = self.db.list_catalog_nodes(item_id).await?;
         let profile = self
             .resolve_arr_quality_profile(item.kind, &item.quality_profile)
             .await;
         let custom_formats = self.load_custom_formats_for(item.kind).await;
+        let mediainfo = if item.kind == MediaKind::Tv {
+            let ffprobe_bin = self.media_cfg().ffprobe_bin;
+            crate::tv_automation::probe_mediainfo_file(source_path, &ffprobe_bin, None)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
+        let mi_tokens = mediainfo.as_ref().map(MediaInfoTokens::from_summary);
 
-        let (resolved_nodes, qm, cf_names, cf_score, release_group, edition, langs_json) =
-            match item.kind {
-                #[cfg(feature = "tv")]
-                MediaKind::Tv => {
-                    let parsed = parse_episode_title(release_title);
-                    let matched_ids = if explicit_node_ids.is_empty() {
-                        SonarrDomain::resolve_file_to_episodes(&parsed, &nodes, &[], false)
-                    } else {
-                        // For a season pack with multiple files, narrow to the file's own episode(s) if possible
-                        let by_file =
-                            SonarrDomain::resolve_file_to_episodes(&parsed, &nodes, &[], false);
-                        if by_file.is_empty() {
-                            explicit_node_ids.to_vec()
-                        } else {
-                            by_file
-                        }
-                    };
-                    let target_eps: Vec<CatalogNode> = nodes
-                        .iter()
-                        .filter(|n| matched_ids.contains(&n.id))
-                        .cloned()
-                        .collect();
-                    let naming = self.load_sonarr_naming().await;
-                    let cf_input = monarr_scoring::CustomFormatInput {
-                        release_title: release_title.to_string(),
-                        release_group: parsed.release_group.clone(),
-                        quality: parsed.quality.clone(),
-                        edition: None,
-                        languages: parsed.languages.clone(),
-                        original_language: None,
-                        indexer_flags: monarr_scoring::IndexerFlags::default(),
-                        size_bytes: std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0),
-                        release_type: parsed.release_type,
-                        year: None,
-                    };
-                    let matched_cfs = monarr_scoring::calculate_matching_custom_formats(
-                        &custom_formats,
-                        &cf_input,
+        let (
+            resolved_nodes,
+            qm,
+            cf_names,
+            cf_score,
+            release_group,
+            edition,
+            langs_json,
+            planned_dest,
+            season_ep_opt,
+        ) = match item.kind {
+            #[cfg(feature = "tv")]
+            MediaKind::Tv => {
+                let meta = SonarrSeriesMeta::from_catalog_item(&item);
+                let tvdb_id = match meta.tvdb_id {
+                    Some(id) => Some(id),
+                    None => self
+                        .db
+                        .list_external_ids(item_id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|e| e.scheme == ExternalIdScheme::Tvdb)
+                        .and_then(|e| e.value.parse::<u64>().ok()),
+                };
+                let scene_mappings = self
+                    .db
+                    .list_scene_mappings(tvdb_id)
+                    .await
+                    .unwrap_or_default();
+                let parsed = parse_episode_title(release_title);
+                let matched_ids = if explicit_node_ids.is_empty() {
+                    SonarrDomain::resolve_file_to_episodes(
+                        &parsed,
+                        &nodes,
+                        &scene_mappings,
+                        meta.use_scene_numbering,
+                    )
+                } else {
+                    // For a season pack with multiple files, narrow to the file's own episode(s) if possible
+                    let by_file = SonarrDomain::resolve_file_to_episodes(
+                        &parsed,
+                        &nodes,
+                        &scene_mappings,
+                        meta.use_scene_numbering,
                     );
-                    let cf_score = profile.calculate_custom_format_score(&matched_cfs);
-                    let cf_names: Vec<String> = matched_cfs
+                    if by_file.is_empty() {
+                        explicit_node_ids.to_vec()
+                    } else {
+                        by_file
+                    }
+                };
+                let target_eps: Vec<CatalogNode> = nodes
+                    .iter()
+                    .filter(|n| matched_ids.contains(&n.id))
+                    .cloned()
+                    .collect();
+                let season_opt = target_eps
+                    .first()
+                    .and_then(|n| n.index_number)
+                    .or_else(|| parsed.season_numbers.first().copied());
+                let episode_opt = target_eps
+                    .first()
+                    .and_then(|n| n.secondary_index)
+                    .or_else(|| parsed.episode_numbers.first().copied());
+                let naming = self.load_sonarr_naming().await;
+                let cf_input = CustomFormatInput {
+                    release_title: release_title.to_string(),
+                    release_group: parsed.release_group.clone(),
+                    quality: parsed.quality.clone(),
+                    edition: None,
+                    languages: parsed.languages.clone(),
+                    original_language: None,
+                    indexer_flags: IndexerFlags::default(),
+                    size_bytes: std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0),
+                    release_type: parsed.release_type,
+                    year: None,
+                };
+                let matched_cfs = calculate_matching_custom_formats(&custom_formats, &cf_input);
+                let cf_score = profile.calculate_custom_format_score(&matched_cfs);
+                let rename_cf_names = custom_format_names_for_renaming(matched_cfs.iter().copied());
+                let dest = plan_sonarr_import_path_with_mediainfo(
+                    &item,
+                    &target_eps,
+                    source_path,
+                    &naming,
+                    release_title,
+                    &rename_cf_names,
+                    mi_tokens.as_ref(),
+                );
+                (
+                    matched_ids,
+                    parsed.quality,
+                    matched_cfs
                         .iter()
-                        .filter(|c| c.include_when_renaming)
                         .map(|c| c.name.clone())
-                        .collect();
-                    let dest = if target_eps.is_empty() {
-                        let _ = naming;
-                        PathBuf::new()
-                    } else {
-                        SonarrDomain::plan_sonarr_import_path(
-                            &item,
-                            &target_eps,
-                            source_path,
-                            &naming,
-                            release_title,
-                            &cf_names,
-                        )
-                    };
-                    let _ = dest;
-                    (
-                        matched_ids,
-                        parsed.quality,
-                        matched_cfs
-                            .iter()
-                            .map(|c| c.name.clone())
-                            .collect::<Vec<_>>(),
-                        cf_score,
-                        parsed.release_group,
-                        None,
-                        serde_json::to_value(&parsed.languages).unwrap_or_default(),
-                    )
-                }
-                #[cfg(feature = "movies")]
-                MediaKind::Movie => {
-                    let parsed = parse_movie_title(release_title);
-                    let cf_input = monarr_scoring::CustomFormatInput {
-                        release_title: release_title.to_string(),
-                        release_group: parsed.release_group.clone(),
-                        quality: parsed.quality.clone(),
-                        edition: parsed.edition.clone(),
-                        languages: parsed.languages.clone(),
-                        original_language: None,
-                        indexer_flags: monarr_scoring::IndexerFlags::default(),
-                        size_bytes: std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0),
-                        release_type: monarr_scoring::ReleaseType::Unknown,
-                        year: parsed.year,
-                    };
-                    let matched_cfs = monarr_scoring::calculate_matching_custom_formats(
-                        &custom_formats,
-                        &cf_input,
-                    );
-                    let cf_score = profile.calculate_custom_format_score(&matched_cfs);
-                    (
-                        Vec::new(),
-                        parsed.quality,
-                        matched_cfs
-                            .iter()
-                            .map(|c| c.name.clone())
-                            .collect::<Vec<_>>(),
-                        cf_score,
-                        parsed.release_group,
-                        parsed.edition,
-                        serde_json::to_value(&parsed.languages).unwrap_or_default(),
-                    )
-                }
-                _ => (
-                    explicit_node_ids.to_vec(),
-                    QualityModel::default(),
-                    Vec::new(),
-                    0,
+                        .collect::<Vec<_>>(),
+                    cf_score,
+                    parsed.release_group,
                     None,
-                    None,
-                    json!([]),
-                ),
-            };
+                    serde_json::to_value(&parsed.languages).unwrap_or_default(),
+                    Some(dest),
+                    Some((season_opt, episode_opt)),
+                )
+            }
+            _ => (
+                explicit_node_ids.to_vec(),
+                QualityModel::default(),
+                Vec::new(),
+                0,
+                None,
+                None,
+                json!([]),
+                None,
+                None,
+            ),
+        };
 
-        // Execute atomic hardlink/copy import via core method
+        // Execute atomic hardlink/copy import via core method using the computed destination path.
         let mut res = self
-            .import_file_for_item(
+            .import_file_core(
                 item_id,
                 source_path,
                 release_title,
                 source_info_hash.clone(),
+                planned_dest,
+                None,
+                season_ep_opt,
+                mediainfo,
+                item.kind != MediaKind::Tv,
             )
             .await?;
 
@@ -2321,8 +2515,13 @@ impl MediaManager {
             });
             if nlink <= 1 && !hnr_locked {
                 if old_f.path.exists() {
-                    let _ = std::fs::remove_file(&old_f.path);
+                    let _ = tokio::fs::remove_file(&old_f.path).await;
                 }
+                let old_path_clone = old_f.path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_sidecars_for_media_file_sync(&old_path_clone)
+                })
+                .await;
                 let _ = self.db.delete_media_file(&old_f.id).await;
             } else {
                 let _ = self.db.mark_media_file_superseded(&old_f.id).await;
@@ -2345,23 +2544,218 @@ impl MediaManager {
             })
             .await?;
 
-        // Update linked episode nodes status + accurate quality cutoff_met!
+        // Update linked episode nodes status + accurate quality cutoff_met, then recompute TV item status!
+        let now = Utc::now();
         if !resolved_nodes.is_empty() {
             let cutoff_met = !UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None);
-            for mut n in nodes {
+            for n in &mut nodes {
                 if resolved_nodes.contains(&n.id) {
                     n.status = NodeStatus::Available;
                     n.cutoff_met = cutoff_met;
-                    n.updated_at = Utc::now();
-                    let _ = self.db.upsert_catalog_node(&n).await;
+                    n.updated_at = now;
+                    let _ = self.db.upsert_catalog_node(n).await;
                 }
             }
+        }
+        #[cfg(feature = "tv")]
+        if item.kind == MediaKind::Tv {
+            item.status = if nodes.is_empty() {
+                "available".to_string()
+            } else {
+                SonarrDomain::compute_tv_item_status(&nodes, item.monitored, now).to_string()
+            };
+            item.updated_at = now;
+            self.db.upsert_catalog_item(&item).await?;
         }
         if cf_score != 0 {
             res.score = res.score.max(cf_score);
         }
         Ok(res)
     }
+}
+
+#[cfg(feature = "tv")]
+pub(crate) fn plan_sonarr_import_path_with_mediainfo(
+    item: &CatalogItem,
+    target_episodes: &[CatalogNode],
+    source_path: &Path,
+    naming: &SonarrNamingConfig,
+    release_title: &str,
+    custom_formats: &[String],
+    mediainfo: Option<&MediaInfoTokens>,
+) -> PathBuf {
+    let meta = SonarrSeriesMeta::from_catalog_item(item);
+    let parsed = parse_episode_title(release_title);
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+    let season_number = target_episodes
+        .first()
+        .and_then(|n| n.index_number)
+        .or_else(|| parsed.season_numbers.first().copied())
+        .unwrap_or(1);
+    let episode_numbers = if target_episodes.is_empty() {
+        if parsed.episode_numbers.is_empty() {
+            vec![1]
+        } else {
+            parsed.episode_numbers.clone()
+        }
+    } else {
+        target_episodes
+            .iter()
+            .filter_map(|n| n.secondary_index)
+            .collect()
+    };
+    let episode_title = target_episodes
+        .first()
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| {
+            format!("Episode {}", episode_numbers.first().copied().unwrap_or(1))
+        });
+    let air_date = target_episodes
+        .first()
+        .and_then(|n| n.air_or_release_at)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .or(parsed.air_date.clone());
+
+    let base_root = item
+        .metadata_json
+        .get("root_folder_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let norm_title = normalize_search_title(&item.title);
+            let tail_matches = item
+                .root_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| {
+                    !norm_title.is_empty() && normalize_search_title(f).starts_with(&norm_title)
+                });
+            if tail_matches {
+                item.root_path
+                    .parent()
+                    .unwrap_or(&item.root_path)
+                    .to_path_buf()
+            } else {
+                item.root_path.clone()
+            }
+        });
+    build_sonarr_episode_path_with_mediainfo(
+        &base_root,
+        naming,
+        &SonarrRenameContext {
+            series_title: item.title.clone(),
+            series_year: item.year,
+            imdb_id: meta.imdb_id,
+            tvdb_id: meta.tvdb_id,
+            tmdb_id: meta.tmdb_id,
+            season_number,
+            episode_numbers,
+            absolute_numbers: parsed.absolute_episode_numbers,
+            episode_title,
+            air_date,
+            is_daily: meta.series_type == SeriesType::Daily,
+            is_anime: meta.series_type == SeriesType::Anime,
+            flatten_season_folder: !meta.season_folder,
+            quality: parsed.quality,
+            release_group: parsed.release_group,
+            custom_formats: custom_formats.to_vec(),
+            original_filename: source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        mediainfo,
+        ext,
+    )
+}
+
+fn is_subtitle_sidecar_ext_for_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "sup" | "smi"
+            )
+        })
+}
+
+fn rename_sidecars_for_media_file_sync(old_video: &Path, new_video: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let (Some(old_stem), Some(new_stem), Some(old_parent), Some(new_parent)) = (
+        old_video.file_stem().and_then(|s| s.to_str()),
+        new_video.file_stem().and_then(|s| s.to_str()),
+        old_video.parent().filter(|p| !p.as_os_str().is_empty()),
+        new_video.parent().filter(|p| !p.as_os_str().is_empty()),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(old_parent) else {
+        return Vec::new();
+    };
+    let stem_dot = format!("{old_stem}.");
+    let mut moved = Vec::new();
+    for entry in rd.flatten() {
+        let old_sc = entry.path();
+        if !old_sc.is_file() || !is_subtitle_sidecar_ext_for_path(&old_sc) {
+            continue;
+        }
+        let Some(fname) = old_sc.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with(&stem_dot) {
+            continue;
+        }
+        let Some(suffix) = fname.strip_prefix(old_stem) else {
+            continue;
+        };
+        let new_sc = new_parent.join(format!("{new_stem}{suffix}"));
+        if old_sc != old_video && new_sc != new_video && old_sc != new_sc {
+            let renamed_ok = if std::fs::rename(&old_sc, &new_sc).is_ok() {
+                true
+            } else if std::fs::copy(&old_sc, &new_sc).is_ok() {
+                let _ = std::fs::remove_file(&old_sc);
+                true
+            } else {
+                false
+            };
+            if renamed_ok {
+                moved.push((old_sc, new_sc));
+            }
+        }
+    }
+    moved
+}
+
+fn cleanup_sidecars_for_media_file_sync(video_path: &Path) -> Vec<PathBuf> {
+    let (Some(stem), Some(parent)) = (
+        video_path.file_stem().and_then(|s| s.to_str()),
+        video_path.parent().filter(|p| !p.as_os_str().is_empty()),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let stem_dot = format!("{stem}.");
+    let mut removed = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() || !is_subtitle_sidecar_ext_for_path(&p) {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with(&stem_dot) && std::fs::remove_file(&p).is_ok() {
+            removed.push(p);
+        }
+    }
+    removed
 }
 
 pub(crate) fn parse_quality_definition_v3(

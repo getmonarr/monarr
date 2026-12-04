@@ -10,7 +10,8 @@ use monarr_core::{
     TransferAction, TransferState,
 };
 use monarr_scoring::{
-    ColonReplacementFormat, MultiEpisodeStyle, RadarrNamingConfig, SonarrNamingConfig,
+    ArrQualityProfile, ColonReplacementFormat, CustomFormat, MultiEpisodeStyle, RadarrNamingConfig,
+    SonarrNamingConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -302,6 +303,66 @@ pub async fn quality_definitions_list(
     }
 }
 
+pub fn normalize_custom_format_v3(val: &Value, fallback_id: u64, kind: MediaKind) -> Value {
+    let compat_id = val
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit(':').next())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(fallback_id);
+    if let Ok(ccf) = CustomFormat::from_canonical_or_arr_json(val, kind) {
+        return ccf.format.to_arr_v3_json_for_kind(compat_id, kind);
+    }
+    val.clone()
+}
+
+pub fn normalize_quality_profile_v3(
+    val: &Value,
+    fallback_id: u64,
+    kind: MediaKind,
+    cfs: &[(u64, &CustomFormat)],
+) -> Value {
+    let compat_id = val
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit(':').next())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(fallback_id);
+    let raw_id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| compat_id.to_string());
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Default");
+    let mut out = if let Ok(qp) = ArrQualityProfile::from_canonical_or_legacy_json(val, &raw_id, name, kind) {
+        qp.to_arr_v3_json(compat_id, cfs)
+    } else {
+        val.clone()
+    };
+    // Preserve already-hydrated formatItems if caller provided no CFs to hydrate against.
+    if cfs.is_empty() {
+        if let Some(existing_fi) = val.get("formatItems").and_then(Value::as_array) {
+            if !existing_fi.is_empty() {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("formatItems".to_string(), Value::Array(existing_fi.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn custom_formats_list(
     st: WebAppState,
     domain: ArrCompatDomain,
@@ -311,14 +372,69 @@ pub async fn custom_formats_list(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .arr_compat_custom_formats(domain.media_kind())
-        .await
-    {
+    let kind = domain.media_kind();
+    match st.control.arr_compat_custom_formats(kind).await {
+        Ok(Value::Array(arr)) => {
+            let normalized: Vec<Value> = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, v)| normalize_custom_format_v3(v, idx as u64 + 1, kind))
+                .collect();
+            Json(Value::Array(normalized)).into_response()
+        }
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+pub async fn quality_profiles_list(
+    st: WebAppState,
+    domain: ArrCompatDomain,
+    headers: HeaderMap,
+    q: ApiKeyQuery,
+) -> Response {
+    if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let kind = domain.media_kind();
+    let profiles_res = match domain {
+        ArrCompatDomain::Sonarr => st.control.sonarr_compat_quality_profiles().await,
+        ArrCompatDomain::Radarr => st.control.radarr_compat_quality_profiles().await,
+    };
+    let profiles_val = match profiles_res {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let Some(arr) = profiles_val.as_array() else {
+        return Json(profiles_val).into_response();
+    };
+    let parsed_cfs: Vec<(u64, CustomFormat)> = st
+        .control
+        .arr_compat_custom_formats(kind)
+        .await
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            let cid = v
+                .get("id")
+                .and_then(Value::as_u64)
+                .unwrap_or(idx as u64 + 1);
+            CustomFormat::from_canonical_or_arr_json(v, kind)
+                .ok()
+                .map(|ccf| (cid, ccf.format))
+        })
+        .collect();
+    let cf_refs: Vec<(u64, &CustomFormat)> =
+        parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
+    let normalized: Vec<Value> = arr
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| normalize_quality_profile_v3(v, idx as u64 + 1, kind, &cf_refs))
+        .collect();
+    Json(Value::Array(normalized)).into_response()
 }
 
 pub async fn command_list(
@@ -1407,5 +1523,47 @@ pub(crate) async fn queue_grab_by_id(
             Json(cmd).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_custom_format_and_hydrates_quality_profile_format_items_v3() {
+        let raw_cf = json!({
+            "id": "trash:movie:dv-hdr10",
+            "name": "DV HDR10",
+            "include_when_renaming": true,
+            "specifications": [
+                {
+                    "name": "Dolby Vision",
+                    "implementation": "ReleaseTitleSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": { "value": "\\bDV\\b" }
+                }
+            ]
+        });
+        let v3_cf = normalize_custom_format_v3(&raw_cf, 17, MediaKind::Movie);
+        assert_eq!(v3_cf["id"], 17);
+        assert_eq!(v3_cf["name"], "DV HDR10");
+        assert_eq!(v3_cf["includeCustomFormatWhenRenaming"], true);
+        assert!(v3_cf["specifications"].is_array());
+
+        let ccf = CustomFormat::from_canonical_or_arr_json(&v3_cf, MediaKind::Movie).unwrap();
+        let mut qp = ArrQualityProfile::preset("uhd-remux", MediaKind::Movie);
+        qp.format_scores.insert("DV HDR10".to_string(), 1500);
+        let qp_val = serde_json::to_value(&qp).unwrap();
+
+        let v3_qp =
+            normalize_quality_profile_v3(&qp_val, 6, MediaKind::Movie, &[(17, &ccf.format)]);
+        assert_eq!(v3_qp["id"], 6);
+        let format_items = v3_qp["formatItems"].as_array().unwrap();
+        assert_eq!(format_items.len(), 1);
+        assert_eq!(format_items[0]["format"], 17);
+        assert_eq!(format_items[0]["name"], "DV HDR10");
+        assert_eq!(format_items[0]["score"], 1500);
     }
 }

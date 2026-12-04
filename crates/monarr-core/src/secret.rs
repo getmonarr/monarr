@@ -168,25 +168,29 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
 
     // Redact long hex/alnum/token passkey path segments common in private tracker announce URLs:
     // e.g. https://tracker.example/announce/<20+ token chars> or /<20+ token chars>/announce
-    let redacted_segments: Vec<String> = parsed
-        .path_segments()
-        .map(|segs| {
-            segs.map(|seg| {
-                if seg.len() >= 20
-                    && seg
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    "REDACTED_KEY".to_string()
-                } else {
-                    seg.to_string()
-                }
+    // Exempt secret-free internal `irc://` locators (`irc://staged/<announce_id>`,
+    // `irc://<tracker>/torrent/<id>`, `irc://<tracker>/hash/<ih>`) so >=20-char IDs/hashes pass cleanly.
+    if !parsed.scheme().eq_ignore_ascii_case("irc") {
+        let redacted_segments: Vec<String> = parsed
+            .path_segments()
+            .map(|segs| {
+                segs.map(|seg| {
+                    if seg.len() >= 20
+                        && seg
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        "REDACTED_KEY".to_string()
+                    } else {
+                        seg.to_string()
+                    }
+                })
+                .collect()
             })
-            .collect()
-        })
-        .unwrap_or_default();
-    if !redacted_segments.is_empty() {
-        parsed.set_path(&format!("/{}", redacted_segments.join("/")));
+            .unwrap_or_default();
+        if !redacted_segments.is_empty() {
+            parsed.set_path(&format!("/{}", redacted_segments.join("/")));
+        }
     }
 
     parsed.to_string()
@@ -409,5 +413,26 @@ mod tests {
         let msg = j["nested"]["msg"].as_str().unwrap();
         assert!(!msg.contains("SECRET999"));
         assert!(msg.contains("returned 403"));
+    }
+
+    #[test]
+    fn irc_locators_pass_through_without_mangling_long_segments() {
+        let staged = "irc://staged/ann_0123456789abcdef0123456789";
+        assert_eq!(redact_url_secrets(staged), staged);
+
+        let torrent = "irc://btn/torrent/12345678901234567890";
+        assert_eq!(redact_url_secrets(torrent), torrent);
+
+        let hash = "irc://ptp/hash/0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(redact_url_secrets(hash), hash);
+
+        let slug = "irc://bhd/torrent/12345678901234567890?slug=My.Release.2026";
+        assert_eq!(redact_url_secrets(slug), slug);
+
+        // Secret-bearing malformed irc URLs still get userinfo/query redacted.
+        let leaky = redact_url_secrets("irc://user:s3cr3t@btn/torrent/123?passkey=pk999");
+        assert!(!leaky.contains("s3cr3t"));
+        assert!(!leaky.contains("pk999"));
+        assert!(leaky.contains("passkey=REDACTED"));
     }
 }
