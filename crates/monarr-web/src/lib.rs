@@ -2592,7 +2592,7 @@ async fn api_indexer_test(
     }
     match st.control.test_indexer(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
