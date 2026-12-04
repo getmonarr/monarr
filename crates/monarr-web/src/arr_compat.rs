@@ -174,7 +174,7 @@ pub async fn tags_list(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.sonarr_compat_tags().await {
+    match st.control.arr_compat_tags(domain.as_str()).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -220,27 +220,30 @@ pub async fn tags_update(
     if label.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "empty tag label");
     }
-    let tags = match st.control.sonarr_compat_tags().await {
-        Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
-    };
-    let Some(existing) = tags
-        .as_array()
-        .and_then(|arr| arr.iter().find(|t| t.get("id").and_then(Value::as_u64) == Some(id)))
-    else {
-        return json_err(StatusCode::NOT_FOUND, format!("tag {id} not found"));
-    };
-    let existing_label = existing
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if existing_label.eq_ignore_ascii_case(label) {
-        return Json(existing.clone()).into_response();
+    match st
+        .control
+        .arr_compat_tag_update(domain.as_str(), id, label)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
     }
-    json_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "tag rename is not supported without ControlPlane tag update",
-    )
+}
+
+pub async fn tags_delete(
+    st: WebAppState,
+    domain: ArrCompatDomain,
+    headers: HeaderMap,
+    id: u64,
+    q: ApiKeyQuery,
+) -> Response {
+    if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.arr_compat_tag_delete(domain.as_str(), id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
 }
 
 pub async fn quality_definitions_list(

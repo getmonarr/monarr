@@ -158,6 +158,8 @@ pub(crate) struct WebReadCache {
     transfers_full_json: SingleFlightCache<Bytes>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
     library_full_json: SingleFlightCache<Bytes>,
+    sonarr_series_all: SingleFlightCache<Bytes>,
+    radarr_movies_all: SingleFlightCache<Bytes>,
     wanted_missing: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
     wanted_cutoff: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
     wanted_unreleased: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
@@ -176,6 +178,8 @@ impl WebReadCache {
             transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
+            sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
+            radarr_movies_all: SingleFlightCache::new(Duration::from_secs(8)),
             wanted_missing: Mutex::new(HashMap::new()),
             wanted_cutoff: Mutex::new(HashMap::new()),
             wanted_unreleased: Mutex::new(HashMap::new()),
@@ -288,6 +292,7 @@ impl WebReadCache {
                 for item in items.iter() {
                     let mut val = enrich_library_item_value(item, now);
                     apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+                    sanitize_unsigned_artwork_urls(&mut val);
                     enriched.push(val);
                 }
                 let raw = serde_json::to_vec(&LibraryPayload {
@@ -295,6 +300,32 @@ impl WebReadCache {
                     total: enriched.len(),
                 })
                 .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_sonarr_series_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.sonarr_series_all
+            .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
+                let mut val = st.control.sonarr_compat_series_list(None).await?;
+                sanitize_unsigned_artwork_urls(&mut val);
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_radarr_movies_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.radarr_movies_all
+            .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
+                let mut val = st.control.radarr_compat_movie_list(None).await?;
+                sanitize_unsigned_artwork_urls(&mut val);
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
                 Ok(Bytes::from(raw))
             })
             .await
@@ -309,7 +340,9 @@ impl WebReadCache {
         let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            st.control.wanted_missing(kind).await
+            let mut val = st.control.wanted_missing(kind).await?;
+            sanitize_unsigned_artwork_urls(&mut val);
+            Ok(val)
         })
         .await
     }
@@ -323,7 +356,9 @@ impl WebReadCache {
         let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            st.control.wanted_cutoff(kind).await
+            let mut val = st.control.wanted_cutoff(kind).await?;
+            sanitize_unsigned_artwork_urls(&mut val);
+            Ok(val)
         })
         .await
     }
@@ -336,7 +371,9 @@ impl WebReadCache {
     ) -> Result<Arc<Value>> {
         if !is_cacheable_unreleased_stage(stage) {
             let _permit = self.acquire_heavy().await?;
-            return st.control.wanted_unreleased(kind, stage).await.map(Arc::new);
+            let mut val = st.control.wanted_unreleased(kind, stage).await?;
+            sanitize_unsigned_artwork_urls(&mut val);
+            return Ok(Arc::new(val));
         }
         let key = format!(
             "{}:{}",
@@ -346,7 +383,9 @@ impl WebReadCache {
         let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            st.control.wanted_unreleased(kind, stage).await
+            let mut val = st.control.wanted_unreleased(kind, stage).await?;
+            sanitize_unsigned_artwork_urls(&mut val);
+            Ok(val)
         })
         .await
     }
@@ -363,7 +402,8 @@ impl WebReadCache {
     {
         if !cacheable || full_key.len() > 40 {
             let _permit = self.acquire_heavy().await?;
-            let val = fetch_val().await?;
+            let mut val = fetch_val().await?;
+            sanitize_unsigned_artwork_urls(&mut val);
             let raw =
                 serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
@@ -371,7 +411,8 @@ impl WebReadCache {
         let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
         slot.get_or_fetch(|| async {
             let _permit = self.acquire_heavy().await?;
-            let val = fetch_val().await?;
+            let mut val = fetch_val().await?;
+            sanitize_unsigned_artwork_urls(&mut val);
             let raw =
                 serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
@@ -406,7 +447,7 @@ impl WebReadCache {
                     .calendar_events(start, end, include_unmonitored, horizon_overlay)
                     .await
             };
-            let val = match ev_res {
+            let mut val = match ev_res {
                 Ok(val) => val,
                 Err(MonarrError::ModuleUnavailable(_)) => {
                     let items = self.get_library_all(st).await?;
@@ -441,6 +482,7 @@ impl WebReadCache {
                 }
                 Err(e) => return Err(e),
             };
+            sanitize_unsigned_artwork_urls(&mut val);
             let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         };
@@ -500,12 +542,15 @@ impl WebReadCache {
 
     pub(crate) async fn prune_expired(&self) {
         let short = Duration::from_secs(6);
+        let compat = Duration::from_secs(9);
         let tiny = Duration::from_secs(5);
         self.status_json.prune_if_expired(short).await;
         self.transfers.prune_if_expired(short).await;
         self.transfers_full_json.prune_if_expired(short).await;
         self.library_all.prune_if_expired(short).await;
         self.library_full_json.prune_if_expired(short).await;
+        self.sonarr_series_all.prune_if_expired(compat).await;
+        self.radarr_movies_all.prune_if_expired(compat).await;
         self.guardian_audit_json
             .prune_if_expired(Duration::from_secs(30))
             .await;
@@ -544,9 +589,15 @@ impl WebReadCache {
         self.transfers_full_json.invalidate().await;
     }
 
+    pub(crate) async fn invalidate_arr_compat(&self) {
+        self.sonarr_series_all.invalidate().await;
+        self.radarr_movies_all.invalidate().await;
+    }
+
     pub(crate) async fn invalidate_library_and_wanted(&self) {
         self.library_all.invalidate().await;
         self.library_full_json.invalidate().await;
+        self.invalidate_arr_compat().await;
         Self::invalidate_map(&self.wanted_missing).await;
         Self::invalidate_map(&self.wanted_cutoff).await;
         Self::invalidate_map(&self.wanted_unreleased).await;
@@ -618,6 +669,46 @@ fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
     })
 }
 
+fn is_unsafe_unsigned_artwork_url(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some(pos) = trimmed.find("/api/v1/artwork/") else {
+        return false;
+    };
+    let after = &trimmed[pos..];
+    let after = after.split('#').next().unwrap_or(after);
+    let Some((_, query)) = after.split_once('?') else {
+        return true;
+    };
+    !query.split('&').any(|pair| {
+        pair.strip_prefix("sig=")
+            .is_some_and(|val| !val.trim().is_empty())
+    })
+}
+
+fn sanitize_unsigned_artwork_urls(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if is_unsafe_unsigned_artwork_url(s) {
+                *val = Value::Null;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_unsigned_artwork_urls(item);
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|_, v| {
+                !matches!(v, Value::String(s) if is_unsafe_unsigned_artwork_url(s))
+            });
+            for (_, v) in map.iter_mut() {
+                sanitize_unsigned_artwork_urls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::Utc>) -> Value {
     let (avail_state, eff_date) = classify_movie_availability(item, now);
     let mut val = serde_json::to_value(item).unwrap_or(Value::Null);
@@ -625,6 +716,7 @@ fn enrich_library_item_value(item: &CatalogItem, now: chrono::DateTime<chrono::U
         obj.insert("availability_state".into(), json!(avail_state));
         obj.insert("effective_release_date".into(), json!(eff_date));
     }
+    sanitize_unsigned_artwork_urls(&mut val);
     val
 }
 
@@ -634,6 +726,7 @@ fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &V
         .and_then(Value::as_str)
         .unwrap_or("fallback");
     let Some(entry) = art_enrich.get("items").and_then(|m| m.get(item_id)) else {
+        sanitize_unsigned_artwork_urls(val);
         return;
     };
     let Some(obj) = val.as_object_mut() else {
@@ -649,7 +742,7 @@ fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &V
     if let Some(signed_poster) = entry
         .get("signed_poster_url")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_unsafe_unsigned_artwork_url(s))
     {
         if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
             meta.insert("poster_url".to_string(), json!(signed_poster));
@@ -658,13 +751,13 @@ fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &V
         if let Some(signed_legacy) = entry
             .get("signed_artwork_url")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !is_unsafe_unsigned_artwork_url(s))
         {
             let has_native_poster = obj
                 .get("metadata_json")
                 .and_then(|m| m.get("poster_url"))
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
+                .is_some_and(|s| !s.trim().is_empty() && !is_unsafe_unsigned_artwork_url(s));
             if mode.eq_ignore_ascii_case("prefer_plex") || !has_native_poster {
                 if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
                     meta.insert("poster_url".to_string(), json!(signed_legacy));
@@ -676,7 +769,7 @@ fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &V
     if let Some(signed_fanart) = entry
         .get("signed_fanart_url")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_unsafe_unsigned_artwork_url(s))
     {
         if let Some(meta) = obj.get_mut("metadata_json").and_then(Value::as_object_mut) {
             meta.insert("fanart_url".to_string(), json!(signed_fanart));
@@ -698,6 +791,7 @@ fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art_enrich: &V
             }),
         );
     }
+    sanitize_unsigned_artwork_urls(val);
 }
 
 pub(crate) fn bytes_json_response(bytes: Bytes) -> Response {
@@ -1604,6 +1698,12 @@ struct TvMonitorBody {
 }
 
 #[derive(Debug, Deserialize)]
+struct MovieUpdateBody {
+    monitored: Option<bool>,
+    quality_profile_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct NodeMonitorBody {
     monitored: bool,
 }
@@ -2101,7 +2201,10 @@ fn build_router_with_telemetry(
             "/api/v1/movies/exclusions/{id}",
             delete(api_movies_exclusion_delete),
         )
-        .route("/api/v1/movies/{id}", get(api_movie_detail))
+        .route(
+            "/api/v1/movies/{id}",
+            get(api_movie_detail).patch(api_movie_update),
+        )
         .route(
             "/api/v1/library/{id}/interactive-search",
             post(api_library_interactive_search),
@@ -3336,7 +3439,9 @@ async fn api_library_add(
     match st.control.add_library_item(body).await {
         Ok(item) => {
             cache.invalidate_library_and_wanted().await;
-            (StatusCode::CREATED, Json(item)).into_response()
+            let mut val = serde_json::to_value(&item).unwrap_or(Value::Null);
+            sanitize_unsigned_artwork_urls(&mut val);
+            (StatusCode::CREATED, Json(val)).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -3398,7 +3503,10 @@ async fn api_arr_port(
 
 fn json_control_result(res: Result<Value>) -> Response {
     match res {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            sanitize_unsigned_artwork_urls(&mut v);
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -3484,6 +3592,7 @@ async fn api_tv_detail(
 
 async fn api_tv_monitor(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<TvMonitorBody>,
@@ -3491,11 +3600,14 @@ async fn api_tv_monitor(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(
-        st.control
-            .tv_apply_monitoring(&id, &body.monitor_type)
-            .await,
-    )
+    let res = st
+        .control
+        .tv_apply_monitoring(&id, &body.monitor_type)
+        .await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_library_node_monitor(
@@ -3529,6 +3641,32 @@ async fn api_movie_detail(
     json_control_result(st.control.movie_detail(&id).await)
 }
 
+async fn api_movie_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MovieUpdateBody>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if body.monitored.is_none() && body.quality_profile_id.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "monitored or quality_profile_id is required",
+        );
+    }
+    let res = st
+        .control
+        .movie_update(&id, body.monitored, body.quality_profile_id)
+        .await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
+}
+
 async fn api_movies_collections(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -3538,28 +3676,42 @@ async fn api_movies_collections(State(st): State<WebAppState>, headers: HeaderMa
 
 async fn api_movies_rss_sync(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<TvRssSyncQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.movie_rss_sync(q.dry_run).await)
+    let res = st.control.movie_rss_sync(q.dry_run).await;
+    if res.is_ok() && q.dry_run != Some(true) {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_movies_refresh_metadata(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<TvRefreshQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.movie_refresh_metadata(q.item_id.as_deref()).await)
+    let res = st
+        .control
+        .movie_refresh_metadata(q.item_id.as_deref())
+        .await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_movies_collection_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
@@ -3571,18 +3723,27 @@ async fn api_movies_collection_update(
         .get("monitored")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    json_control_result(st.control.movie_collection_update(&id, monitored).await)
+    let res = st.control.movie_collection_update(&id, monitored).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_movies_collection_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.movie_collection_delete(&id).await)
+    let res = st.control.movie_collection_delete(&id).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_movies_exclusions_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -3650,13 +3811,18 @@ async fn api_manual_import_preview(
 
 async fn api_manual_import_execute(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.manual_import_execute(body).await)
+    let res = st.control.manual_import_execute(body).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_library_interactive_search(
@@ -3935,24 +4101,34 @@ struct TvRefreshQuery {
 
 async fn api_tv_rss_sync(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<TvRssSyncQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.tv_rss_sync(q.dry_run).await)
+    let res = st.control.tv_rss_sync(q.dry_run).await;
+    if res.is_ok() && q.dry_run != Some(true) {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_tv_refresh_metadata(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<TvRefreshQuery>,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.tv_refresh_metadata(q.item_id.as_deref()).await)
+    let res = st.control.tv_refresh_metadata(q.item_id.as_deref()).await;
+    if res.is_ok() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_profiles_quality_list(
@@ -5235,10 +5411,7 @@ async fn api_horizon_recent(
         "limit": q.limit.unwrap_or(48),
         "offset": q.offset.unwrap_or(0),
     });
-    match st.control.horizon_recent(query).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    json_control_result(st.control.horizon_recent(query).await)
 }
 
 async fn api_horizon_premieres(
@@ -5259,10 +5432,7 @@ async fn api_horizon_premieres(
         "sort": q.sort,
         "q": q.q,
     });
-    match st.control.horizon_premieres(query).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
-    }
+    json_control_result(st.control.horizon_premieres(query).await)
 }
 
 async fn api_horizon_track_title(
@@ -12520,9 +12690,24 @@ mod tests {
             async fn sonarr_compat_tags(&self) -> Result<Value> {
                 Ok(json!([{ "id": 11, "label": "4k" }]))
             }
+            async fn arr_compat_tags(&self, _domain: &str) -> Result<Value> {
+                Ok(json!([{ "id": 11, "label": "4k" }]))
+            }
             async fn arr_compat_tag_create(&self, _domain: &str, label: &str) -> Result<Value> {
                 self.created_tag_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({ "id": 12, "label": label }))
+            }
+            async fn arr_compat_tag_update(
+                &self,
+                _domain: &str,
+                id: u64,
+                label: &str,
+            ) -> Result<Value> {
+                if id == 11 {
+                    Ok(json!({ "id": 11, "label": label }))
+                } else {
+                    Err(MonarrError::NotFound(format!("tag {id} not found")))
+                }
             }
             async fn calendar_events(
                 &self,
@@ -12830,5 +13015,897 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 25], 12345))));
         let media_lan_resp = app.oneshot(media_lan).await.unwrap();
         assert_eq!(media_lan_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn f022_f026_f027_movie_patch_compat_deletes_tags_and_read_caching() {
+        #[derive(Default)]
+        struct Batch2WebMock {
+            movie_update_calls: Mutex<Vec<(String, Option<bool>, Option<i64>)>>,
+            series_list_calls: AtomicU64,
+            movie_list_calls: AtomicU64,
+            library_calls: AtomicU64,
+            tag_list_domains: Mutex<Vec<String>>,
+            tag_update_calls: Mutex<Vec<(String, u64, String)>>,
+            tag_delete_calls: Mutex<Vec<(String, u64)>>,
+            series_delete_calls: Mutex<Vec<(u64, bool, bool)>>,
+            episode_file_delete_calls: Mutex<Vec<u64>>,
+            movie_delete_calls: Mutex<Vec<(u64, bool, bool)>>,
+        }
+
+        #[async_trait]
+        impl ControlPlane for Batch2WebMock {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                self.library_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+            async fn add_library_item(&self, _req: Value) -> Result<CatalogItem> {
+                Ok(CatalogItem {
+                    id: "radarr:329865".into(),
+                    kind: MediaKind::Movie,
+                    title: "Arrival".into(),
+                    year: Some(2016),
+                    monitored: true,
+                    quality_profile: "UHD-Remux".into(),
+                    root_path: std::path::PathBuf::from("/movies/Arrival"),
+                    external_id: Some("329865".into()),
+                    status: "monitored".into(),
+                    metadata_json: json!({}),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                })
+            }
+            async fn movie_update(
+                &self,
+                item_id: &str,
+                monitored: Option<bool>,
+                quality_profile_id: Option<i64>,
+            ) -> Result<Value> {
+                self.movie_update_calls.lock().unwrap().push((
+                    item_id.to_string(),
+                    monitored,
+                    quality_profile_id,
+                ));
+                Ok(json!({
+                    "id": item_id,
+                    "monitored": monitored,
+                    "quality_profile_id": quality_profile_id,
+                }))
+            }
+            async fn tv_apply_monitoring(&self, id: &str, monitor_type: &str) -> Result<Value> {
+                Ok(json!({ "id": id, "monitor_type": monitor_type }))
+            }
+            async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
+                self.tag_list_domains
+                    .lock()
+                    .unwrap()
+                    .push(domain.to_string());
+                Ok(json!([{ "id": 7, "label": "uhd", "domain": domain }]))
+            }
+            async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+                Ok(json!({ "id": 8, "label": label, "domain": domain }))
+            }
+            async fn arr_compat_tag_update(
+                &self,
+                domain: &str,
+                id: u64,
+                label: &str,
+            ) -> Result<Value> {
+                self.tag_update_calls
+                    .lock()
+                    .unwrap()
+                    .push((domain.to_string(), id, label.to_string()));
+                Ok(json!({ "id": id, "label": label, "domain": domain }))
+            }
+            async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
+                self.tag_delete_calls
+                    .lock()
+                    .unwrap()
+                    .push((domain.to_string(), id));
+                Ok(json!({ "deleted": true, "id": id, "domain": domain }))
+            }
+            async fn sonarr_compat_series_list(&self, tvdb_id: Option<u64>) -> Result<Value> {
+                self.series_list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!([{ "id": 15, "title": "Severance", "tvdbId": tvdb_id.unwrap_or(371980) }]))
+            }
+            async fn sonarr_compat_series_add(&self, body: Value) -> Result<Value> {
+                Ok(json!({ "id": 16, "title": body["title"] }))
+            }
+            async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
+                Ok(json!({ "id": id, "monitored": body["monitored"] }))
+            }
+            async fn sonarr_compat_series_delete(
+                &self,
+                id: u64,
+                delete_files: bool,
+                add_import_exclusion: bool,
+            ) -> Result<Value> {
+                self.series_delete_calls.lock().unwrap().push((
+                    id,
+                    delete_files,
+                    add_import_exclusion,
+                ));
+                Ok(json!({ "deleted": true, "id": id }))
+            }
+            async fn sonarr_compat_episode_update(&self, id: u64, body: Value) -> Result<Value> {
+                Ok(json!({ "id": id, "monitored": body["monitored"] }))
+            }
+            async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
+                self.episode_file_delete_calls.lock().unwrap().push(file_id);
+                Ok(json!({ "deleted": true, "id": file_id }))
+            }
+            async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
+                self.movie_list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": tmdb_id.unwrap_or(329865) }]))
+            }
+            async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
+                Ok(json!({ "id": 329866, "title": body["title"] }))
+            }
+            async fn radarr_compat_movie_update(&self, id: u64, body: Value) -> Result<Value> {
+                Ok(json!({ "id": id, "monitored": body["monitored"] }))
+            }
+            async fn radarr_compat_movie_delete(
+                &self,
+                id: u64,
+                delete_files: bool,
+                add_import_exclusion: bool,
+            ) -> Result<Value> {
+                self.movie_delete_calls.lock().unwrap().push((
+                    id,
+                    delete_files,
+                    add_import_exclusion,
+                ));
+                Ok(json!({ "deleted": true, "id": id }))
+            }
+            async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+                Ok(json!({ "deleted": true, "id": file_id }))
+            }
+        }
+
+        let ctrl = Arc::new(Batch2WebMock::default());
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("b2-tok")),
+                    enable_sonarr_compat: true,
+                    sonarr_compat_api_key: Some(SecretString::new("sonarr-k")),
+                    enable_radarr_compat: true,
+                    radarr_compat_api_key: Some(SecretString::new("radarr-k")),
+                    ..Default::default()
+                },
+                control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. F-022: PATCH /api/v1/movies/{id} auth, validation, delegation.
+        let unauth_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/movies/radarr:329865")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"monitored":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_patch.status(), StatusCode::UNAUTHORIZED);
+
+        let empty_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/movies/radarr:329865")
+                    .header(header::AUTHORIZATION, "Bearer b2-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_patch.status(), StatusCode::BAD_REQUEST);
+
+        let ok_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/movies/radarr:329865")
+                    .header(header::AUTHORIZATION, "Bearer b2-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"monitored":false,"quality_profile_id":6}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_patch.status(), StatusCode::OK);
+        let patch_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_patch.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patch_body["id"], "radarr:329865");
+        assert_eq!(patch_body["monitored"], false);
+        assert_eq!(patch_body["quality_profile_id"], 6);
+        assert_eq!(
+            ctrl.movie_update_calls.lock().unwrap().as_slice(),
+            &[("radarr:329865".to_string(), Some(false), Some(6))]
+        );
+
+        // 2. F-027: Tag list/update/delete across Sonarr & Radarr.
+        for (prefix, key, domain) in [
+            ("/sonarr", "sonarr-k", "sonarr"),
+            ("/radarr", "radarr-k", "radarr"),
+        ] {
+            let get_tags = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{prefix}/api/v3/tag"))
+                        .header("X-Api-Key", key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_tags.status(), StatusCode::OK);
+
+            let bad_put = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("{prefix}/api/v3/tag/7"))
+                        .header("X-Api-Key", key)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"label":"   "}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+            let put_tag = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("{prefix}/api/v3/tag/7"))
+                        .header("X-Api-Key", key)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"label":"4k-dolby"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_tag.status(), StatusCode::OK);
+
+            let del_tag = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("{prefix}/api/v3/tag/7"))
+                        .header("X-Api-Key", key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_tag.status(), StatusCode::OK);
+            let del_tag_unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("{prefix}/api/v3/tag/7"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_tag_unauth.status(), StatusCode::UNAUTHORIZED);
+            let _ = domain;
+        }
+        assert_eq!(
+            ctrl.tag_list_domains.lock().unwrap().as_slice(),
+            &["sonarr".to_string(), "radarr".to_string()]
+        );
+        assert_eq!(
+            ctrl.tag_update_calls.lock().unwrap().as_slice(),
+            &[
+                ("sonarr".to_string(), 7, "4k-dolby".to_string()),
+                ("radarr".to_string(), 7, "4k-dolby".to_string()),
+            ]
+        );
+        assert_eq!(
+            ctrl.tag_delete_calls.lock().unwrap().as_slice(),
+            &[("sonarr".to_string(), 7), ("radarr".to_string(), 7)]
+        );
+
+        // 3. F-027: Sonarr DELETE series/{id} and episodefile/{id} / episodeFile/{id} + Radarr DELETE movie/{id}.
+        let del_series = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/sonarr/api/v3/series/15?deleteFiles=true&addImportListExclusion=true")
+                    .header("X-Api-Key", "sonarr-k")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_series.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl.series_delete_calls.lock().unwrap().as_slice(),
+            &[(15, true, true)]
+        );
+
+        for ep_path in [
+            "/sonarr/api/v3/episodefile/999",
+            "/sonarr/api/v3/episodeFile/1000",
+        ] {
+            let del_ep = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(ep_path)
+                        .header("X-Api-Key", "sonarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_ep.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            ctrl.episode_file_delete_calls.lock().unwrap().as_slice(),
+            &[999, 1000]
+        );
+
+        let del_movie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/radarr/api/v3/movie/329865?deleteFiles=true&addImportExclusion=false")
+                    .header("X-Api-Key", "radarr-k")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_movie.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl.movie_delete_calls.lock().unwrap().as_slice(),
+            &[(329865, true, false)]
+        );
+
+        // 4. F-026: series_list & movie_list read caching and invalidation.
+        for _ in 0..3 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/sonarr/api/v3/series")
+                        .header("X-Api-Key", "sonarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        assert_eq!(ctrl.series_list_calls.load(Ordering::SeqCst), 1);
+
+        // Filtered query bypasses unfiltered cache.
+        let r_filtered_s = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/series?tvdbId=371980")
+                    .header("X-Api-Key", "sonarr-k")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_filtered_s.status(), StatusCode::OK);
+        assert_eq!(ctrl.series_list_calls.load(Ordering::SeqCst), 2);
+
+        for _ in 0..3 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/radarr/api/v3/movie")
+                        .header("X-Api-Key", "radarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        assert_eq!(ctrl.movie_list_calls.load(Ordering::SeqCst), 1);
+
+        let r_filtered_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/movie?tmdbId=329865")
+                    .header("X-Api-Key", "radarr-k")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_filtered_m.status(), StatusCode::OK);
+        assert_eq!(ctrl.movie_list_calls.load(Ordering::SeqCst), 2);
+
+        // Invalidate via Sonarr writes & /api/v1/tv/{id}/monitor.
+        let sonarr_writes: Vec<(&str, &str, &str, Body)> = vec![
+            (
+                "POST",
+                "/sonarr/api/v3/series",
+                "sonarr-k",
+                Body::from(r#"{"title":"New","tvdbId":1}"#),
+            ),
+            (
+                "PUT",
+                "/sonarr/api/v3/series/15",
+                "sonarr-k",
+                Body::from(r#"{"monitored":true}"#),
+            ),
+            (
+                "DELETE",
+                "/sonarr/api/v3/series/15",
+                "sonarr-k",
+                Body::empty(),
+            ),
+            (
+                "PUT",
+                "/sonarr/api/v3/episode/101",
+                "sonarr-k",
+                Body::from(r#"{"monitored":false}"#),
+            ),
+            (
+                "DELETE",
+                "/sonarr/api/v3/episodefile/999",
+                "sonarr-k",
+                Body::empty(),
+            ),
+            (
+                "POST",
+                "/sonarr/api/v3/tag",
+                "sonarr-k",
+                Body::from(r#"{"label":"t1"}"#),
+            ),
+            (
+                "PUT",
+                "/sonarr/api/v3/tag/7",
+                "sonarr-k",
+                Body::from(r#"{"label":"t2"}"#),
+            ),
+            (
+                "DELETE",
+                "/sonarr/api/v3/tag/7",
+                "sonarr-k",
+                Body::empty(),
+            ),
+        ];
+        let mut expected_series_calls = 2;
+        for (method, uri, key, body) in sonarr_writes {
+            let mut rb = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("X-Api-Key", key);
+            if matches!(method, "POST" | "PUT") {
+                rb = rb.header("content-type", "application/json");
+            }
+            let w = app.clone().oneshot(rb.body(body).unwrap()).await.unwrap();
+            assert!(w.status().is_success(), "{method} {uri}");
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/sonarr/api/v3/series")
+                        .header("X-Api-Key", "sonarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            expected_series_calls += 1;
+            assert_eq!(
+                ctrl.series_list_calls.load(Ordering::SeqCst),
+                expected_series_calls,
+                "cache not invalidated by {method} {uri}"
+            );
+        }
+
+        // Invalidate via Radarr writes & /api/v1/movies/{id}, /api/v1/tv/*, /api/v1/library.
+        let radarr_writes: Vec<(&str, &str, &str, Body)> = vec![
+            (
+                "POST",
+                "/radarr/api/v3/movie",
+                "radarr-k",
+                Body::from(r#"{"title":"New","tmdbId":1}"#),
+            ),
+            (
+                "PUT",
+                "/radarr/api/v3/movie/329865",
+                "radarr-k",
+                Body::from(r#"{"monitored":true}"#),
+            ),
+            (
+                "DELETE",
+                "/radarr/api/v3/movie/329865",
+                "radarr-k",
+                Body::empty(),
+            ),
+            (
+                "DELETE",
+                "/radarr/api/v3/moviefile/888",
+                "radarr-k",
+                Body::empty(),
+            ),
+            (
+                "POST",
+                "/radarr/api/v3/tag",
+                "radarr-k",
+                Body::from(r#"{"label":"r1"}"#),
+            ),
+            (
+                "PUT",
+                "/radarr/api/v3/tag/7",
+                "radarr-k",
+                Body::from(r#"{"label":"r2"}"#),
+            ),
+            (
+                "DELETE",
+                "/radarr/api/v3/tag/7",
+                "radarr-k",
+                Body::empty(),
+            ),
+        ];
+        let mut expected_movie_calls = 2;
+        for (method, uri, key, body) in radarr_writes {
+            let mut rb = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("X-Api-Key", key);
+            if matches!(method, "POST" | "PUT") {
+                rb = rb.header("content-type", "application/json");
+            }
+            let w = app.clone().oneshot(rb.body(body).unwrap()).await.unwrap();
+            assert!(w.status().is_success(), "{method} {uri}");
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/radarr/api/v3/movie")
+                        .header("X-Api-Key", "radarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            expected_movie_calls += 1;
+            assert_eq!(
+                ctrl.movie_list_calls.load(Ordering::SeqCst),
+                expected_movie_calls,
+                "cache not invalidated by {method} {uri}"
+            );
+        }
+
+        // Native /api/v1/movies/{id}, /api/v1/tv/{id}/monitor, and /api/v1/library invalidate compat caches too.
+        for (method, uri, body) in [
+            (
+                "PATCH",
+                "/api/v1/movies/radarr:329865",
+                r#"{"monitored":true}"#,
+            ),
+            ("POST", "/api/v1/tv/sonarr:15/monitor", r#"{"monitor_type":"all"}"#),
+            ("POST", "/api/v1/library", r#"{"kind":"movie","title":"Arrival"}"#),
+        ] {
+            let w = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer b2-tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(w.status().is_success(), "{method} {uri}");
+
+            let sr = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/sonarr/api/v3/series")
+                        .header("X-Api-Key", "sonarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sr.status(), StatusCode::OK);
+            expected_series_calls += 1;
+            assert_eq!(
+                ctrl.series_list_calls.load(Ordering::SeqCst),
+                expected_series_calls,
+                "series cache not invalidated by {method} {uri}"
+            );
+
+            let mr = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/radarr/api/v3/movie")
+                        .header("X-Api-Key", "radarr-k")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mr.status(), StatusCode::OK);
+            expected_movie_calls += 1;
+            assert_eq!(
+                ctrl.movie_list_calls.load(Ordering::SeqCst),
+                expected_movie_calls,
+                "movie cache not invalidated by {method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f029_unsigned_artwork_urls_are_sanitized_across_handlers() {
+        struct ArtworkSafetyMock;
+        #[async_trait]
+        impl ControlPlane for ArtworkSafetyMock {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![CatalogItem {
+                    id: "mov:1".into(),
+                    kind: MediaKind::Movie,
+                    title: "UnsafePoster".into(),
+                    year: Some(2025),
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: std::path::PathBuf::from("/movies/UnsafePoster"),
+                    external_id: Some("1".into()),
+                    status: "monitored".into(),
+                    metadata_json: json!({
+                        "poster_url": "/api/v1/artwork/mov%3A1",
+                        "fanart_url": "/api/v1/artwork/mov%3A1?kind=fanart&exp=1999999999&sig=",
+                    }),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                }])
+            }
+            async fn library_artwork_enrichment(&self) -> Result<Value> {
+                Ok(json!({
+                    "artwork_mode": "prefer_plex",
+                    "items": {
+                        "mov:1": {
+                            "signed_poster_url": "/api/v1/artwork/mov%3A1?exp=1999999999",
+                            "signed_fanart_url": "/api/v1/artwork/mov%3A1?kind=fanart&exp=1999999999&sig=valid-sig",
+                        }
+                    }
+                }))
+            }
+            async fn calendar_events(
+                &self,
+                _start: Option<&str>,
+                _end: Option<&str>,
+                _include_unmonitored: bool,
+                _horizon_overlay: Option<&str>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "count": 2,
+                    "items": [
+                        {
+                            "id": "mov:1",
+                            "poster_url": "/api/v1/artwork/mov%3A1",
+                        },
+                        {
+                            "id": "mov:2",
+                            "poster_url": "/api/v1/artwork/mov%3A2?exp=1999999999&sig=good-sig",
+                        }
+                    ]
+                }))
+            }
+            async fn movie_detail(&self, item_id: &str) -> Result<Value> {
+                Ok(json!({
+                    "item": {
+                        "id": item_id,
+                        "metadata_json": {
+                            "poster_url": "/api/v1/artwork/mov%3A1",
+                            "fanart_url": "https://image.tmdb.org/t/p/w1280/ok.jpg",
+                        }
+                    }
+                }))
+            }
+            async fn artwork_candidates(&self, _item_id: &str, _kind: &str) -> Result<Value> {
+                Ok(json!({
+                    "candidates": [
+                        { "source": "local", "url": "/api/v1/artwork/mov%3A1" },
+                        { "source": "plex", "url": "/api/v1/artwork/mov%3A1?exp=1999999999&sig=cand-sig" }
+                    ]
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("art-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ArtworkSafetyMock),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // /api/v1/library omits unsigned poster_url & empty-sig signed_poster_url, keeps valid signed fanart_url.
+        let lib_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library")
+                    .header(header::AUTHORIZATION, "Bearer art-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lib_resp.status(), StatusCode::OK);
+        let lib_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(lib_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(lib_json["items"][0]["metadata_json"].get("poster_url").is_none());
+        assert_eq!(
+            lib_json["items"][0]["metadata_json"]["fanart_url"],
+            "/api/v1/artwork/mov%3A1?kind=fanart&exp=1999999999&sig=valid-sig"
+        );
+
+        // /api/v1/calendar omits unsigned poster_url, preserves signed poster_url.
+        let cal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/calendar")
+                    .header(header::AUTHORIZATION, "Bearer art-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cal_resp.status(), StatusCode::OK);
+        let cal_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cal_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cal_json["items"][0].get("poster_url").is_none());
+        assert_eq!(
+            cal_json["items"][1]["poster_url"],
+            "/api/v1/artwork/mov%3A2?exp=1999999999&sig=good-sig"
+        );
+
+        // /api/v1/movies/{id} and /api/v1/library/{id}/artwork/candidates sanitize unsigned URLs.
+        let det_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/movies/mov:1")
+                    .header(header::AUTHORIZATION, "Bearer art-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(det_resp.status(), StatusCode::OK);
+        let det_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(det_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(det_json["item"]["metadata_json"].get("poster_url").is_none());
+        assert_eq!(
+            det_json["item"]["metadata_json"]["fanart_url"],
+            "https://image.tmdb.org/t/p/w1280/ok.jpg"
+        );
+
+        let cand_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/library/mov:1/artwork/candidates")
+                    .header(header::AUTHORIZATION, "Bearer art-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cand_resp.status(), StatusCode::OK);
+        let cand_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cand_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cand_json["candidates"][0].get("url").is_none());
+        assert_eq!(
+            cand_json["candidates"][1]["url"],
+            "/api/v1/artwork/mov%3A1?exp=1999999999&sig=cand-sig"
+        );
     }
 }

@@ -5,7 +5,7 @@ use crate::arr_compat::{
     self, check_arr_auth, derive_authentication_mode, derive_url_base, parse_csv_u64,
     unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery,
 };
-use crate::{err_status, json_err, WebAppState, WebReadCache};
+use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache};
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -73,7 +73,7 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/customformat", get(custom_formats))
         .route("/api/v3/customFormat", get(custom_formats))
         .route("/api/v3/tag", get(tags_list).post(tags_create))
-        .route("/api/v3/tag/{id}", put(tags_update))
+        .route("/api/v3/tag/{id}", put(tags_update).delete(tags_delete))
         .route(
             "/api/v3/movie",
             get(movie_list).post(movie_add).put(movie_update_body),
@@ -230,30 +230,61 @@ async fn tags_list(
 
 async fn tags_create(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_create(st, DOMAIN, headers, q, body).await
+    let resp = arr_compat::tags_create(st, DOMAIN, headers, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
 }
 
 async fn tags_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await
+    let resp = arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
+}
+
+async fn tags_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    let resp = arr_compat::tags_delete(st, DOMAIN, headers, id, q).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
 }
 
 async fn movie_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<MovieQuery>,
 ) -> Response {
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
+    }
+    if q.tmdb_id.is_none() {
+        return match cache.get_radarr_movies_all_json(&st).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => json_err(err_status(&e), e.to_string()),
+        };
     }
     match st.control.radarr_compat_movie_list(q.tmdb_id).await {
         Ok(v) => Json(v).into_response(),
@@ -278,6 +309,7 @@ async fn movie_get(
 
 async fn movie_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
@@ -286,13 +318,17 @@ async fn movie_add(
         return unauth_response();
     }
     match st.control.radarr_compat_movie_add(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn movie_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -302,13 +338,17 @@ async fn movie_update(
         return unauth_response();
     }
     match st.control.radarr_compat_movie_update(id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn movie_update_body(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
@@ -320,13 +360,17 @@ async fn movie_update_body(
         return json_err(StatusCode::BAD_REQUEST, "missing movie 'id' in request body");
     };
     match st.control.radarr_compat_movie_update(id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn movie_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<MovieDeleteQuery>,
@@ -343,7 +387,10 @@ async fn movie_delete(
         )
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -413,6 +460,7 @@ async fn movie_file_get(
 
 async fn movie_file_delete(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -421,7 +469,10 @@ async fn movie_file_delete(
         return unauth_response();
     }
     match st.control.radarr_compat_movie_file_delete(id).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -642,11 +693,16 @@ async fn manual_import_get(
 
 async fn manual_import_post(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await
+    let resp = arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    resp
 }
 
 async fn health_list(

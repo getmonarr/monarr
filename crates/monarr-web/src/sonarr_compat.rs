@@ -8,7 +8,7 @@ use crate::arr_compat::{
     self, check_arr_auth, derive_authentication_mode, derive_url_base, parse_csv_u64,
     unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery,
 };
-use crate::{err_status, json_err, WebAppState, WebReadCache};
+use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache};
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,15 @@ const DOMAIN: ArrCompatDomain = ArrCompatDomain::Sonarr;
 struct SeriesQuery {
     #[serde(rename = "tvdbId")]
     tvdb_id: Option<u64>,
+    apikey: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SeriesDeleteQuery {
+    #[serde(rename = "deleteFiles")]
+    delete_files: Option<bool>,
+    #[serde(rename = "addImportListExclusion")]
+    add_import_list_exclusion: Option<bool>,
     apikey: Option<String>,
 }
 
@@ -81,7 +90,7 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/languageprofile", get(language_profiles))
         .route("/api/v3/languageProfile", get(language_profiles))
         .route("/api/v3/tag", get(tags_list).post(tags_create))
-        .route("/api/v3/tag/{id}", put(tags_update))
+        .route("/api/v3/tag/{id}", put(tags_update).delete(tags_delete))
         .route(
             "/api/v3/series",
             get(series_list).post(series_add).put(series_update_body),
@@ -91,15 +100,24 @@ pub fn router() -> Router<WebAppState> {
             get(series_list).post(series_add).put(series_update_body),
         )
         .route("/api/v3/series/lookup", get(series_lookup))
-        .route("/api/v3/series/{id}", get(series_get).put(series_update))
+        .route(
+            "/api/v3/series/{id}",
+            get(series_get).put(series_update).delete(series_delete),
+        )
         .route("/api/v3/episode", get(episode_list))
         .route("/api/v3/episode/", get(episode_list))
         .route("/api/v3/episode/monitor", put(episode_monitor))
         .route("/api/v3/episode/{id}", get(episode_get).put(episode_update))
         .route("/api/v3/episodefile", get(episode_file_list))
         .route("/api/v3/episodeFile", get(episode_file_list))
-        .route("/api/v3/episodefile/{id}", get(episode_file_get))
-        .route("/api/v3/episodeFile/{id}", get(episode_file_get))
+        .route(
+            "/api/v3/episodefile/{id}",
+            get(episode_file_get).delete(episode_file_delete),
+        )
+        .route(
+            "/api/v3/episodeFile/{id}",
+            get(episode_file_get).delete(episode_file_delete),
+        )
         .route("/api/v3/command", get(command_list).post(command_post))
         .route("/api/v3/command/{id}", get(command_get))
         .route("/api/v3/release/push", post(release_push))
@@ -250,30 +268,61 @@ async fn tags_list(
 
 async fn tags_create(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_create(st, DOMAIN, headers, q, body).await
+    let resp = arr_compat::tags_create(st, DOMAIN, headers, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
 }
 
 async fn tags_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await
+    let resp = arr_compat::tags_update(st, DOMAIN, headers, id, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
+}
+
+async fn tags_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    let resp = arr_compat::tags_delete(st, DOMAIN, headers, id, q).await;
+    if resp.status().is_success() {
+        cache.invalidate_arr_compat().await;
+    }
+    resp
 }
 
 async fn series_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<SeriesQuery>,
 ) -> Response {
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
+    }
+    if q.tvdb_id.is_none() {
+        return match cache.get_sonarr_series_all_json(&st).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => json_err(err_status(&e), e.to_string()),
+        };
     }
     match st.control.sonarr_compat_series_list(q.tvdb_id).await {
         Ok(v) => Json(v).into_response(),
@@ -298,6 +347,7 @@ async fn series_get(
 
 async fn series_add(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
@@ -306,13 +356,17 @@ async fn series_add(
         return unauth_response();
     }
     match st.control.sonarr_compat_series_add(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn series_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -322,13 +376,17 @@ async fn series_update(
         return unauth_response();
     }
     match st.control.sonarr_compat_series_update(id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn series_update_body(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
@@ -343,7 +401,37 @@ async fn series_update_body(
         );
     };
     match st.control.sonarr_compat_series_update(id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn series_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<SeriesDeleteQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st
+        .control
+        .sonarr_compat_series_delete(
+            id,
+            q.delete_files.unwrap_or(false),
+            q.add_import_list_exclusion.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -414,6 +502,7 @@ async fn episode_get(
 
 async fn episode_update(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
@@ -423,13 +512,17 @@ async fn episode_update(
         return unauth_response();
     }
     match st.control.sonarr_compat_episode_update(id, body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn episode_monitor(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
@@ -454,8 +547,16 @@ async fn episode_monitor(
             .await
         {
             Ok(v) => updated.push(v),
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) => {
+                if !updated.is_empty() {
+                    cache.invalidate_library_and_wanted().await;
+                }
+                return json_err(err_status(&e), e.to_string());
+            }
         }
+    }
+    if !updated.is_empty() {
+        cache.invalidate_library_and_wanted().await;
     }
     Json(Value::Array(updated)).into_response()
 }
@@ -504,6 +605,25 @@ async fn episode_file_get(
     }
 }
 
+async fn episode_file_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.sonarr_compat_episode_file_delete(id).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn command_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -540,11 +660,16 @@ async fn manual_import_get(
 
 async fn manual_import_post(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await
+    let resp = arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await;
+    if resp.status().is_success() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    resp
 }
 
 async fn health_list(
