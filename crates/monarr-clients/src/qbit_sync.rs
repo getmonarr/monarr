@@ -120,6 +120,33 @@ pub(crate) fn apply_qbit_torrent_patch(
                     dst.tracker = s.to_string();
                 }
             }
+            "last_activity" => {
+                if let Some(n) = v.as_i64() {
+                    dst.last_activity = n;
+                }
+            }
+            "ratio_limit" => {
+                if let Some(n) = v.as_f64() {
+                    dst.ratio_limit = Some(n);
+                }
+            }
+            "seeding_time_limit" => {
+                if let Some(n) = v.as_i64() {
+                    dst.seeding_time_limit = Some(n);
+                }
+            }
+            "inactive_seeding_time_limit" => {
+                if let Some(n) = v.as_i64() {
+                    dst.inactive_seeding_time_limit = Some(n);
+                }
+            }
+            "infohash_v2" => {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() {
+                        dst.infohash_v2 = Some(s.to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
