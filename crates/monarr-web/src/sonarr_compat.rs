@@ -13,8 +13,9 @@ use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use monarr_core::{DeletePolicy, MediaKind, TransferAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -75,12 +76,35 @@ struct CalendarQuery {
     apikey: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ReleaseSearchQuery {
+    #[serde(rename = "episodeId")]
+    episode_id: Option<u64>,
+    #[serde(rename = "seriesId")]
+    series_id: Option<u64>,
+    #[serde(rename = "seasonNumber")]
+    season_number: Option<i32>,
+    apikey: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QueueDeleteQuery {
+    #[serde(rename = "removeFromClient")]
+    remove_from_client: Option<bool>,
+    blocklist: Option<bool>,
+    #[serde(rename = "skipRedownload")]
+    skip_redownload: Option<bool>,
+    apikey: Option<String>,
+}
+
 pub fn router() -> Router<WebAppState> {
     Router::new()
         .route("/api", get(api_versions))
         .route("/api/system/status", get(system_status))
         .route("/api/v3/system/status", get(system_status))
         .route("/api/v3/system/backup", get(system_backup_list))
+        .route("/api/v3/diskspace", get(disk_space))
+        .route("/api/v3/diskSpace", get(disk_space))
         .route(
             "/api/v3/config/naming",
             get(config_naming_get).put(config_naming_put),
@@ -99,13 +123,89 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/notification", get(notifications_list))
         .route("/api/v3/rootfolder", get(root_folders))
         .route("/api/v3/rootFolder", get(root_folders))
-        .route("/api/v3/qualityprofile", get(quality_profiles))
-        .route("/api/v3/qualityProfile", get(quality_profiles))
+        .route(
+            "/api/v3/qualityprofile",
+            get(quality_profiles).post(quality_profile_create),
+        )
+        .route(
+            "/api/v3/qualityProfile",
+            get(quality_profiles).post(quality_profile_create),
+        )
+        .route(
+            "/api/v3/qualityprofile/{id}",
+            get(quality_profile_get)
+                .put(quality_profile_update)
+                .delete(quality_profile_delete),
+        )
+        .route(
+            "/api/v3/qualityProfile/{id}",
+            get(quality_profile_get)
+                .put(quality_profile_update)
+                .delete(quality_profile_delete),
+        )
         .route("/api/v3/profile", get(quality_profiles))
         .route("/api/v3/qualitydefinition", get(quality_definitions))
         .route("/api/v3/qualityDefinition", get(quality_definitions))
-        .route("/api/v3/customformat", get(custom_formats))
-        .route("/api/v3/customFormat", get(custom_formats))
+        .route(
+            "/api/v3/customformat",
+            get(custom_formats).post(custom_format_create),
+        )
+        .route(
+            "/api/v3/customFormat",
+            get(custom_formats).post(custom_format_create),
+        )
+        .route(
+            "/api/v3/customformat/{id}",
+            get(custom_format_get)
+                .put(custom_format_update)
+                .delete(custom_format_delete),
+        )
+        .route(
+            "/api/v3/customFormat/{id}",
+            get(custom_format_get)
+                .put(custom_format_update)
+                .delete(custom_format_delete),
+        )
+        .route(
+            "/api/v3/delayprofile",
+            get(delay_profiles_list).post(delay_profile_mutate_pending),
+        )
+        .route(
+            "/api/v3/delayProfile",
+            get(delay_profiles_list).post(delay_profile_mutate_pending),
+        )
+        .route(
+            "/api/v3/delayprofile/{id}",
+            get(delay_profile_get)
+                .put(delay_profile_mutate_pending_id)
+                .delete(delay_profile_mutate_pending_id),
+        )
+        .route(
+            "/api/v3/delayProfile/{id}",
+            get(delay_profile_get)
+                .put(delay_profile_mutate_pending_id)
+                .delete(delay_profile_mutate_pending_id),
+        )
+        .route(
+            "/api/v3/releaseprofile",
+            get(release_profiles_list).post(release_profile_mutate_pending),
+        )
+        .route(
+            "/api/v3/releaseProfile",
+            get(release_profiles_list).post(release_profile_mutate_pending),
+        )
+        .route(
+            "/api/v3/releaseprofile/{id}",
+            get(release_profile_get)
+                .put(release_profile_mutate_pending_id)
+                .delete(release_profile_mutate_pending_id),
+        )
+        .route(
+            "/api/v3/releaseProfile/{id}",
+            get(release_profile_get)
+                .put(release_profile_mutate_pending_id)
+                .delete(release_profile_mutate_pending_id),
+        )
         .route("/api/v3/languageprofile", get(language_profiles))
         .route("/api/v3/languageProfile", get(language_profiles))
         .route("/api/v3/tag", get(tags_list).post(tags_create))
@@ -117,6 +217,10 @@ pub fn router() -> Router<WebAppState> {
         .route(
             "/api/v3/series/",
             get(series_list).post(series_add).put(series_update_body),
+        )
+        .route(
+            "/api/v3/series/editor",
+            put(series_editor_update).delete(series_editor_delete),
         )
         .route("/api/v3/series/lookup", get(series_lookup))
         .route(
@@ -139,11 +243,54 @@ pub fn router() -> Router<WebAppState> {
         )
         .route("/api/v3/command", get(command_list).post(command_post))
         .route("/api/v3/command/{id}", get(command_get))
+        .route("/api/v3/release", get(release_search).post(release_grab))
         .route("/api/v3/release/push", post(release_push))
         .route("/api/v3/queue", get(queue_list))
         .route("/api/v3/queue/details", get(queue_details))
         .route("/api/v3/queue/grab/{id}", post(queue_grab))
         .route("/api/v3/queue/status", get(queue_status))
+        .route("/api/v3/queue/bulk", delete(queue_bulk_delete))
+        .route("/api/v3/queue/{id}", delete(queue_delete))
+        .route("/api/v3/blocklist", get(blocklist_list))
+        .route("/api/v3/blocklist/bulk", delete(blocklist_bulk_delete))
+        .route("/api/v3/blocklist/{id}", delete(blocklist_delete))
+        .route(
+            "/api/v3/importlist",
+            get(import_lists_pending).post(import_lists_pending),
+        )
+        .route(
+            "/api/v3/importList",
+            get(import_lists_pending).post(import_lists_pending),
+        )
+        .route(
+            "/api/v3/importlist/{id}",
+            get(import_lists_pending_id)
+                .put(import_lists_pending_id)
+                .delete(import_lists_pending_id),
+        )
+        .route(
+            "/api/v3/importList/{id}",
+            get(import_lists_pending_id)
+                .put(import_lists_pending_id)
+                .delete(import_lists_pending_id),
+        )
+        .route("/api/v3/importlist/action/sync", post(import_lists_pending))
+        .route(
+            "/api/v3/importlistexclusion",
+            get(import_lists_pending).post(import_lists_pending),
+        )
+        .route(
+            "/api/v3/importListExclusion",
+            get(import_lists_pending).post(import_lists_pending),
+        )
+        .route(
+            "/api/v3/importlistexclusion/bulk",
+            delete(import_lists_pending),
+        )
+        .route(
+            "/api/v3/importlistexclusion/{id}",
+            delete(import_lists_pending_id),
+        )
         .route("/api/v3/history", get(history_list))
         .route("/api/v3/wanted/missing", get(wanted_missing))
         .route("/api/v3/wanted/cutoff", get(wanted_cutoff))
@@ -950,5 +1097,1389 @@ async fn wanted_cutoff(
     match st.control.sonarr_compat_wanted(true, fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn disk_space(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.sonarr_compat_root_folders().await {
+        Ok(v) => {
+            let folders = v.as_array().cloned().unwrap_or_default();
+            let disks: Vec<Value> = folders
+                .into_iter()
+                .map(|f| {
+                    let path = f
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("/")
+                        .to_string();
+                    let label = f
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&path)
+                                .to_string()
+                        });
+                    json!({
+                        "path": path,
+                        "label": label,
+                        "freeSpace": f.get("freeSpace").and_then(Value::as_u64).unwrap_or(0),
+                        "totalSpace": f.get("totalSpace").and_then(Value::as_u64).unwrap_or(0),
+                    })
+                })
+                .collect();
+            Json(Value::Array(disks)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn quality_profile_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.sonarr_compat_quality_profiles().await {
+        Ok(v) => {
+            let found = v
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|p| p.get("id").and_then(Value::as_u64) == Some(id))
+                })
+                .cloned();
+            match found {
+                Some(p) => Json(p).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("qualityprofile {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn quality_profile_create(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".to_string(), json!("tv"));
+    }
+    match st.control.quality_profile_upsert(body).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn quality_profile_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Ok(rows) = st.control.quality_profiles_list(Some(MediaKind::Tv)).await {
+        if let Some(arr) = rows.as_array() {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .strip_prefix("sonarr:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| deterministic_sonarr_id(rid, 100 + idx as u64));
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("id".to_string(), json!(matched));
+                }
+            }
+        }
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".to_string(), json!("tv"));
+    }
+    match st.control.quality_profile_upsert(body).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn quality_profile_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        format!("qualityprofile {id} delete requires Stage 3 ControlPlane wiring"),
+    )
+}
+
+async fn custom_format_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.arr_compat_custom_formats(MediaKind::Tv).await {
+        Ok(v) => {
+            let found = v
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|cf| cf.get("id").and_then(Value::as_u64) == Some(id))
+                })
+                .cloned();
+            match found {
+                Some(cf) => Json(cf).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("customformat {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn custom_format_create(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".to_string(), json!("tv"));
+        if !obj.contains_key("include_when_renaming") {
+            if let Some(v) = obj.get("includeCustomFormatWhenRenaming").cloned() {
+                obj.insert("include_when_renaming".to_string(), v);
+            }
+        }
+    }
+    match st.control.custom_format_upsert(body).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn custom_format_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Tv)).await {
+        if let Some(arr) = rows.as_array() {
+            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
+                let rid = r.get("id").and_then(Value::as_str)?;
+                let compat_id = rid
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(idx as u64 + 1);
+                if compat_id == id || rid == id.to_string() {
+                    Some(rid.to_string())
+                } else {
+                    None
+                }
+            }) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("id".to_string(), json!(matched));
+                }
+            }
+        }
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".to_string(), json!("tv"));
+        if !obj.contains_key("include_when_renaming") {
+            if let Some(v) = obj.get("includeCustomFormatWhenRenaming").cloned() {
+                obj.insert("include_when_renaming".to_string(), v);
+            }
+        }
+    }
+    match st.control.custom_format_upsert(body).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn custom_format_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        format!("customformat {id} delete requires Stage 3 ControlPlane wiring"),
+    )
+}
+
+fn delay_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = raw_id
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(idx as u64 + 1);
+    let pj = row.get("profile_json").unwrap_or(row);
+    json!({
+        "id": id,
+        "name": row.get("name").cloned().unwrap_or(json!("Default")),
+        "enableUsenet": pj.get("enable_usenet").and_then(Value::as_bool).unwrap_or(true),
+        "enableTorrent": pj.get("enable_torrent").and_then(Value::as_bool).unwrap_or(true),
+        "preferredProtocol": pj.get("preferred_protocol").and_then(Value::as_str).unwrap_or("torrent"),
+        "usenetDelay": pj.get("usenet_delay_mins").and_then(Value::as_u64).unwrap_or(0),
+        "torrentDelay": pj.get("torrent_delay_mins").and_then(Value::as_u64).unwrap_or(0),
+        "bypassIfHighestQuality": pj.get("bypass_if_highest_quality").and_then(Value::as_bool).unwrap_or(false),
+        "bypassIfAboveCustomFormatScore": pj.get("bypass_if_above_custom_format_score").and_then(Value::as_bool).unwrap_or(false),
+        "minimumCustomFormatScore": pj.get("minimum_custom_format_score").and_then(Value::as_i64).unwrap_or(0),
+        "order": row.get("order_index").and_then(Value::as_i64).unwrap_or(idx as i64 + 1),
+        "tags": [],
+    })
+}
+
+async fn delay_profiles_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let mapped: Vec<Value> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| delay_profile_row_to_sonarr(idx, r))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn delay_profile_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let found = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| delay_profile_row_to_sonarr(idx, r))
+                .find(|dp| dp.get("id").and_then(Value::as_u64) == Some(id));
+            match found {
+                Some(dp) => Json(dp).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("delayprofile {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn delay_profile_mutate_pending(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "delayprofile write requires Stage 3 ControlPlane wiring",
+    )
+}
+
+async fn delay_profile_mutate_pending_id(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(_id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "delayprofile write requires Stage 3 ControlPlane wiring",
+    )
+}
+
+fn release_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = raw_id
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(idx as u64 + 1);
+    let pj = row.get("profile_json").unwrap_or(row);
+    json!({
+        "id": id,
+        "name": row.get("name").cloned().unwrap_or(json!("Release Profile")),
+        "enabled": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "required": pj.get("required").cloned().unwrap_or_else(|| json!([])),
+        "ignored": pj.get("ignored").cloned().unwrap_or_else(|| json!([])),
+        "indexerId": 0,
+        "tags": [],
+    })
+}
+
+async fn release_profiles_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.release_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let mapped: Vec<Value> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| release_profile_row_to_sonarr(idx, r))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn release_profile_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    match st.control.release_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => {
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let found = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| release_profile_row_to_sonarr(idx, r))
+                .find(|rp| rp.get("id").and_then(Value::as_u64) == Some(id));
+            match found {
+                Some(rp) => Json(rp).into_response(),
+                None => json_err(StatusCode::NOT_FOUND, format!("releaseprofile {id} not found")),
+            }
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn release_profile_mutate_pending(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "releaseprofile write requires Stage 3 ControlPlane wiring",
+    )
+}
+
+async fn release_profile_mutate_pending_id(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(_id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "releaseprofile write requires Stage 3 ControlPlane wiring",
+    )
+}
+
+async fn series_editor_update(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let ids: Vec<u64> = body
+        .get("seriesIds")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    if ids.len() > 200 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "series/editor capped at 200 seriesIds per request",
+        );
+    }
+    let mut updated = Vec::with_capacity(ids.len());
+    for sid in ids {
+        let mut patch = body.clone();
+        if let Some(obj) = patch.as_object_mut() {
+            obj.remove("seriesIds");
+            obj.insert("id".to_string(), json!(sid));
+        }
+        match st.control.sonarr_compat_series_update(sid, patch).await {
+            Ok(v) => updated.push(v),
+            Err(e) => {
+                if !updated.is_empty() {
+                    cache.invalidate_library_and_wanted().await;
+                }
+                return json_err(err_status(&e), e.to_string());
+            }
+        }
+    }
+    if !updated.is_empty() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    Json(Value::Array(updated)).into_response()
+}
+
+async fn series_editor_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let ids: Vec<u64> = body
+        .get("seriesIds")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    if ids.len() > 200 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "series/editor capped at 200 seriesIds per request",
+        );
+    }
+    let delete_files = body
+        .get("deleteFiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let add_exclusion = body
+        .get("addImportListExclusion")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut results = Vec::with_capacity(ids.len());
+    for sid in ids {
+        match st
+            .control
+            .sonarr_compat_series_delete(sid, delete_files, add_exclusion)
+            .await
+        {
+            Ok(v) => results.push(v),
+            Err(e) => {
+                if !results.is_empty() {
+                    cache.invalidate_library_and_wanted().await;
+                }
+                return json_err(err_status(&e), e.to_string());
+            }
+        }
+    }
+    if !results.is_empty() {
+        cache.invalidate_library_and_wanted().await;
+    }
+    Json(Value::Array(results)).into_response()
+}
+
+async fn release_search(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ReleaseSearchQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let mut series_id = q.series_id;
+    let mut season_number = q.season_number;
+    if series_id.is_none() {
+        if let Some(ep_id) = q.episode_id {
+            if let Ok(ep_val) = st
+                .control
+                .sonarr_compat_episodes(None, Some(vec![ep_id]), None, false)
+                .await
+            {
+                if let Some(ep) = ep_val.as_array().and_then(|a| a.first()) {
+                    series_id = ep.get("seriesId").and_then(Value::as_u64);
+                    if season_number.is_none() {
+                        season_number = ep
+                            .get("seasonNumber")
+                            .and_then(Value::as_i64)
+                            .map(|s| s as i32);
+                    }
+                }
+            }
+        }
+    }
+    let Some(sid) = series_id else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "GET /api/v3/release requires seriesId or episodeId",
+        );
+    };
+    let series_dto = match st.control.sonarr_compat_series_get(sid).await {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let tv_items = match st.control.list_library(Some(MediaKind::Tv)).await {
+        Ok(items) => items,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let dto_path = series_dto.get("path").and_then(Value::as_str);
+    let dto_tvdb = series_dto.get("tvdbId").and_then(Value::as_u64).filter(|&v| v > 0);
+    let dto_title = series_dto.get("title").and_then(Value::as_str);
+    let Some(matched_item) = tv_items.into_iter().find(|it| {
+        dto_path.is_some_and(|p| it.root_path.to_string_lossy() == p)
+            || dto_tvdb.is_some_and(|tid| {
+                it.metadata_json.get("tvdb_id").and_then(Value::as_u64) == Some(tid)
+            })
+            || dto_title.is_some_and(|t| it.title.eq_ignore_ascii_case(t))
+    }) else {
+        return json_err(StatusCode::NOT_FOUND, format!("series {sid} not found"));
+    };
+
+    let req = json!({
+        "season": season_number,
+        "user_invoked": true,
+    });
+    let report = match st.control.interactive_search(&matched_item.id, req).await {
+        Ok(v) => v,
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+
+    let results = report
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mapped: Vec<Value> = results
+        .into_iter()
+        .map(|r| {
+            let cand = r.get("candidate").unwrap_or(&Value::Null);
+            let rejections = r
+                .get("rejections")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let approved = r.get("approved").and_then(Value::as_bool).unwrap_or(false);
+            let title = cand
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            json!({
+                "guid": cand.get("id").cloned().unwrap_or_else(|| json!(title)),
+                "quality": {
+                    "quality": { "name": r.get("quality").and_then(Value::as_str).unwrap_or("Unknown") },
+                },
+                "customFormats": r.get("matched_custom_formats").cloned().unwrap_or_else(|| json!([])),
+                "customFormatScore": r.get("custom_format_score").and_then(Value::as_i64).unwrap_or(0),
+                "size": cand.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                "indexer": cand.get("indexer_name").or_else(|| cand.get("indexer_id")).cloned().unwrap_or(json!("Indexer")),
+                "title": title,
+                "approved": approved,
+                "rejected": !approved,
+                "rejections": rejections,
+                "seeders": cand.get("seeders").cloned().unwrap_or(Value::Null),
+                "leechers": cand.get("leechers").cloned().unwrap_or(Value::Null),
+                "protocol": cand.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
+                "downloadUrl": cand.get("download_url").cloned().unwrap_or(Value::Null),
+                "infoHash": cand.get("info_hash").cloned().unwrap_or(Value::Null),
+                "publishDate": cand.get("published_at").cloned().unwrap_or(Value::Null),
+                "seriesId": sid,
+                "seasonNumber": season_number,
+                "candidate": cand,
+                "nodeIds": r.get("target_node_ids").cloned().unwrap_or_else(|| json!([])),
+            })
+        })
+        .collect();
+    Json(Value::Array(mapped)).into_response()
+}
+
+async fn release_grab(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let resp = if let (Some(sid), Some(cand)) = (
+        body.get("seriesId").and_then(Value::as_u64),
+        body.get("candidate").cloned(),
+    ) {
+        if let Ok(series_dto) = st.control.sonarr_compat_series_get(sid).await {
+            if let Ok(tv_items) = st.control.list_library(Some(MediaKind::Tv)).await {
+                let dto_path = series_dto.get("path").and_then(Value::as_str);
+                let dto_title = series_dto.get("title").and_then(Value::as_str);
+                if let Some(it) = tv_items.into_iter().find(|it| {
+                    dto_path.is_some_and(|p| it.root_path.to_string_lossy() == p)
+                        || dto_title.is_some_and(|t| it.title.eq_ignore_ascii_case(t))
+                }) {
+                    let grab_req = json!({
+                        "candidate": cand,
+                        "profile": it.quality_profile,
+                        "node_ids": body.get("nodeIds").cloned().unwrap_or_else(|| json!([])),
+                    });
+                    return match st.control.library_item_grab(&it.id, grab_req).await {
+                        Ok(v) => {
+                            cache.invalidate_transfers().await;
+                            Json(v).into_response()
+                        }
+                        Err(e) => json_err(err_status(&e), e.to_string()),
+                    };
+                }
+            }
+        }
+        st.control.sonarr_compat_release_push(body).await
+    } else {
+        st.control.sonarr_compat_release_push(body).await
+    };
+    match resp {
+        Ok(v) => {
+            cache.invalidate_transfers().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn remove_queue_record(
+    st: &WebAppState,
+    cache: &WebReadCache,
+    id: u64,
+    q: &QueueDeleteQuery,
+) -> std::result::Result<(), Response> {
+    let queue_val = cache
+        .get_sonarr_queue(st)
+        .await
+        .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+    let records = queue_val
+        .get("records")
+        .and_then(Value::as_array)
+        .or_else(|| queue_val.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let Some(matched) = records
+        .into_iter()
+        .find(|rec| rec.get("id").and_then(Value::as_u64) == Some(id))
+    else {
+        return Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!("queue item {id} not found"),
+        ));
+    };
+    let Some(hash) = matched
+        .get("downloadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("queue item {id} has no downloadId"),
+        ));
+    };
+
+    if q.blocklist.unwrap_or(false) {
+        st.control
+            .blocklist_transfer(hash, "removed via Sonarr v3 queue delete")
+            .await
+            .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+    }
+    if q.remove_from_client.unwrap_or(true) {
+        st.control
+            .control_transfer(hash, TransferAction::Remove, DeletePolicy::SafeHardlink)
+            .await
+            .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn queue_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<QueueDeleteQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let _ = q.skip_redownload;
+    if let Err(resp) = remove_queue_record(&st, &cache, id, &q).await {
+        return resp;
+    }
+    cache.invalidate_transfers().await;
+    Json(json!({ "deleted": true, "id": id })).into_response()
+}
+
+async fn queue_bulk_delete(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<QueueDeleteQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    for id in &ids {
+        if let Err(resp) = remove_queue_record(&st, &cache, *id, &q).await {
+            cache.invalidate_transfers().await;
+            return resp;
+        }
+    }
+    cache.invalidate_transfers().await;
+    Json(json!({ "deleted": ids.len(), "ids": ids })).into_response()
+}
+
+fn blocklist_row_to_sonarr(row: &Value) -> Value {
+    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let cid = deterministic_sonarr_id(raw_id, 1);
+    let series_id = row
+        .get("catalog_item_id")
+        .and_then(Value::as_str)
+        .map(|s| deterministic_sonarr_id(s, 1));
+    let ep_ids: Vec<u64> = row
+        .get("node_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|nid| deterministic_sonarr_id(nid, 100_000_000))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "id": cid,
+        "internalId": raw_id,
+        "seriesId": series_id,
+        "episodeIds": ep_ids,
+        "sourceTitle": row.get("source_title").cloned().unwrap_or(json!("")),
+        "quality": row.get("quality_json").cloned().unwrap_or_else(|| json!({})),
+        "languages": row.get("languages_json").cloned().unwrap_or_else(|| json!([])),
+        "date": row.get("created_at").cloned().unwrap_or(Value::Null),
+        "protocol": row.get("protocol").cloned().unwrap_or(json!("torrent")),
+        "indexer": row.get("indexer").cloned().unwrap_or(Value::Null),
+        "message": row.get("message").cloned().unwrap_or(Value::Null),
+        "customFormats": [],
+    })
+}
+
+async fn blocklist_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<PagingQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let (page, page_size) = normalize_paging(&q, 50);
+    match st.control.blocklist_list(None).await {
+        Ok(v) => {
+            let rows = v.as_array().cloned().unwrap_or_default();
+            let mapped: Vec<Value> = rows.iter().map(blocklist_row_to_sonarr).collect();
+            let total = mapped.len();
+            let wrapped = json!({
+                "page": page,
+                "pageSize": page_size,
+                "sortKey": "date",
+                "sortDirection": "descending",
+                "totalRecords": total,
+                "records": mapped,
+            });
+            Json(paginate_arr_response(wrapped, page, page_size)).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn blocklist_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let rows = match st.control.blocklist_list(None).await {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let num_id = id.parse::<u64>().ok();
+    let matched_internal = rows.into_iter().find_map(|r| {
+        let raw = r.get("id").and_then(Value::as_str)?.to_string();
+        if raw == id || num_id.is_some_and(|n| deterministic_sonarr_id(&raw, 1) == n) {
+            Some(raw)
+        } else {
+            None
+        }
+    });
+    let Some(internal_id) = matched_internal else {
+        return json_err(StatusCode::NOT_FOUND, format!("blocklist entry {id} not found"));
+    };
+    match st.control.blocklist_remove(&internal_id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn blocklist_bulk_delete(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let ids: Vec<u64> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let rows = match st.control.blocklist_list(None).await {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        Err(e) => return json_err(err_status(&e), e.to_string()),
+    };
+    let mut removed = 0usize;
+    for target in ids {
+        if let Some(internal_id) = rows.iter().find_map(|r| {
+            let raw = r.get("id").and_then(Value::as_str)?;
+            if deterministic_sonarr_id(raw, 1) == target {
+                Some(raw.to_string())
+            } else {
+                None
+            }
+        }) {
+            match st.control.blocklist_remove(&internal_id).await {
+                Ok(_) => removed += 1,
+                Err(e) => return json_err(err_status(&e), e.to_string()),
+            }
+        }
+    }
+    Json(json!({ "deleted": removed })).into_response()
+}
+
+async fn import_lists_pending(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "importlist compat endpoint requires Stage 3 ControlPlane wiring",
+    )
+}
+
+async fn import_lists_pending_id(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(_id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    json_err(
+        StatusCode::NOT_IMPLEMENTED,
+        "importlist compat endpoint requires Stage 3 ControlPlane wiring",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{
+        EventBus, ModuleDescriptor, ModuleId, MonarrError, Result, SearchQuery, SecretString,
+        TransferInfo,
+    };
+    use monarr_kernel::ControlPlane;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    struct MockSonarrControl {
+        removed_hashes: Mutex<Vec<String>>,
+        blocklisted_hashes: Mutex<Vec<String>>,
+        removed_blocklist_ids: Mutex<Vec<String>>,
+        updated_series: Mutex<Vec<(u64, Value)>>,
+        deleted_series: Mutex<Vec<(u64, bool, bool)>>,
+        upserted_qps: Mutex<Vec<Value>>,
+    }
+
+    impl MockSonarrControl {
+        fn new() -> Self {
+            Self {
+                removed_hashes: Mutex::new(Vec::new()),
+                blocklisted_hashes: Mutex::new(Vec::new()),
+                removed_blocklist_ids: Mutex::new(Vec::new()),
+                updated_series: Mutex::new(Vec::new()),
+                deleted_series: Mutex::new(Vec::new()),
+                upserted_qps: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for MockSonarrControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::ModuleUnavailable("mock".into()))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(Vec::new())
+        }
+        async fn control_transfer(
+            &self,
+            info_hash: &str,
+            action: TransferAction,
+            _delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            if matches!(action, TransferAction::Remove) {
+                self.removed_hashes
+                    .lock()
+                    .unwrap()
+                    .push(info_hash.to_string());
+            }
+            Ok(())
+        }
+        async fn blocklist_transfer(&self, info_hash: &str, _reason: &str) -> Result<Value> {
+            self.blocklisted_hashes
+                .lock()
+                .unwrap()
+                .push(info_hash.to_string());
+            Ok(json!({ "blocklisted": true }))
+        }
+        async fn blocklist_list(&self, _item_id: Option<&str>) -> Result<Value> {
+            Ok(json!([{
+                "id": "bl-row-1",
+                "catalog_item_id": "sonarr:10",
+                "node_ids": ["sonarr:10:s01e01"],
+                "source_title": "Bad.Show.S01E01.mkv",
+                "protocol": "torrent",
+                "indexer": "BTN",
+                "quality_json": {},
+                "languages_json": [],
+                "message": "bad file",
+                "created_at": "2026-12-04T00:00:00Z",
+            }]))
+        }
+        async fn blocklist_remove(&self, id: &str) -> Result<Value> {
+            self.removed_blocklist_ids
+                .lock()
+                .unwrap()
+                .push(id.to_string());
+            Ok(json!({ "deleted": 1, "id": id }))
+        }
+        async fn sonarr_compat_root_folders(&self) -> Result<Value> {
+            Ok(json!([{
+                "id": 1,
+                "path": "/media/tv",
+                "label": "tv",
+                "accessible": true,
+                "freeSpace": 123_456_789_u64,
+                "totalSpace": 987_654_321_u64,
+            }]))
+        }
+        async fn sonarr_compat_queue(&self) -> Result<Value> {
+            Ok(json!({
+                "page": 1,
+                "pageSize": 20,
+                "totalRecords": 1,
+                "records": [{
+                    "id": 42,
+                    "seriesId": 10,
+                    "title": "Severance.S02E01.1080p",
+                    "downloadId": "AABBCCDD11223344",
+                }]
+            }))
+        }
+        async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
+            self.updated_series.lock().unwrap().push((id, body.clone()));
+            Ok(json!({ "id": id, "updated": true }))
+        }
+        async fn sonarr_compat_series_delete(
+            &self,
+            id: u64,
+            delete_files: bool,
+            add_import_exclusion: bool,
+        ) -> Result<Value> {
+            self.deleted_series
+                .lock()
+                .unwrap()
+                .push((id, delete_files, add_import_exclusion));
+            Ok(json!({ "id": id, "deleted": true }))
+        }
+        async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
+            self.upserted_qps.lock().unwrap().push(req.clone());
+            Ok(req)
+        }
+        async fn delay_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{
+                "id": "sonarr:dp:1",
+                "name": "Default",
+                "order_index": 1,
+                "profile_json": { "enable_torrent": true, "torrent_delay_mins": 15 }
+            }]))
+        }
+        async fn release_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{
+                "id": "sonarr:rp:1",
+                "name": "Prefer HDR",
+                "enabled": true,
+                "profile_json": { "required": ["HDR"], "ignored": ["CAM"] }
+            }]))
+        }
+        async fn search_indexers(&self, _q: SearchQuery) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<monarr_core::CatalogItem>> {
+            Ok(vec![monarr_core::CatalogItem {
+                id: "sonarr:10".into(),
+                kind: MediaKind::Tv,
+                title: "Severance".into(),
+                year: Some(2022),
+                external_id: Some("tvdb:371980".into()),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: PathBuf::from("/media/tv/Severance"),
+                status: "wanted".into(),
+                metadata_json: json!({ "tvdb_id": 371980 }),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+        }
+        async fn sonarr_compat_series_get(&self, id: u64) -> Result<Value> {
+            Ok(json!({
+                "id": id,
+                "title": "Severance",
+                "path": "/media/tv/Severance",
+                "tvdbId": 371980,
+            }))
+        }
+        async fn interactive_search(&self, _item_id: &str, _req: Value) -> Result<Value> {
+            Ok(json!({
+                "results": [{
+                    "candidate": {
+                        "id": "cand-1",
+                        "indexer_id": "btn",
+                        "indexer_name": "BTN",
+                        "title": "Severance.S02E01.1080p.WEB-DL-NTb",
+                        "download_url": "https://btn.example/dl/1",
+                        "size_bytes": 1_500_000_000_u64,
+                        "seeders": 42,
+                        "protocol": "torrent"
+                    },
+                    "quality": "WEBDL-1080p",
+                    "custom_format_score": 150,
+                    "matched_custom_formats": ["NTb"],
+                    "approved": true,
+                    "rejections": [],
+                    "target_node_ids": ["sonarr:10:s02e01"]
+                }]
+            }))
+        }
+    }
+
+    fn test_app(ctrl: Arc<MockSonarrControl>) -> Router {
+        let cfg = WebConfig {
+            sonarr_compat_api_key: Some(SecretString::new("sonarr-test-key")),
+            ..Default::default()
+        };
+        let state = WebAppState {
+            cfg,
+            control: ctrl,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = Arc::new(WebReadCache::new());
+        router()
+            .layer(Extension(cache))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_v3_full_surface_endpoints() {
+        let ctrl = Arc::new(MockSonarrControl::new());
+        let app = test_app(Arc::clone(&ctrl));
+
+        // 1. /api/v3/diskspace returns real freeSpace & totalSpace
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/diskspace")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let disks: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(disks[0]["freeSpace"], 123_456_789_u64);
+        assert_eq!(disks[0]["totalSpace"], 987_654_321_u64);
+
+        // 2. /api/v3/blocklist GET + DELETE
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/blocklist?page=1&pageSize=10")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bl_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bl_json["totalRecords"], 1);
+        let bl_cid = bl_json["records"][0]["id"].as_u64().unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v3/blocklist/{bl_cid}"))
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl.removed_blocklist_ids.lock().unwrap().as_slice(),
+            ["bl-row-1"]
+        );
+
+        // 3. /api/v3/queue/{id} DELETE removes from client & blocklists when requested
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v3/queue/42?removeFromClient=true&blocklist=true")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl.blocklisted_hashes.lock().unwrap().as_slice(),
+            ["AABBCCDD11223344"]
+        );
+        assert_eq!(
+            ctrl.removed_hashes.lock().unwrap().as_slice(),
+            ["AABBCCDD11223344"]
+        );
+
+        // 4. /api/v3/series/editor PUT & DELETE
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v3/series/editor")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "seriesIds": [10, 11], "monitored": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(ctrl.updated_series.lock().unwrap().len(), 2);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v3/series/editor")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "seriesIds": [10], "deleteFiles": true, "addImportListExclusion": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl.deleted_series.lock().unwrap().as_slice(),
+            [(10, true, true)]
+        );
+
+        // 5. /api/v3/release GET interactive search
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/release?seriesId=10&seasonNumber=2")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let releases: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(releases[0]["title"], "Severance.S02E01.1080p.WEB-DL-NTb");
+        assert_eq!(releases[0]["customFormatScore"], 150);
+
+        // 6. /api/v3/delayprofile & /api/v3/releaseprofile GET + /api/v3/qualityprofile POST
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/delayprofile")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v3/qualityprofile")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "name": "WEB-2160p" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(ctrl.upserted_qps.lock().unwrap().len(), 1);
     }
 }
