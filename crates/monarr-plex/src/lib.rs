@@ -1,6 +1,7 @@
 pub mod artwork;
 pub mod auth;
 pub mod client;
+pub mod collections;
 pub mod drift;
 pub mod history;
 pub mod scanner;
@@ -9,7 +10,14 @@ pub mod sync;
 
 pub use artwork::{ArtworkCache, PlexArtworkExt};
 pub use auth::{PlexAuthClient, PlexDiscoveredServer, PlexPin, PlexPinCheckResult};
-pub use client::{PlexClient, PlexIdentity, PlexSection, PlexSessionSummary};
+pub use client::{
+    PlexClient, PlexCollectionInfo, PlexIdentity, PlexMetadataDetail, PlexMetadataUpdate,
+    PlexPlaylistInfo, PlexPosterInfo, PlexSection, PlexSessionSummary,
+};
+pub use collections::{
+    PlexCollectionSyncOutcome, PlexCollectionSyncRequest, PlexCollectionSyncer,
+    PlexLibraryOperation, PlexPlaylistSyncOutcome, PlexPlaylistSyncRequest,
+};
 pub use drift::{audit_drift, PlexDriftReport};
 pub use history::{sync_watch_history, PlexHistorySyncReport};
 pub use scanner::{
@@ -251,7 +259,102 @@ impl PlexEngine {
             cfg.mask_usernames_in_ui,
         )
         .await;
+        self.events.publish(MonarrEvent::PlexLibrarySynced {
+            sections_synced: report.sections_synced,
+            items_synced: report.items_synced,
+            matched_count: report.matched_exact_guid + report.matched_path + report.matched_fuzzy,
+            at: chrono::Utc::now(),
+        });
         Ok(report)
+    }
+
+    pub async fn sync_collection(
+        &self,
+        req: &PlexCollectionSyncRequest,
+    ) -> Result<PlexCollectionSyncOutcome> {
+        let client = self.build_client()?;
+        let syncer = PlexCollectionSyncer::new(&client);
+        syncer.sync_collection(req, None, None).await
+    }
+
+    pub async fn sync_playlist(
+        &self,
+        req: &PlexPlaylistSyncRequest,
+    ) -> Result<PlexPlaylistSyncOutcome> {
+        let client = self.build_client()?;
+        let syncer = PlexCollectionSyncer::new(&client);
+        syncer.sync_playlist(req, None, None).await
+    }
+
+    pub async fn execute_library_operation(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        op: &PlexLibraryOperation,
+        dry_run: bool,
+    ) -> Result<()> {
+        let client = self.build_client()?;
+        let syncer = PlexCollectionSyncer::new(&client);
+        syncer
+            .execute_library_operation(section_key, plex_type, rating_key, op, dry_run)
+            .await
+    }
+
+    pub async fn sync_item_labels(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        labels: &[String],
+        append_only: bool,
+    ) -> Result<()> {
+        let client = self.build_client()?;
+        if append_only {
+            let detail = client.get_metadata_detail(rating_key).await?;
+            client
+                .add_item_labels(section_key, plex_type, rating_key, &detail.labels, labels)
+                .await
+        } else {
+            client
+                .sync_item_labels(section_key, plex_type, rating_key, labels)
+                .await
+        }
+    }
+
+    pub async fn apply_metadata_override(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        update: &PlexMetadataUpdate,
+    ) -> Result<()> {
+        let client = self.build_client()?;
+        client
+            .update_item_metadata(section_key, plex_type, rating_key, update)
+            .await
+    }
+
+    pub async fn fetch_overlay_source_poster(
+        &self,
+        thumb_path: &str,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        let client = self.build_client()?;
+        client
+            .fetch_overlay_source_poster(thumb_path, max_w, max_h)
+            .await
+    }
+
+    pub async fn upload_item_poster(
+        &self,
+        rating_key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Option<String>> {
+        let client = self.build_client()?;
+        client.upload_poster(rating_key, bytes, content_type).await
     }
 
     pub async fn scan_path_now(
@@ -777,6 +880,7 @@ mod tests {
         cfg.plex.artwork_cache_max_mb = 4;
 
         let events = EventBus::new(64);
+        let mut ev_rx = events.subscribe();
         let engine = PlexEngine::new(&cfg, db.clone(), events.clone(), vec![7u8; 32])
             .await
             .unwrap();
@@ -787,6 +891,22 @@ mod tests {
         assert_eq!(sync_rep.items_synced, 500);
         assert_eq!(sync_rep.matched_exact_guid, 1);
         assert_eq!(sync_rep.unmatched_in_plex, 499);
+        let mut saw_synced_ev = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let MonarrEvent::PlexLibrarySynced {
+                sections_synced,
+                items_synced,
+                matched_count,
+                ..
+            } = ev
+            {
+                assert_eq!(sections_synced, 2);
+                assert_eq!(items_synced, 500);
+                assert_eq!(matched_count, 1);
+                saw_synced_ev = true;
+            }
+        }
+        assert!(saw_synced_ev, "sync_now must emit MonarrEvent::PlexLibrarySynced");
 
         // Re-run history sync 3x -> zero duplicate watch_events
         let client = engine.build_client().unwrap();
