@@ -57,6 +57,7 @@ dispatcharr = []
 
 [dependencies]
 ab_glyph.workspace = true
+argon2.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
