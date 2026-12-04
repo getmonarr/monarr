@@ -7,6 +7,12 @@ pub fn resources_list() -> Value {
     json!({
         "resources": [
             {
+                "uri": "monarr://agent-guide",
+                "name": "Monarr MCP & API Agent Guide",
+                "description": "Operational handbook and security constitution for headless MCP/REST agents operating Monarr.",
+                "mimeType": "text/markdown"
+            },
+            {
                 "uri": "monarr://status",
                 "name": "Monarr Runtime Status",
                 "description": "Overall server health, version, active modules, and runtime summary.",
@@ -47,6 +53,15 @@ pub fn resources_list() -> Value {
 }
 
 pub async fn read_resource(control: &Arc<dyn ControlPlane>, uri: &str) -> Result<Value> {
+    if uri == "monarr://agent-guide" {
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": include_str!("../../../docs/MCP_AND_API_AGENT_GUIDE.md")
+            }]
+        }));
+    }
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
         "monarr://config" => control.get_redacted_config().await?,

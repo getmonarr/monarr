@@ -90,6 +90,17 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("guardian".into()))
     }
+    async fn guardian_prune_selected(
+        &self,
+        dry_run: Option<bool>,
+        policy: Option<DeletePolicy>,
+        _info_hashes: Option<Vec<String>>,
+    ) -> Result<Value> {
+        self.guardian_prune(dry_run, policy).await
+    }
+    async fn guardian_history(&self, _limit: usize) -> Result<Value> {
+        Ok(serde_json::json!({ "entries": [] }))
+    }
 
     async fn mediaserver_status(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("mediaserver".into()))
@@ -413,6 +424,17 @@ pub trait ControlPlane: Send + Sync {
         _priority: u8,
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bind_transfer_files(&self, _info_hash: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn set_library_node_priority(
+        &self,
+        _item_id: &str,
+        _node_id: &str,
+        _priority: u8,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
     }
     async fn edit_transfer_trackers(&self, _info_hash: &str, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("transfers".into()))
@@ -965,5 +987,34 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn library_artwork_enrichment(&self) -> Result<Value> {
         self.plex_library_enrichment().await
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Config *arr Transition Service
+    // -------------------------------------------------------------------------
+
+    async fn transition_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_discover(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_submit_secrets(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_shadow_sync(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_parity(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_cutover(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_rollback(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_artifacts(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
     }
 }

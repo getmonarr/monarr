@@ -14,11 +14,12 @@ use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig, MutationPolicy};
 use monarr_core::{
-    redact_embedded_urls, AddTransferRequest, CatalogItem, CatalogNode, EventBus, ExternalIdRef,
-    GrabHistoryRecord, ImportMode, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
-    NodeStatus, ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate,
-    Result, SafetyVerdict, SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
-    TransferInfo, TransferSource,
+    redact_embedded_urls, AddTransferRequest, BindingMatchSource, CatalogItem, CatalogNode,
+    CatalogNodeKind, EventBus, ExternalIdRef, GrabHistoryRecord, ImportMode, MediaKind, Module,
+    ModuleId, MonarrError, MonarrEvent, NodeStatus, ProvenanceFileSummary,
+    ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate, Result, SafetyVerdict, SearchQuery,
+    TransferBackend, TransferBinding, TransferBindingState, TransferDetailView, TransferFile,
+    TransferFileBinding, TransferFilePriority, TransferInfo, TransferSource, TransferState,
 };
 use monarr_db::{Database, MediaFileEntry};
 use monarr_indexers::IndexerHub;
@@ -115,7 +116,7 @@ pub struct MediaManager {
     mutation_policy: Arc<std::sync::RwLock<MutationPolicy>>,
     import_mode: ImportMode,
     discovery_roots: Vec<PathBuf>,
-    arr_sources: Vec<ArrSourceConfig>,
+    arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
     event_loop_started: Arc<AtomicBool>,
     metadata_backfill_started: Arc<AtomicBool>,
@@ -188,7 +189,7 @@ impl MediaManager {
             mutation_policy: Arc::new(std::sync::RwLock::new(MutationPolicy::default())),
             import_mode,
             discovery_roots,
-            arr_sources,
+            arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
             event_loop_started: Arc::new(AtomicBool::new(false)),
             metadata_backfill_started: Arc::new(AtomicBool::new(false)),
@@ -234,6 +235,10 @@ impl MediaManager {
 
     pub fn set_mutation_policy(&self, policy: MutationPolicy) {
         *self.mutation_policy.write().expect("mutation_policy write") = policy;
+    }
+
+    pub fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
+        *self.arr_sources.write().expect("arr_sources write") = sources;
     }
 
     pub fn ensure_domain_mutation_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
@@ -513,11 +518,10 @@ impl MediaManager {
         release_title: &str,
         source_info_hash: Option<String>,
     ) -> Result<MediaImportResult> {
-        let mut item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let mut item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let profile = self.resolve_profile(&item.quality_profile).await;
         let eval = evaluate_release(release_title, &profile);
@@ -719,6 +723,15 @@ impl MediaManager {
             updated_at: now,
         };
         self.db.upsert_transfer_binding(&binding).await?;
+        let _ = self
+            .sync_transfer_file_bindings(
+                &binding.info_hash,
+                item_id,
+                &node_ids,
+                &transfer.files,
+                BindingMatchSource::GrabExact,
+            )
+            .await;
         self.db
             .insert_grab_history(&GrabHistoryRecord {
                 id: Uuid::new_v4().to_string(),
@@ -792,15 +805,15 @@ impl MediaManager {
 
     /// Unified Catalog <-> Indexer <-> Transfer <-> Guardian provenance inspector for a library item.
     pub async fn provenance_for_item(&self, item_id: &str) -> Result<ProvenanceView> {
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let external_ids = self.db.list_external_ids(item_id).await?;
         let nodes = self.db.list_catalog_nodes(item_id).await?;
         let bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
+        let file_bindings = self.db.list_transfer_file_bindings_by_item(item_id).await?;
         let files_raw = self.db.list_media_files(Some(item_id.to_string())).await?;
         let grab_history = self.db.list_grab_history_for_item(item_id).await?;
 
@@ -827,43 +840,75 @@ impl MediaManager {
         let mut any_hnr_locked = bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
         let mut files = Vec::with_capacity(files_raw.len());
         for f in files_raw {
-            let nlink = StorageEngine::inspect_file(&f.path)
-                .map(|id| id.nlink)
-                .unwrap_or(1);
+            let disk_id = StorageEngine::inspect_file(&f.path).ok();
+            let nlink = disk_id.as_ref().map(|id| id.nlink).unwrap_or(1);
+            let dev = disk_id.as_ref().map(|id| id.dev).unwrap_or(f.dev);
+            let ino = disk_id.as_ref().map(|id| id.ino).unwrap_or(f.ino);
             max_nlink = max_nlink.max(nlink);
-            let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
-                let hl = h.to_ascii_lowercase();
+
+            let mut sibling_set: HashSet<String> = self
+                .db
+                .find_sibling_hashes_by_inode(dev, ino)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Some(ref src) = f.source_info_hash {
+                if !src.trim().is_empty() {
+                    sibling_set.insert(src.to_ascii_lowercase());
+                }
+            }
+            for fb in &file_bindings {
+                if fb.media_file_id.as_deref() == Some(f.id.as_str())
+                    || (fb.dev == Some(dev) && fb.ino == Some(ino) && (dev != 0 || ino != 0))
+                {
+                    sibling_set.insert(fb.info_hash.to_ascii_lowercase());
+                }
+            }
+            let mut sibling_info_hashes: Vec<String> = sibling_set.into_iter().collect();
+            sibling_info_hashes.sort();
+
+            let hnr_locked = sibling_info_hashes.iter().any(|hl| {
                 bindings
                     .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(&hl) && b.hnr_protected)
-                    || live_transfers.get(&hl).is_some_and(|t| t.is_private)
+                    .any(|b| b.info_hash.eq_ignore_ascii_case(hl) && b.hnr_protected && !b.blocklisted)
+                    || live_transfers.get(hl).is_some_and(|t| t.is_private)
             });
             if hnr_locked {
                 any_hnr_locked = true;
             }
-            let safety = build_safety_verdict(nlink, hnr_locked);
+            let mut safety = build_safety_verdict(nlink, hnr_locked);
+            if sibling_info_hashes.len() > 1 {
+                safety.reasons.push(format!(
+                    "inode shared across {} sibling torrents: {}",
+                    sibling_info_hashes.len(),
+                    sibling_info_hashes.join(", ")
+                ));
+            }
             files.push(ProvenanceFileSummary {
                 media_file_id: f.id,
                 path: f.path,
                 size_bytes: f.size_bytes,
-                dev: f.dev,
-                ino: f.ino,
+                dev,
+                ino,
                 nlink,
                 quality_label: f.quality_label,
                 score: f.score,
                 source_info_hash: f.source_info_hash,
+                sibling_info_hashes,
                 safety,
             });
         }
 
         let overall_safety = build_safety_verdict(max_nlink, any_hnr_locked);
         let explain_summary = format!(
-            "{} ({}) — {} external IDs, {} nodes, {} bound transfers, {} imported files; {}",
+            "{} ({}) — {} external IDs, {} nodes, {} bound transfers, {} file slots, {} imported files; {}",
             item.title,
             item.kind.as_str(),
             external_ids.len(),
             nodes.len(),
             transfers.len(),
+            file_bindings.len(),
             files.len(),
             if overall_safety.reasons.is_empty() {
                 "no active hardlink or HnR locks".to_string()
@@ -878,10 +923,477 @@ impl MediaManager {
             nodes,
             transfers,
             files,
+            file_bindings,
             grab_history,
             overall_safety,
             explain_summary,
         })
+    }
+
+    /// Map `(info_hash, file_index)` slots onto catalog items & nodes cleanly without filename polling.
+    pub async fn sync_transfer_file_bindings(
+        &self,
+        info_hash: &str,
+        catalog_item_id: &str,
+        preferred_node_ids: &[String],
+        files: &[TransferFile],
+        default_source: BindingMatchSource,
+    ) -> Result<Vec<TransferFileBinding>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(item) = self.db.get_catalog_item(catalog_item_id).await? else {
+            return Ok(Vec::new());
+        };
+        let nodes = self.db.list_catalog_nodes(catalog_item_id).await?;
+        let media_files = self
+            .db
+            .list_media_files(Some(catalog_item_id.to_string()))
+            .await
+            .unwrap_or_default();
+        let now = Utc::now();
+        let ih = info_hash.trim().to_ascii_lowercase();
+        let importable_count = files.iter().filter(|f| is_importable_file(&f.path)).count();
+        let mut to_upsert = Vec::new();
+
+        for (pos, tf) in files.iter().enumerate() {
+            let file_index = if tf.index == 0 && pos > 0 { pos } else { tf.index };
+            let rel = tf
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let catalog_node_id = if !is_importable_file(&tf.path) {
+                None
+            } else if item.kind == MediaKind::Tv {
+                match_tv_node_for_file(&tf.path, &nodes, preferred_node_ids)
+            } else if importable_count == 1 {
+                preferred_node_ids.first().cloned().or_else(|| {
+                    nodes
+                        .iter()
+                        .find(|n| n.node_kind != CatalogNodeKind::Season)
+                        .map(|n| n.id.clone())
+                })
+            } else {
+                preferred_node_ids.first().cloned()
+            };
+
+            let disk_id = if tf.path.exists() {
+                StorageEngine::inspect_file(&tf.path).ok()
+            } else {
+                None
+            };
+            let (dev, ino) = match disk_id {
+                Some(ref id) => (Some(id.dev), Some(id.ino)),
+                None => (None, None),
+            };
+            let matched_mf = media_files.iter().find(|mf| {
+                (dev.is_some() && ino.is_some() && dev == Some(mf.dev) && ino == Some(mf.ino))
+                    || mf
+                        .source_info_hash
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&ih) && catalog_node_id.is_some())
+            });
+
+            let (match_source, confidence) = if catalog_node_id.is_some() {
+                let src = if default_source == BindingMatchSource::GrabExact && importable_count > 1 {
+                    BindingMatchSource::MetainfoSlot
+                } else {
+                    default_source
+                };
+                (src, 0.95)
+            } else {
+                (default_source, 0.5)
+            };
+
+            to_upsert.push(TransferFileBinding {
+                info_hash: ih.clone(),
+                file_index,
+                relative_path: if rel.is_empty() {
+                    tf.path.to_string_lossy().to_string()
+                } else {
+                    rel
+                },
+                size_bytes: tf.size_bytes,
+                catalog_item_id: catalog_item_id.to_string(),
+                catalog_node_id,
+                media_file_id: matched_mf.map(|m| m.id.clone()),
+                dev,
+                ino,
+                match_source,
+                confidence,
+                imported_at: matched_mf.map(|m| m.imported_at),
+                updated_at: now,
+            });
+        }
+        self.db.upsert_transfer_file_bindings(&to_upsert).await?;
+        self.db.list_transfer_file_bindings_by_hash(&ih).await
+    }
+
+    /// Build the Torrent -> Media bidirectional provenance summary for `inspect_transfer`.
+    pub async fn provenance_for_transfer(
+        &self,
+        info_hash: &str,
+        live_detail: &TransferDetailView,
+    ) -> Result<Value> {
+        let ih = info_hash.trim().to_ascii_lowercase();
+        let bindings = self.db.find_transfer_bindings_by_hash(&ih).await?;
+        let file_bindings = self.db.list_transfer_file_bindings_by_hash(&ih).await?;
+        let all_bindings = self.db.list_all_transfer_bindings().await.unwrap_or_default();
+        let live_transfers: HashMap<String, TransferInfo> = self
+            .transfers
+            .list_transfers()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.info_hash.to_ascii_lowercase(), t))
+            .collect();
+
+        let mut item_meta = HashMap::new();
+        let mut node_meta = HashMap::new();
+        for b in &bindings {
+            if !item_meta.contains_key(&b.catalog_item_id) {
+                if let Ok(Some(item)) = self.db.get_catalog_item(&b.catalog_item_id).await {
+                    item_meta.insert(item.id.clone(), item);
+                }
+                if let Ok(nodes) = self.db.list_catalog_nodes(&b.catalog_item_id).await {
+                    for n in nodes {
+                        node_meta.insert(n.id.clone(), n);
+                    }
+                }
+            }
+        }
+        for fb in &file_bindings {
+            if !item_meta.contains_key(&fb.catalog_item_id) {
+                if let Ok(Some(item)) = self.db.get_catalog_item(&fb.catalog_item_id).await {
+                    item_meta.insert(item.id.clone(), item);
+                }
+                if let Ok(nodes) = self.db.list_catalog_nodes(&fb.catalog_item_id).await {
+                    for n in nodes {
+                        node_meta.insert(n.id.clone(), n);
+                    }
+                }
+            }
+        }
+
+        let fb_by_idx: HashMap<usize, &TransferFileBinding> =
+            file_bindings.iter().map(|fb| (fb.file_index, fb)).collect();
+        let mut max_nlink: u64 = 1;
+        let mut cross_seed_siblings: HashSet<String> = HashSet::new();
+        let mut files_json = Vec::with_capacity(live_detail.info.files.len());
+
+        for (pos, tf) in live_detail.info.files.iter().enumerate() {
+            let file_index = if tf.index == 0 && pos > 0 { pos } else { tf.index };
+            let fb = fb_by_idx.get(&file_index).copied();
+            let disk_id = if tf.path.exists() {
+                StorageEngine::inspect_file(&tf.path).ok()
+            } else {
+                None
+            };
+            let nlink = disk_id.as_ref().map(|d| d.nlink).unwrap_or(1);
+            max_nlink = max_nlink.max(nlink);
+            let dev = disk_id.as_ref().map(|d| d.dev).or_else(|| fb.and_then(|x| x.dev));
+            let ino = disk_id.as_ref().map(|d| d.ino).or_else(|| fb.and_then(|x| x.ino));
+
+            let mut file_siblings = Vec::new();
+            if let (Some(d), Some(i)) = (dev, ino) {
+                if d != 0 || i != 0 {
+                    for h in self
+                        .db
+                        .find_sibling_hashes_by_inode(d, i)
+                        .await
+                        .unwrap_or_default()
+                    {
+                        if !h.eq_ignore_ascii_case(&ih) {
+                            cross_seed_siblings.insert(h.clone());
+                            file_siblings.push(h);
+                        }
+                    }
+                }
+            }
+
+            let node_summary = fb
+                .and_then(|x| x.catalog_node_id.as_ref())
+                .and_then(|nid| node_meta.get(nid))
+                .map(|n| {
+                    serde_json::json!({
+                        "id": n.id,
+                        "kind": n.node_kind.as_str(),
+                        "index_number": n.index_number,
+                        "secondary_index": n.secondary_index,
+                        "title": n.title,
+                        "status": n.status.as_str(),
+                    })
+                });
+            let item_summary = fb.and_then(|x| item_meta.get(&x.catalog_item_id)).map(|it| {
+                serde_json::json!({
+                    "id": it.id,
+                    "kind": it.kind.as_str(),
+                    "title": it.title,
+                    "year": it.year,
+                })
+            });
+
+            files_json.push(serde_json::json!({
+                "file_index": file_index,
+                "path": tf.path,
+                "size_bytes": tf.size_bytes,
+                "verified_bytes": tf.verified_bytes,
+                "progress": tf.progress,
+                "priority": tf.priority,
+                "catalog_item_id": fb.map(|x| x.catalog_item_id.as_str()),
+                "catalog_item": item_summary,
+                "catalog_node_id": fb.and_then(|x| x.catalog_node_id.as_deref()),
+                "catalog_node": node_summary,
+                "media_file_id": fb.and_then(|x| x.media_file_id.as_deref()),
+                "dev": dev,
+                "ino": ino,
+                "nlink": nlink,
+                "match_source": fb.map(|x| x.match_source),
+                "confidence": fb.map(|x| x.confidence),
+                "sibling_info_hashes": file_siblings,
+            }));
+        }
+
+        let mut sibling_vec: Vec<String> = cross_seed_siblings.into_iter().collect();
+        sibling_vec.sort();
+        let self_hnr = live_detail.info.is_private
+            || bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
+        let sibling_hnr = sibling_vec.iter().any(|sh| {
+            live_transfers.get(sh).is_some_and(|t| t.is_private)
+                || all_bindings
+                    .iter()
+                    .any(|b| b.info_hash.eq_ignore_ascii_case(sh) && b.hnr_protected && !b.blocklisted)
+        });
+        let mut safety = build_safety_verdict(max_nlink, self_hnr || sibling_hnr);
+        if !sibling_vec.is_empty() {
+            safety.reasons.push(format!(
+                "shares physical inode with {} sibling transfer(s): {}",
+                sibling_vec.len(),
+                sibling_vec.join(", ")
+            ));
+        }
+
+        let items_json: Vec<Value> = bindings
+            .iter()
+            .map(|b| {
+                let it = item_meta.get(&b.catalog_item_id);
+                serde_json::json!({
+                    "binding": b,
+                    "title": it.map(|i| i.title.as_str()),
+                    "kind": it.map(|i| i.kind.as_str()),
+                    "year": it.and_then(|i| i.year),
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "info_hash": ih,
+            "bindings": items_json,
+            "files": files_json,
+            "cross_seed_siblings": sibling_vec,
+            "safety": safety,
+        }))
+    }
+
+    /// Explicitly bind or remap `(info_hash, file_index)` slots to a catalog item/node
+    /// (`BindingMatchSource::ManualOverride`), refusing automatic overwrites.
+    pub async fn bind_transfer_files(
+        &self,
+        info_hash: &str,
+        item_id: &str,
+        slots: Vec<(usize, Option<String>)>,
+        node_ids: Vec<String>,
+    ) -> Result<Value> {
+        let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+            MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+        })?;
+        self.ensure_domain_mutation_allowed(item.kind, "bind_transfer_files")?;
+
+        let ih = info_hash.trim().to_ascii_lowercase();
+        let detail = self.transfers.inspect_transfer(&ih).await.ok();
+        let now = Utc::now();
+
+        let existing_bindings = self.db.find_transfer_bindings_by_hash(&ih).await?;
+        let mut all_node_ids: Vec<String> = node_ids;
+        for (_, nid) in &slots {
+            if let Some(id) = nid {
+                if !all_node_ids.contains(id) {
+                    all_node_ids.push(id.clone());
+                }
+            }
+        }
+        let transfer_binding = if let Some(mut cur) = existing_bindings
+            .into_iter()
+            .find(|b| b.catalog_item_id == item.id)
+        {
+            for nid in &all_node_ids {
+                if !cur.node_ids.contains(nid) {
+                    cur.node_ids.push(nid.clone());
+                }
+            }
+            cur.updated_at = now;
+            cur
+        } else {
+            TransferBinding {
+                id: Uuid::new_v4().to_string(),
+                info_hash: ih.clone(),
+                catalog_item_id: item.id.clone(),
+                node_ids: all_node_ids.clone(),
+                indexer_id: None,
+                release_title: detail
+                    .as_ref()
+                    .map(|d| d.info.name.clone())
+                    .unwrap_or_else(|| item.title.clone()),
+                grab_score: None,
+                grab_cf_score: 0,
+                grab_explanation: serde_json::json!({ "source": "manual_override" }),
+                state: detail
+                    .as_ref()
+                    .map(|d| {
+                        if d.info.state == TransferState::Seeding {
+                            TransferBindingState::Seeding
+                        } else {
+                            TransferBindingState::Downloading
+                        }
+                    })
+                    .unwrap_or(TransferBindingState::Snatched),
+                hnr_protected: detail.as_ref().is_some_and(|d| d.info.is_private),
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+        self.db.upsert_transfer_binding(&transfer_binding).await?;
+
+        if slots.is_empty() {
+            if let Some(ref det) = detail {
+                let _ = self
+                    .sync_transfer_file_bindings(
+                        &ih,
+                        &item.id,
+                        &all_node_ids,
+                        &det.info.files,
+                        BindingMatchSource::ManualOverride,
+                    )
+                    .await?;
+            }
+        } else {
+            let mut file_rows = Vec::new();
+            for (file_index, node_id) in slots {
+                let tf = detail
+                    .as_ref()
+                    .and_then(|d| d.info.files.iter().find(|f| f.index == file_index).or_else(|| d.info.files.get(file_index)));
+                let rel = tf
+                    .and_then(|f| f.path.file_name().and_then(|s| s.to_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("file_{file_index}"));
+                let size_bytes = tf.map(|f| f.size_bytes).unwrap_or(0);
+                let disk_id = tf
+                    .filter(|f| f.path.exists())
+                    .and_then(|f| StorageEngine::inspect_file(&f.path).ok());
+                file_rows.push(TransferFileBinding {
+                    info_hash: ih.clone(),
+                    file_index,
+                    relative_path: rel,
+                    size_bytes,
+                    catalog_item_id: item.id.clone(),
+                    catalog_node_id: node_id,
+                    media_file_id: None,
+                    dev: disk_id.as_ref().map(|d| d.dev),
+                    ino: disk_id.as_ref().map(|d| d.ino),
+                    match_source: BindingMatchSource::ManualOverride,
+                    confidence: 1.0,
+                    imported_at: None,
+                    updated_at: now,
+                });
+            }
+            self.db.upsert_transfer_file_bindings(&file_rows).await?;
+        }
+
+        let stored = self.db.list_transfer_file_bindings_by_hash(&ih).await?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "info_hash": ih,
+            "catalog_item_id": item.id,
+            "file_bindings": stored,
+        }))
+    }
+
+    /// Apply a `TransferFilePriority` directly to every `(info_hash, file_index)` bound to `node_id`.
+    pub async fn set_node_file_priority(
+        &self,
+        item_id: &str,
+        node_id: &str,
+        priority: TransferFilePriority,
+    ) -> Result<Value> {
+        let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+            MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+        })?;
+        self.ensure_domain_mutation_allowed(item.kind, "set_node_file_priority")?;
+
+        let mut matching = self.db.list_transfer_file_bindings_by_node(node_id).await?;
+        matching.retain(|fb| fb.catalog_item_id == item_id);
+
+        if matching.is_empty() {
+            // Backfill slot bindings from any active item-level TransferBinding matching node_id.
+            let item_bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
+            for tb in item_bindings {
+                if tb.node_ids.iter().any(|n| n == node_id) || tb.node_ids.is_empty() {
+                    if let Ok(det) = self.transfers.inspect_transfer(&tb.info_hash).await {
+                        let _ = self
+                            .sync_transfer_file_bindings(
+                                &tb.info_hash,
+                                item_id,
+                                &tb.node_ids,
+                                &det.info.files,
+                                BindingMatchSource::MetainfoSlot,
+                            )
+                            .await;
+                    }
+                }
+            }
+            matching = self.db.list_transfer_file_bindings_by_node(node_id).await?;
+            matching.retain(|fb| fb.catalog_item_id == item_id);
+        }
+
+        if matching.is_empty() {
+            return Err(MonarrError::NotFound(format!(
+                "no transfer file slots bound to node '{node_id}' under catalog item '{item_id}'"
+            )));
+        }
+
+        let mut by_hash: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for fb in matching {
+            by_hash
+                .entry(fb.info_hash.to_ascii_lowercase())
+                .or_default()
+                .push(fb.file_index);
+        }
+
+        let mut updated = Vec::new();
+        for (ih, mut indices) in by_hash {
+            indices.sort_unstable();
+            indices.dedup();
+            self.transfers
+                .set_file_priority(&ih, &indices, priority)
+                .await?;
+            updated.push(serde_json::json!({
+                "info_hash": ih,
+                "file_indices": indices,
+                "priority": priority,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "catalog_item_id": item_id,
+            "catalog_node_id": node_id,
+            "priority": priority,
+            "updated_transfers": updated,
+        }))
     }
 
     /// Event-driven post-download auto-import: resolves `TransferBinding`s for `info_hash`,
@@ -907,6 +1419,7 @@ impl MediaManager {
             return Ok(Vec::new());
         }
 
+        let live_detail = self.transfers.inspect_transfer(info_hash).await.ok();
         let mut results = Vec::new();
         for mut binding in bindings {
             if binding.blocklisted {
@@ -915,6 +1428,23 @@ impl MediaManager {
             if let Some(item) = self.db.get_catalog_item(&binding.catalog_item_id).await? {
                 self.ensure_domain_mutation_allowed(item.kind, "process_completed_transfer")?;
             }
+            if let Some(ref det) = live_detail {
+                let _ = self
+                    .sync_transfer_file_bindings(
+                        &binding.info_hash,
+                        &binding.catalog_item_id,
+                        &binding.node_ids,
+                        &det.info.files,
+                        BindingMatchSource::MetainfoSlot,
+                    )
+                    .await;
+            }
+            let slot_bindings = self
+                .db
+                .list_transfer_file_bindings_by_hash(&binding.info_hash)
+                .await
+                .unwrap_or_default();
+
             if binding.state == TransferBindingState::Seeding {
                 let existing = self
                     .db
@@ -930,22 +1460,106 @@ impl MediaManager {
                 }
             }
             for file_path in &candidates {
+                let fname = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let matched_slot = slot_bindings.iter().find(|fb| {
+                    fb.catalog_item_id == binding.catalog_item_id
+                        && !fb.relative_path.is_empty()
+                        && (fb.relative_path == fname
+                            || file_path
+                                .to_string_lossy()
+                                .ends_with(fb.relative_path.as_str()))
+                });
                 let release_hint = file_path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .filter(|s| s.len() > 8)
                     .unwrap_or(&binding.release_title);
+                let target_nodes = matched_slot
+                    .and_then(|sb| sb.catalog_node_id.clone())
+                    .map(|nid| vec![nid])
+                    .unwrap_or_else(|| binding.node_ids.clone());
                 match self
                     .import_file_with_nodes_and_safety(
                         &binding.catalog_item_id,
                         file_path,
                         release_hint,
                         Some(binding.info_hash.clone()),
-                        &binding.node_ids,
+                        &target_nodes,
                     )
                     .await
                 {
-                    Ok(res) => results.push(res),
+                    Ok(res) => {
+                        if let Ok(disk_id) = StorageEngine::inspect_file(&res.dest_path) {
+                            let now = Utc::now();
+                            if let Some(sb) = matched_slot {
+                                let _ = self
+                                    .db
+                                    .stamp_transfer_file_inode(
+                                        &binding.info_hash,
+                                        sb.file_index,
+                                        &res.media_file_id,
+                                        disk_id.dev,
+                                        disk_id.ino,
+                                        now,
+                                    )
+                                    .await;
+                            } else if candidates.len() == 1 {
+                                let _ = self
+                                    .db
+                                    .upsert_transfer_file_binding(&TransferFileBinding {
+                                        info_hash: binding.info_hash.to_ascii_lowercase(),
+                                        file_index: 0,
+                                        relative_path: fname.to_string(),
+                                        size_bytes: disk_id.size_bytes,
+                                        catalog_item_id: binding.catalog_item_id.clone(),
+                                        catalog_node_id: target_nodes.first().cloned(),
+                                        media_file_id: Some(res.media_file_id.clone()),
+                                        dev: Some(disk_id.dev),
+                                        ino: Some(disk_id.ino),
+                                        match_source: BindingMatchSource::ParserMatched,
+                                        confidence: 0.85,
+                                        imported_at: Some(now),
+                                        updated_at: now,
+                                    })
+                                    .await;
+                            }
+                            for sib in self
+                                .db
+                                .find_sibling_hashes_by_inode(disk_id.dev, disk_id.ino)
+                                .await
+                                .unwrap_or_default()
+                            {
+                                if !sib.eq_ignore_ascii_case(&binding.info_hash)
+                                    && self
+                                        .db
+                                        .list_transfer_file_bindings_by_hash(&sib)
+                                        .await
+                                        .map(|v| v.is_empty())
+                                        .unwrap_or(false)
+                                {
+                                    let _ = self
+                                        .db
+                                        .upsert_transfer_file_binding(&TransferFileBinding {
+                                            info_hash: sib,
+                                            file_index: 0,
+                                            relative_path: fname.to_string(),
+                                            size_bytes: disk_id.size_bytes,
+                                            catalog_item_id: binding.catalog_item_id.clone(),
+                                            catalog_node_id: target_nodes.first().cloned(),
+                                            media_file_id: Some(res.media_file_id.clone()),
+                                            dev: Some(disk_id.dev),
+                                            ino: Some(disk_id.ino),
+                                            match_source: BindingMatchSource::InodeCrossSeed,
+                                            confidence: 1.0,
+                                            imported_at: Some(now),
+                                            updated_at: now,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        results.push(res);
+                    }
                     Err(e) => {
                         warn!(
                             info_hash = %binding.info_hash,
@@ -977,7 +1591,8 @@ impl MediaManager {
 
     /// Background event subscriber linking `TransferCompleted` -> `process_completed_transfer`.
     pub fn set_plex_handled_externally(&self, handled: bool) {
-        self.plex_handled_externally.store(handled, Ordering::SeqCst);
+        self.plex_handled_externally
+            .store(handled, Ordering::SeqCst);
     }
 
     pub async fn handle_event_loop(&self, cancel: CancellationToken) {
@@ -1354,7 +1969,8 @@ impl MediaManager {
 
         // Step A — *arr Catalog & Settings Port (strictly read-only HTTP GET).
         if sync_arr {
-            for src in &self.arr_sources {
+            let sources = self.arr_sources.read().expect("arr_sources read").clone();
+            for src in &sources {
                 if !src.enabled || !src.sync_library {
                     continue;
                 }
@@ -1621,8 +2237,7 @@ pub(crate) fn extract_arr_artwork_urls(row: &Value) -> (Option<String>, Option<S
             };
             if cover.eq_ignore_ascii_case("poster") && poster_url.is_none() {
                 poster_url = Some(url);
-            } else if (cover.eq_ignore_ascii_case("fanart")
-                || cover.eq_ignore_ascii_case("banner"))
+            } else if (cover.eq_ignore_ascii_case("fanart") || cover.eq_ignore_ascii_case("banner"))
                 && fanart_url.is_none()
             {
                 fanart_url = Some(url);
@@ -2029,11 +2644,7 @@ fn merge_fs_into_preferred(preferred: &mut CatalogItem, fs_dup: &CatalogItem) ->
             }
         }
         for k in ["file_count", "size_bytes"] {
-            let pref_empty = pref_meta
-                .get(k)
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0;
+            let pref_empty = pref_meta.get(k).and_then(Value::as_u64).unwrap_or(0) == 0;
             let fs_val = fs_meta.get(k).and_then(Value::as_u64).unwrap_or(0);
             if pref_empty && fs_val > 0 && !pref_meta.contains_key(k) {
                 pref_meta.insert(k.to_string(), Value::from(fs_val));
@@ -2465,7 +3076,12 @@ macro_rules! define_media_module {
                     .unwrap_or(0);
                 debug!(domain = ?$kind, items = count, "media domain module active");
                 if (!self.manager.discovery_roots.is_empty()
-                    || !self.manager.arr_sources.is_empty())
+                    || !self
+                        .manager
+                        .arr_sources
+                        .read()
+                        .expect("arr_sources read")
+                        .is_empty())
                     && !self.manager.boot_discovered.swap(true, Ordering::SeqCst)
                 {
                     let mgr = Arc::clone(&self.manager);
@@ -3556,11 +4172,7 @@ mod tests {
         let avatar_fs_dir = tv_root.join("Avatar - The Last Airbender");
         let minecraft_fs_dir = movie_root.join("A Minecraft Movie");
         std::fs::create_dir_all(avatar_fs_dir.join("Season 01")).unwrap();
-        std::fs::write(
-            avatar_fs_dir.join("Season 01/Avatar - S01E01.mkv"),
-            b"ep1",
-        )
-        .unwrap();
+        std::fs::write(avatar_fs_dir.join("Season 01/Avatar - S01E01.mkv"), b"ep1").unwrap();
         std::fs::create_dir_all(&minecraft_fs_dir).unwrap();
         std::fs::write(minecraft_fs_dir.join("A Minecraft Movie.mkv"), b"mov").unwrap();
 
@@ -3712,8 +4324,15 @@ mod tests {
         .unwrap();
 
         let listed_before = mgr.list_items(None).await.unwrap();
-        assert_eq!(listed_before.len(), 2, "list_items must deduplicate Avatar fs vs sonarr");
-        let av_before = listed_before.iter().find(|i| i.id == "sonarr:385925").unwrap();
+        assert_eq!(
+            listed_before.len(),
+            2,
+            "list_items must deduplicate Avatar fs vs sonarr"
+        );
+        let av_before = listed_before
+            .iter()
+            .find(|i| i.id == "sonarr:385925")
+            .unwrap();
         assert_eq!(av_before.root_path, avatar_fs_dir);
 
         // 2. Verify sync_v3_arr_source + discover_and_catalog purge stale fs:* duplicates and never re-add them.
@@ -3726,10 +4345,17 @@ mod tests {
         assert_eq!(report.total_catalog_items, 2);
 
         let raw_db_items = db.list_catalog_items(None).await.unwrap();
-        assert_eq!(raw_db_items.len(), 2, "stale fs:* rows must be purged from DB");
+        assert_eq!(
+            raw_db_items.len(),
+            2,
+            "stale fs:* rows must be purged from DB"
+        );
         assert!(raw_db_items.iter().any(|i| i.id == "sonarr:385925"));
         assert!(raw_db_items.iter().any(|i| i.id == "radarr:950387"));
-        let mc = raw_db_items.iter().find(|i| i.id == "radarr:950387").unwrap();
+        let mc = raw_db_items
+            .iter()
+            .find(|i| i.id == "radarr:950387")
+            .unwrap();
         assert_eq!(
             mc.metadata_json.get("fs_root_path").and_then(Value::as_str),
             Some(minecraft_fs_dir.to_string_lossy().as_ref())
@@ -3753,6 +4379,225 @@ mod tests {
         .await
         .unwrap();
         let with_2005 = mgr.list_items(Some(MediaKind::Tv)).await.unwrap();
-        assert_eq!(with_2005.len(), 2, "2005 and 2024 series must remain distinct");
+        assert_eq!(
+            with_2005.len(),
+            2,
+            "2005 and 2024 series must remain distinct"
+        );
     }
+
+    #[tokio::test]
+    async fn provenance_graph_maps_season_pack_slots_and_links_inode_cross_seed_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl_dir = dir.path().join("dl");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let ev = EventBus::default();
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        let idx = IndexerHub::from_configs(&[], db.clone(), ev.clone()).unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = MediaConfig {
+            movie_root: lib_dir.clone(),
+            tv_root: lib_dir.clone(),
+            ..Default::default()
+        };
+        let mgr = MediaManager::new(
+            cfg,
+            ImportMode::HardlinkOrCopy,
+            db.clone(),
+            storage,
+            idx,
+            router,
+            ev,
+        );
+
+        let now = Utc::now();
+        let show = CatalogItem {
+            id: "show-sev".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:371980".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: lib_dir.join("Severance"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&show).await.unwrap();
+        for ep_num in 1..=2i32 {
+            db.upsert_catalog_node(&CatalogNode {
+                id: format!("sev-s02e{ep_num:02}"),
+                catalog_item_id: "show-sev".into(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(ep_num),
+                secondary_index: Some(2),
+                title: format!("Episode {ep_num}"),
+                monitored: true,
+                air_or_release_at: None,
+                status: NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+
+        let pack_dir = dl_dir.join("Severance.S02.1080p");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let ep1_path = pack_dir.join("Severance.S02E01.1080p.mkv");
+        let ep2_path = pack_dir.join("Severance.S02E02.1080p.mkv");
+        std::fs::write(&ep1_path, vec![0xABu8; 4096]).unwrap();
+        std::fs::write(&ep2_path, vec![0xCDu8; 4096]).unwrap();
+
+        let detail = TransferDetailView {
+            info: TransferInfo {
+                id: "hash1111".into(),
+                info_hash: "hash1111".into(),
+                name: "Severance.S02.1080p".into(),
+                backend: monarr_core::TransferBackendKind::NativeBt,
+                state: monarr_core::TransferState::Downloading,
+                is_private: true,
+                tracker_domain: Some("btn.test".into()),
+                tracker_status: None,
+                category: Some("tv".into()),
+                tags: vec![],
+                save_path: pack_dir.clone(),
+                total_bytes: 8192,
+                downloaded_bytes: 4096,
+                uploaded_bytes: 0,
+                download_rate_bps: 0,
+                upload_rate_bps: 0,
+                progress: 0.5,
+                ratio: 0.0,
+                seed_time_secs: 0,
+                added_at: now,
+                completed_at: None,
+                files: vec![
+                    TransferFile {
+                        index: 0,
+                        path: ep1_path.clone(),
+                        size_bytes: 4096,
+                        verified_bytes: 4096,
+                        progress: 1.0,
+                        priority: TransferFilePriority::Normal,
+                    },
+                    TransferFile {
+                        index: 1,
+                        path: ep2_path.clone(),
+                        size_bytes: 4096,
+                        verified_bytes: 0,
+                        progress: 0.0,
+                        priority: TransferFilePriority::High,
+                    },
+                ],
+            },
+            trackers: vec![],
+            peers: vec![],
+            download_limit_bps: 0,
+            upload_limit_bps: 0,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            force_start: false,
+            sequential_download: false,
+            first_last_piece_prio: false,
+            super_seeding: false,
+            auto_tmm: false,
+        };
+
+        let synced = mgr
+            .sync_transfer_file_bindings(
+                "hash1111",
+                "show-sev",
+                &[],
+                &detail.info.files,
+                BindingMatchSource::MetainfoSlot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced.len(), 2);
+        assert_eq!(synced[0].catalog_node_id.as_deref(), Some("sev-s02e01"));
+        assert_eq!(synced[1].catalog_node_id.as_deref(), Some("sev-s02e02"));
+
+        // Cross-seed torrent #2 sharing exact same inode of Episode 1.
+        let disk_id = StorageEngine::inspect_file(&ep1_path).unwrap();
+        db.upsert_transfer_file_binding(&TransferFileBinding {
+            info_hash: "hash2222".into(),
+            file_index: 0,
+            relative_path: "Severance.S02E01.REPACK.mkv".into(),
+            size_bytes: 4096,
+            catalog_item_id: "show-sev".into(),
+            catalog_node_id: Some("sev-s02e01".into()),
+            media_file_id: None,
+            dev: Some(disk_id.dev),
+            ino: Some(disk_id.ino),
+            match_source: BindingMatchSource::InodeCrossSeed,
+            confidence: 1.0,
+            imported_at: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let t_prov = mgr
+            .provenance_for_transfer("hash1111", &detail)
+            .await
+            .unwrap();
+        assert_eq!(t_prov["files"][0]["catalog_node_id"], "sev-s02e01");
+        assert_eq!(t_prov["files"][1]["catalog_node_id"], "sev-s02e02");
+        assert!(t_prov["cross_seed_siblings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "hash2222"));
+    }
+}
+
+fn is_importable_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "mkv" | "mp4" | "avi" | "mov" | "m4v" | "ts" | "flac" | "mp3" | "epub" | "cbz" | "cbr" | "srt"
+    ) {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    !lower.contains("sample") && !lower.contains("trailer")
+}
+
+fn match_tv_node_for_file(
+    path: &Path,
+    nodes: &[CatalogNode],
+    preferred_node_ids: &[String],
+) -> Option<String> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let parsed = monarr_scoring::parse_episode_title(fname);
+    if let (Some(season), Some(ep)) = (
+        parsed.season_numbers.first().copied(),
+        parsed.episode_numbers.first().copied(),
+    ) {
+        if let Some(hit) = nodes.iter().find(|n| {
+            n.node_kind == CatalogNodeKind::Episode
+                && n.secondary_index == Some(season)
+                && n.index_number == Some(ep)
+        }) {
+            return Some(hit.id.clone());
+        }
+    }
+    if preferred_node_ids.len() == 1 {
+        return preferred_node_ids.first().cloned();
+    }
+    None
 }

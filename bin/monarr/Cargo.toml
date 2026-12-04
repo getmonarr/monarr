@@ -111,6 +111,7 @@ monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-scoring.workspace = true
 monarr-storage.workspace = true
+monarr-transition.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true

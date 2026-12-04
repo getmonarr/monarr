@@ -20,7 +20,8 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use monarr_core::config::{BtNativeConfig, MseMode, PrivateTrackerMode};
 use monarr_core::{
-    EventBus, MonarrEvent, Result, TransferBackendKind, TransferPeerInfo, TransferState,
+    EventBus, MonarrEvent, Result, TransferBackendKind, TransferFilePriority, TransferPeerInfo,
+    TransferState,
 };
 use rand::seq::SliceRandom;
 use reqwest::Client;
@@ -328,6 +329,7 @@ pub struct TorrentRuntimeEntry {
     pub tracker_status: Mutex<Option<String>>,
     pub added_at: DateTime<Utc>,
     pub completed_at: Mutex<Option<DateTime<Utc>>>,
+    pub file_priorities: Mutex<Vec<TransferFilePriority>>,
     pub picker: Mutex<PiecePicker>,
     pub tracker: Mutex<TrackerSession>,
     pub(crate) peers: Mutex<HashMap<u64, PeerHandle>>,
@@ -372,6 +374,7 @@ impl TorrentRuntimeEntry {
         ul_limit_bps: i64,
         completed_sent: bool,
     ) -> Self {
+        let file_count = metainfo.files.len().max(1);
         let piece_map = Arc::new(PieceMap::from_metainfo(&metainfo, &save_path));
         let picker = PiecePicker::new(bitfield, &piece_map);
         let (have_tx, _) = broadcast::channel(512);
@@ -390,6 +393,7 @@ impl TorrentRuntimeEntry {
             tracker_status: Mutex::new(tracker_status),
             added_at,
             completed_at: Mutex::new(completed_at),
+            file_priorities: Mutex::new(vec![TransferFilePriority::Normal; file_count]),
             picker: Mutex::new(picker),
             tracker: Mutex::new(TrackerSession::new(completed_sent)),
             peers: Mutex::new(HashMap::new()),
@@ -434,6 +438,26 @@ impl TorrentRuntimeEntry {
             .unwrap_or(TransferState::Error)
     }
 
+    pub fn restore_file_priorities_from_u8(&self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        let file_count = self.metainfo.files.len().max(1);
+        let mut prios = vec![TransferFilePriority::Normal; file_count];
+        for (idx, &v) in raw.iter().take(file_count).enumerate() {
+            if let Some(p) = TransferFilePriority::from_u8(v) {
+                prios[idx] = p;
+            }
+        }
+        let piece_prios = self.piece_map.piece_priorities_from_files(&prios);
+        if let Ok(mut fp) = self.file_priorities.lock() {
+            *fp = prios;
+        }
+        if let Ok(mut pk) = self.picker.lock() {
+            pk.set_piece_priorities(piece_prios);
+        }
+    }
+
     pub fn set_raw_info_from_torrent_bytes(&self, raw_torrent: &[u8]) {
         if let Ok((_, Some(raw_info))) = decode_with_raw_info(raw_torrent) {
             if !raw_info.is_empty() && raw_info.len() <= MAX_METADATA_SIZE {
@@ -455,6 +479,11 @@ impl TorrentRuntimeEntry {
             .lock()
             .map(|t| t.completed_sent)
             .unwrap_or(false);
+        let file_priorities: Vec<u8> = self
+            .file_priorities
+            .lock()
+            .map(|fp| fp.iter().map(|p| p.as_u8()).collect())
+            .unwrap_or_default();
         CompactTorrentState {
             info_hash: self.metainfo.info_hash_v1_hex.clone(),
             save_path: self.save_path.clone(),
@@ -471,6 +500,7 @@ impl TorrentRuntimeEntry {
             download_limit_bps: self.dl_limit.limit_bps() as i64,
             upload_limit_bps: self.ul_limit.limit_bps() as i64,
             completed_sent,
+            file_priorities,
             metainfo_fallback: Some(self.metainfo.clone()),
         }
     }
@@ -1865,6 +1895,11 @@ impl SwarmCoordinator {
             choke_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut announce_ticker = tokio::time::interval(Duration::from_secs(5));
             announce_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut disk_guard_ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(15),
+                Duration::from_secs(15),
+            );
+            disk_guard_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut opt_idx = 0usize;
 
             loop {
@@ -1953,6 +1988,11 @@ impl SwarmCoordinator {
                                     .fetch_add(1, Ordering::Relaxed);
                             }
                             let _ = coord.announce_event(&entry, ev, ev != AnnounceEvent::None).await;
+                        }
+                    }
+                    _ = disk_guard_ticker.tick() => {
+                        if coord.check_low_disk_space_and_pause(&entry).await {
+                            break;
                         }
                     }
                 }
@@ -3830,7 +3870,7 @@ impl SwarmCoordinator {
                     entry
                         .downloaded_bytes
                         .store(verified_bytes, Ordering::Release);
-                    pk.is_complete()
+                    pk.is_wanted_complete()
                 };
                 if let Ok(mut tr) = entry.tracker.lock() {
                     tr.record_downloaded(piece_bytes);
@@ -4069,6 +4109,84 @@ impl SwarmCoordinator {
         }
         hot.in_flight_blocks
             .store(in_flight_map.len() as u32, Ordering::Relaxed);
+    }
+
+    /// Guard against mid-download ENOSPC when a torrent grows or concurrent jobs
+    /// consume disk space: pause active downloads whose `save_path` free bytes drop
+    /// below `cfg.min_free_disk_gib`.
+    pub async fn check_low_disk_space_and_pause(&self, entry: &Arc<TorrentRuntimeEntry>) -> bool {
+        let min_free_gib = self.cfg.min_free_disk_gib;
+        if !min_free_gib.is_finite() || min_free_gib <= 0.0 {
+            return false;
+        }
+        if entry.current_state() != TransferState::Downloading {
+            return false;
+        }
+        let reserve_f64 = min_free_gib * 1024.0 * 1024.0 * 1024.0;
+        let reserve_bytes = if reserve_f64 >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            reserve_f64 as u64
+        };
+        let save_path = entry.save_path.clone();
+        let avail = match tokio::task::spawn_blocking(move || {
+            crate::storage_io::available_disk_bytes(&save_path)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                debug!(error = %e, "mid-download free-space probe failed");
+                return false;
+            }
+            Err(e) => {
+                debug!(error = %e, "mid-download free-space join error");
+                return false;
+            }
+        };
+        if avail >= reserve_bytes {
+            return false;
+        }
+
+        let paused = {
+            let Ok(mut st) = entry.state.lock() else {
+                return false;
+            };
+            if *st != TransferState::Downloading {
+                false
+            } else {
+                *st = TransferState::Paused;
+                entry.advance_lifecycle_epoch();
+                true
+            }
+        };
+        if !paused {
+            return false;
+        }
+
+        let avail_mib = avail / (1024 * 1024);
+        let min_mib = reserve_bytes / (1024 * 1024);
+        let msg = format!(
+            "paused: low free disk space ({avail_mib} MiB available < {min_mib} MiB reserve)"
+        );
+        if let Ok(mut ts) = entry.tracker_status.lock() {
+            *ts = Some(msg.clone());
+        }
+        self.telemetry.record_security_event(
+            "low_disk_space_auto_pause",
+            "warn",
+            None,
+            None,
+            msg,
+        );
+        warn!(
+            info_hash = %entry.metainfo.info_hash_v1_hex,
+            avail_mib,
+            min_mib,
+            "mid-download disk space below minimum reserve; auto-pausing torrent"
+        );
+        self.stop_swarm_detached(entry, true);
+        true
     }
 
     async fn on_download_completed(&self, entry: &Arc<TorrentRuntimeEntry>, expected_epoch: u64) {
@@ -4576,5 +4694,53 @@ mod tests {
         coord.dial_candidates(&cold, &cancel).await;
         assert_eq!(cold.peer_candidates.lock().unwrap().len(), 0);
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn check_low_disk_space_and_pause_transitions_downloading_to_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        *entry.state.lock().unwrap() = TransferState::Downloading;
+        let epoch_before = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let key = entry.metainfo.info_hash_v1_hex.clone();
+
+        let entries = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        entries.write().await.insert(key, Arc::clone(&entry));
+        let tel = Arc::new(BtTelemetryCounters::default());
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig {
+                min_free_disk_gib: 1_000_000.0,
+                ..Default::default()
+            },
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            entries,
+            Arc::clone(&tel),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        assert!(coord.check_low_disk_space_and_pause(&entry).await);
+        assert_eq!(entry.current_state(), TransferState::Paused);
+        assert!(entry.lifecycle_epoch.load(Ordering::Acquire) > epoch_before);
+        let status = entry
+            .tracker_status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            status.contains("low free disk space"),
+            "unexpected status: {status}"
+        );
+        assert!(tel
+            .recent_security_events_snapshot()
+            .iter()
+            .any(|ev| ev.event == "low_disk_space_auto_pause"));
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
     }
 }

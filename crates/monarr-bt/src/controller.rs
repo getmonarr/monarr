@@ -1,6 +1,8 @@
 use crate::bandit::{classify_context, ContextualDialBandit};
 use crate::dials::{BtTuningDials, DialSpec, LeashEnvelope};
-use crate::telemetry::{BtEngineTelemetry, BtGlobalCountersSnapshot};
+use crate::telemetry::{
+    classify_memory_pressure, BtEngineTelemetry, BtGlobalCountersSnapshot, MemoryPressureLevel,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{MonarrError, Result, TransferState};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,14 @@ const CANARY_REGRESSION_THRESHOLD_PCT: f64 = 5.0;
 const CANARY_WARMUP_SECS: u64 = 30;
 const RSS_HARD_CEILING_BYTES: u64 = 320 * 1024 * 1024;
 const CONTROLLER_COOLDOWN_SECS: u64 = 10;
+const HOST_PRESSURE_RECOVERY_COOLDOWN_SECS: u64 = 15;
+const HOST_PRESSURE_CALM_TICKS_REQUIRED: u32 = 6;
+const HOST_PRESSURE_RECOVERY_STEPS: &[(&str, u64)] = &[
+    ("in_flight_mem_budget_mib", 32),
+    ("max_in_flight_pieces_cap", 64),
+    ("write_queue_max_mib", 16),
+    ("disk_backpressure_threshold_mib", 8),
+];
 
 /// Single windowed causal telemetry sample derived from two counter snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,8 +101,13 @@ struct ControllerState {
     decisions: VecDeque<ControllerDecision>,
     prev_counters: Option<(Instant, BtGlobalCountersSnapshot)>,
     last_auto_tune_at: Option<Instant>,
+    last_pressure_tune_at: Option<Instant>,
     canary: Option<ActiveCanary>,
     bandit: ContextualDialBandit,
+    prev_swap_pages: Option<(Instant, u64)>,
+    last_pressure_level: MemoryPressureLevel,
+    calm_normal_ticks: u32,
+    pressure_baseline: Option<BTreeMap<String, u64>>,
 }
 
 /// Deterministic inner tuning controller, causal window ring buffer, and 5% canary watchdog.
@@ -121,6 +136,13 @@ impl BtTuningController {
         self.auto_tune_enabled.swap(enabled, Ordering::Relaxed)
     }
 
+    pub fn current_pressure_level(&self) -> MemoryPressureLevel {
+        self.state
+            .lock()
+            .map(|g| g.last_pressure_level)
+            .unwrap_or_default()
+    }
+
     pub fn load_persisted_state(&self, resume_dir: &Path) -> Result<(usize, bool)> {
         let dials_count = self.dials.load_learned(resume_dir)?;
         let bandit_loaded = if let Ok(mut g) = self.state.lock() {
@@ -140,12 +162,37 @@ impl BtTuningController {
     }
 
     /// Process a telemetry snapshot, append a causal window, enforce active canary safety,
-    /// and optionally emit one deterministic safety or contextual-bandit RL dial adjustment.
+    /// respond dynamically to host/process memory pressure, and optionally emit one
+    /// deterministic safety or contextual-bandit RL dial adjustment.
     pub fn tick(&self, snap: &BtEngineTelemetry, now: Instant) -> Option<ControllerDecision> {
         let mut g = self.state.lock().ok()?;
         let (dt, has_prev, sample) = Self::build_window(snap, g.prev_counters.as_ref(), now);
         g.prev_counters = Some((now, snap.counters.clone()));
         Self::push_window(&mut g.windows, sample.clone());
+
+        let cur_swap_pages = snap
+            .host_memory
+            .host_pswpin_pages
+            .unwrap_or(0)
+            .saturating_add(snap.host_memory.host_pswpout_pages.unwrap_or(0));
+        let has_swap_counters = snap.host_memory.host_pswpin_pages.is_some()
+            || snap.host_memory.host_pswpout_pages.is_some();
+        let swap_pages_per_sec = match (has_swap_counters, g.prev_swap_pages) {
+            (true, Some((prev_t, prev_pages))) => {
+                let dt_swap = now.saturating_duration_since(prev_t).as_secs_f64();
+                if dt_swap >= 0.5 {
+                    cur_swap_pages.saturating_sub(prev_pages) as f64 / dt_swap
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        if has_swap_counters {
+            g.prev_swap_pages = Some((now, cur_swap_pages));
+        }
+        let (pressure_level, _) = classify_memory_pressure(&snap.host_memory, swap_pages_per_sec);
+        g.last_pressure_level = pressure_level;
 
         if !has_prev || dt < 1.0 {
             return None;
@@ -168,6 +215,16 @@ impl BtTuningController {
         }
 
         if !self.is_auto_tune_enabled() {
+            return None;
+        }
+
+        // Priority 0: Dynamic Host Memory Pressure Guard (backs off budgets on host/process swap
+        // or low MemAvailable even when external workloads like ZFS/Docker pressure the machine).
+        if let Some(decision) = self.handle_host_memory_pressure(&mut g, pressure_level, snap, now) {
+            return Some(decision);
+        }
+        if pressure_level != MemoryPressureLevel::Normal {
+            // Never allow deterministic cap-raises or RL exploration to fight active host pressure.
             return None;
         }
 
@@ -352,21 +409,26 @@ impl BtTuningController {
     /// Return current dial values, specs, active leash envelope, canary state, RL state, and recent decisions.
     pub fn dials_status_json(&self) -> Value {
         let leash: LeashEnvelope = self.dials.leash_snapshot();
-        let (canary, decisions, reward_ema, rl_bandit) = if let Ok(g) = self.state.lock() {
-            (
-                g.canary.as_ref().map(|c| c.state.clone()),
-                g.decisions.iter().cloned().collect::<Vec<_>>(),
-                g.bandit
-                    .current_reward_ema()
-                    .map(|v| (v * 1000.0).round() / 1000.0),
-                g.bandit.status_json(),
-            )
-        } else {
-            (None, Vec::new(), None, json!({}))
-        };
+        let (canary, decisions, reward_ema, rl_bandit, pressure_level, pressure_throttled) =
+            if let Ok(g) = self.state.lock() {
+                (
+                    g.canary.as_ref().map(|c| c.state.clone()),
+                    g.decisions.iter().cloned().collect::<Vec<_>>(),
+                    g.bandit
+                        .current_reward_ema()
+                        .map(|v| (v * 1000.0).round() / 1000.0),
+                    g.bandit.status_json(),
+                    g.last_pressure_level.as_str(),
+                    g.pressure_baseline.is_some(),
+                )
+            } else {
+                (None, Vec::new(), None, json!({}), "normal", false)
+            };
         json!({
             "tuning_epoch": self.dials.epoch(),
             "auto_tune_enabled": self.is_auto_tune_enabled(),
+            "pressure_level": pressure_level,
+            "pressure_throttled": pressure_throttled,
             "reward_ema": reward_ema,
             "leash": leash,
             "dials": self.dials.snapshot(),
@@ -401,13 +463,42 @@ impl BtTuningController {
     /// Analyze live counters, recent causal windows, dials, and RL state into actionable bottlenecks.
     pub fn diagnose_telemetry(&self, snap: &BtEngineTelemetry) -> Value {
         let dials = self.dials.snapshot();
-        let (last_win, rl_status) = if let Ok(g) = self.state.lock() {
-            (g.windows.back().cloned(), g.bandit.status_json())
+        let (last_win, rl_status, ctrl_pressure) = if let Ok(g) = self.state.lock() {
+            (
+                g.windows.back().cloned(),
+                g.bandit.status_json(),
+                g.last_pressure_level,
+            )
         } else {
-            (None, json!({}))
+            (None, json!({}), MemoryPressureLevel::Normal)
         };
         let mut bottlenecks = Vec::new();
         let c = &snap.counters;
+
+        let pressure = if snap.host_memory.pressure_level != MemoryPressureLevel::Normal {
+            snap.host_memory.pressure_level
+        } else {
+            ctrl_pressure
+        };
+        if pressure != MemoryPressureLevel::Normal {
+            bottlenecks.push(json!({
+                "id": "host_memory_pressure",
+                "severity": match pressure {
+                    MemoryPressureLevel::Critical | MemoryPressureLevel::High => "high",
+                    MemoryPressureLevel::Elevated | MemoryPressureLevel::Normal => "medium",
+                },
+                "metric": {
+                    "pressure_level": pressure.as_str(),
+                    "process_rss_mib": snap.host_memory.process_rss_bytes.map(|b| b / (1024 * 1024)),
+                    "process_swap_mib": snap.host_memory.process_swap_bytes.map(|b| b / (1024 * 1024)),
+                    "host_mem_available_mib": snap.host_memory.host_mem_available_bytes.map(|b| b / (1024 * 1024)),
+                    "host_swap_used_mib": snap.host_memory.host_swap_used_bytes.map(|b| b / (1024 * 1024)),
+                    "in_flight_mem_budget_mib": dials.get("in_flight_mem_budget_mib"),
+                },
+                "summary": "Host/process memory or swap pressure detected; memory budgets dynamically throttled.",
+                "suggested_action": "Allow pressure guard to throttle buffering or reduce competing host memory consumers."
+            }));
+        }
 
         let half_open_delta = last_win
             .as_ref()
@@ -537,6 +628,7 @@ impl BtTuningController {
             "seeding_torrents": snap.seeding_torrents,
             "connected_peers_total": snap.connected_peers_total,
             "rss_mib": rss_mib,
+            "host_memory": snap.host_memory,
             "bottlenecks": bottlenecks,
             "rl_bandit": rl_status,
         })
@@ -617,6 +709,130 @@ impl BtTuningController {
             patch: restore,
         };
         Self::push_decision(decisions, decision.clone());
+        Some(decision)
+    }
+
+    fn pressure_target_caps(level: MemoryPressureLevel) -> Option<[(&'static str, u64); 4]> {
+        match level {
+            MemoryPressureLevel::Normal => None,
+            MemoryPressureLevel::Elevated => Some([
+                ("in_flight_mem_budget_mib", 64),
+                ("max_in_flight_pieces_cap", 192),
+                ("write_queue_max_mib", 24),
+                ("disk_backpressure_threshold_mib", 16),
+            ]),
+            MemoryPressureLevel::High => Some([
+                ("in_flight_mem_budget_mib", 32),
+                ("max_in_flight_pieces_cap", 96),
+                ("write_queue_max_mib", 16),
+                ("disk_backpressure_threshold_mib", 12),
+            ]),
+            MemoryPressureLevel::Critical => Some([
+                ("in_flight_mem_budget_mib", 16),
+                ("max_in_flight_pieces_cap", 48),
+                ("write_queue_max_mib", 8),
+                ("disk_backpressure_threshold_mib", 8),
+            ]),
+        }
+    }
+
+    fn handle_host_memory_pressure(
+        &self,
+        g: &mut ControllerState,
+        level: MemoryPressureLevel,
+        snap: &BtEngineTelemetry,
+        now: Instant,
+    ) -> Option<ControllerDecision> {
+        let current = self.dials.snapshot();
+        if let Some(targets) = Self::pressure_target_caps(level) {
+            g.calm_normal_ticks = 0;
+            if g.pressure_baseline.is_none() {
+                let mut base = BTreeMap::new();
+                for (k, _) in targets {
+                    if let Some(&v) = current.get(k) {
+                        base.insert(k.to_string(), v);
+                    }
+                }
+                g.pressure_baseline = Some(base);
+            }
+            let mut patch = BTreeMap::new();
+            for (k, cap_val) in targets {
+                if let Some(&cur) = current.get(k) {
+                    if cur > cap_val {
+                        patch.insert(k.to_string(), cap_val);
+                    }
+                }
+            }
+            if patch.is_empty() {
+                return None;
+            }
+            let new_epoch = self.dials.apply_patch(&patch).ok()?;
+            g.last_pressure_tune_at = Some(now);
+            let reason = format!(
+                "host_memory_pressure={}: scaling memory budgets down (proc_rss={}MiB, proc_swap={}MiB, host_avail={}MiB)",
+                level.as_str(),
+                snap.host_memory.process_rss_bytes.unwrap_or(0) / (1024 * 1024),
+                snap.host_memory.process_swap_bytes.unwrap_or(0) / (1024 * 1024),
+                snap.host_memory.host_mem_available_bytes.unwrap_or(0) / (1024 * 1024),
+            );
+            let decision = ControllerDecision {
+                ts_utc: Utc::now(),
+                tuning_epoch: new_epoch,
+                source: "host_memory_pressure".to_string(),
+                reason,
+                patch,
+            };
+            Self::push_decision(&mut g.decisions, decision.clone());
+            return Some(decision);
+        }
+
+        // Level is Normal: recover smoothly back to the saved pre-pressure baseline after sustained headroom.
+        g.calm_normal_ticks = g.calm_normal_ticks.saturating_add(1);
+        let baseline = g.pressure_baseline.as_ref()?;
+        if g.calm_normal_ticks < HOST_PRESSURE_CALM_TICKS_REQUIRED {
+            return None;
+        }
+        if g.last_pressure_tune_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_secs(HOST_PRESSURE_RECOVERY_COOLDOWN_SECS)
+        }) {
+            return None;
+        }
+
+        let mut patch = BTreeMap::new();
+        let mut all_restored = true;
+        for &(k, step) in HOST_PRESSURE_RECOVERY_STEPS {
+            if let (Some(&cur), Some(&base_val)) = (current.get(k), baseline.get(k)) {
+                if cur < base_val {
+                    let next = cur.saturating_add(step).min(base_val);
+                    if next < base_val {
+                        all_restored = false;
+                    }
+                    if next > cur {
+                        patch.insert(k.to_string(), next);
+                    }
+                }
+            }
+        }
+        if all_restored {
+            g.pressure_baseline = None;
+            g.calm_normal_ticks = 0;
+        }
+        if patch.is_empty() {
+            return None;
+        }
+        let new_epoch = self.dials.apply_patch(&patch).ok()?;
+        g.last_pressure_tune_at = Some(now);
+        let decision = ControllerDecision {
+            ts_utc: Utc::now(),
+            tuning_epoch: new_epoch,
+            source: "host_memory_recovery".to_string(),
+            reason: format!(
+                "host memory pressure cleared ({} calm windows): restoring buffers toward baseline",
+                g.calm_normal_ticks
+            ),
+            patch,
+        };
+        Self::push_decision(&mut g.decisions, decision.clone());
         Some(decision)
     }
 
@@ -821,6 +1037,7 @@ impl BtTuningController {
         now: Instant,
     ) -> (f64, bool, TelemetryWindowSample) {
         let regime = classify_regime(snap);
+        let effective_footprint = effective_process_mem_bytes(snap);
         let Some((prev_t, prev_c)) = prev else {
             let rate_sum: u64 = snap.torrents.iter().map(|t| t.download_rate_bps).sum();
             let ul_sum: u64 = snap.torrents.iter().map(|t| t.upload_rate_bps).sum();
@@ -844,7 +1061,7 @@ impl BtTuningController {
                 protocol_errors_delta: 0,
                 eft_slow_peer_gated_hits_delta: 0,
                 eft_straggler_preemptions_delta: 0,
-                rss_bytes: snap.process_rss_bytes,
+                rss_bytes: effective_footprint,
                 downloading_torrents: snap.downloading_torrents,
                 bottleneck_hints: Vec::new(),
             };
@@ -946,7 +1163,7 @@ impl BtTuningController {
             protocol_errors_delta: per_d,
             eft_slow_peer_gated_hits_delta: eft_gate_d,
             eft_straggler_preemptions_delta: eft_preempt_d,
-            rss_bytes: snap.process_rss_bytes,
+            rss_bytes: effective_footprint,
             downloading_torrents: snap.downloading_torrents,
             bottleneck_hints: hints,
         };
@@ -965,6 +1182,15 @@ impl BtTuningController {
             decisions.pop_front();
         }
         decisions.push_back(d);
+    }
+}
+
+fn effective_process_mem_bytes(snap: &BtEngineTelemetry) -> Option<u64> {
+    match (snap.process_rss_bytes, snap.host_memory.process_swap_bytes) {
+        (Some(r), Some(s)) => Some(r.saturating_add(s)),
+        (Some(r), None) => Some(r),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
     }
 }
 
@@ -1061,7 +1287,7 @@ fn check_canary_regression(
 mod tests {
     use super::*;
     use crate::storage_io::DiskCacheStats;
-    use crate::telemetry::{BtComplianceAuditReport, BtTorrentTelemetry};
+    use crate::telemetry::{BtComplianceAuditReport, BtTorrentTelemetry, HostMemorySnapshot};
 
     fn dummy_snap(
         epoch: u64,
@@ -1161,6 +1387,7 @@ mod tests {
             global_active_peers: 10,
             banned_ips_count: 0,
             process_rss_bytes: Some(120 * 1024 * 1024),
+            host_memory: HostMemorySnapshot::default(),
             disk_cache: DiskCacheStats {
                 max_bytes: 16 * 1024 * 1024,
                 used_bytes: 0,
@@ -1380,5 +1607,70 @@ mod tests {
         let win = ctrl.windows_snapshot();
         let last = win["windows"].as_array().unwrap().last().unwrap();
         assert_eq!(last["wire_overhead_pct"], 0.0);
+    }
+
+    #[test]
+    fn host_memory_pressure_backs_off_immediately_and_recovers_after_sustained_calm() {
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+
+        let s0 = dummy_snap(dials.epoch(), 0.20, 0, 0, 0);
+        assert!(ctrl.tick(&s0, t0).is_none());
+
+        // Host enters Critical memory pressure (tiny 14 MiB RSS, 105 MiB VmSwap, low host avail).
+        let mut s1 = dummy_snap(dials.epoch(), 0.30, 50_000_000, 50_000_000, 0);
+        s1.process_rss_bytes = Some(14 * 1024 * 1024);
+        s1.host_memory = HostMemorySnapshot {
+            process_rss_bytes: Some(14 * 1024 * 1024),
+            process_swap_bytes: Some(105 * 1024 * 1024),
+            host_mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_mem_available_bytes: Some(1_100 * 1024 * 1024),
+            host_swap_used_bytes: Some(4_200 * 1024 * 1024),
+            ..HostMemorySnapshot::default()
+        };
+        let dec = ctrl
+            .tick(&s1, t0 + Duration::from_secs(5))
+            .expect("critical host pressure must immediately scale down memory budgets");
+        assert_eq!(dec.source, "host_memory_pressure");
+        assert_eq!(ctrl.current_pressure_level(), MemoryPressureLevel::Critical);
+        assert_eq!(dials.in_flight_mem_budget_mib.load(Ordering::Relaxed), 16);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 48);
+        assert_eq!(dials.write_queue_max_mib.load(Ordering::Relaxed), 8);
+        assert_eq!(dials.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 8);
+
+        // High in-flight cap hits must NOT cause cap-raise while pressure persists.
+        let mut s2 = dummy_snap(dials.epoch(), 0.40, 100_000_000, 100_000_000, 5_000);
+        s2.host_memory = s1.host_memory;
+        assert!(ctrl.tick(&s2, t0 + Duration::from_secs(20)).is_none());
+        assert_eq!(dials.in_flight_mem_budget_mib.load(Ordering::Relaxed), 16);
+
+        // Host recovers to Normal with plenty of free memory: stays throttled through hysteresis,
+        // then smoothly restores toward the original baseline (128 / 384 / 48 / 32).
+        let mut t = t0 + Duration::from_secs(25);
+        for step in 1..=30 {
+            t += Duration::from_secs(5);
+            let mut sn = dummy_snap(
+                dials.epoch(),
+                0.50,
+                100_000_000 + (step as u64) * 50_000_000,
+                100_000_000 + (step as u64) * 50_000_000,
+                0,
+            );
+            sn.host_memory = HostMemorySnapshot {
+                process_rss_bytes: Some(64 * 1024 * 1024),
+                process_swap_bytes: Some(0),
+                host_mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
+                host_mem_available_bytes: Some(10 * 1024 * 1024 * 1024),
+                host_swap_used_bytes: Some(0),
+                ..HostMemorySnapshot::default()
+            };
+            ctrl.tick(&sn, t);
+        }
+        assert_eq!(ctrl.current_pressure_level(), MemoryPressureLevel::Normal);
+        assert_eq!(dials.in_flight_mem_budget_mib.load(Ordering::Relaxed), 128);
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
+        assert_eq!(dials.write_queue_max_mib.load(Ordering::Relaxed), 48);
+        assert_eq!(dials.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 32);
     }
 }

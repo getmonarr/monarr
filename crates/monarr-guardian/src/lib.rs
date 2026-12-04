@@ -23,6 +23,7 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone, Serialize)]
 pub struct GuardianAuditReport {
     pub dry_run_default: bool,
+    pub auto_prune_enabled: bool,
     pub total_transfers: usize,
     pub entries: Vec<GuardianAuditEntry>,
     pub orphan_files: Vec<PathBuf>,
@@ -40,12 +41,28 @@ pub struct GuardianAuditReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GuardianPruneItem {
+    pub info_hash: String,
+    pub name: String,
+    pub tracker_domain: Option<String>,
+    pub classification: GuardianClassification,
+    pub action: String,
+    pub reason: String,
+    pub explanation: String,
+    pub shared_hardlinks: usize,
+    pub seed_time_hours: f64,
+    pub ratio: f64,
+    pub policy_used: DeletePolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GuardianPruneResult {
     pub dry_run: bool,
     pub policy_used: DeletePolicy,
     pub evaluated: usize,
     pub pruned: Vec<String>,
     pub skipped: Vec<String>,
+    pub items: Vec<GuardianPruneItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -681,6 +698,7 @@ impl GuardianEngine {
 
         let report = GuardianAuditReport {
             dry_run_default: self.cfg.dry_run,
+            auto_prune_enabled: self.cfg.effective_auto_prune(),
             total_transfers,
             entries,
             orphan_files,
@@ -736,10 +754,55 @@ impl GuardianEngine {
         orphans
     }
 
+    pub fn explain_prune_candidate(entry: &GuardianAuditEntry, policy: DeletePolicy) -> String {
+        let why = match entry.classification {
+            GuardianClassification::Unregistered => {
+                "Tracker no longer recognizes or has trumped this torrent, so it earns 0 bonus points and cannot seed."
+            }
+            GuardianClassification::EligibleForPrune => {
+                "Seeding time and ratio obligations are satisfied, and no bonus-point permaseed, tag, or hardlink protection blocks removal."
+            }
+            _ => "Transfer is currently protected and not eligible for pruning.",
+        };
+        let disk_effect = match policy {
+            DeletePolicy::SafeHardlink if entry.shared_hardlinks > 0 => format!(
+                "With safe_hardlink, approving removes the client entry and download link while preserving {} shared library hardlink(s).",
+                entry.shared_hardlinks
+            ),
+            DeletePolicy::SafeHardlink => {
+                "With safe_hardlink, approving removes the client entry and its unshared download file(s).".to_string()
+            }
+            DeletePolicy::TorrentOnly => {
+                "With torrent_only, approving removes only the client entry and leaves files on disk untouched.".to_string()
+            }
+            DeletePolicy::ForceDelete => {
+                "With force_delete, approving removes the client entry and deletes all associated download data from disk.".to_string()
+            }
+        };
+        format!("{why} {disk_effect}")
+    }
+
+    pub async fn recent_audit_log(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<monarr_db::GuardianAuditLogEntry>> {
+        self.db.list_guardian_audit_log(limit).await
+    }
+
     pub async fn prune(
         &self,
         dry_run_override: Option<bool>,
         policy_override: Option<DeletePolicy>,
+    ) -> Result<GuardianPruneResult> {
+        self.prune_selected(dry_run_override, policy_override, None)
+            .await
+    }
+
+    pub async fn prune_selected(
+        &self,
+        dry_run_override: Option<bool>,
+        policy_override: Option<DeletePolicy>,
+        info_hashes: Option<&[String]>,
     ) -> Result<GuardianPruneResult> {
         if self.cfg.lock_dry_run && dry_run_override == Some(false) {
             return Err(MonarrError::Policy(
@@ -752,10 +815,18 @@ impl GuardianEngine {
             dry_run_override.unwrap_or(self.cfg.dry_run)
         };
         let policy = policy_override.unwrap_or(self.cfg.default_delete_policy);
+        let selected: Option<HashSet<String>> = info_hashes.map(|hashes| {
+            hashes
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect()
+        });
         let report = self.audit_fresh().await?;
 
         let mut pruned = Vec::new();
         let mut skipped = Vec::new();
+        let mut items = Vec::new();
         let mut batch_rows = Vec::new();
 
         for entry in &report.entries {
@@ -766,6 +837,12 @@ impl GuardianEngine {
             if !should_remove {
                 skipped.push(format!("{}: {}", entry.info_hash, entry.reason));
                 continue;
+            }
+            if let Some(ref sel) = selected {
+                if !sel.contains(&entry.info_hash.to_ascii_lowercase()) {
+                    skipped.push(format!("{}: not selected for approval", entry.info_hash));
+                    continue;
+                }
             }
 
             if !dry_run {
@@ -781,6 +858,7 @@ impl GuardianEngine {
             }
 
             let action = if dry_run { "would_prune" } else { "pruned" };
+            let explanation = Self::explain_prune_candidate(entry, policy);
             batch_rows.push((
                 entry.info_hash.clone(),
                 format!("{:?}", entry.classification),
@@ -795,6 +873,19 @@ impl GuardianEngine {
                 reason: entry.reason.clone(),
                 at: Utc::now(),
             });
+            items.push(GuardianPruneItem {
+                info_hash: entry.info_hash.clone(),
+                name: entry.name.clone(),
+                tracker_domain: entry.tracker_domain.clone(),
+                classification: entry.classification,
+                action: action.to_string(),
+                reason: entry.reason.clone(),
+                explanation,
+                shared_hardlinks: entry.shared_hardlinks,
+                seed_time_hours: entry.seed_time_hours,
+                ratio: entry.ratio,
+                policy_used: policy,
+            });
             pruned.push(entry.info_hash.clone());
         }
 
@@ -806,6 +897,10 @@ impl GuardianEngine {
             {
                 warn!(error = %e, "failed to record guardian audit batch");
             }
+        }
+
+        if !dry_run && !pruned.is_empty() {
+            *self.last_report.write().await = None;
         }
 
         info!(
@@ -821,6 +916,7 @@ impl GuardianEngine {
             evaluated: report.entries.len(),
             pruned,
             skipped,
+            items,
         })
     }
 }
@@ -1097,7 +1193,11 @@ impl Module for GuardianEngine {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Err(e) = self.prune(None, None).await {
+                    // Scheduled background passes default to dry-run (`would_prune` proposals only)
+                    // unless the operator explicitly enables `auto_prune = true` with `dry_run = false`
+                    // and `lock_dry_run = false`.
+                    let scheduled_dry_run = !self.cfg.effective_auto_prune();
+                    if let Err(e) = self.prune(Some(scheduled_dry_run), None).await {
                         warn!(error = %e, "scheduled guardian pass failed");
                     }
                 }
@@ -1298,14 +1398,20 @@ mod tests {
         let mut hardlinked = sample_transfer(96, 2.0, None);
         hardlinked.files = vec![
             TransferFile {
+                index: 0,
                 path: orig,
                 size_bytes: 11,
+                verified_bytes: 11,
                 progress: 1.0,
+                ..Default::default()
             },
             TransferFile {
+                index: 1,
                 path: dir.path().join("ghost_missing.srt"),
                 size_bytes: 100,
+                verified_bytes: 100,
                 progress: 1.0,
+                ..Default::default()
             },
         ];
         let hl_entry = g.classify_transfer(&hardlinked);
@@ -1803,5 +1909,98 @@ mod tests {
         assert_eq!(hydrate_calls.load(Ordering::SeqCst), 2);
         let refreshed = g.last_report().await.unwrap();
         assert!((Utc::now() - refreshed.generated_at).num_seconds() < 5);
+    }
+
+    #[tokio::test]
+    async fn prune_selected_only_removes_approved_hashes_explains_and_clears_cache() {
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mut t1 = sample_transfer(100, 2.0, None);
+        t1.id = "hash_a".into();
+        t1.info_hash = "hash_a".into();
+        t1.name = "Movie.A.2025".into();
+        let mut t2 = sample_transfer(10, 0.1, Some("Unregistered torrent"));
+        t2.id = "hash_b".into();
+        t2.info_hash = "hash_b".into();
+        t2.name = "Movie.B.2025".into();
+        t2.added_at = Utc::now() - chrono::Duration::hours(2);
+
+        router
+            .register_backend(Arc::new(MockBackend {
+                transfers: vec![t1, t2],
+            }))
+            .await;
+
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: true,
+                lock_dry_run: false,
+                ..GuardianConfig::default()
+            },
+            vec![],
+            db.clone(),
+            router,
+            EventBus::default(),
+        );
+
+        let audit = g.audit().await.unwrap();
+        assert!(!audit.auto_prune_enabled);
+        assert!(g.last_report().await.is_some());
+
+        let selected = vec!["HASH_B".to_string()];
+        let res = g
+            .prune_selected(Some(false), Some(DeletePolicy::SafeHardlink), Some(&selected))
+            .await
+            .unwrap();
+        assert!(!res.dry_run);
+        assert_eq!(res.pruned, vec!["hash_b".to_string()]);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].name, "Movie.B.2025");
+        assert!(res.items[0].explanation.contains("trumped"));
+        assert!(res.items[0].explanation.contains("safe_hardlink"));
+        assert!(res
+            .skipped
+            .iter()
+            .any(|s| s == "hash_a: not selected for approval"));
+        assert!(g.last_report().await.is_none());
+
+        let history = g.recent_audit_log(10).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].info_hash, "hash_b");
+        assert_eq!(history[0].action, "pruned");
+    }
+
+    #[tokio::test]
+    async fn effective_auto_prune_requires_explicit_opt_in_and_unlocked_dry_run() {
+        let def = GuardianConfig::default();
+        assert!(!def.effective_auto_prune());
+
+        let dry_off_only = GuardianConfig {
+            dry_run: false,
+            ..GuardianConfig::default()
+        };
+        assert!(!dry_off_only.effective_auto_prune());
+
+        let locked = GuardianConfig {
+            auto_prune: true,
+            dry_run: false,
+            lock_dry_run: true,
+            ..GuardianConfig::default()
+        };
+        assert!(!locked.effective_auto_prune());
+
+        let opt_in = GuardianConfig {
+            auto_prune: true,
+            dry_run: false,
+            lock_dry_run: false,
+            ..GuardianConfig::default()
+        };
+        assert!(opt_in.effective_auto_prune());
+
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let g = GuardianEngine::new(opt_in, vec![], db, router, EventBus::default());
+        let audit = g.audit().await.unwrap();
+        assert!(audit.auto_prune_enabled);
     }
 }

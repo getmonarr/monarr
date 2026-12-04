@@ -432,12 +432,243 @@ pub struct BtEngineTelemetry {
     pub global_active_peers: usize,
     pub banned_ips_count: usize,
     pub process_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_memory: HostMemorySnapshot,
     pub disk_cache: DiskCacheStats,
     pub counters: BtGlobalCountersSnapshot,
     pub compliance_audit: BtComplianceAuditReport,
     #[serde(default)]
     pub recent_security_events: Vec<BtSecurityEvent>,
     pub torrents: Vec<BtTorrentTelemetry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPressureLevel {
+    #[default]
+    Normal,
+    Elevated,
+    High,
+    Critical,
+}
+
+impl MemoryPressureLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Elevated => "elevated",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn scale_bps(self) -> u32 {
+        match self {
+            Self::Normal => 10_000,
+            Self::Elevated => 5_500,
+            Self::High => 3_000,
+            Self::Critical => 1_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct HostMemorySnapshot {
+    pub process_rss_bytes: Option<u64>,
+    pub process_swap_bytes: Option<u64>,
+    pub host_mem_total_bytes: Option<u64>,
+    pub host_mem_available_bytes: Option<u64>,
+    pub host_swap_used_bytes: Option<u64>,
+    pub host_pswpin_pages: Option<u64>,
+    pub host_pswpout_pages: Option<u64>,
+    pub pressure_level: MemoryPressureLevel,
+    pub mem_budget_scale_bps: u32,
+}
+
+impl Default for HostMemorySnapshot {
+    fn default() -> Self {
+        Self {
+            process_rss_bytes: None,
+            process_swap_bytes: None,
+            host_mem_total_bytes: None,
+            host_mem_available_bytes: None,
+            host_swap_used_bytes: None,
+            host_pswpin_pages: None,
+            host_pswpout_pages: None,
+            pressure_level: MemoryPressureLevel::Normal,
+            mem_budget_scale_bps: MemoryPressureLevel::Normal.scale_bps(),
+        }
+    }
+}
+
+fn parse_proc_kb_field(line: &str, key: &str) -> Option<u64> {
+    let rest = line.strip_prefix(key)?;
+    let num_str = rest.split_whitespace().next()?;
+    num_str.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
+}
+
+pub fn parse_proc_status_rss_and_swap(content: &str) -> (Option<u64>, Option<u64>) {
+    let mut rss = None;
+    let mut swap = None;
+    for line in content.lines() {
+        if rss.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "VmRSS:") {
+                rss = Some(b);
+            }
+        }
+        if swap.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "VmSwap:") {
+                swap = Some(b);
+            }
+        }
+        if rss.is_some() && swap.is_some() {
+            break;
+        }
+    }
+    (rss, swap)
+}
+
+pub fn parse_proc_meminfo(content: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let mut mem_total = None;
+    let mut mem_avail = None;
+    let mut swap_total = None;
+    let mut swap_free = None;
+    for line in content.lines() {
+        if mem_total.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "MemTotal:") {
+                mem_total = Some(b);
+                continue;
+            }
+        }
+        if mem_avail.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "MemAvailable:") {
+                mem_avail = Some(b);
+                continue;
+            }
+        }
+        if swap_total.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "SwapTotal:") {
+                swap_total = Some(b);
+                continue;
+            }
+        }
+        if swap_free.is_none() {
+            if let Some(b) = parse_proc_kb_field(line, "SwapFree:") {
+                swap_free = Some(b);
+                continue;
+            }
+        }
+    }
+    let swap_used = match (swap_total, swap_free) {
+        (Some(tot), Some(free)) => Some(tot.saturating_sub(free)),
+        _ => None,
+    };
+    (mem_total, mem_avail, swap_used)
+}
+
+pub fn parse_proc_vmstat_swap_pages(content: &str) -> (Option<u64>, Option<u64>) {
+    let mut pswpin = None;
+    let mut pswpout = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("pswpin ") {
+            if let Ok(v) = rest.trim().parse::<u64>() {
+                pswpin = Some(v);
+            }
+        } else if let Some(rest) = line.strip_prefix("pswpout ") {
+            if let Ok(v) = rest.trim().parse::<u64>() {
+                pswpout = Some(v);
+            }
+        }
+        if pswpin.is_some() && pswpout.is_some() {
+            break;
+        }
+    }
+    (pswpin, pswpout)
+}
+
+/// Classify host + process memory pressure from swap I/O rate, process swap residency,
+/// host MemAvailable percentage, and host swap consumption.
+pub fn classify_memory_pressure(
+    snap: &HostMemorySnapshot,
+    swap_pages_per_sec: f64,
+) -> (MemoryPressureLevel, u32) {
+    let avail_pct = match (snap.host_mem_available_bytes, snap.host_mem_total_bytes) {
+        (Some(avail), Some(total)) if total > 0 => Some((avail.saturating_mul(100)) / total),
+        _ => None,
+    };
+    let proc_swap_mib = snap.process_swap_bytes.unwrap_or(0) / (1024 * 1024);
+    let host_swap_used_mib = snap.host_swap_used_bytes.unwrap_or(0) / (1024 * 1024);
+
+    let level = if swap_pages_per_sec >= 512.0
+        || proc_swap_mib >= 32
+        || avail_pct.is_some_and(|p| p <= 8)
+    {
+        MemoryPressureLevel::Critical
+    } else if swap_pages_per_sec >= 64.0
+        || proc_swap_mib >= 8
+        || avail_pct.is_some_and(|p| p <= 15)
+        || (host_swap_used_mib >= 2048 && avail_pct.is_some_and(|p| p <= 25))
+    {
+        MemoryPressureLevel::High
+    } else if swap_pages_per_sec >= 8.0
+        || proc_swap_mib >= 2
+        || avail_pct.is_some_and(|p| p <= 25)
+        || host_swap_used_mib >= 1024
+    {
+        MemoryPressureLevel::Elevated
+    } else {
+        MemoryPressureLevel::Normal
+    };
+    (level, level.scale_bps())
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_host_memory_snapshot() -> HostMemorySnapshot {
+    let (status_rss, process_swap_bytes) = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .map(|s| parse_proc_status_rss_and_swap(&s))
+        .unwrap_or((None, None));
+    let process_rss_bytes = status_rss.or_else(read_linux_proc_statm_rss);
+    let (host_mem_total_bytes, host_mem_available_bytes, host_swap_used_bytes) =
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .map(|s| parse_proc_meminfo(&s))
+            .unwrap_or((None, None, None));
+    let (host_pswpin_pages, host_pswpout_pages) = std::fs::read_to_string("/proc/vmstat")
+        .ok()
+        .map(|s| parse_proc_vmstat_swap_pages(&s))
+        .unwrap_or((None, None));
+
+    let mut snap = HostMemorySnapshot {
+        process_rss_bytes,
+        process_swap_bytes,
+        host_mem_total_bytes,
+        host_mem_available_bytes,
+        host_swap_used_bytes,
+        host_pswpin_pages,
+        host_pswpout_pages,
+        pressure_level: MemoryPressureLevel::Normal,
+        mem_budget_scale_bps: MemoryPressureLevel::Normal.scale_bps(),
+    };
+    let (level, scale_bps) = classify_memory_pressure(&snap, 0.0);
+    snap.pressure_level = level;
+    snap.mem_budget_scale_bps = scale_bps;
+    snap
+}
+
+pub async fn read_host_memory_snapshot_async() -> HostMemorySnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_host_memory_snapshot()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let rss = read_process_rss_bytes_async().await;
+        HostMemorySnapshot {
+            process_rss_bytes: rss,
+            ..HostMemorySnapshot::default()
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -661,5 +892,69 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn parses_proc_memory_files_and_classifies_pressure_tiers() {
+        let status_raw = "Name:\tmonarr-bench\nVmHWM:\t318200 kB\nVmRSS:\t14004 kB\nVmSwap:\t107928 kB\n";
+        let (rss, pswap) = parse_proc_status_rss_and_swap(status_raw);
+        assert_eq!(rss, Some(14_004 * 1024));
+        assert_eq!(pswap, Some(107_928 * 1024));
+
+        let meminfo_raw = "MemTotal:       16108928 kB\nMemFree:         3011336 kB\nMemAvailable:    2842316 kB\nSwapTotal:      31868412 kB\nSwapFree:       27559836 kB\n";
+        let (mtotal, mavail, hswap) = parse_proc_meminfo(meminfo_raw);
+        assert_eq!(mtotal, Some(16_108_928 * 1024));
+        assert_eq!(mavail, Some(2_842_316 * 1024));
+        assert_eq!(hswap, Some((31_868_412 - 27_559_836) * 1024));
+
+        let vmstat_raw = "pgpgin 1234\npswpin 843953\npswpout 482230\n";
+        assert_eq!(
+            parse_proc_vmstat_swap_pages(vmstat_raw),
+            (Some(843_953), Some(482_230))
+        );
+
+        let base = HostMemorySnapshot {
+            process_rss_bytes: Some(80 * 1024 * 1024),
+            process_swap_bytes: Some(0),
+            host_mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_mem_available_bytes: Some(8 * 1024 * 1024 * 1024),
+            host_swap_used_bytes: Some(0),
+            ..HostMemorySnapshot::default()
+        };
+        assert_eq!(
+            classify_memory_pressure(&base, 0.0),
+            (MemoryPressureLevel::Normal, 10_000)
+        );
+
+        let elevated = HostMemorySnapshot {
+            host_swap_used_bytes: Some(1500 * 1024 * 1024),
+            ..base
+        };
+        assert_eq!(
+            classify_memory_pressure(&elevated, 0.0),
+            (MemoryPressureLevel::Elevated, 5_500)
+        );
+
+        let high = HostMemorySnapshot {
+            host_mem_available_bytes: Some(2 * 1024 * 1024 * 1024), // 12.5% free
+            ..base
+        };
+        assert_eq!(
+            classify_memory_pressure(&high, 0.0),
+            (MemoryPressureLevel::High, 3_000)
+        );
+
+        let critical_swap = HostMemorySnapshot {
+            process_swap_bytes: pswap, // ~105 MiB swapped out even with 14 MiB RSS!
+            ..base
+        };
+        assert_eq!(
+            classify_memory_pressure(&critical_swap, 0.0),
+            (MemoryPressureLevel::Critical, 1_500)
+        );
+        assert_eq!(
+            classify_memory_pressure(&base, 700.0),
+            (MemoryPressureLevel::Critical, 1_500)
+        );
     }
 }

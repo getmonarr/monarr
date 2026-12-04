@@ -9,10 +9,10 @@ pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRo
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
-    CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, GrabHistoryRecord,
-    IndexerCapabilities, InodeRecord, InodeStats, MediaKind, MediaRequestRecord, MonarrError,
-    NodeStatus, PolicyBundleSpec, Result, TransferBackendKind, TransferBinding,
-    TransferBindingState, TransferInfo, TransferState, WatchTelemetryEvent,
+    BindingMatchSource, CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme,
+    GrabHistoryRecord, IndexerCapabilities, InodeRecord, InodeStats, MediaKind, MediaRequestRecord,
+    MonarrError, NodeStatus, PolicyBundleSpec, Result, TransferBackendKind, TransferBinding,
+    TransferBindingState, TransferFileBinding, TransferInfo, TransferState, WatchTelemetryEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,18 @@ const MIGRATION_0013: &str = include_str!("../migrations/0013_arr_consolidation.
 const MIGRATION_0014: &str = include_str!("../migrations/0014_native_indexers.sql");
 const MIGRATION_0015: &str = include_str!("../migrations/0015_companion_ecosystem.sql");
 const MIGRATION_0017: &str = include_str!("../migrations/0017_burnin_indexes.sql");
+const MIGRATION_0018: &str = include_str!("../migrations/0018_transition_service.sql");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardianAuditLogEntry {
+    pub id: String,
+    pub info_hash: String,
+    pub classification: String,
+    pub action: String,
+    pub dry_run: bool,
+    pub reason: String,
+    pub created_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFileEntry {
@@ -745,8 +757,14 @@ impl Database {
                 set
             };
             for (col, ddl) in [
-                ("tmdb_id", "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER"),
-                ("tvdb_id", "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER"),
+                (
+                    "tmdb_id",
+                    "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER",
+                ),
+                (
+                    "tvdb_id",
+                    "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER",
+                ),
                 (
                     "season_numbers_json",
                     "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
@@ -755,12 +773,16 @@ impl Database {
                     "quality_profile",
                     "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
                 ),
-                ("root_path", "ALTER TABLE media_requests ADD COLUMN root_path TEXT"),
+                (
+                    "root_path",
+                    "ALTER TABLE media_requests ADD COLUMN root_path TEXT",
+                ),
                 ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
             ] {
                 if !existing_req_cols.contains(col) {
-                    conn.execute(ddl, [])
-                        .map_err(|e| MonarrError::Database(format!("migration 0015 {col} failed: {e}")))?;
+                    conn.execute(ddl, []).map_err(|e| {
+                        MonarrError::Database(format!("migration 0015 {col} failed: {e}"))
+                    })?;
                 }
             }
             for (table, cols) in [
@@ -832,6 +854,25 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
+        let applied_v18: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 18",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if applied_v18.is_none() {
+            conn.execute_batch(MIGRATION_0018)
+                .map_err(|e| MonarrError::Database(format!("migration 0018 failed: {e}")))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -865,7 +906,29 @@ impl Database {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_rtm_dedup
                 ON release_timing_metrics(catalog_item_id, season, episode, release_group, source);
             CREATE INDEX IF NOT EXISTS idx_rtm_first_seen
-                ON release_timing_metrics(first_seen_utc DESC);",
+                ON release_timing_metrics(first_seen_utc DESC);
+            CREATE TABLE IF NOT EXISTS transfer_file_bindings (
+                info_hash TEXT NOT NULL,
+                file_index INTEGER NOT NULL,
+                relative_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                catalog_item_id TEXT NOT NULL,
+                catalog_node_id TEXT,
+                media_file_id TEXT,
+                dev INTEGER,
+                ino INTEGER,
+                match_source TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                imported_at TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (info_hash, file_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tfb_item_node
+                ON transfer_file_bindings(catalog_item_id, catalog_node_id);
+            CREATE INDEX IF NOT EXISTS idx_tfb_inode
+                ON transfer_file_bindings(dev, ino);
+            CREATE INDEX IF NOT EXISTS idx_tfb_media_file
+                ON transfer_file_bindings(media_file_id);",
         )
         .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
         Ok(())
@@ -1918,6 +1981,40 @@ impl Database {
         .await
     }
 
+    pub async fn list_guardian_audit_log(&self, limit: usize) -> Result<Vec<GuardianAuditLogEntry>> {
+        let clamped = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, info_hash, classification, action, dry_run, reason, created_at
+                     FROM guardian_audit_log
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let iter = stmt
+                .query_map(params![clamped], |row| {
+                    let dry_int: i64 = row.get(4)?;
+                    Ok(GuardianAuditLogEntry {
+                        id: row.get(0)?,
+                        info_hash: row.get(1)?,
+                        classification: row.get(2)?,
+                        action: row.get(3)?,
+                        dry_run: dry_int != 0,
+                        reason: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     // ---- MCP Audit Log ----
 
     pub async fn record_mcp_audit(
@@ -2674,6 +2771,191 @@ impl Database {
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn upsert_transfer_file_binding(&self, binding: &TransferFileBinding) -> Result<()> {
+        self.upsert_transfer_file_bindings(std::slice::from_ref(binding))
+            .await
+    }
+
+    pub async fn upsert_transfer_file_bindings(
+        &self,
+        bindings: &[TransferFileBinding],
+    ) -> Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<TransferFileBinding> = bindings.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO transfer_file_bindings (
+                            info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                            catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                            imported_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                         ON CONFLICT(info_hash, file_index) DO UPDATE SET
+                            relative_path = excluded.relative_path,
+                            size_bytes = excluded.size_bytes,
+                            catalog_item_id = excluded.catalog_item_id,
+                            catalog_node_id = COALESCE(excluded.catalog_node_id, transfer_file_bindings.catalog_node_id),
+                            media_file_id = COALESCE(excluded.media_file_id, transfer_file_bindings.media_file_id),
+                            dev = COALESCE(excluded.dev, transfer_file_bindings.dev),
+                            ino = COALESCE(excluded.ino, transfer_file_bindings.ino),
+                            match_source = excluded.match_source,
+                            confidence = excluded.confidence,
+                            imported_at = COALESCE(excluded.imported_at, transfer_file_bindings.imported_at),
+                            updated_at = excluded.updated_at
+                         WHERE transfer_file_bindings.match_source != 'manual_override'
+                            OR excluded.match_source = 'manual_override'",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for b in &items {
+                    stmt.execute(params![
+                        b.info_hash.trim().to_ascii_lowercase(),
+                        b.file_index as i64,
+                        b.relative_path,
+                        b.size_bytes as i64,
+                        b.catalog_item_id,
+                        b.catalog_node_id,
+                        b.media_file_id,
+                        b.dev.map(|v| v as i64),
+                        b.ino.map(|v| v as i64),
+                        b.match_source.as_str(),
+                        f64::from(b.confidence),
+                        b.imported_at.map(|dt| dt.to_rfc3339()),
+                        b.updated_at.to_rfc3339(),
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Update only `(media_file_id, dev, ino, imported_at)` when importing a file whose binding
+    /// may already be locked as `manual_override`, so manual slot choices keep their item/node
+    /// while still gaining physical inode provenance.
+    pub async fn stamp_transfer_file_inode(
+        &self,
+        info_hash: &str,
+        file_index: usize,
+        media_file_id: &str,
+        dev: u64,
+        ino: u64,
+        imported_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let ih = info_hash.trim().to_ascii_lowercase();
+        let mf_id = media_file_id.to_string();
+        let imp = imported_at.to_rfc3339();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE transfer_file_bindings
+                 SET media_file_id = ?3, dev = ?4, ino = ?5, imported_at = COALESCE(imported_at, ?6), updated_at = ?7
+                 WHERE info_hash = ?1 AND file_index = ?2",
+                params![ih, file_index as i64, mf_id, dev as i64, ino as i64, imp, now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_transfer_file_bindings_by_hash(
+        &self,
+        info_hash: &str,
+    ) -> Result<Vec<TransferFileBinding>> {
+        let ih = info_hash.trim().to_ascii_lowercase();
+        self.with_conn(move |conn| {
+            query_transfer_file_bindings(
+                conn,
+                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                        imported_at, updated_at
+                 FROM transfer_file_bindings WHERE info_hash = ?1 ORDER BY file_index ASC",
+                params![ih],
+            )
+        })
+        .await
+    }
+
+    pub async fn list_transfer_file_bindings_by_item(
+        &self,
+        catalog_item_id: &str,
+    ) -> Result<Vec<TransferFileBinding>> {
+        let id = catalog_item_id.to_string();
+        self.with_conn(move |conn| {
+            query_transfer_file_bindings(
+                conn,
+                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                        imported_at, updated_at
+                 FROM transfer_file_bindings WHERE catalog_item_id = ?1 ORDER BY info_hash ASC, file_index ASC",
+                params![id],
+            )
+        })
+        .await
+    }
+
+    pub async fn list_transfer_file_bindings_by_node(
+        &self,
+        catalog_node_id: &str,
+    ) -> Result<Vec<TransferFileBinding>> {
+        let id = catalog_node_id.to_string();
+        self.with_conn(move |conn| {
+            query_transfer_file_bindings(
+                conn,
+                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                        imported_at, updated_at
+                 FROM transfer_file_bindings WHERE catalog_node_id = ?1 ORDER BY info_hash ASC, file_index ASC",
+                params![id],
+            )
+        })
+        .await
+    }
+
+    pub async fn find_sibling_hashes_by_inode(
+        &self,
+        dev: u64,
+        ino: u64,
+    ) -> Result<Vec<String>> {
+        if dev == 0 && ino == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT LOWER(h) AS ih FROM (
+                        SELECT info_hash AS h FROM transfer_file_bindings
+                         WHERE dev = ?1 AND ino = ?2 AND TRIM(info_hash) != ''
+                        UNION
+                        SELECT source_transfer_hash AS h FROM inode_index
+                         WHERE dev = ?1 AND ino = ?2 AND source_transfer_hash IS NOT NULL AND TRIM(source_transfer_hash) != ''
+                        UNION
+                        SELECT source_info_hash AS h FROM media_files
+                         WHERE dev = ?1 AND ino = ?2 AND source_info_hash IS NOT NULL AND TRIM(source_info_hash) != ''
+                    ) ORDER BY ih ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![dev as i64, ino as i64], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
         })
         .await
     }
@@ -4671,8 +4953,11 @@ impl Database {
                 // Label already exists under another id; keep existing row cleanly.
             }
             (None, None) => {
-                conn.execute("INSERT INTO tags (id, label) VALUES (?1, ?2)", params![tid, lbl])
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO tags (id, label) VALUES (?1, ?2)",
+                    params![tid, lbl],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             }
         }
         Ok(())
@@ -4769,7 +5054,10 @@ impl Database {
             }
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(Some(TagRow { id: tid, label: lbl }))
+            Ok(Some(TagRow {
+                id: tid,
+                label: lbl,
+            }))
         })
         .await
     }
@@ -4928,9 +5216,7 @@ impl Database {
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out: HashMap<String, Vec<String>> = HashMap::new();
             for r in rows {
@@ -5676,8 +5962,8 @@ impl Database {
         let st = status.to_string();
         let res = result.to_string();
         let msg = message.map(ToOwned::to_owned);
-        let res_str = serde_json::to_string(result_json)
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let res_str =
+            serde_json::to_string(result_json).map_err(|e| MonarrError::Database(e.to_string()))?;
         let ended_s = Utc::now().to_rfc3339();
         self.with_conn(move |conn| {
             conn.execute(
@@ -5715,7 +6001,11 @@ impl Database {
         .await
     }
 
-    pub async fn list_arr_commands(&self, domain: &str, limit: usize) -> Result<Vec<ArrCommandRow>> {
+    pub async fn list_arr_commands(
+        &self,
+        domain: &str,
+        limit: usize,
+    ) -> Result<Vec<ArrCommandRow>> {
         let dom = domain.to_string();
         let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         self.with_conn(move |conn| {
@@ -6244,12 +6534,152 @@ impl Database {
         let idx_id = id.to_string();
         self.with_conn(move |conn| {
             let changed = conn
-                .execute(
-                    "DELETE FROM native_indexers WHERE id = ?1",
-                    params![idx_id],
-                )
+                .execute("DELETE FROM native_indexers WHERE id = ?1", params![idx_id])
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn upsert_transition_session(&self, row: &TransitionSessionRow) -> Result<()> {
+        let row = row.clone();
+        self.with_conn(move |conn| {
+            let dj = serde_json::to_string(&row.discovery_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let tj = serde_json::to_string(&row.topology_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let pj = serde_json::to_string(&row.plan_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let prj = serde_json::to_string(&row.parity_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let cdj = serde_json::to_string(&row.cutover_domains)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO transition_sessions (
+                    id, phase, discovery_json, topology_json, plan_json, parity_json,
+                    cutover_domains_json, last_error, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    phase = excluded.phase,
+                    discovery_json = excluded.discovery_json,
+                    topology_json = excluded.topology_json,
+                    plan_json = excluded.plan_json,
+                    parity_json = excluded.parity_json,
+                    cutover_domains_json = excluded.cutover_domains_json,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.phase,
+                    dj,
+                    tj,
+                    pj,
+                    prj,
+                    cdj,
+                    row.last_error,
+                    row.created_at.to_rfc3339(),
+                    row.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_latest_transition_session(&self) -> Result<Option<TransitionSessionRow>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, phase, discovery_json, topology_json, plan_json, parity_json,
+                        cutover_domains_json, last_error, created_at, updated_at
+                 FROM transition_sessions ORDER BY updated_at DESC LIMIT 1",
+                [],
+                map_transition_session_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn get_transition_session(&self, id: &str) -> Result<Option<TransitionSessionRow>> {
+        let sid = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, phase, discovery_json, topology_json, plan_json, parity_json,
+                        cutover_domains_json, last_error, created_at, updated_at
+                 FROM transition_sessions WHERE id = ?1",
+                params![sid],
+                map_transition_session_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn insert_transition_snapshot(&self, snap: &TransitionSnapshotRow) -> Result<()> {
+        let snap = snap.clone();
+        self.with_conn(move |conn| {
+            let cfg_j = serde_json::to_string(&snap.config_overlay_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mod_j = serde_json::to_string(&snap.modules_json)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO transition_snapshots (
+                    id, session_id, label, config_overlay_json, modules_json, db_backup_path, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    snap.id,
+                    snap.session_id,
+                    snap.label,
+                    cfg_j,
+                    mod_j,
+                    snap.db_backup_path,
+                    snap.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_transition_snapshots(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TransitionSnapshotRow>> {
+        let sid = session_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, label, config_overlay_json, modules_json, db_backup_path, created_at
+                     FROM transition_snapshots WHERE session_id = ?1 ORDER BY created_at DESC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![sid], map_transition_snapshot_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn get_transition_snapshot(&self, id: &str) -> Result<Option<TransitionSnapshotRow>> {
+        let snap_id = id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, session_id, label, config_overlay_json, modules_json, db_backup_path, created_at
+                 FROM transition_snapshots WHERE id = ?1",
+                params![snap_id],
+                map_transition_snapshot_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -6575,6 +7005,74 @@ pub struct VaultSecretBlob {
     pub label: String,
     pub hint: String,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionSessionRow {
+    pub id: String,
+    pub phase: String,
+    pub discovery_json: serde_json::Value,
+    pub topology_json: serde_json::Value,
+    pub plan_json: serde_json::Value,
+    pub parity_json: serde_json::Value,
+    pub cutover_domains: Vec<String>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionSnapshotRow {
+    pub id: String,
+    pub session_id: String,
+    pub label: String,
+    pub config_overlay_json: serde_json::Value,
+    pub modules_json: serde_json::Value,
+    pub db_backup_path: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+fn map_transition_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionSessionRow> {
+    let dj: String = row.get(2)?;
+    let tj: String = row.get(3)?;
+    let pj: String = row.get(4)?;
+    let prj: String = row.get(5)?;
+    let cdj: String = row.get(6)?;
+    let created_s: String = row.get(8)?;
+    let updated_s: String = row.get(9)?;
+    Ok(TransitionSessionRow {
+        id: row.get(0)?,
+        phase: row.get(1)?,
+        discovery_json: serde_json::from_str(&dj).unwrap_or_else(|_| serde_json::json!({})),
+        topology_json: serde_json::from_str(&tj).unwrap_or_else(|_| serde_json::json!({})),
+        plan_json: serde_json::from_str(&pj).unwrap_or_else(|_| serde_json::json!({})),
+        parity_json: serde_json::from_str(&prj).unwrap_or_else(|_| serde_json::json!({})),
+        cutover_domains: serde_json::from_str(&cdj).unwrap_or_default(),
+        last_error: row.get(7)?,
+        created_at: DateTime::parse_from_rfc3339(&created_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        updated_at: DateTime::parse_from_rfc3339(&updated_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn map_transition_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionSnapshotRow> {
+    let cfg_j: String = row.get(3)?;
+    let mod_j: String = row.get(4)?;
+    let created_s: String = row.get(6)?;
+    Ok(TransitionSnapshotRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        label: row.get(2)?,
+        config_overlay_json: serde_json::from_str(&cfg_j).unwrap_or_else(|_| serde_json::json!({})),
+        modules_json: serde_json::from_str(&mod_j).unwrap_or_else(|_| serde_json::json!({})),
+        db_backup_path: row.get(5)?,
+        created_at: DateTime::parse_from_rfc3339(&created_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
 }
 
 #[cfg(test)]
@@ -7528,7 +8026,11 @@ mod tests {
 
         // arr_commands lifecycle and 200-row retention
         let cmd1 = db
-            .insert_arr_command("radarr", "MoviesSearch", &serde_json::json!({"movieIds": [1]}))
+            .insert_arr_command(
+                "radarr",
+                "MoviesSearch",
+                &serde_json::json!({"movieIds": [1]}),
+            )
             .await
             .unwrap();
         assert_eq!(cmd1.status, "started");
@@ -7555,7 +8057,11 @@ mod tests {
         assert_eq!(listed.len(), 200);
         assert!(listed[0].id > listed[1].id);
         // cmd1 was evicted by 200-row cap
-        assert!(db.get_arr_command("radarr", cmd1.id).await.unwrap().is_none());
+        assert!(db
+            .get_arr_command("radarr", cmd1.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -7576,7 +8082,10 @@ mod tests {
             updated_at: now,
         };
         db.upsert_media_request(&req).await.unwrap();
-        assert_eq!(db.get_media_request("req-1").await.unwrap().unwrap().title, "Arrival");
+        assert_eq!(
+            db.get_media_request("req-1").await.unwrap().unwrap().title,
+            "Arrival"
+        );
         assert_eq!(
             db.count_user_requests_since("alice", now - chrono::Duration::hours(1))
                 .await
@@ -7654,7 +8163,10 @@ mod tests {
             updated_at: now,
         };
         db.upsert_retention_queue_entry(&qrow).await.unwrap();
-        assert_eq!(db.list_retention_queue(Some("queued")).await.unwrap().len(), 1);
+        assert_eq!(
+            db.list_retention_queue(Some("queued")).await.unwrap().len(),
+            1
+        );
         assert!(db.delete_retention_queue_entry("rq-1").await.unwrap());
         assert!(db.delete_retention_rule("rule-1").await.unwrap());
 
@@ -7705,7 +8217,13 @@ mod tests {
         assert_eq!(fetched.name, "PassThePopcorn");
         assert_eq!(fetched.kind, "ptp");
         assert_eq!(fetched.api_key_slot.as_deref(), Some("ptp.api_key"));
-        assert_eq!(fetched.extra_params.get("freeleech_only").map(String::as_str), Some("false"));
+        assert_eq!(
+            fetched
+                .extra_params
+                .get("freeleech_only")
+                .map(String::as_str),
+            Some("false")
+        );
 
         let list = db.list_native_indexers().await.unwrap();
         assert_eq!(list.len(), 1);
@@ -8020,8 +8538,14 @@ mod tests {
         .unwrap();
         let all_details = db.list_all_media_file_details().await.unwrap();
         assert_eq!(all_details.len(), 2);
-        assert_eq!(all_details["radarr:101"][0].release_group.as_deref(), Some("GRP1"));
-        assert_eq!(all_details["radarr:102"][0].release_group.as_deref(), Some("GRP2"));
+        assert_eq!(
+            all_details["radarr:101"][0].release_group.as_deref(),
+            Some("GRP1")
+        );
+        assert_eq!(
+            all_details["radarr:102"][0].release_group.as_deref(),
+            Some("GRP2")
+        );
 
         // Batch tags + rename_tag + delete_tag
         db.upsert_tags_batch(&[
@@ -8068,4 +8592,230 @@ mod tests {
         assert!(db.list_tags().await.unwrap().is_empty());
         assert!(db.list_all_item_tags().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn migration_0018_transition_sessions_and_snapshots_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let has_18: Option<i64> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT version FROM schema_migrations WHERE version = 18",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(has_18, Some(18));
+
+        // Re-running migrations must remain idempotent.
+        db.run_migrations().unwrap();
+
+        let now = Utc::now();
+        let sess = TransitionSessionRow {
+            id: "sess-1".into(),
+            phase: "discovered".into(),
+            discovery_json: serde_json::json!({ "apps": ["sonarr", "radarr"] }),
+            topology_json: serde_json::json!({ "hardlink_ok": true }),
+            plan_json: serde_json::json!({ "modules": ["media-tv", "media-movies"] }),
+            parity_json: serde_json::json!({}),
+            cutover_domains: vec!["tv".into()],
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_transition_session(&sess).await.unwrap();
+
+        let fetched = db.get_latest_transition_session().await.unwrap().unwrap();
+        assert_eq!(fetched.id, "sess-1");
+        assert_eq!(fetched.phase, "discovered");
+        assert_eq!(fetched.cutover_domains, vec!["tv".to_string()]);
+
+        let snap = TransitionSnapshotRow {
+            id: "snap-1".into(),
+            session_id: "sess-1".into(),
+            label: "pre-shadow".into(),
+            config_overlay_json: serde_json::json!({ "media": { "tv_automation_dry_run": true } }),
+            modules_json: serde_json::json!({ "media_tv": true }),
+            db_backup_path: Some("/tmp/pre-shadow.db".into()),
+            created_at: now,
+        };
+        db.insert_transition_snapshot(&snap).await.unwrap();
+
+        let snaps = db.list_transition_snapshots("sess-1").await.unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].label, "pre-shadow");
+        let by_id = db.get_transition_snapshot("snap-1").await.unwrap().unwrap();
+        assert_eq!(by_id.db_backup_path.as_deref(), Some("/tmp/pre-shadow.db"));
+    }
+
+    #[tokio::test]
+    async fn guardian_audit_log_lists_most_recent_with_limit() {
+        let db = Database::open_in_memory().unwrap();
+        db.record_guardian_audit_batch(
+            vec![
+                (
+                    "hash1".into(),
+                    "Unregistered".into(),
+                    "would_prune".into(),
+                    true,
+                    "tracker reported unregistered".into(),
+                ),
+                (
+                    "hash2".into(),
+                    "EligibleForPrune".into(),
+                    "would_prune".into(),
+                    true,
+                    "seeding requirements satisfied".into(),
+                ),
+            ],
+            14,
+        )
+        .await
+        .unwrap();
+        db.record_guardian_audit(
+            "hash3",
+            "Unregistered",
+            "pruned",
+            false,
+            "approved by operator",
+        )
+        .await
+        .unwrap();
+
+        let top2 = db.list_guardian_audit_log(2).await.unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].info_hash, "hash3");
+        assert_eq!(top2[0].action, "pruned");
+        assert!(!top2[0].dry_run);
+        assert_eq!(top2[1].info_hash, "hash2");
+        assert!(top2[1].dry_run);
+
+        let all = db.list_guardian_audit_log(10).await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].info_hash, "hash1");
+    }
+
+    #[tokio::test]
+    async fn transfer_file_bindings_preserve_manual_override_and_resolve_inode_siblings() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let auto_b = TransferFileBinding {
+            info_hash: "AA11".into(),
+            file_index: 2,
+            relative_path: "Show.S01E03.mkv".into(),
+            size_bytes: 500_000,
+            catalog_item_id: "item-1".into(),
+            catalog_node_id: Some("ep-3".into()),
+            media_file_id: None,
+            dev: None,
+            ino: None,
+            match_source: BindingMatchSource::MetainfoSlot,
+            confidence: 0.9,
+            imported_at: None,
+            updated_at: now,
+        };
+        db.upsert_transfer_file_binding(&auto_b).await.unwrap();
+
+        let manual_b = TransferFileBinding {
+            info_hash: "aa11".into(),
+            file_index: 2,
+            relative_path: "Show.S01E03.mkv".into(),
+            size_bytes: 500_000,
+            catalog_item_id: "item-1".into(),
+            catalog_node_id: Some("ep-3-override".into()),
+            media_file_id: Some("mf-3".into()),
+            dev: Some(42),
+            ino: Some(9001),
+            match_source: BindingMatchSource::ManualOverride,
+            confidence: 1.0,
+            imported_at: Some(now),
+            updated_at: now,
+        };
+        db.upsert_transfer_file_binding(&manual_b).await.unwrap();
+
+        // Automated re-sync must NOT overwrite ManualOverride.
+        db.upsert_transfer_file_binding(&TransferFileBinding {
+            catalog_node_id: Some("ep-wrong".into()),
+            ..auto_b
+        })
+        .await
+        .unwrap();
+
+        let by_hash = db.list_transfer_file_bindings_by_hash("AA11").await.unwrap();
+        assert_eq!(by_hash.len(), 1);
+        assert_eq!(by_hash[0].catalog_node_id.as_deref(), Some("ep-3-override"));
+        assert_eq!(by_hash[0].match_source, BindingMatchSource::ManualOverride);
+
+        // Second cross-seed sharing the exact same (dev, ino)
+        let sibling_b = TransferFileBinding {
+            info_hash: "BB22".into(),
+            file_index: 0,
+            relative_path: "Show.S01E03.REPACK.mkv".into(),
+            size_bytes: 500_000,
+            catalog_item_id: "item-1".into(),
+            catalog_node_id: Some("ep-3-override".into()),
+            media_file_id: Some("mf-3".into()),
+            dev: Some(42),
+            ino: Some(9001),
+            match_source: BindingMatchSource::InodeCrossSeed,
+            confidence: 1.0,
+            imported_at: Some(now),
+            updated_at: now,
+        };
+        db.upsert_transfer_file_binding(&sibling_b).await.unwrap();
+
+        let siblings = db.find_sibling_hashes_by_inode(42, 9001).await.unwrap();
+        assert_eq!(siblings, vec!["aa11".to_string(), "bb22".to_string()]);
+        let by_node = db
+            .list_transfer_file_bindings_by_node("ep-3-override")
+            .await
+            .unwrap();
+        assert_eq!(by_node.len(), 2);
+    }
+}
+
+fn query_transfer_file_bindings<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<TransferFileBinding>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map(params, |r| {
+            let src: String = r.get(9)?;
+            let imp_str: Option<String> = r.get(11)?;
+            let upd_str: String = r.get(12)?;
+            Ok(TransferFileBinding {
+                info_hash: r.get(0)?,
+                file_index: r.get::<_, i64>(1)?.max(0) as usize,
+                relative_path: r.get(2)?,
+                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                catalog_item_id: r.get(4)?,
+                catalog_node_id: r.get(5)?,
+                media_file_id: r.get(6)?,
+                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                match_source: BindingMatchSource::from_str_lossy(&src),
+                confidence: r.get::<_, f64>(10)? as f32,
+                imported_at: imp_str
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc)),
+                updated_at: DateTime::parse_from_rfc3339(&upd_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+    }
+    Ok(out)
 }

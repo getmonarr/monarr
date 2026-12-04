@@ -1369,9 +1369,12 @@ mod tests {
             added_at: Utc::now(),
             completed_at: None,
             files: vec![monarr_core::TransferFile {
+                index: 0,
                 path: dir.path().join("ep1.mkv"),
                 size_bytes: 1024,
+                verified_bytes: 1024,
                 progress: 1.0,
+                priority: monarr_core::TransferFilePriority::Normal,
             }],
         };
         let mut hnr_ep = satisfied_ep.clone();

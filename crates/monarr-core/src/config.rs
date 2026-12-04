@@ -523,6 +523,15 @@ pub struct WebConfig {
     /// Fail-closed gate for UI-initiated GitHub PR squash merges (never deploys to NAS).
     #[serde(default)]
     pub assistant_allow_ui_merge: bool,
+    /// Optional explicit HTTP `Host` header allowlist (loopback, `.local`, and literal IPs are always permitted).
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Consecutive `401 Unauthorized` attempts from a single IP before temporary lockout (`0` disables).
+    #[serde(default = "default_web_auth_max_failures")]
+    pub auth_max_failures: u32,
+    /// Lockout duration in seconds once `auth_max_failures` is reached (`0` disables).
+    #[serde(default = "default_web_auth_ban_secs")]
+    pub auth_ban_secs: u64,
 }
 
 fn default_assistant_triage_cooldown_secs() -> u64 {
@@ -531,6 +540,14 @@ fn default_assistant_triage_cooldown_secs() -> u64 {
 
 fn default_assistant_triage_max_per_hour() -> usize {
     6
+}
+
+fn default_web_auth_max_failures() -> u32 {
+    10
+}
+
+fn default_web_auth_ban_secs() -> u64 {
+    900
 }
 
 impl Default for WebConfig {
@@ -554,6 +571,9 @@ impl Default for WebConfig {
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
             assistant_allow_ui_merge: false,
+            allowed_hosts: Vec::new(),
+            auth_max_failures: default_web_auth_max_failures(),
+            auth_ban_secs: default_web_auth_ban_secs(),
         }
     }
 }
@@ -1232,6 +1252,9 @@ pub struct GuardianConfig {
     pub dry_run: bool,
     /// When true, refuse `dry_run = false` overrides via REST or MCP.
     pub lock_dry_run: bool,
+    /// Opt-in flag for scheduled automatic background pruning (default `false` = manual approval only).
+    /// Automatic background pruning only runs when `auto_prune = true`, `dry_run = false`, and `lock_dry_run = false`.
+    pub auto_prune: bool,
     pub enforce_hnr: bool,
     pub check_interval_secs: u64,
     pub default_min_seed_hours: f64,
@@ -1257,6 +1280,7 @@ impl Default for GuardianConfig {
         Self {
             dry_run: true,
             lock_dry_run: false,
+            auto_prune: false,
             enforce_hnr: true,
             check_interval_secs: 3600,
             default_min_seed_hours: 72.0,
@@ -1277,6 +1301,13 @@ impl Default for GuardianConfig {
             ],
             tracker_rules: Vec::new(),
         }
+    }
+}
+
+impl GuardianConfig {
+    /// Returns true only when scheduled background auto-pruning is explicitly opted in and unlocked.
+    pub fn effective_auto_prune(&self) -> bool {
+        self.auto_prune && !self.dry_run && !self.lock_dry_run
     }
 }
 

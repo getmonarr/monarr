@@ -125,9 +125,10 @@ impl TorznabAdapter {
                     .iter()
                     .copied()
                     .filter(|c| {
-                        self.cfg.categories.iter().any(|ic| {
-                            *ic == *c || (*ic % 1000 == 0 && *c / 1000 == *ic / 1000)
-                        })
+                        self.cfg
+                            .categories
+                            .iter()
+                            .any(|ic| *ic == *c || (*ic % 1000 == 0 && *c / 1000 == *ic / 1000))
                     })
                     .collect()
             } else if !query.categories.is_empty() {
@@ -1072,7 +1073,7 @@ struct RuntimeIndexerEntry {
 #[derive(Clone)]
 pub struct IndexerHub {
     static_configs: Vec<IndexerConfig>,
-    arr_sources: Arc<Vec<ArrSourceConfig>>,
+    arr_sources: Arc<RwLock<Vec<ArrSourceConfig>>>,
     http: Client,
     http_no_proxy: Client,
     runtime_configs: Arc<RwLock<HashMap<String, RuntimeIndexerEntry>>>,
@@ -1106,7 +1107,7 @@ impl IndexerHub {
 
         Ok(Self {
             static_configs: configs.to_vec(),
-            arr_sources: Arc::new(arr_sources.to_vec()),
+            arr_sources: Arc::new(RwLock::new(arr_sources.to_vec())),
             http,
             http_no_proxy,
             runtime_configs: Arc::new(RwLock::new(HashMap::new())),
@@ -1198,17 +1199,17 @@ impl IndexerHub {
             }
             IndexerKind::Unit3d => Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone())),
             IndexerKind::Gazelle => Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone())),
-            IndexerKind::BtnJsonRpc => {
-                Arc::new(btn_rpc::BtnJsonRpcClient::from_parts(&cfg, active_http.clone()))
-            }
+            IndexerKind::BtnJsonRpc => Arc::new(btn_rpc::BtnJsonRpcClient::from_parts(
+                &cfg,
+                active_http.clone(),
+            )),
             IndexerKind::Ptp => Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone())),
             IndexerKind::Hdbits => {
                 Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
             }
-            IndexerKind::BeyondHd => Arc::new(bhd::BeyondHdAdapter::new(
-                cfg.clone(),
-                active_http.clone(),
-            )),
+            IndexerKind::BeyondHd => {
+                Arc::new(bhd::BeyondHdAdapter::new(cfg.clone(), active_http.clone()))
+            }
             IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
                 cfg.clone(),
                 active_http.clone(),
@@ -1368,7 +1369,11 @@ impl IndexerHub {
             .any(|tok| tok == token)
     }
 
-    fn matches_tracker_identity(m: &ManagedIndexer, needle_substr: &str, needle_token: Option<&str>) -> bool {
+    fn matches_tracker_identity(
+        m: &ManagedIndexer,
+        needle_substr: &str,
+        needle_token: Option<&str>,
+    ) -> bool {
         let name_l = m.cfg.name.to_ascii_lowercase();
         let id_l = m.cfg.id.to_ascii_lowercase();
         let url_l = m.cfg.url.to_ascii_lowercase();
@@ -1419,9 +1424,7 @@ impl IndexerHub {
                 IndexerKind::Ptp => {
                     Self::matches_tracker_identity(m, "passthepopcorn", Some("ptp"))
                 }
-                IndexerKind::Hdbits => {
-                    Self::matches_tracker_identity(m, "hdbits", Some("hdb"))
-                }
+                IndexerKind::Hdbits => Self::matches_tracker_identity(m, "hdbits", Some("hdb")),
                 IndexerKind::BeyondHd => {
                     Self::matches_tracker_identity(m, "beyond-hd", Some("bhd"))
                         || Self::matches_tracker_identity(m, "beyondhd", None)
@@ -1442,10 +1445,7 @@ impl IndexerHub {
     fn normalize_prowlarr_proxy_path(raw: &str) -> Option<String> {
         let parsed = url::Url::parse(raw.trim()).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
-        let port = parsed
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
+        let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let mut path = parsed.path().trim_end_matches('/').to_string();
         if let Some(stripped) = path.strip_suffix("/api") {
             path = stripped.trim_end_matches('/').to_string();
@@ -1495,11 +1495,7 @@ impl IndexerHub {
 
         if !active_native_kinds.is_empty() {
             list.retain(|m| {
-                !Self::is_arr_torznab_duplicate(
-                    m,
-                    &active_native_kinds,
-                    &active_avistaz_sites,
-                )
+                !Self::is_arr_torznab_duplicate(m, &active_native_kinds, &active_avistaz_sites)
             });
         }
 
@@ -1962,6 +1958,10 @@ impl IndexerHub {
         Ok(out)
     }
 
+    pub async fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
+        *self.arr_sources.write().await = sources;
+    }
+
     pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
         let prev_state: HashMap<
             String,
@@ -1994,7 +1994,8 @@ impl IndexerHub {
         let mut errors = BTreeMap::new();
         let mut synced_count = 0usize;
 
-        for src in self.arr_sources.iter() {
+        let arr_sources = self.arr_sources.read().await.clone();
+        for src in arr_sources.iter() {
             if !src.enabled || !src.sync_indexers || src.kind == ArrAppKind::Bazarr {
                 continue;
             }
@@ -2478,13 +2479,10 @@ impl Module for IndexerHub {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         let count = self.indexers.read().await.len();
-        debug!(
-            count,
-            arr_sources = self.arr_sources.len(),
-            "indexer hub active"
-        );
+        let arr_count = self.arr_sources.read().await.len();
+        debug!(count, arr_sources = arr_count, "indexer hub active");
 
-        if self.arr_sources.is_empty() {
+        if arr_count == 0 {
             cancel.cancelled().await;
             return Ok(());
         }
@@ -3336,7 +3334,12 @@ mod tests {
             requests_per_minute: 600,
             ..cfgs[0].clone()
         }];
-        let hub2 = IndexerHub::from_configs(&cfgs_no_burst, Database::open_in_memory().unwrap(), EventBus::default()).unwrap();
+        let hub2 = IndexerHub::from_configs(
+            &cfgs_no_burst,
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
         let mut rx2 = hub2.events.subscribe();
         fail_idx1.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = hub2
@@ -3352,7 +3355,12 @@ mod tests {
         let mut saw_unhealthy = false;
         let mut saw_healthy = false;
         while let Ok(ev) = rx2.try_recv() {
-            if let MonarrEvent::IndexerHealthChanged { indexer_id, healthy, .. } = ev {
+            if let MonarrEvent::IndexerHealthChanged {
+                indexer_id,
+                healthy,
+                ..
+            } = ev
+            {
                 if indexer_id == "idx1" {
                     if healthy {
                         saw_healthy = true;
@@ -3420,7 +3428,12 @@ mod tests {
             },
         ];
 
-        let hub = IndexerHub::from_configs(&cfgs, Database::open_in_memory().unwrap(), EventBus::default()).unwrap();
+        let hub = IndexerHub::from_configs(
+            &cfgs,
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        )
+        .unwrap();
         let statuses = hub.list_status().await;
         let kinds: HashMap<String, String> = statuses
             .iter()
@@ -3438,7 +3451,10 @@ mod tests {
         {
             let guard = hub.indexers.read().await;
             let ptp_m = guard.iter().find(|m| m.cfg.id == "ptp-1").unwrap();
-            assert_eq!(ptp_m.capabilities.supported_id_schemes, vec![ExternalIdScheme::Imdb]);
+            assert_eq!(
+                ptp_m.capabilities.supported_id_schemes,
+                vec![ExternalIdScheme::Imdb]
+            );
             let hdb_m = guard.iter().find(|m| m.cfg.id == "hdb-1").unwrap();
             assert_eq!(
                 hdb_m.capabilities.supported_id_schemes,
@@ -3606,22 +3622,41 @@ mod tests {
         assert!(ids2.contains(&"cinemaz-vault"));
 
         // Prowlarr duplicates of active native trackers are suppressed.
-        assert!(!ids2.contains(&"prowlarr:1"), "Prowlarr PTP must be suppressed: {ids2:?}");
-        assert!(!ids2.contains(&"prowlarr:2"), "Prowlarr CinemaZ must be suppressed: {ids2:?}");
+        assert!(
+            !ids2.contains(&"prowlarr:1"),
+            "Prowlarr PTP must be suppressed: {ids2:?}"
+        );
+        assert!(
+            !ids2.contains(&"prowlarr:2"),
+            "Prowlarr CinemaZ must be suppressed: {ids2:?}"
+        );
         // Unconfigured AvistaZ sister site remains active.
-        assert!(ids2.contains(&"prowlarr:3"), "Prowlarr AvistaZ should remain: {ids2:?}");
-        assert!(ids2.contains(&"prowlarr:4"), "Prowlarr TorrentLeech should remain: {ids2:?}");
+        assert!(
+            ids2.contains(&"prowlarr:3"),
+            "Prowlarr AvistaZ should remain: {ids2:?}"
+        );
+        assert!(
+            ids2.contains(&"prowlarr:4"),
+            "Prowlarr TorrentLeech should remain: {ids2:?}"
+        );
 
         // Radarr shadow entries proxying Prowlarr base URL paths are suppressed.
-        assert!(!ids2.contains(&"radarr:11"), "Radarr PTP shadow must be suppressed: {ids2:?}");
-        assert!(!ids2.contains(&"radarr:12"), "Radarr TorrentLeech shadow must be suppressed: {ids2:?}");
+        assert!(
+            !ids2.contains(&"radarr:11"),
+            "Radarr PTP shadow must be suppressed: {ids2:?}"
+        );
+        assert!(
+            !ids2.contains(&"radarr:12"),
+            "Radarr TorrentLeech shadow must be suppressed: {ids2:?}"
+        );
 
         assert!(hub2.remove_runtime_indexer("ptp-vault").await);
         assert!(!hub2.remove_runtime_indexer("ptp-vault").await);
     }
 
     #[tokio::test]
-    async fn indexer_health_changed_is_edge_triggered_and_permanent_auth_opens_circuit_immediately() {
+    async fn indexer_health_changed_is_edge_triggered_and_permanent_auth_opens_circuit_immediately()
+    {
         use axum::{http::StatusCode, routing::get, Router};
         use tokio::net::TcpListener;
 
@@ -3638,7 +3673,10 @@ mod tests {
                 async move {
                     calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     match mode_c.load(std::sync::atomic::Ordering::SeqCst) {
-                        0 => (StatusCode::INTERNAL_SERVER_ERROR, "upstream 500".to_string()),
+                        0 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "upstream 500".to_string(),
+                        ),
                         1 => (
                             StatusCode::OK,
                             r#"{"AuthKey":"a","PassKey":"p","Movies":[]}"#.to_string(),
@@ -3681,17 +3719,14 @@ mod tests {
         let _ = hub.search(&SearchQuery::default()).await;
         let mut unhealthy_count = 0usize;
         while let Ok(ev) = rx.try_recv() {
-            if matches!(
-                ev,
-                MonarrEvent::IndexerHealthChanged {
-                    healthy: false,
-                    ..
-                }
-            ) {
+            if matches!(ev, MonarrEvent::IndexerHealthChanged { healthy: false, .. }) {
                 unhealthy_count += 1;
             }
         }
-        assert_eq!(unhealthy_count, 1, "repeated failures must not re-emit unhealthy");
+        assert_eq!(
+            unhealthy_count, 1,
+            "repeated failures must not re-emit unhealthy"
+        );
         assert_eq!(hub.list_status().await[0].consecutive_failures, 2);
 
         // Recover -> emits exactly one healthy=true event.
@@ -3727,13 +3762,7 @@ mod tests {
         );
         let mut auth_unhealthy_count = 0usize;
         while let Ok(ev) = rx.try_recv() {
-            if matches!(
-                ev,
-                MonarrEvent::IndexerHealthChanged {
-                    healthy: false,
-                    ..
-                }
-            ) {
+            if matches!(ev, MonarrEvent::IndexerHealthChanged { healthy: false, .. }) {
                 auth_unhealthy_count += 1;
             }
         }

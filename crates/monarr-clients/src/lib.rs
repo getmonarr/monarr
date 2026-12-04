@@ -208,11 +208,15 @@ pub(crate) struct QbitTorrentJson {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct QbitFileJson {
+    #[serde(default)]
+    index: Option<usize>,
     name: String,
     #[serde(default)]
     size: u64,
     #[serde(default)]
     progress: f64,
+    #[serde(default)]
+    priority: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -470,7 +474,9 @@ impl QbittorrentBackend {
             vec![TransferFile {
                 path: PathBuf::from(&q.content_path),
                 size_bytes: q.size,
+                verified_bytes: ((q.size as f64) * q.progress.clamp(0.0, 1.0)).round() as u64,
                 progress: q.progress,
+                ..Default::default()
             }]
         };
         TransferInfo {
@@ -534,10 +540,17 @@ impl QbittorrentBackend {
         };
         let files: Vec<TransferFile> = rows
             .into_iter()
-            .map(|f| TransferFile {
+            .enumerate()
+            .map(|(i, f)| TransferFile {
+                index: f.index.unwrap_or(i),
                 path: save_path.join(&f.name),
                 size_bytes: f.size,
+                verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round() as u64,
                 progress: f.progress,
+                priority: f
+                    .priority
+                    .and_then(monarr_core::TransferFilePriority::from_u8)
+                    .unwrap_or_default(),
             })
             .collect();
         if progress >= 1.0 && !files.is_empty() {

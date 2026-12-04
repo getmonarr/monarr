@@ -28,6 +28,8 @@ pub struct CompactTorrentState {
     pub upload_limit_bps: i64,
     #[serde(default)]
     pub completed_sent: bool,
+    #[serde(default)]
+    pub file_priorities: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metainfo_fallback: Option<TorrentMetainfo>,
 }
@@ -225,6 +227,7 @@ pub fn load_all_states(resume_dir: &Path) -> Result<Vec<(TorrentMetainfo, Compac
                 upload_limit_bps: pt.upload_limit_bps,
                 completed_sent: is_done,
                 metainfo_fallback: Some(pt.metainfo.clone()),
+                file_priorities: Vec::new(),
             };
             loaded.insert(hash, (pt.metainfo, st));
         }
@@ -275,6 +278,7 @@ mod tests {
             upload_limit_bps: 0,
             completed_sent: false,
             metainfo_fallback: Some(meta.clone()),
+            file_priorities: Vec::new(),
         };
         save_compact_state(dir.path(), &st).unwrap();
 
@@ -326,6 +330,7 @@ mod tests {
             upload_limit_bps: 0,
             completed_sent: false,
             metainfo_fallback: None,
+            file_priorities: Vec::new(),
         };
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

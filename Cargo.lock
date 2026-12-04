@@ -1195,6 +1195,7 @@ dependencies = [
  "monarr-racer",
  "monarr-scoring",
  "monarr-storage",
+ "monarr-transition",
  "monarr-unpack",
  "monarr-usenet",
  "monarr-web",
@@ -1255,15 +1256,19 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -1597,6 +1602,30 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "monarr-transition"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "monarr-core",
+ "monarr-db",
+ "monarr-storage",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "walkdir",
+ "zeroize",
 ]
 
 [[package]]

@@ -437,6 +437,60 @@ pub struct ProvenanceTransferSummary {
     pub live_transfer: Option<TransferInfo>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMatchSource {
+    GrabExact,
+    #[default]
+    MetainfoSlot,
+    InodeCrossSeed,
+    ParserMatched,
+    ManualOverride,
+}
+
+impl BindingMatchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GrabExact => "grab_exact",
+            Self::MetainfoSlot => "metainfo_slot",
+            Self::InodeCrossSeed => "inode_cross_seed",
+            Self::ParserMatched => "parser_matched",
+            Self::ManualOverride => "manual_override",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grab_exact" => Self::GrabExact,
+            "metainfo_slot" => Self::MetainfoSlot,
+            "inode_cross_seed" => Self::InodeCrossSeed,
+            "parser_matched" => Self::ParserMatched,
+            "manual_override" => Self::ManualOverride,
+            _ => Self::MetainfoSlot,
+        }
+    }
+}
+
+/// Deterministic file-level link connecting `(info_hash, file_index)` to a library
+/// catalog item, episode/season node, imported `MediaFile`, and physical `(dev, ino)` inode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferFileBinding {
+    pub info_hash: String,
+    pub file_index: usize,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub catalog_item_id: String,
+    pub catalog_node_id: Option<String>,
+    pub media_file_id: Option<String>,
+    pub dev: Option<u64>,
+    pub ino: Option<u64>,
+    #[serde(default)]
+    pub match_source: BindingMatchSource,
+    pub confidence: f32,
+    pub imported_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceFileSummary {
     pub media_file_id: String,
@@ -448,6 +502,8 @@ pub struct ProvenanceFileSummary {
     pub quality_label: String,
     pub score: i32,
     pub source_info_hash: Option<String>,
+    #[serde(default)]
+    pub sibling_info_hashes: Vec<String>,
     pub safety: SafetyVerdict,
 }
 
@@ -459,6 +515,8 @@ pub struct ProvenanceView {
     pub nodes: Vec<CatalogNode>,
     pub transfers: Vec<ProvenanceTransferSummary>,
     pub files: Vec<ProvenanceFileSummary>,
+    #[serde(default)]
+    pub file_bindings: Vec<TransferFileBinding>,
     pub grab_history: Vec<GrabHistoryRecord>,
     pub overall_safety: SafetyVerdict,
     pub explain_summary: String,

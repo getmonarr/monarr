@@ -20,6 +20,7 @@
   automation: 'Automation & Ops',
   rules: 'Profiles & Naming',
   plex: 'Plex Server',
+  transition: 'Zero-Config *arr Transition',
   modules: 'Modules & *arr Port',
   config: 'Config & MCP',
  };
@@ -39,6 +40,7 @@
   automation: 'settings',
   plex: 'settings',
   overview: 'system',
+  transition: 'system',
   modules: 'system',
   config: 'system',
  };
@@ -97,6 +99,8 @@
   const inc = document.getElementById('scale-inc-btn');
   if (dec) dec.disabled = idx <= 0;
   if (inc) inc.disabled = idx >= UI_SCALE_STEPS.length - 1;
+  const modPop = document.getElementById('modules-popover');
+  if (modPop && !modPop.classList.contains('hidden')) positionModulesPopover();
   try {
    localStorage.setItem(UI_SCALE_KEY, String(resolved));
   } catch (_) {}
@@ -282,7 +286,7 @@
   _inPopstate: false,
   globePendingHash: '',
   globePendingBackend: '',
-  guardian: { entries: [], summary: null, filter: 'all', offset: 0, limit: 50 },
+  guardian: { entries: [], summary: null, history: [], selected: [], readiness: null, filter: 'all', offset: 0, limit: 50 },
   rules: { kind: 'tv', cfs: [] },
   modules: { list: [], eco: null, arch: 'all' },
   drawer: { kind: null, itemId: null, sub: 'main', data: null },
@@ -856,15 +860,18 @@
   } catch (_) {}
  };
  async function apiJson(url, opts = {}) {
-  const r = await apiFetch(url, opts);
+  const { silent = false, ...fetchOpts } = opts || {};
+  const r = await apiFetch(url, fetchOpts);
   let body = null;
   try {
    body = await r.json();
   } catch (_) {}
   if (!r.ok) {
    const msg = (body && (body.error || body.message)) || `HTTP ${r.status}`;
-   if (r.status === 403) toast('Blocked by Shadow Read-Only Lock: ' + msg, 'warn');
-   else if (r.status !== 401) toast(msg, 'bad');
+   if (!silent) {
+    if (r.status === 403) toast('Blocked by Shadow Read-Only Lock: ' + msg, 'warn');
+    else if (r.status !== 401) toast(msg, 'bad');
+   }
    throw new Error(msg);
   }
   return body;
@@ -968,20 +975,40 @@
   }
  }
 
+ function getFixedViewportMetrics() {
+  const root = document.documentElement;
+  const rawZoom = root ? parseFloat(getComputedStyle(root).zoom) : 1;
+  const zoom = (Number.isFinite(rawZoom) && rawZoom > 0) ? rawZoom : 1;
+  const hdr = document.querySelector('.arr-header');
+  const hdrRect = hdr ? hdr.getBoundingClientRect() : null;
+  const rectScale = (hdr && hdr.offsetWidth > 0 && hdrRect && hdrRect.width > 0)
+   ? (hdrRect.width / hdr.offsetWidth)
+   : zoom;
+  const vw = (hdr && hdr.offsetWidth > 0) ? hdr.offsetWidth : (window.innerWidth / zoom);
+  const vh = window.innerHeight / zoom;
+  return { zoom, rectScale, vw, vh };
+ }
+
  function positionModulesPopover() {
   const pop = document.getElementById('modules-popover');
   const btn = document.getElementById('status-pill');
   if (!pop || !btn || pop.classList.contains('hidden')) return;
+  const { rectScale, vw, vh } = getFixedViewportMetrics();
   const r = btn.getBoundingClientRect();
-  const popWidth = Math.max(240, Math.min(460, window.innerWidth - 16));
-  const desiredLeft = Math.round(r.right - popWidth);
-  const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, desiredLeft));
-  const top = Math.max(8, Math.min(window.innerHeight - 180, Math.round(r.bottom + 8)));
+  const btnRight = r.right / rectScale;
+  const btnBottom = r.bottom / rectScale;
+  const maxAvailW = Math.max(180, Math.floor(vw - 16));
+  const popWidth = Math.min(460, maxAvailW);
+  const desiredLeft = Math.round(btnRight - popWidth);
+  const maxLeft = Math.max(8, Math.floor(vw - popWidth - 8));
+  const left = Math.max(8, Math.min(maxLeft, desiredLeft));
+  const maxTop = Math.max(8, Math.floor(vh - 180));
+  const top = Math.max(8, Math.min(maxTop, Math.round(btnBottom + 8)));
   pop.style.width = `${popWidth}px`;
   pop.style.left = `${left}px`;
   pop.style.right = 'auto';
   pop.style.top = `${top}px`;
-  pop.style.maxHeight = `${Math.max(200, window.innerHeight - top - 12)}px`;
+  pop.style.maxHeight = `${Math.max(160, Math.floor(vh - top - 12))}px`;
  }
 
  function ensureModulesPopoverShell(pop) {
@@ -1629,6 +1656,7 @@
   if (t === 'automation') loadAutomationOps();
   if (t === 'rules') loadRulesTab();
   if (t === 'plex') loadPlexTab();
+  if (t === 'transition') loadTransitionStudio();
   if (t === 'modules') loadModulesTab();
   if (t === 'config') loadConfig();
  };
@@ -1715,7 +1743,9 @@
    renderOverviewEvents();
    refreshAssistantIncidents();
    attachHelpBubbles();
+   loadOverviewTransitionBanner();
    loadOverviewOnboardingBanner();
+   loadOverviewGuardianBanner();
    loadCutoverReadiness(false);
    if (opts.syncBadges) {
     refreshBadges({ skipShared: true, tv, mv, tr, wm, wc, cal });
@@ -7726,6 +7756,26 @@
    grid.replaceChildren(...list.map(ix => {
     const st = ix.stats || {};
     const isNative = ix.source_app === 'native';
+    const feedbackHost = el('div');
+    const renderCardFeedback = (ok, rawMsg) => {
+     const cleanMsg = formatIndexerTestMessage(rawMsg || (ok ? 'Healthy' : 'Test failed'));
+     const recovery = ok ? null : findIndexerRecoveryAction(ix, cleanMsg);
+     feedbackHost.replaceChildren(
+      el('div', { class: `onb-idx-feedback ${ok ? 'ok' : 'bad'}` },
+       el('div', { class: 'onb-idx-feedback-msg', text: cleanMsg }),
+       recovery
+        ? el('div', { class: 'onb-idx-feedback-actions' },
+           el('button', {
+            class: 'btn sm',
+            type: 'button',
+            text: recovery.label,
+            onclick: () => recovery.run(),
+           })
+          )
+        : null
+      )
+     );
+    };
     return el('div', { class: 'subbox view-stack', style: 'gap:8px;' },
      el('div', { class: 'row' },
       el('strong', { text: ix.name || ix.id }),
@@ -7745,8 +7795,17 @@
         class: 'btn sm',
         type: 'button',
         onclick: (ev) => withBusyButton(ev.currentTarget, 'Testing...', async () => {
-         const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
-         toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
+         try {
+          const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST', silent: true });
+          const ok = rep.ok !== false;
+          const msg = formatIndexerTestMessage(ok ? (rep.message || 'Healthy') : (rep.error || rep.message || 'Test failed'));
+          renderCardFeedback(ok, msg);
+          toast(ok ? `${ix.name}: OK` : `${ix.name}: Test failed (see card)`, ok ? 'ok' : 'bad');
+         } catch (e) {
+          const msg = formatIndexerTestMessage(e.message || 'Connection failed');
+          renderCardFeedback(false, msg);
+          toast(`${ix.name}: Test failed (see card)`, 'bad');
+         }
         }),
        }, 'Test'),
        isNative ? el('button', {
@@ -7755,7 +7814,8 @@
         onclick: (ev) => window.deleteNativeIndexer(ix.id, ev.currentTarget),
        }, 'Delete') : null
       )
-     )
+     ),
+     feedbackHost
     );
    }));
   } catch (_) {}
@@ -7970,7 +8030,14 @@
    return;
   }
   const out = document.getElementById('idx-form-result');
-  if (out) out.textContent = verify ? 'Saving & verifying live...' : 'Saving...';
+  const setIdxFormResult = (tone, message) => {
+   if (!out) return;
+   out.replaceChildren(el('div', {
+    class: `vault-card-test-result ${tone}`,
+    text: formatIndexerTestMessage(message),
+   }));
+  };
+  setIdxFormResult('info', verify ? 'Saving & verifying live...' : 'Saving...');
   await withBusyButton(btnEl, verify ? 'Testing...' : 'Saving...', async () => {
    try {
     const res = await apiJson('/api/v1/indexers', {
@@ -7992,12 +8059,13 @@
       verify: Boolean(verify),
      }),
     });
+    clearIndexerTestsForTracker(preset.id || preset.kind);
     const vr = res.verify_result;
     if (vr && !vr.ok) {
-     if (out) out.textContent = `Saved, but live verify failed: ${vr.error || vr.message || 'unknown error'}`;
+     setIdxFormResult('bad', `Saved, but live verify failed: ${vr.error || vr.message || 'unknown error'}`);
      toast('Indexer saved; live test failed (see note)', 'warn');
     } else if (vr && vr.ok) {
-     if (out) out.textContent = `Saved & verified: ${vr.message || 'OK'}`;
+     setIdxFormResult('ok', `Saved & verified: ${vr.message || 'OK'}`);
      toast(`${name} saved and verified`, 'ok');
      window.closeAddIndexerModal();
     } else {
@@ -8010,7 +8078,7 @@
      renderOnboardingWizard();
     }
    } catch (e) {
-    if (out) out.textContent = `Error: ${e.message}`;
+    setIdxFormResult('bad', e.message || 'Save failed');
    }
   });
  };
@@ -8079,8 +8147,11 @@
   hardlink_protected: 'Protected: Hardlink',
   protected_bonus: 'Protected: Bonus',
   protected_tag: 'Protected: Tag',
+  pending_reannounce: 'Pending Reannounce',
+  active_downloading: 'Active Downloading',
+  eligible_for_prune: 'Eligible Prune',
   eligible_prune: 'Eligible Prune',
-  unregistered: 'Unregistered',
+  unregistered: 'Unregistered / Trumped',
  };
  function formatGuardianClassLabel(cls) {
   const raw = String(cls || '').trim();
@@ -8088,31 +8159,327 @@
   if (GUARDIAN_CLASS_LABELS[raw]) return GUARDIAN_CLASS_LABELS[raw];
   return raw.replace(/_/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase());
  }
+ function isGuardianProposal(e) {
+  return e && (e.classification === 'unregistered' || e.classification === 'eligible_for_prune');
+ }
+ function getGuardianPolicy() {
+  const sel = document.getElementById('guardian-delete-policy');
+  return sel?.value || 'safe_hardlink';
+ }
+ function explainGuardianCandidate(e, policy = 'safe_hardlink') {
+  const why = e?.classification === 'unregistered'
+   ? 'Tracker no longer recognizes or has trumped this torrent, so it earns 0 bonus points and cannot seed.'
+   : 'Seeding time and ratio obligations are satisfied, and no bonus-point permaseed, tag, or hardlink protection blocks removal.';
+  const links = Number(e?.shared_hardlinks || 0);
+  const effect = policy === 'torrent_only'
+   ? 'With torrent_only, approving removes only the client entry and leaves files on disk untouched.'
+   : (links > 0
+    ? `With safe_hardlink, approving removes the client entry and download link while preserving ${links} shared library hardlink(s).`
+    : 'With safe_hardlink, approving removes the client entry and its unshared download file(s).');
+  return `${why} ${effect}`;
+ }
+ function getGuardianLiveLockReason(readiness) {
+  if (!readiness) return '';
+  if (readiness.lock_runtime_mutations) {
+   return 'Live prune approval is blocked while general.lock_runtime_mutations = true.';
+  }
+  if (readiness.guardian?.lock_dry_run) {
+   return 'Live prune approval is blocked while guardian.lock_dry_run = true.';
+  }
+  if (readiness.qbittorrent?.read_only) {
+   return 'Live prune approval is blocked while clients.qbittorrent.read_only = true.';
+  }
+  return '';
+ }
+ function updateGuardianBadge(d) {
+  const badge = document.getElementById('nav-badge-guardian');
+  if (!badge) return;
+  const pending = Number(d?.unregistered_count || 0) + Number(d?.eligible_prune_count || 0);
+  badge.textContent = String(pending);
+  badge.classList.remove('hidden');
+ }
+ async function loadOverviewGuardianBanner() {
+  const banner = document.getElementById('overview-guardian-banner');
+  if (!banner) return;
+  try {
+   const d = await apiGetDeduped('/api/v1/guardian/audit');
+   updateGuardianBadge(d);
+   const unreg = Number(d?.unregistered_count || 0);
+   const elig = Number(d?.eligible_prune_count || 0);
+   const pending = unreg + elig;
+   if (pending <= 0) {
+    banner.classList.add('hidden');
+    return;
+   }
+   const parts = [];
+   if (unreg > 0) parts.push(`${unreg} unregistered/trumped`);
+   if (elig > 0) parts.push(`${elig} seeding-complete`);
+   const autoPrune = Boolean(d?.auto_prune_enabled);
+   banner.classList.remove('hidden');
+   banner.replaceChildren(
+    el('div', { style: 'min-width:220px;flex:1;' },
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      pill(`${pending} Prune Proposal${pending === 1 ? '' : 's'}`, 'warn'),
+      el('strong', { text: 'Torrents Awaiting Manual Prune Review' })
+     ),
+     el('div', {
+      class: 'small muted',
+      style: 'margin-top:3px;',
+      text: autoPrune
+       ? `${parts.join(' · ')}. Scheduled auto-prune is opted in (dry_run = false, auto_prune = true); you can still review explanations or approve/keep items now in HnR Guardian.`
+       : `${parts.join(' · ')}. Automatic background pruning is disabled — review explanations and approve or keep in HnR Guardian.`,
+     })
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-shrink:0;' },
+     el('button', {
+      class: 'btn sm primary',
+      type: 'button',
+      text: 'Review & Approve in Guardian',
+      onclick: () => window.showTab('guardian'),
+     })
+    )
+   );
+  } catch (_) {
+   banner.classList.add('hidden');
+  }
+ }
+ function renderGuardianPolicyBanner(d, readiness) {
+  const banner = document.getElementById('guardian-policy-banner');
+  if (!banner) return;
+  const lockReason = getGuardianLiveLockReason(readiness);
+  const autoPrune = Boolean(d?.auto_prune_enabled);
+  const pending = Number(d?.unregistered_count || 0) + Number(d?.eligible_prune_count || 0);
+  banner.replaceChildren(
+   el('div', { style: 'min-width:220px;flex:1;' },
+    el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+     pill(autoPrune ? 'Auto-Prune Enabled' : 'Manual-Approval Pruning Only', autoPrune ? 'warn' : 'ok'),
+     el('strong', { text: 'All pruning is surfaced and explained before execution' }),
+     pending > 0 ? pill(`${pending} pending review`, 'warn') : pill('0 pending', 'muted')
+    ),
+    el('div', {
+     class: 'small muted',
+     style: 'margin-top:4px;',
+     text: autoPrune
+      ? (lockReason
+       ? `Scheduled auto-prune is opted in, but ${lockReason}`
+       : 'Scheduled auto-prune is explicitly opted in ([guardian] auto_prune = true, dry_run = false). Candidates and explanations remain visible here for manual review too.')
+      : (lockReason
+       ? `Automatic background pruning is disabled. ${lockReason}`
+       : 'Automatic background pruning is disabled (manual approval only). To opt into scheduled auto-pruning later, set [guardian] auto_prune = true with dry_run = false.'),
+    })
+   )
+  );
+ }
+ function renderGuardianProposals() {
+  const proposals = (state.guardian.entries || []).filter(isGuardianProposal);
+  const validHashes = new Set(proposals.map(p => p.info_hash));
+  state.guardian.selected = (state.guardian.selected || []).filter(h => validHashes.has(h));
+  const selectedSet = new Set(state.guardian.selected);
+
+  const policy = getGuardianPolicy();
+  const lockReason = getGuardianLiveLockReason(state.guardian.readiness);
+  const lockBox = document.getElementById('guardian-lock-hint');
+  if (lockBox) {
+   if (lockReason && proposals.length > 0) {
+    lockBox.classList.remove('hidden');
+    lockBox.textContent = lockReason;
+   } else {
+    lockBox.classList.add('hidden');
+   }
+  }
+
+  const bulkBtn = document.getElementById('btn-guardian-approve-selected');
+  if (bulkBtn) {
+   bulkBtn.textContent = `Approve Selected (${selectedSet.size})`;
+   bulkBtn.disabled = selectedSet.size === 0 || Boolean(lockReason);
+  }
+
+  const selectAllEl = document.getElementById('guard-select-all');
+  if (selectAllEl) {
+   selectAllEl.checked = proposals.length > 0 && selectedSet.size === proposals.length;
+   selectAllEl.indeterminate = selectedSet.size > 0 && selectedSet.size < proposals.length;
+  }
+
+  const emptyEl = document.getElementById('guardian-proposals-empty');
+  const wrapEl = document.getElementById('guardian-proposals-wrap');
+  const bodyEl = document.getElementById('guardian-proposals-body');
+  if (!bodyEl) return;
+
+  if (proposals.length === 0) {
+   if (emptyEl) emptyEl.classList.remove('hidden');
+   if (wrapEl) wrapEl.classList.add('hidden');
+   bodyEl.replaceChildren();
+   return;
+  }
+
+  if (emptyEl) emptyEl.classList.add('hidden');
+  if (wrapEl) wrapEl.classList.remove('hidden');
+
+  bodyEl.replaceChildren(...proposals.map(e => {
+   const isUnreg = e.classification === 'unregistered';
+   const checked = selectedSet.has(e.info_hash);
+   const approveBtn = el('button', {
+    type: 'button',
+    class: 'btn sm primary',
+    text: 'Approve & Prune',
+    disabled: Boolean(lockReason),
+    onclick: () => approveGuardianPrune([e.info_hash], approveBtn),
+   });
+   return el('tr', {},
+    el('td', {},
+     el('input', {
+      type: 'checkbox',
+      'data-hash': e.info_hash,
+      checked,
+      'aria-label': `Select ${e.name || e.info_hash}`,
+      onchange: (ev) => toggleGuardianRow(e.info_hash, ev.target.checked),
+     })
+    ),
+    el('td', { style: 'max-width:260px;' },
+     el('div', { class: 'trunc', text: e.name || e.info_hash }),
+     el('div', { style: 'margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;' },
+      pill(formatGuardianClassLabel(e.classification), isUnreg ? 'bad' : 'warn'),
+      el('span', { class: 'mono small muted', text: String(e.info_hash || '').slice(0, 10) })
+     )
+    ),
+    el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
+    el('td', { style: 'max-width:420px;' },
+     el('div', { class: 'small', text: e.reason || '-' }),
+     el('div', { class: 'small muted', style: 'margin-top:4px;', text: explainGuardianCandidate(e, policy) })
+    ),
+    el('td', { class: 'mono small' },
+     el('div', { text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
+     el('div', { class: 'muted', text: `nlink:${e.shared_hardlinks ?? '?'}` })
+    ),
+    el('td', {}, approveBtn)
+   );
+  }));
+ }
+ function renderGuardianHistory() {
+  const rows = state.guardian.history || [];
+  const emptyEl = document.getElementById('guardian-history-empty');
+  const wrapEl = document.getElementById('guardian-history-wrap');
+  const bodyEl = document.getElementById('guardian-history-body');
+  if (!bodyEl) return;
+
+  if (rows.length === 0) {
+   if (emptyEl) emptyEl.classList.remove('hidden');
+   if (wrapEl) wrapEl.classList.add('hidden');
+   bodyEl.replaceChildren();
+   return;
+  }
+
+  if (emptyEl) emptyEl.classList.add('hidden');
+  if (wrapEl) wrapEl.classList.remove('hidden');
+
+  const nameByHash = new Map();
+  for (const e of (state.guardian.entries || [])) {
+   if (e.info_hash) nameByHash.set(String(e.info_hash).toLowerCase(), e.name || e.info_hash);
+  }
+
+  bodyEl.replaceChildren(...rows.map(r => {
+   const isPruned = !r.dry_run && r.action === 'pruned';
+   const hashKey = String(r.info_hash || '').toLowerCase();
+   const releaseName = nameByHash.get(hashKey);
+   const clsKey = String(r.classification || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase();
+   return el('tr', {},
+    el('td', { class: 'mono small muted', text: fmtIrcTime(r.created_at) }),
+    el('td', {}, pill(isPruned ? 'Approved & Pruned' : 'Proposed (Dry-Run)', isPruned ? 'warn' : 'info')),
+    el('td', {}, pill(formatGuardianClassLabel(clsKey), clsKey === 'unregistered' ? 'bad' : 'muted')),
+    el('td', { style: 'max-width:260px;' },
+     el('div', { class: 'trunc', text: releaseName || String(r.info_hash || '').slice(0, 12) }),
+     releaseName ? el('div', { class: 'mono small muted', text: String(r.info_hash || '').slice(0, 10) }) : null
+    ),
+    el('td', { class: 'small soft', text: r.reason || '-' })
+   );
+  }));
+ }
+ window.onGuardianPolicyChange = () => {
+  renderGuardianProposals();
+ };
+ window.toggleGuardianSelectAll = (checked) => {
+  const proposals = (state.guardian.entries || []).filter(isGuardianProposal);
+  state.guardian.selected = checked ? proposals.map(p => p.info_hash) : [];
+  renderGuardianProposals();
+ };
+ window.toggleGuardianRow = (hash, checked) => {
+  const cur = new Set(state.guardian.selected || []);
+  if (checked) cur.add(hash);
+  else cur.delete(hash);
+  state.guardian.selected = Array.from(cur);
+  renderGuardianProposals();
+ };
+ async function approveGuardianPrune(hashes, btnEl = null) {
+  const list = Array.isArray(hashes) ? hashes.filter(Boolean) : [];
+  if (list.length === 0) return;
+  const policy = getGuardianPolicy();
+  const byHash = new Map((state.guardian.entries || []).map(e => [e.info_hash, e]));
+  const sampleName = list.length === 1 ? (byHash.get(list[0])?.name || list[0]) : `${list.length} selected torrent(s)`;
+  const policyDesc = policy === 'torrent_only'
+   ? 'torrent_only (removes client entry only, keeps disk files)'
+   : 'safe_hardlink (preserves shared library hardlinks)';
+  if (!window.confirm(`Approve live prune for ${sampleName} using ${policyDesc}?`)) {
+   return;
+  }
+  await withBusyButton(btnEl, 'Pruning...', async () => {
+   try {
+    const res = await apiJson('/api/v1/guardian/prune', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({
+      dry_run: false,
+      delete_policy: policy,
+      info_hashes: list,
+     }),
+    });
+    const prunedCount = Array.isArray(res.pruned) ? res.pruned.length : Number(res.pruned || 0);
+    toast(`Approved & pruned ${prunedCount} torrent(s) (${res.policy_used || policy})`, prunedCount > 0 ? 'ok' : 'info');
+    state.guardian.selected = (state.guardian.selected || []).filter(h => !list.includes(h));
+    await loadGuardian();
+    loadOverviewGuardianBanner();
+   } catch (e) {
+    toast(`Prune approval failed: ${e.message || e}`, 'err');
+   }
+  });
+ }
+ window.approveGuardianPrune = approveGuardianPrune;
+ window.approveSelectedGuardianPrunes = (btnEl = null) => {
+  return approveGuardianPrune(state.guardian.selected || [], btnEl);
+ };
  async function loadGuardian() {
   try {
-   const [d, stRep] = await Promise.all([
+   const [d, stRep, histRep, readiness] = await Promise.all([
     apiJson('/api/v1/guardian/audit'),
     apiJson('/api/v1/storage/stats').catch(() => null),
+    apiJson('/api/v1/guardian/history?limit=50').catch(() => null),
+    apiJson('/api/v1/system/cutover-readiness').catch(() => null),
    ]);
    state.guardian.summary = d;
    state.guardian.entries = d.entries || [];
+   state.guardian.history = Array.isArray(histRep?.entries) ? histRep.entries : [];
+   state.guardian.readiness = readiness;
    state.guardian.offset = 0;
    const byCls = {};
    for (const e of state.guardian.entries) {
     byCls[e.classification] = (byCls[e.classification] || 0) + 1;
    }
-   document.getElementById('nav-badge-guardian').textContent = String(d.eligible_prune_count ?? 0);
-   document.getElementById('nav-badge-guardian').classList.remove('hidden');
+   updateGuardianBadge(d);
+   renderGuardianPolicyBanner(d, readiness);
    const st = stRep?.stats || {};
    const hardlinkCount = byCls.protected_hardlink ?? byCls.hardlink_protected ?? 0;
    const hardlinkCls = byCls.protected_hardlink != null ? 'protected_hardlink' : 'hardlink_protected';
-   const dryDefault = d.dry_run_default !== false;
+   const unregCount = Number(d.unregistered_count ?? (byCls.unregistered || 0));
+   const eligCount = Number(d.eligible_prune_count ?? (byCls.eligible_for_prune || 0));
+   const pendingCount = unregCount + eligCount;
    const hardlinkSub = st.total_files > 0
     ? `${fmtCount(st.total_files)} files indexed · ${fmtCount(st.shared_hardlink_files || 0)} hardlinked · ${fmtBytes(st.saved_bytes)} saved`
     : 'Shared library inodes';
    const kpis = [
-    { label: 'Total Audited', val: fmtCount(state.guardian.entries.length), sub: `Completed in ${d.audit_duration_ms ?? 0}ms`, cls: 'all' },
-    { label: 'Eligible Prune', val: fmtCount(d.eligible_prune_count ?? 0), sub: dryDefault ? 'Dry Run default — actions simulated only' : 'Live prune mode active — click to filter', cls: 'eligible_prune' },
+    { label: 'Pending Review', val: fmtCount(pendingCount), sub: 'Manual approval only — click proposals above', cls: unregCount > 0 ? 'unregistered' : 'eligible_for_prune' },
+    { label: 'Unregistered / Trumped', val: fmtCount(unregCount), sub: '0 BP earned — safe to review', cls: 'unregistered' },
+    { label: 'Bonus-Point Protected', val: fmtCount(d.protected_bonus_count ?? (byCls.protected_bonus || 0)), sub: 'Permaseed rules active', cls: 'protected_bonus' },
     { label: 'Tag Protected', val: fmtCount(byCls.protected_tag || 0), sub: 'keep / cross-seed rules', cls: 'protected_tag' },
     { label: 'Hardlink Protected', val: fmtCount(hardlinkCount), sub: hardlinkSub, cls: hardlinkCls },
    ];
@@ -8143,7 +8510,9 @@
      onclick: () => { state.guardian.filter = c; state.guardian.offset = 0; renderGuardianTable(); },
     })
    ));
+   renderGuardianProposals();
    renderGuardianTable();
+   renderGuardianHistory();
   } catch (_) {}
  }
  window.loadGuardian = loadGuardian;
@@ -8179,7 +8548,11 @@
    );
   } else {
    gBody.replaceChildren(...slice.map(e => {
-    const clsTone = e.classification === 'eligible_prune' ? 'warn' : (e.classification?.includes('protected') ? 'ok' : 'info');
+    const clsTone = e.classification === 'unregistered'
+     ? 'bad'
+     : (e.classification === 'eligible_for_prune' || e.classification === 'eligible_prune'
+      ? 'warn'
+      : (e.classification?.includes('protected') ? 'ok' : 'info'));
     return el('tr', {},
      el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
      el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
@@ -8212,20 +8585,37 @@
  window.runGuardianDryPrune = async (btnEl = null) => {
   await withBusyButton(btnEl, 'Auditing...', async () => {
    try {
+    const policy = getGuardianPolicy();
     const res = await apiJson('/api/v1/guardian/prune', {
      method: 'POST',
      headers: { 'Content-Type': 'application/json' },
-     body: JSON.stringify({ dry_run: true }),
+     body: JSON.stringify({ dry_run: true, delete_policy: policy }),
     });
+    const prunedCount = Array.isArray(res.pruned) ? res.pruned.length : Number(res.pruned || 0);
+    const items = Array.isArray(res.items) ? res.items : [];
     const box = document.getElementById('guardian-prune-box');
     box.classList.remove('hidden');
+    const bodyNode = items.length > 0
+     ? el('div', { class: 'view-stack', style: 'gap:8px;' }, ...items.map(it =>
+      el('div', { class: 'subbox', style: 'padding:8px 10px;' },
+       el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
+        pill(formatGuardianClassLabel(it.classification), it.classification === 'unregistered' ? 'bad' : 'warn'),
+        el('strong', { text: it.name || it.info_hash }),
+        el('span', { class: 'mono small muted', text: `${it.tracker_domain || '-'} · nlink:${it.shared_hardlinks ?? 0} · ${Number(it.seed_time_hours || 0).toFixed(1)}h` })
+       ),
+       el('div', { class: 'small', style: 'margin-top:4px;', text: it.reason || '-' }),
+       el('div', { class: 'small muted', style: 'margin-top:2px;', text: it.explanation || explainGuardianCandidate(it, policy) })
+      )
+     ))
+     : el('div', { class: 'small muted', text: 'No candidates would be pruned under current rules. All audited torrents are protected.' });
     box.replaceChildren(
-     el('div', { class: 'row', style: 'margin-bottom:6px;' },
-      el('strong', { text: `Dry-Run Prune Preview · Evaluated ${res.evaluated ?? 0}, Would Prune ${res.pruned ?? 0}` }),
-      el('button', { class: 'btn sm', onclick: () => box.classList.add('hidden') }, 'Dismiss')
+     el('div', { class: 'row', style: 'margin-bottom:8px;justify-content:space-between;align-items:center;' },
+      el('strong', { text: `Dry-Run Prune Preview · Evaluated ${res.evaluated ?? 0}, Would Prune ${prunedCount} (Policy: ${res.policy_used || policy})` }),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => box.classList.add('hidden') }, 'Dismiss')
      ),
-     el('pre', { class: 'code-out', style: 'max-height:200px;', text: JSON.stringify(res, null, 2) })
+     bodyNode
     );
+    await loadGuardian();
    } catch (_) {}
   });
  };
@@ -10164,6 +10554,7 @@
     }
 
     await refreshVaultViews();
+    clearIndexerTestsForTracker(bundle.id);
     const testStoredBtn = document.getElementById('vault-test-stored-btn');
     if (testStoredBtn) testStoredBtn.classList.remove('hidden');
     renderVaultBundleModalWalkthrough(bundle);
@@ -12536,24 +12927,87 @@
   return ['native', 'vault', 'config'].includes(String(src || '').toLowerCase());
  }
 
+ function formatIndexerTestMessage(raw) {
+  let msg = stripInlineCodeTicks(raw == null ? '' : String(raw)).trim();
+  msg = msg.replace(/^(?:configuration error|indexer error\s*\([^)]*\)|network error|parse error|internal error)\s*:\s*/i, '');
+  msg = msg.replace(/\s*->\s*/g, ' → ');
+  return msg;
+ }
+
+ function detectIndexerTrackerKey(ix) {
+  if (!ix) return null;
+  const hay = [ix.kind, ix.id, ix.name].filter(Boolean).join(' ').toLowerCase();
+  if (hay.includes('ptp') || hay.includes('passthepopcorn')) return 'ptp';
+  if (hay.includes('btn') || hay.includes('broadcasthenet')) return 'btn';
+  if (hay.includes('hdbits')) return 'hdbits';
+  if (hay.includes('beyondhd') || hay.includes('bhd')) return 'bhd';
+  if (hay.includes('filelist')) return 'filelist';
+  return null;
+ }
+
+ function findIndexerRecoveryAction(ix, errorText) {
+  const trackerKey = detectIndexerTrackerKey(ix);
+  const bundle = trackerKey ? getVaultBundleById(trackerKey) : null;
+  if (bundle) {
+   return {
+    label: 'Fix in Vault',
+    run: () => window.openVaultBundleModal(bundle),
+   };
+  }
+  if (/vault/i.test(errorText || '')) {
+   return {
+    label: 'Open Secrets Vault',
+    run: () => goToOnbStep(0),
+   };
+  }
+  if (ix && isNativeIndexerSource(ix.source_app)) {
+   return {
+    label: 'Edit Indexer',
+    run: () => window.openAddIndexerModal(ix.kind || ix.id),
+   };
+  }
+  return null;
+ }
+
+ function clearIndexerTestsForTracker(trackerOrPresetId) {
+  if (!trackerOrPresetId) {
+   onbState.indexerTests = {};
+   return;
+  }
+  const key = String(trackerOrPresetId).toLowerCase();
+  const known = new Set(['ptp', 'btn', 'hdbits', 'bhd', 'filelist']);
+  if (!known.has(key)) {
+   delete onbState.indexerTests[trackerOrPresetId];
+   return;
+  }
+  const items = Array.isArray(onbState.indexersList) ? onbState.indexersList : [];
+  for (const id of Object.keys(onbState.indexerTests || {})) {
+   const ix = items.find(item => item && item.id === id);
+   if (detectIndexerTrackerKey(ix || { id }) === key) {
+    delete onbState.indexerTests[id];
+   }
+  }
+ }
+
  async function testSingleOnboardingIndexer(ix) {
   if (!ix || !ix.id) return;
   const started = performance.now();
   onbState.indexerTests[ix.id] = { status: 'testing', message: 'Testing…', ms: null };
   renderOnboardingWizard();
   try {
-   const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+   const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST', silent: true });
    const ms = Math.round(performance.now() - started);
+   const rawMsg = rep.ok === false ? (rep.error || rep.message || 'Test failed') : (rep.message || 'Healthy');
    onbState.indexerTests[ix.id] = {
     status: rep.ok === false ? 'err' : 'ok',
-    message: rep.ok === false ? (rep.error || rep.message || 'Test failed') : (rep.message || 'Healthy'),
+    message: formatIndexerTestMessage(rawMsg),
     ms,
    };
   } catch (e) {
    const ms = Math.round(performance.now() - started);
    onbState.indexerTests[ix.id] = {
     status: 'err',
-    message: e.message || 'Connection failed',
+    message: formatIndexerTestMessage(e.message || 'Connection failed'),
     ms,
    };
   }
@@ -13222,64 +13676,96 @@
          const dotCls = testSt?.status === 'err' ? 'bad' : (!enabled ? 'warn' : 'ok');
          const isConfirming = onbState.confirmDeleteIndexerId === ix.id;
          const removable = isNativeIndexerSource(ix.source_app);
+         const cleanMsg = formatIndexerTestMessage(testSt?.message || '');
+         const msSuffix = testSt?.ms != null ? ` · ${testSt.ms}ms` : '';
 
          let statusNode;
+         let feedbackNode = null;
          if (testSt?.status === 'testing') {
-          statusNode = pill('Testing…', 'info');
+          statusNode = pill(testSt.message || 'Testing…', 'info');
          } else if (testSt?.status === 'ok') {
-          statusNode = pill(`✓ ${testSt.message}${testSt.ms != null ? ` · ${testSt.ms}ms` : ''}`, 'ok');
+          if (cleanMsg.length <= 56) {
+           statusNode = pill(`✓ ${cleanMsg || 'Healthy'}${msSuffix}`, 'ok');
+           statusNode.title = cleanMsg || 'Healthy';
+          } else {
+           statusNode = pill(`✓ Healthy${msSuffix}`, 'ok');
+           statusNode.title = cleanMsg;
+           feedbackNode = el('div', { class: 'onb-idx-feedback ok' },
+            el('div', { class: 'onb-idx-feedback-msg', text: cleanMsg })
+           );
+          }
          } else if (testSt?.status === 'err') {
-          statusNode = pill(`✗ ${testSt.message}`, 'bad');
+          statusNode = pill(`✗ Failed${msSuffix}`, 'bad');
+          statusNode.title = cleanMsg;
+          const recovery = findIndexerRecoveryAction(ix, cleanMsg);
+          feedbackNode = el('div', { class: 'onb-idx-feedback bad' },
+           el('div', { class: 'onb-idx-feedback-msg', text: cleanMsg || 'Connection test failed.' }),
+           recovery
+            ? el('div', { class: 'onb-idx-feedback-actions' },
+               el('button', {
+                class: 'btn sm',
+                type: 'button',
+                text: recovery.label,
+                onclick: () => recovery.run(),
+               })
+              )
+            : null
+          );
          } else {
           statusNode = pill(enabled ? 'Enabled' : 'Disabled', enabled ? 'ok' : 'muted');
          }
 
-         return el('div', { class: 'onb-idx-row' },
-          el('div', { class: 'onb-idx-main' },
-           el('span', { class: `onb-status-dot ${dotCls}` }),
-           el('div', { style: 'min-width:0;' },
-            el('div', { class: 'small', style: 'font-weight:700;', text: ix.name || ix.id }),
-            el('div', { class: 'small muted', text: `${formatIndexerProtocol(ix.kind)} · ${formatIndexerSource(ix.source_app)}` })
+         return el('div', { class: 'onb-idx-row' + (testSt?.status === 'err' ? ' has-error' : '') },
+          el('div', { class: 'onb-idx-head' },
+           el('div', { class: 'onb-idx-main' },
+            el('span', { class: `onb-status-dot ${dotCls}` }),
+            el('div', { style: 'min-width:0;' },
+             el('div', { class: 'small', style: 'font-weight:700;', text: ix.name || ix.id }),
+             el('div', { class: 'small muted', text: `${formatIndexerProtocol(ix.kind)} · ${formatIndexerSource(ix.source_app)}` })
+            )
+           ),
+           el('div', { class: 'onb-idx-right' },
+            el('div', { class: 'onb-idx-status' }, statusNode),
+            el('div', { class: 'onb-idx-actions' },
+             isConfirming
+              ? el('div', { class: 'flex', style: 'gap:6px;' },
+                 el('button', {
+                  class: 'btn sm danger',
+                  type: 'button',
+                  text: 'Confirm Remove',
+                  onclick: async () => {
+                   onbState.confirmDeleteIndexerId = null;
+                   await window.deleteNativeIndexer(ix.id);
+                  },
+                 }),
+                 el('button', {
+                  class: 'btn sm',
+                  type: 'button',
+                  text: 'Cancel',
+                  onclick: () => { onbState.confirmDeleteIndexerId = null; renderOnboardingWizard(); },
+                 })
+                )
+              : el('div', { class: 'flex', style: 'gap:6px;' },
+                 el('button', {
+                  class: 'btn sm',
+                  type: 'button',
+                  disabled: testSt?.status === 'testing' || onbState.testingAllIndexers,
+                  text: testSt?.status === 'testing' ? 'Testing…' : 'Test',
+                  onclick: () => testSingleOnboardingIndexer(ix),
+                 }),
+                 removable
+                  ? el('button', {
+                     class: 'btn sm',
+                     type: 'button',
+                     text: 'Remove',
+                     onclick: () => { onbState.confirmDeleteIndexerId = ix.id; renderOnboardingWizard(); },
+                    })
+                  : null
+                )
+            )
            )
           ),
-          el('div', { class: 'onb-idx-status' }, statusNode),
-          el('div', { class: 'onb-idx-actions' },
-           isConfirming
-            ? el('div', { class: 'flex', style: 'gap:6px;' },
-               el('button', {
-                class: 'btn sm danger',
-                type: 'button',
-                text: 'Confirm Remove',
-                onclick: async () => {
-                 onbState.confirmDeleteIndexerId = null;
-                 await window.deleteNativeIndexer(ix.id);
-                },
-               }),
-               el('button', {
-                class: 'btn sm',
-                type: 'button',
-                text: 'Cancel',
-                onclick: () => { onbState.confirmDeleteIndexerId = null; renderOnboardingWizard(); },
-               })
-              )
-            : el('div', { class: 'flex', style: 'gap:6px;' },
-               el('button', {
-                class: 'btn sm',
-                type: 'button',
-                disabled: testSt?.status === 'testing' || onbState.testingAllIndexers,
-                text: testSt?.status === 'testing' ? 'Testing…' : 'Test',
-                onclick: () => testSingleOnboardingIndexer(ix),
-               }),
-               removable
-                ? el('button', {
-                   class: 'btn sm',
-                   type: 'button',
-                   text: 'Remove',
-                   onclick: () => { onbState.confirmDeleteIndexerId = ix.id; renderOnboardingWizard(); },
-                  })
-                : null
-              )
-          )
+          feedbackNode
          );
         }))
       : el('div', { class: 'small muted', text: 'No indexers configured yet. Click + Add Indexer or choose a tracker preset above.' })
@@ -15380,4 +15866,459 @@
  }
 
  window.loadPlexTab = loadPlexTab;
+
+ // ---- ZERO-CONFIG *ARR TRANSITION STUDIO ----
+ const TX_STATE = {
+  status: null,
+  activeArtifact: 'monarr_toml',
+  selectedDomains: new Set(['tv', 'movies', 'indexers', 'compat_shims']),
+  compatShims: true,
+  migrateTransfers: false,
+  secretDrafts: {},
+ };
+
+ const TX_DOMAINS = [
+  ['tv', 'TV (Sonarr)'],
+  ['movies', 'Movies (Radarr)'],
+  ['music', 'Music (Lidarr)'],
+  ['books', 'Books (Readarr/Chaptarr)'],
+  ['subtitles', 'Subtitles (Bazarr)'],
+  ['indexers', 'Indexers (Prowlarr/Jackett)'],
+  ['racer', 'IRC Racer (autobrr)'],
+  ['crossseed', 'Cross-Seed'],
+  ['requests', 'Requests (Seerr)'],
+  ['retention', 'Retention (Maintainerr)'],
+  ['transfers', 'BT Clients (qBit/Transmission)'],
+  ['plex', 'Plex Sync'],
+  ['compat_shims', 'Compat Shims (/sonarr /radarr /qbit)'],
+ ];
+
+ async function loadOverviewTransitionBanner() {
+  const banner = document.getElementById('overview-transition-banner');
+  if (!banner) return;
+  try {
+   const st = await apiJson('/api/v1/transition/status');
+   TX_STATE.status = st;
+   const phase = st.phase || 'idle';
+   const show = Boolean(st.first_boot_recommended) || ['discovered', 'shadow_synced', 'parity_verified', 'cutover_ready'].includes(phase);
+   if (!show) {
+    banner.classList.add('hidden');
+    return;
+   }
+   banner.classList.remove('hidden');
+   const msg = st.first_boot_recommended
+    ? 'Already running Sonarr, Radarr, Prowlarr, qBittorrent, Plex, or autobrr? Auto-discover your stack and migrate with zero manual TOML editing.'
+    : `Transition Studio is in phase "${phase}". Review Parity Scorecard or complete cutover.`;
+   banner.replaceChildren(
+    el('div', { style: 'min-width:220px;flex:1;' },
+     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
+      pill(st.first_boot_recommended ? 'Zero-Config Import' : `Transition: ${phase}`, 'info'),
+      el('strong', { text: st.first_boot_recommended ? 'Migrate Your Existing *arr Stack in 1 Click' : 'Resume *arr Transition' })
+     ),
+     el('div', { class: 'small muted', style: 'margin-top:3px;', text: msg })
+    ),
+    el('div', { class: 'flex', style: 'gap:8px;flex-shrink:0;' },
+     el('button', { class: 'btn sm primary', type: 'button', text: 'Open Transition Studio', onclick: () => window.showTab('transition') }),
+     el('button', { class: 'btn sm', type: 'button', text: 'Auto-Discover Now', onclick: () => { window.showTab('transition'); runTransitionDiscover(); } })
+    )
+   );
+  } catch (_) {
+   banner.classList.add('hidden');
+  }
+ }
+
+ async function loadTransitionStudio() {
+  try {
+   const st = await apiJson('/api/v1/transition/status');
+   TX_STATE.status = st;
+   renderTransitionStudio();
+  } catch (e) {
+   toast(`Transition status error: ${e.message || e}`, 'err');
+  }
+ }
+
+ function renderTransitionStudio() {
+  const st = TX_STATE.status || { phase: 'idle', vault_secrets_count: 0 };
+  const phase = st.phase || 'idle';
+  const phasePill = document.getElementById('tx-phase-pill');
+  if (phasePill) {
+   phasePill.textContent = phase;
+   phasePill.className = 'pill ' + (phase === 'cut_over' ? 'ok' : (phase === 'idle' ? 'muted' : 'info'));
+  }
+  const vaultPill = document.getElementById('tx-vault-pill');
+  if (vaultPill) vaultPill.textContent = `${st.vault_secrets_count || 0} vault secrets sealed`;
+
+  const stepper = document.getElementById('tx-stepper');
+  if (stepper) {
+   const order = { idle: 0, discovered: 1, shadow_synced: 2, parity_verified: 3, cutover_ready: 3, cut_over: 4, rolled_back: 2 };
+   const cur = order[phase] ?? 0;
+   const steps = [
+    ['1. Discover & Verify Hardlinks', 'Docker, Compose, Unraid & local DBs', 1],
+    ['2. Safe Shadow Sync', 'Dry-run / Read-only parallel sync', 2],
+    ['3. Parity Scorecard', 'Catalog, profiles, indexers & whitelist', 3],
+    ['4. Progressive Cutover', 'Flip domains & preserve API keys', 4],
+   ];
+   stepper.replaceChildren(...steps.map(([title, sub, idx]) => {
+    const cls = cur >= idx ? 'tx-step-pill done' : (cur + 1 === idx ? 'tx-step-pill active' : 'tx-step-pill');
+    return el('div', { class: cls },
+     el('strong', { style: 'font-size:13px;', text: title }),
+     el('span', { class: 'small muted', text: sub })
+    );
+   }));
+  }
+
+  renderTransitionDiscovery(st.discovery || null, st.topology || null);
+  renderTransitionPlanAndArtifacts(st.plan || null);
+  renderTransitionParity(st.parity || null);
+  renderTransitionCutoverControls(st);
+ }
+
+ function renderTransitionDiscovery(disc, topo) {
+  const promptBox = document.getElementById('tx-secrets-prompt-box');
+  const appsBox = document.getElementById('tx-apps-container');
+  const topoBox = document.getElementById('tx-topology-container');
+  if (!appsBox || !topoBox || !promptBox) return;
+
+  if (!disc) {
+   promptBox.classList.add('hidden');
+   appsBox.replaceChildren(el('div', { class: 'small muted', text: 'Click "1. Auto-Discover Stack" above to inspect Docker containers, docker-compose files, Unraid XMLs, and local *arr configs/DBs (strictly read-only).' }));
+   topoBox.replaceChildren();
+   return;
+  }
+
+  const unresolved = Array.isArray(disc.unresolved_secrets) ? disc.unresolved_secrets : [];
+  if (unresolved.length > 0) {
+   promptBox.classList.remove('hidden');
+   promptBox.replaceChildren(
+    el('div', { class: 'row', style: 'margin-bottom:8px;' },
+     el('strong', { text: `${unresolved.length} Credential(s) Need Manual Entry (Sealed Directly to AES-256-GCM Vault)` }),
+     el('button', { class: 'btn sm primary', type: 'button', text: 'Seal Entered Secrets', onclick: () => submitTransitionSecrets(unresolved) })
+    ),
+    ...unresolved.map(u => el('div', { class: 'flex', style: 'gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;' },
+     el('span', { class: 'small', style: 'min-width:190px;', text: `${u.app_name} (${u.field})` }),
+     el('input', {
+      type: 'password',
+      placeholder: u.reason || u.vault_key,
+      style: 'flex:1;min-width:220px;',
+      oninput: (ev) => { TX_STATE.secretDrafts[u.vault_key] = ev.target.value; }
+     })
+    ))
+   );
+  } else {
+   promptBox.classList.add('hidden');
+   promptBox.replaceChildren();
+  }
+
+  const apps = Array.isArray(disc.apps) ? disc.apps : [];
+  if (apps.length === 0) {
+   appsBox.replaceChildren(el('div', { class: 'small muted', text: 'No upstream *arr or media apps found yet. Add an extra config folder or remote URL above and re-scan.' }));
+  } else {
+   const famLabels = {
+    core_arr: 'Core *arr & Indexers',
+    download_clients: 'Download Clients',
+    media_and_companions: 'Media & Companions',
+    extended_arr: 'Extended *arr',
+   };
+   const groups = {};
+   for (const a of apps) {
+    const f = a.family || 'core_arr';
+    if (!groups[f]) groups[f] = [];
+    groups[f].push(a);
+   }
+   const nodes = Object.entries(groups).map(([fam, list]) =>
+    el('div', {},
+     el('div', { class: 'small muted', style: 'font-weight:600;margin-bottom:6px;text-transform:uppercase;', text: famLabels[fam] || fam }),
+     el('div', { class: 'tx-family-grid' },
+      ...list.map(a => {
+       const authStatus = (a.auth_status && a.auth_status.status) || 'no_auth_required';
+       const authTone = authStatus === 'needs_manual_secret' ? 'warn' : (authStatus === 'no_auth_required' ? 'muted' : 'ok');
+       const authText = authStatus === 'harvested_from_config' ? 'Config Vaulted' : (authStatus === 'harvested_from_db' ? 'DB Vaulted' : (authStatus === 'needs_manual_secret' ? 'Needs Secret' : 'No Auth'));
+       return el('div', { class: 'tx-app-card' },
+        el('div', { class: 'row' },
+         el('strong', { text: a.name || a.kind }),
+         el('div', { class: 'flex', style: 'gap:4px;' },
+          pill(a.reachable ? 'live' : 'offline', a.reachable ? 'ok' : 'muted'),
+          pill(authText, authTone)
+         )
+        ),
+        el('div', { class: 'small muted mono trunc', text: a.url || a.config_dir || a.compose_file || '-' }),
+        el('div', { class: 'small muted', text: `Sources: ${(a.sources || []).join(', ')}` })
+       );
+      })
+     )
+    )
+   );
+   appsBox.replaceChildren(...nodes);
+  }
+
+  // Topology & Hardlink Proof table
+  const hl = (topo && Array.isArray(topo.hardlink_checks)) ? topo.hardlink_checks : [];
+  const wl = (topo && Array.isArray(topo.whitelist_checks)) ? topo.whitelist_checks : [];
+  const issues = (topo && Array.isArray(topo.path_issues)) ? topo.path_issues : [];
+  const topoChildren = [];
+  if (hl.length > 0) {
+   topoChildren.push(
+    el('div', { style: 'font-weight:600;margin-bottom:6px;', text: 'Mount & Hardlink Proof' }),
+    el('div', { class: 'table-wrap' },
+     el('table', {},
+      el('thead', {}, el('tr', {}, el('th', { text: 'Domain' }), el('th', { text: 'Download Path' }), el('th', { text: 'Library Path' }), el('th', { text: 'Hardlink Status' }))),
+      el('tbody', {}, ...hl.map(h => el('tr', {},
+       el('td', { text: h.domain }),
+       el('td', { class: 'mono small', text: h.download_path }),
+       el('td', { class: 'mono small', text: h.library_path }),
+       el('td', {}, pill(h.status === 'verified_same_fs' ? 'Same FS (Instant Hardlink)' : (h.status === 'cross_filesystem_copy' ? 'Cross-FS (Copy Warning)' : 'Unreachable'), h.status === 'verified_same_fs' ? 'ok' : 'warn'))
+      )))
+     )
+    )
+   );
+  }
+  if (wl.length > 0) {
+   topoChildren.push(
+    el('div', { class: 'hint-box', style: 'margin-top:8px;', text: wl.map(w => w.reason).join(' | ') })
+   );
+  }
+  if (issues.length > 0) {
+   topoChildren.push(
+    el('div', { class: 'hint-box', style: 'margin-top:8px;', text: issues.map(i => `${i.issue} -> ${i.fix_hint}`).join(' | ') })
+   );
+  }
+  topoBox.replaceChildren(...topoChildren);
+ }
+
+ function renderTransitionPlanAndArtifacts(plan) {
+  const sumBox = document.getElementById('tx-plan-summary');
+  const tabsBox = document.getElementById('tx-artifact-tabs');
+  const pre = document.getElementById('tx-artifact-pre');
+  if (!sumBox || !tabsBox || !pre) return;
+  if (!plan) {
+   sumBox.replaceChildren(el('div', { class: 'small muted', text: 'No transition plan synthesized yet.' }));
+   tabsBox.replaceChildren();
+   pre.textContent = 'Run Auto-Discover to generate secret-free monarr.toml, docker-compose.monarr.yml, and proxy snippets.';
+   return;
+  }
+  const notes = Array.isArray(plan.summary_notes) ? plan.summary_notes : [];
+  const mods = Array.isArray(plan.recommended_modules) ? plan.recommended_modules : [];
+  sumBox.replaceChildren(
+   ...notes.map(n => el('div', { class: 'small', text: n })),
+   el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' }, ...mods.map(m => pill(m, 'info')))
+  );
+
+  const artTabs = [
+   ['monarr_toml', 'monarr.toml'],
+   ['docker_compose_yml', 'docker-compose.yml'],
+   ['caddy_snippet', 'Caddy'],
+   ['nginx_snippet', 'Nginx'],
+   ['traefik_snippet', 'Traefik'],
+  ];
+  tabsBox.replaceChildren(...artTabs.map(([k, lbl]) => el('button', {
+   type: 'button',
+   class: 'btn sm' + (TX_STATE.activeArtifact === k ? ' primary' : ''),
+   text: lbl,
+   onclick: () => { TX_STATE.activeArtifact = k; renderTransitionPlanAndArtifacts(plan); }
+  })));
+  const art = plan.artifacts || {};
+  pre.textContent = art[TX_STATE.activeArtifact] || '';
+ }
+
+ function renderTransitionParity(parity) {
+  const box = document.getElementById('tx-parity-container');
+  if (!box) return;
+  if (!parity || !Array.isArray(parity.dimensions)) {
+   box.replaceChildren(el('div', { class: 'small muted', text: 'Run Shadow Sync or Parity Check to inspect migration parity across catalog, rules, indexers, hardlinks, and secrets.' }));
+   return;
+  }
+  const badgeTone = parity.readiness === 'ready' ? 'ok' : (parity.readiness === 'ready_with_warnings' ? 'warn' : 'bad');
+  const children = [
+   el('div', { class: 'row' },
+    el('strong', { style: 'font-size:18px;', text: `Overall Score: ${parity.overall_score ?? 0}%` }),
+    pill(parity.readiness || 'unknown', badgeTone)
+   ),
+   ...parity.dimensions.map(d => el('div', { class: 'cutover-check-row' },
+    pill((d.badge || 'warn').toUpperCase(), d.badge === 'pass' ? 'ok' : (d.badge === 'fail' ? 'bad' : 'warn')),
+    el('strong', { style: 'min-width:170px;', text: d.label }),
+    el('span', { class: 'cutover-check-detail', text: d.detail })
+   ))
+  ];
+  if (Array.isArray(parity.blockers) && parity.blockers.length > 0) {
+   children.push(el('div', { class: 'hint-box', text: `Blockers: ${parity.blockers.join(' | ')}` }));
+  }
+  if (Array.isArray(parity.warnings) && parity.warnings.length > 0) {
+   children.push(el('div', { class: 'small muted', text: `Warnings: ${parity.warnings.join(' | ')}` }));
+  }
+  box.replaceChildren(...children);
+ }
+
+ function renderTransitionCutoverControls(st) {
+  const ctrlBox = document.getElementById('tx-cutover-controls');
+  if (!ctrlBox) return;
+  const snaps = Array.isArray(st.snapshots) ? st.snapshots : [];
+  ctrlBox.replaceChildren(
+   el('div', { class: 'tx-domain-grid' },
+    ...TX_DOMAINS.map(([key, label]) => el('label', { class: 'tx-domain-chip' },
+     el('input', {
+      type: 'checkbox',
+      checked: TX_STATE.selectedDomains.has(key),
+      onchange: (ev) => {
+       if (ev.target.checked) TX_STATE.selectedDomains.add(key);
+       else TX_STATE.selectedDomains.delete(key);
+      }
+     }),
+     el('span', { text: label })
+    ))
+   ),
+   el('div', { class: 'flex', style: 'gap:14px;flex-wrap:wrap;align-items:center;' },
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' },
+     el('input', {
+      type: 'checkbox',
+      checked: TX_STATE.compatShims,
+      onchange: (ev) => { TX_STATE.compatShims = ev.target.checked; }
+     }),
+     el('span', { text: 'Reuse legacy Sonarr/Radarr API keys on /sonarr & /radarr compat shims' })
+    ),
+    el('label', { class: 'small flex', style: 'gap:6px;align-items:center;' },
+     el('input', {
+      type: 'checkbox',
+      checked: TX_STATE.migrateTransfers,
+      onchange: (ev) => { TX_STATE.migrateTransfers = ev.target.checked; }
+     }),
+     el('span', { text: 'Also hand off non-whitelist qBit torrents to native_bt (strict-whitelist trackers stay on qBit)' })
+    ),
+    el('span', { class: 'small muted mono', text: `Rollback snapshots available: ${snaps.length}` })
+   )
+  );
+ }
+
+ async function runTransitionDiscover() {
+  const btn = document.getElementById('tx-discover-btn');
+  const rootsRaw = (document.getElementById('tx-extra-roots') || {}).value || '';
+  const remoteRaw = (document.getElementById('tx-remote-spec') || {}).value || '';
+  const probeLocal = (document.getElementById('tx-probe-localhost') || { checked: true }).checked;
+  const search_roots = rootsRaw.split(',').map(s => s.trim()).filter(Boolean);
+  const remote_apps = remoteRaw.split(',').map(s => s.trim()).filter(Boolean).map(spec => {
+   const idx = spec.indexOf('=');
+   if (idx <= 0) return null;
+   return { kind: spec.slice(0, idx).trim(), url: spec.slice(idx + 1).trim() };
+  }).filter(Boolean);
+
+  await withBusyButton(btn, 'Scanning...', async () => {
+   const res = await apiJson('/api/v1/transition/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ search_roots, probe_localhost: probeLocal, use_default_paths: true, remote_apps }),
+   });
+   toast(`Discovered ${(res.discovery && res.discovery.apps ? res.discovery.apps.length : 0)} app(s); sealed ${(res.discovery ? res.discovery.secrets_sealed_count : 0)} secret(s)`, 'ok');
+   await loadTransitionStudio();
+  });
+ }
+
+ async function submitTransitionSecrets(unresolved) {
+  const secrets = unresolved
+   .map(u => ({ key: u.vault_key, label: `${u.app_name} ${u.field}`, value: (TX_STATE.secretDrafts[u.vault_key] || '').trim() }))
+   .filter(s => s.value.length > 0);
+  if (secrets.length === 0) {
+   toast('Enter at least one credential first', 'warn');
+   return;
+  }
+  try {
+   const res = await apiJson('/api/v1/transition/secrets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secrets }),
+   });
+   TX_STATE.secretDrafts = {};
+   toast(`Sealed ${res.sealed_count || 0} secret(s) into AES-256-GCM vault`, 'ok');
+   await loadTransitionStudio();
+  } catch (e) {
+   toast(`Vault save failed: ${e.message || e}`, 'err');
+  }
+ }
+
+ async function runTransitionShadowSync() {
+  const btn = document.getElementById('tx-shadow-btn');
+  await withBusyButton(btn, 'Shadow Syncing...', async () => {
+   const res = await apiJson('/api/v1/transition/shadow', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: false }),
+   });
+   toast(`Shadow Sync complete (${res.native_indexers_loaded || 0} native indexers active)`, 'ok');
+   await loadTransitionStudio();
+  });
+ }
+
+ async function runTransitionParity() {
+  const btn = document.getElementById('tx-parity-btn');
+  await withBusyButton(btn, 'Checking...', async () => {
+   const res = await apiJson('/api/v1/transition/parity', { method: 'POST' });
+   const score = res.parity ? res.parity.overall_score : 0;
+   toast(`Parity Scorecard: ${score}%`, 'ok');
+   await loadTransitionStudio();
+  });
+ }
+
+ async function runTransitionCutover(dryRun) {
+  try {
+   const res = await apiJson('/api/v1/transition/cutover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+     domains: Array.from(TX_STATE.selectedDomains),
+     enable_compat_shims: TX_STATE.compatShims,
+     migrate_non_whitelist_transfers: TX_STATE.migrateTransfers,
+     dry_run: dryRun,
+    }),
+   });
+   const outBox = document.getElementById('tx-cutover-output');
+   if (outBox) {
+    const stops = (res.stop_commands || []).map(c => c.stop_command).join('\n');
+    outBox.replaceChildren(
+     el('div', { class: 'hint-box', text: dryRun ? 'Dry-run preview (no changes applied yet). Review stop commands below.' : `Cutover applied! Snapshot ${res.snapshot_id || ''} saved. Run the stop commands below on your host to prevent split-brain.` }),
+     el('div', { class: 'row' },
+      el('strong', { text: 'Stop Legacy Services Runbook' }),
+      el('button', { class: 'btn sm', type: 'button', text: 'Copy Commands', onclick: () => copyTextWithToast(stops || '# No legacy stop commands needed', 'stop commands') })
+     ),
+     el('pre', { class: 'tx-code-pre', text: stops || '# No legacy apps selected for stop.' })
+    );
+   }
+   toast(dryRun ? 'Cutover preview ready' : 'Cutover executed!', dryRun ? 'info' : 'ok');
+   if (!dryRun) await loadTransitionStudio();
+  } catch (e) {
+   toast(`Cutover failed: ${e.message || e}`, 'err');
+  }
+ }
+
+ async function runTransitionRollback(dryRun) {
+  try {
+   const res = await apiJson('/api/v1/transition/rollback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dry_run: dryRun }),
+   });
+   const outBox = document.getElementById('tx-cutover-output');
+   if (outBox) {
+    const starts = (res.restart_commands || []).map(c => c.start_command).join('\n');
+    outBox.replaceChildren(
+     el('div', { class: 'hint-box', text: res.note || 'Rolled back cleanly.' }),
+     el('pre', { class: 'tx-code-pre', text: starts || '# Legacy services unchanged.' })
+    );
+   }
+   toast(`Rolled back to snapshot ${res.snapshot_label || ''}`, 'ok');
+   await loadTransitionStudio();
+  } catch (e) {
+   toast(`Rollback failed: ${e.message || e}`, 'err');
+  }
+ }
+
+ function copyActiveTransitionArtifact() {
+  const pre = document.getElementById('tx-artifact-pre');
+  if (pre) copyTextWithToast(pre.textContent || '', TX_STATE.activeArtifact);
+ }
+
+ window.loadTransitionStudio = loadTransitionStudio;
+ window.runTransitionDiscover = runTransitionDiscover;
+ window.runTransitionShadowSync = runTransitionShadowSync;
+ window.runTransitionParity = runTransitionParity;
+ window.runTransitionCutover = runTransitionCutover;
+ window.runTransitionRollback = runTransitionRollback;
+ window.copyActiveTransitionArtifact = copyActiveTransitionArtifact;
 })();

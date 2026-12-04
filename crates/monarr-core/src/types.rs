@@ -351,11 +351,18 @@ pub enum TransferState {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransferFile {
+    #[serde(default)]
+    pub index: usize,
     pub path: PathBuf,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub verified_bytes: u64,
     pub progress: f64,
+    #[serde(default)]
+    pub priority: TransferFilePriority,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,11 +590,12 @@ pub struct TransferTrackerInfo {
     pub msg: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum TransferFilePriority {
     DoNotDownload = 0,
+    #[default]
     Normal = 1,
     High = 6,
     Maximal = 7,
@@ -606,6 +614,19 @@ impl TransferFilePriority {
 
     pub fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    pub fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        if let Some(n) = val.as_u64().and_then(|v| u8::try_from(v).ok()) {
+            return Self::from_u8(n);
+        }
+        val.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "skip" | "do_not_download" => Some(Self::DoNotDownload),
+            "1" | "normal" => Some(Self::Normal),
+            "6" | "high" => Some(Self::High),
+            "7" | "maximal" => Some(Self::Maximal),
+            _ => None,
+        })
     }
 }
 

@@ -404,8 +404,7 @@ impl WebReadCache {
             let _permit = self.acquire_heavy().await?;
             let mut val = fetch_val().await?;
             sanitize_unsigned_artwork_urls(&mut val);
-            let raw =
-                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
         }
         let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
@@ -413,8 +412,7 @@ impl WebReadCache {
             let _permit = self.acquire_heavy().await?;
             let mut val = fetch_val().await?;
             sanitize_unsigned_artwork_urls(&mut val);
-            let raw =
-                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         })
         .await
@@ -460,9 +458,7 @@ impl WebReadCache {
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned)
                                 .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                                .unwrap_or_else(|| {
-                                    item.updated_at.format("%Y-%m-%d").to_string()
-                                });
+                                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
                             let row = json!({
                                 "id": item.id,
                                 "kind": item.kind,
@@ -568,7 +564,10 @@ impl WebReadCache {
     ) {
         let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
             let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut evicted = Vec::new();
         for (k, slot) in entries {
@@ -638,12 +637,14 @@ fn is_cacheable_calendar_params(
     let valid_date = |opt: Option<&str>| {
         opt.is_none_or(|s| {
             let t = s.trim();
-            t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+            t.len() <= 24
+                && t.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
+                })
         })
     };
-    valid_date(start)
-        && valid_date(end)
-        && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
+    valid_date(start) && valid_date(end) && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
 }
 
 fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
@@ -698,9 +699,7 @@ fn sanitize_unsigned_artwork_urls(val: &mut Value) {
             }
         }
         Value::Object(map) => {
-            map.retain(|_, v| {
-                !matches!(v, Value::String(s) if is_unsafe_unsigned_artwork_url(s))
-            });
+            map.retain(|_, v| !matches!(v, Value::String(s) if is_unsafe_unsigned_artwork_url(s)));
             for (_, v) in map.iter_mut() {
                 sanitize_unsigned_artwork_urls(v);
             }
@@ -969,12 +968,12 @@ impl WebTelemetryState {
         let norm_path = normalize_route_path(raw_path);
         let route_key = format!("{} {}", method, norm_path);
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let key = if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES
-        {
-            route_key
-        } else {
-            "other".to_string()
-        };
+        let key =
+            if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES {
+                route_key
+            } else {
+                "other".to_string()
+            };
         let entry = guard.routes.entry(key).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.total_ms = entry.total_ms.saturating_add(duration_ms);
@@ -1081,8 +1080,13 @@ impl WebTelemetryState {
         });
         routes.truncate(60);
 
-        let recent_http_errors: Vec<HttpErrorRecord> =
-            guard.recent_http_errors.iter().rev().take(100).cloned().collect();
+        let recent_http_errors: Vec<HttpErrorRecord> = guard
+            .recent_http_errors
+            .iter()
+            .rev()
+            .take(100)
+            .cloned()
+            .collect();
         let recent_client_errors: Vec<ClientErrorRecord> = guard
             .recent_client_errors
             .iter()
@@ -1274,7 +1278,10 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
-        let url = format!("{}/v1/auto-remediate", tel.assistant_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/auto-remediate",
+            tel.assistant_url.trim_end_matches('/')
+        );
         let recent_events = tel
             .events
             .as_ref()
@@ -1325,7 +1332,8 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                    {
                         "queued".to_string()
                     } else {
                         "failed".to_string()
@@ -1567,7 +1575,11 @@ async fn web_telemetry_middleware(
             capture_site_error(
                 &tel,
                 sev,
-                if status >= 500 { "http_5xx" } else { "http_slow" },
+                if status >= 500 {
+                    "http_5xx"
+                } else {
+                    "http_slow"
+                },
                 "monarr-web",
                 &format!("{method} {norm_path}"),
                 &msg,
@@ -1733,6 +1745,13 @@ struct ControlTransferBody {
 struct PruneBody {
     dry_run: Option<bool>,
     delete_policy: Option<String>,
+    #[serde(default)]
+    info_hashes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuardianHistoryParams {
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1876,6 +1895,121 @@ fn host_without_port(host_hdr: &str) -> String {
     trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
+struct AuthRateLimiter {
+    max_failures: u32,
+    ban_secs: u64,
+    entries: Mutex<HashMap<IpAddr, (u32, Option<Instant>)>>,
+}
+
+impl AuthRateLimiter {
+    fn new(max_failures: u32, ban_secs: u64) -> Self {
+        Self {
+            max_failures,
+            ban_secs,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_failures > 0 && self.ban_secs > 0
+    }
+
+    fn check_banned(&self, ip: IpAddr) -> Option<u64> {
+        if !self.enabled() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().ok()?;
+        let (_, banned_until) = guard.get(&ip).copied()?;
+        match banned_until {
+            Some(until) if until > now => {
+                let rem = until.saturating_duration_since(now).as_secs().max(1);
+                Some(rem)
+            }
+            Some(_) => {
+                guard.remove(&ip);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        if !self.enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        if guard.len() >= 4096 && !guard.contains_key(&ip) {
+            guard.retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry(ip).or_insert((0, None));
+        if entry.1.is_some_and(|u| u <= now) {
+            *entry = (0, None);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= self.max_failures {
+            entry.0 = 0;
+            entry.1 = Some(now + Duration::from_secs(self.ban_secs));
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if !self.enabled() {
+            return;
+        }
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&ip);
+        }
+    }
+}
+
+fn is_allowed_host(cfg: &WebConfig, raw_host: &str) -> bool {
+    let host = host_without_port(raw_host);
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    if host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .is_ok()
+    {
+        return true;
+    }
+    let bind_host = host_without_port(&cfg.bind_addr);
+    if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" && host == bind_host {
+        return true;
+    }
+    cfg.allowed_hosts.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        trimmed == "*" || (!trimmed.is_empty() && host_without_port(trimmed) == host)
+    })
+}
+
+fn apply_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+}
+
 /// Fail closed if configured to bind non-loopback without `auth_token` (unless explicitly opted out).
 pub fn validate_web_bind_security(cfg: &WebConfig) -> Result<()> {
     let addr_trim = cfg.bind_addr.trim();
@@ -1902,10 +2036,36 @@ async fn local_lan_auth_middleware(
     // Always strip any client-supplied internal header to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
 
+    if let Some(host_val) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_host(&st.cfg, host_val) {
+            let mut resp = json_err(
+                StatusCode::FORBIDDEN,
+                "request Host header not permitted (DNS-rebinding guard)",
+            );
+            apply_security_headers(&mut resp);
+            return resp;
+        }
+    }
+
+    let limiter = req.extensions().get::<Arc<AuthRateLimiter>>().cloned();
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(sa)| sa.ip());
+
+    if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
+        if let Some(retry_after) = l.check_banned(ip) {
+            let mut resp = json_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed authentication attempts; temporarily locked out",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            apply_security_headers(&mut resp);
+            return resp;
+        }
+    }
 
     if st.cfg.auth_bypass_local_lan && !has_proxy_forwarding_header(req.headers()) {
         if let Some(ip) = peer_ip {
@@ -1940,7 +2100,9 @@ async fn local_lan_auth_middleware(
             match (origin_host, expected_host) {
                 (Some(oh), Some(eh)) if oh == eh => {}
                 _ => {
-                    return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+                    let mut resp = json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+                    apply_security_headers(&mut resp);
+                    return resp;
                 }
             }
         }
@@ -1950,8 +2112,8 @@ async fn local_lan_auth_middleware(
     // Loopback (without proxy forwarding headers) or verified LAN bypass is permitted;
     // missing peer_ip must never bypass auth.
     if req.uri().path() == "/media" || req.uri().path().starts_with("/media/") {
-        let is_direct_loopback =
-            peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(req.headers());
+        let is_direct_loopback = peer_ip.is_some_and(|ip| ip.is_loopback())
+            && !has_proxy_forwarding_header(req.headers());
         if !is_direct_loopback && !check_auth(&st.cfg, req.headers()) {
             let query_tok = req.uri().query().and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
@@ -1959,12 +2121,26 @@ async fn local_lan_auth_middleware(
                     .map(|(_, v)| v.into_owned())
             });
             if !check_ws_query_token(&st.cfg, query_tok.as_deref()) {
-                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+                if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
+                    l.record_failure(ip);
+                }
+                let mut resp = json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+                apply_security_headers(&mut resp);
+                return resp;
             }
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            l.record_failure(ip);
+        } else if resp.status().is_success() {
+            l.record_success(ip);
+        }
+    }
+    apply_security_headers(&mut resp);
+    resp
 }
 
 pub(crate) fn check_auth(cfg: &WebConfig, headers: &HeaderMap) -> bool {
@@ -2053,7 +2229,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
         .route("/api/v1/status", get(api_status))
-        .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
+        .route(
+            "/api/v1/system/cutover-readiness",
+            get(api_cutover_readiness),
+        )
         .route("/api/v1/modules", get(api_modules_list))
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
@@ -2111,6 +2290,10 @@ fn build_router_with_telemetry(
             post(api_transfer_file_priority),
         )
         .route(
+            "/api/v1/transfers/{hash}/bindings",
+            put(api_transfer_bindings),
+        )
+        .route(
             "/api/v1/transfers/{hash}/trackers",
             post(api_transfer_trackers),
         )
@@ -2128,6 +2311,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/library/{id}/nodes", get(api_library_nodes))
         .route("/api/v1/library/{id}/nodes", post(api_library_node_add))
         .route(
+            "/api/v1/library/{id}/nodes/{node_id}/priority",
+            post(api_library_node_priority),
+        )
+        .route(
             "/api/v1/library/{id}/external-ids",
             post(api_library_external_id_add),
         )
@@ -2143,7 +2330,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/transcode/execute", post(api_transcode_execute))
         .route("/api/v1/integrity/scan", post(api_integrity_scan))
         .route("/api/v1/collections", get(api_collections))
-        .route("/api/v1/collections/sync-plex", post(api_collections_sync_plex))
+        .route(
+            "/api/v1/collections/sync-plex",
+            post(api_collections_sync_plex),
+        )
         .route("/api/v1/policy/bundles", get(api_policy_bundles))
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
@@ -2156,7 +2346,10 @@ fn build_router_with_telemetry(
             "/api/v1/retention/rules",
             get(api_retention_rules_list).post(api_retention_rule_upsert),
         )
-        .route("/api/v1/retention/rules/{id}", delete(api_retention_rule_delete))
+        .route(
+            "/api/v1/retention/rules/{id}",
+            delete(api_retention_rule_delete),
+        )
         .route("/api/v1/retention/queue", get(api_retention_queue_list))
         .route(
             "/api/v1/retention/queue/execute",
@@ -2176,6 +2369,17 @@ fn build_router_with_telemetry(
         .route("/api/v1/livetv/epg.xml", get(api_livetv_xmltv))
         .route("/api/v1/arr/discover", get(api_arr_discover))
         .route("/api/v1/arr/port", post(api_arr_port))
+        .route("/api/v1/transition/status", get(api_transition_status))
+        .route("/api/v1/transition/discover", post(api_transition_discover))
+        .route("/api/v1/transition/secrets", post(api_transition_secrets))
+        .route("/api/v1/transition/shadow", post(api_transition_shadow))
+        .route("/api/v1/transition/parity", post(api_transition_parity))
+        .route("/api/v1/transition/cutover", post(api_transition_cutover))
+        .route("/api/v1/transition/rollback", post(api_transition_rollback))
+        .route(
+            "/api/v1/transition/artifacts",
+            get(api_transition_artifacts),
+        )
         .route("/api/v1/calendar", get(api_calendar))
         .route("/api/v1/scoring/explain", get(api_scoring_explain))
         .route("/api/v1/tv/{id}", get(api_tv_detail))
@@ -2238,8 +2442,7 @@ fn build_router_with_telemetry(
         )
         .route(
             "/api/v1/profiles/quality-definitions",
-            get(api_profiles_quality_definitions_list)
-                .put(api_profiles_quality_definitions_upsert),
+            get(api_profiles_quality_definitions_list).put(api_profiles_quality_definitions_upsert),
         )
         .route(
             "/api/v1/profiles/custom-formats",
@@ -2253,6 +2456,7 @@ fn build_router_with_telemetry(
         )
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
+        .route("/api/v1/guardian/history", get(api_guardian_history))
         .route(
             "/api/v1/guardian/btn-account",
             get(api_guardian_btn_account),
@@ -2286,10 +2490,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/plex/scan", post(api_plex_scan))
         .route("/api/v1/plex/test", post(api_plex_test))
         .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
-        .route(
-            "/api/v1/plex/auth/pin/{id}",
-            get(api_plex_auth_pin_check),
-        )
+        .route("/api/v1/plex/auth/pin/{id}", get(api_plex_auth_pin_check))
         .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
         .route("/api/v1/metadata/status", get(api_metadata_status))
         .route("/api/v1/metadata/lookup", get(api_metadata_lookup))
@@ -2383,7 +2584,10 @@ fn build_router_with_telemetry(
             "/api/v1/racer/filters",
             get(api_racer_filters_list).post(api_racer_filter_upsert),
         )
-        .route("/api/v1/racer/filters/{id}", delete(api_racer_filter_delete))
+        .route(
+            "/api/v1/racer/filters/{id}",
+            delete(api_racer_filter_delete),
+        )
         .route("/api/v1/email/status", get(api_email_status))
         .route("/api/v1/email/config", put(api_email_config))
         .route("/api/v1/email/provision", post(api_email_provision))
@@ -2457,6 +2661,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/youtube/queue/run", post(api_youtube_queue_run))
         .route("/assets/world-land.bin", get(globe::asset_world_land))
         .route("/assets/world-borders.bin", get(globe::asset_world_borders))
+        .route("/assets/world-fiber.bin", get(globe::asset_world_fiber))
         .route("/assets/globe.js", get(globe::asset_globe_js))
         .route("/api/v1/globe/status", get(globe::api_globe_status))
         .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
@@ -2515,12 +2720,17 @@ fn build_router_with_telemetry(
             }
         });
     }
+    let auth_limiter = Arc::new(AuthRateLimiter::new(
+        layer_state.cfg.auth_max_failures,
+        layer_state.cfg.auth_ban_secs,
+    ));
     app.layer(Extension(read_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
             layer_state,
             local_lan_auth_middleware,
         ))
+        .layer(Extension(auth_limiter))
         .layer(middleware::from_fn_with_state(
             web_tel,
             web_telemetry_middleware,
@@ -2808,7 +3018,10 @@ async fn api_indexer_test(
     }
     match st.control.test_indexer(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e @ MonarrError::NotFound(_))
+        | Err(e @ MonarrError::Policy(_))
+        | Err(e @ MonarrError::ModuleUnavailable(_)) => json_err(err_status(&e), e.to_string()),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
     }
 }
 
@@ -2844,12 +3057,11 @@ async fn api_transfers_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let cat_needle = p
         .category
         .as_deref()
@@ -3120,6 +3332,49 @@ async fn api_transfer_file_priority(
     }
 }
 
+async fn api_transfer_bindings(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bind_transfer_files(&hash, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_library_node_priority(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath((id, node_id)): AxumPath<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(prio) = body
+        .get("priority")
+        .and_then(monarr_core::TransferFilePriority::from_json_value)
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing or invalid 'priority' (expected 0/1/6/7 or skip/normal/high/maximal)",
+        );
+    };
+    match st
+        .control
+        .set_library_node_priority(&id, &node_id, prio.as_u8())
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
 async fn api_transfer_trackers(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -3329,12 +3584,11 @@ async fn api_library_list(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let avail_filter = p
         .availability
         .as_deref()
@@ -3513,6 +3767,123 @@ async fn api_arr_port(
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_transition_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.transition_status().await)
+}
+
+async fn api_transition_discover(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.transition_discover(payload).await)
+}
+
+async fn api_transition_secrets(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    json_control_result(st.control.transition_submit_secrets(payload).await)
+}
+
+async fn api_transition_shadow(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.transition_shadow_sync(payload).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transition_parity(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.transition_parity().await)
+}
+
+async fn api_transition_cutover(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.transition_cutover(payload).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transition_rollback(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.control.transition_rollback(payload).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => json_err(err_status(&e), e.to_string()),
+    }
+}
+
+async fn api_transition_artifacts(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.transition_artifacts().await)
 }
 
 fn json_control_result(res: Result<Value>) -> Response {
@@ -4319,7 +4690,7 @@ async fn api_guardian_prune(
     let dry_run = body.dry_run.unwrap_or(true);
     match st
         .control
-        .guardian_prune(Some(dry_run), policy)
+        .guardian_prune_selected(Some(dry_run), policy, body.info_hashes)
         .await
     {
         Ok(v) => {
@@ -4330,6 +4701,18 @@ async fn api_guardian_prune(
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn api_guardian_history(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuardianHistoryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    json_control_result(st.control.guardian_history(limit).await)
 }
 
 async fn api_guardian_btn_account(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -4603,10 +4986,7 @@ async fn api_plex_artwork_signed(
                     header::HeaderName::from_static("x-content-type-options"),
                     "nosniff".to_string(),
                 ),
-                (
-                    header::CACHE_CONTROL,
-                    "private, max-age=86400".to_string(),
-                ),
+                (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
             ],
             bytes,
         )
@@ -6168,16 +6548,40 @@ async fn mcp_http_handler(
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "MCP module not compiled");
     };
     if let Some(mcp_tok) = mcp.auth_token() {
-        let authorized = headers
+        let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let authorized = bearer
+            .or(api_key)
             .is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok);
         if !authorized {
             return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     } else if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let is_json_ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+    if !is_json_ct {
+        return json_err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        );
+    }
+    if body.len() > monarr_mcp::MAX_MCP_MESSAGE_BYTES {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "MCP JSON-RPC payload exceeds {} byte limit",
+                monarr_mcp::MAX_MCP_MESSAGE_BYTES
+            ),
+        );
     }
     match mcp.handle_jsonrpc_bytes(&body).await {
         Some(resp) => Json(resp).into_response(),
@@ -6357,8 +6761,7 @@ async fn api_assistant_config_set(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let Some(enabled) = body.get("auto_triage_enabled").and_then(Value::as_bool) {
-        tel.auto_remediate_enabled
-            .store(enabled, Ordering::Relaxed);
+        tel.auto_remediate_enabled.store(enabled, Ordering::Relaxed);
     }
     assistant_proxy_post(&st, &headers, "/v1/config", body, 15).await
 }
@@ -6733,7 +7136,8 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app = build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
+        let app =
+            build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -6938,11 +7342,7 @@ mod tests {
                 let mut hints = self.vault_hints.write().await;
                 for (ck, cv) in creds {
                     if let Some(raw) = cv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        let slot = format!(
-                            "{}.{}",
-                            preset_id.as_deref().unwrap_or(&id),
-                            ck.trim()
-                        );
+                        let slot = format!("{}.{}", preset_id.as_deref().unwrap_or(&id), ck.trim());
                         hints.insert(slot, monarr_core::mask_secret_hint(raw));
                     }
                 }
@@ -6963,7 +7363,10 @@ mod tests {
                 "stats": { "queries": 0, "grabs": 0, "failedQueries": 0 },
             });
             let mut list = self.native_indexers.write().await;
-            if let Some(pos) = list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            if let Some(pos) = list
+                .iter()
+                .position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
                 list[pos] = entry.clone();
             } else {
                 list.push(entry.clone());
@@ -6983,7 +7386,9 @@ mod tests {
             let before = list.len();
             list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
             if list.len() == before {
-                return Err(MonarrError::NotFound(format!("native indexer '{id}' not found")));
+                return Err(MonarrError::NotFound(format!(
+                    "native indexer '{id}' not found"
+                )));
             }
             Ok(json!({ "ok": true, "deleted": true, "id": id }))
         }
@@ -7080,6 +7485,46 @@ mod tests {
                 "summary": { "detected_count": 2 }
             }))
         }
+        async fn transition_status(&self) -> Result<Value> {
+            Ok(json!({ "phase": "idle", "first_boot_recommended": true, "snapshots": [] }))
+        }
+        async fn transition_discover(&self, req: Value) -> Result<Value> {
+            Ok(json!({ "phase": "discovered", "req": req, "discovery": { "apps": [] } }))
+        }
+        async fn transition_submit_secrets(&self, req: Value) -> Result<Value> {
+            let cnt = req
+                .get("secrets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(json!({ "ok": true, "sealed_count": cnt }))
+        }
+        async fn transition_shadow_sync(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "phase": "shadow_synced",
+                "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+            }))
+        }
+        async fn transition_parity(&self) -> Result<Value> {
+            Ok(
+                json!({ "phase": "cutover_ready", "parity": { "overall_score": 100, "readiness": "ready" } }),
+            )
+        }
+        async fn transition_cutover(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true),
+                "domains": req.get("domains").cloned().unwrap_or_else(|| json!(["tv"])),
+            }))
+        }
+        async fn transition_rollback(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true),
+                "snapshot_id": "snap-1",
+            }))
+        }
+        async fn transition_artifacts(&self) -> Result<Value> {
+            Ok(json!({ "monarr_toml": "[general]\n", "docker_compose_yml": "services:\n" }))
+        }
         async fn guardian_prune(
             &self,
             dry_run: Option<bool>,
@@ -7109,7 +7554,9 @@ mod tests {
                     })
                 })
                 .collect();
-            Ok(json!({ "secrets": entries, "hidden_slots": hidden, "shown_slots": shown, "write_only": true }))
+            Ok(
+                json!({ "secrets": entries, "hidden_slots": hidden, "shown_slots": shown, "write_only": true }),
+            )
         }
         async fn guardian_btn_intel(&self) -> Result<Value> {
             Ok(json!({
@@ -7223,7 +7670,9 @@ mod tests {
             guard.dedup();
             shown_guard.sort();
             shown_guard.dedup();
-            Ok(json!({ "ok": true, "hidden_slots": guard.clone(), "shown_slots": shown_guard.clone() }))
+            Ok(
+                json!({ "ok": true, "hidden_slots": guard.clone(), "shown_slots": shown_guard.clone() }),
+            )
         }
         async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
             let extracted = if let Some(b64) = req.get("torrent_base64").and_then(|v| v.as_str()) {
@@ -7341,7 +7790,9 @@ mod tests {
             Ok(json!({ "id": 11, "label": label }))
         }
         async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
-            Ok(json!({ "id": if domain == "radarr" { 22 } else { 11 }, "label": label, "domain": domain }))
+            Ok(
+                json!({ "id": if domain == "radarr" { 22 } else { 11 }, "label": label, "domain": domain }),
+            )
         }
         async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
             Ok(json!({ "ok": true, "command": body["name"] }))
@@ -7461,7 +7912,9 @@ mod tests {
             Ok(json!([{ "title": term, "tmdbId": tmdb_id.unwrap_or(329865) }]))
         }
         async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
-            Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]))
+            Ok(
+                json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]),
+            )
         }
         async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
             Ok(json!({ "id": id, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }))
@@ -7485,7 +7938,9 @@ mod tests {
             movie_id: Option<u64>,
             _file_ids: Option<Vec<u64>>,
         ) -> Result<Value> {
-            Ok(json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]))
+            Ok(
+                json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]),
+            )
         }
         async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
             Ok(json!({ "deleted": true, "id": file_id }))
@@ -7497,10 +7952,14 @@ mod tests {
             Ok(json!({ "id": id, "monitored": body["monitored"] }))
         }
         async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
-            Ok(json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]))
+            Ok(
+                json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]),
+            )
         }
         async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
-            Ok(json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }))
+            Ok(
+                json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }),
+            )
         }
         async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
             Ok(json!({ "deleted": true, "id": id }))
@@ -7555,10 +8014,16 @@ mod tests {
             let indexers_ready = idx_enabled > 0;
             let plex_ready = false;
             let email_ready = false;
-            let core_done = [vault_ready, metadata_ready, indexers_ready, plex_ready, email_ready]
-                .into_iter()
-                .filter(|b| *b)
-                .count();
+            let core_done = [
+                vault_ready,
+                metadata_ready,
+                indexers_ready,
+                plex_ready,
+                email_ready,
+            ]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
             Ok(json!({
                 "vault": {
                     "secrets": secrets_arr,
@@ -8605,6 +9070,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transition_endpoints_enforce_auth_and_lifecycle() {
+        let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("tx-secret")),
+                    ..Default::default()
+                },
+                control: tc,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        for (method, uri) in [
+            ("GET", "/api/v1/transition/status"),
+            ("POST", "/api/v1/transition/discover"),
+            ("POST", "/api/v1/transition/secrets"),
+            ("POST", "/api/v1/transition/shadow"),
+            ("POST", "/api/v1/transition/parity"),
+            ("POST", "/api/v1/transition/cutover"),
+            ("POST", "/api/v1/transition/rollback"),
+            ("GET", "/api/v1/transition/artifacts"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        let r_st = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transition/status")
+                    .header(header::AUTHORIZATION, "Bearer tx-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_st.status(), StatusCode::OK);
+
+        let r_cut = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transition/cutover")
+                    .header(header::AUTHORIZATION, "Bearer tx-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"domains":["tv","movies"],"dry_run":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cut.status(), StatusCode::OK);
+        let v_cut: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_cut.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_cut["dry_run"], true);
+    }
+
+    #[tokio::test]
     async fn ecosystem_provenance_and_ops_endpoints_enforce_auth_and_respond() {
         struct EcoControl;
         #[async_trait]
@@ -8729,7 +9270,9 @@ mod tests {
                 Ok(json!({}))
             }
             async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
-                Ok(json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+                Ok(
+                    json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }),
+                )
             }
             async fn run_integrity_check_detailed(
                 &self,
@@ -8738,10 +9281,14 @@ mod tests {
                 use_ffprobe: bool,
                 include_sha256: bool,
             ) -> Result<Value> {
-                Ok(json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }))
+                Ok(
+                    json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }),
+                )
             }
             async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
-                Ok(json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+                Ok(
+                    json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }),
+                )
             }
             async fn redeem_invite_with_user(
                 &self,
@@ -8784,11 +9331,31 @@ mod tests {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         for (uri, payload, expected_key) in [
-            ("/api/v1/transcode/execute", r##"{"dry_run":true}"##, "executed"),
-            ("/api/v1/integrity/scan", r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##, "detailed"),
-            ("/api/v1/collections/sync-plex", r##"{"dry_run":true}"##, "synced"),
-            ("/api/v1/invites/redeem", r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##, "username"),
-            ("/api/v1/livetv/import-m3u", r##"{"m3u":"#EXTM3U\n"}"##, "imported_count"),
+            (
+                "/api/v1/transcode/execute",
+                r##"{"dry_run":true}"##,
+                "executed",
+            ),
+            (
+                "/api/v1/integrity/scan",
+                r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##,
+                "detailed",
+            ),
+            (
+                "/api/v1/collections/sync-plex",
+                r##"{"dry_run":true}"##,
+                "synced",
+            ),
+            (
+                "/api/v1/invites/redeem",
+                r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##,
+                "username",
+            ),
+            (
+                "/api/v1/livetv/import-m3u",
+                r##"{"m3u":"#EXTM3U\n"}"##,
+                "imported_count",
+            ),
         ] {
             let resp = app
                 .clone()
@@ -8808,7 +9375,10 @@ mod tests {
                 .await
                 .unwrap();
             let v: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(v.get(expected_key).is_some(), "missing {expected_key} on {uri}: {v}");
+            assert!(
+                v.get(expected_key).is_some(),
+                "missing {expected_key} on {uri}: {v}"
+            );
         }
     }
 
@@ -8992,7 +9562,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-        async fn youtube_status(&self) -> Result<Value> {
+            async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -9405,7 +9975,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-        async fn youtube_status(&self) -> Result<Value> {
+            async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -9939,6 +10509,14 @@ mod tests {
             UI_APP_CSS.contains("flex-shrink: 0"),
             "app.css must prevent flex event items from shrinking into slivers"
         );
+        assert!(
+            UI_APP_CSS.contains(".onb-idx-head"),
+            "app.css must define .onb-idx-head for onboarding indexer row headers"
+        );
+        assert!(
+            UI_APP_CSS.contains(".onb-idx-feedback"),
+            "app.css must define .onb-idx-feedback for wrapped indexer test messages"
+        );
         let html = RENDERED_DASHBOARD_HTML.as_str();
         assert!(!html.contains("/*__MONARR_CSS__*/"));
         assert!(!html.contains("/*__MONARR_JS__*/"));
@@ -10266,7 +10844,10 @@ mod tests {
             ("/radarr/api/v3/queue?apikey=radarr-shim-key", false),
             ("/radarr/api/v3/queue/status", true),
             ("/radarr/api/v3/history", true),
-            ("/radarr/api/v3/wanted/missing?apikey=radarr-shim-key", false),
+            (
+                "/radarr/api/v3/wanted/missing?apikey=radarr-shim-key",
+                false,
+            ),
             ("/radarr/api/v3/wanted/cutoff", true),
             ("/radarr/api/v3/calendar", true),
             ("/radarr/api/v3/manualimport?folder=/Inbox", true),
@@ -10395,8 +10976,16 @@ mod tests {
         for (method, uri, body_opt) in [
             ("POST", "/api/v1/movies/rss-sync?dry_run=true", None),
             ("GET", "/api/v1/movies/exclusions", None),
-            ("GET", "/api/v1/profiles/quality-definitions?kind=movie", None),
-            ("GET", "/api/v1/manual-import?folder=/Inbox&kind=movie", None),
+            (
+                "GET",
+                "/api/v1/profiles/quality-definitions?kind=movie",
+                None,
+            ),
+            (
+                "GET",
+                "/api/v1/manual-import?folder=/Inbox&kind=movie",
+                None,
+            ),
             (
                 "POST",
                 "/api/v1/manual-import",
@@ -11312,7 +11901,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/assistant/config")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "auto_triage_enabled": false }).to_string()))
+                    .body(Body::from(
+                        json!({ "auto_triage_enabled": false }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11376,7 +11967,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/assistant/incidents/inc-1/verification")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .body(Body::from(
+                        json!({ "head_sha": "abc", "status": "pass" }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11390,7 +11983,9 @@ mod tests {
                     .uri("/api/v1/assistant/incidents/inc%2E%2Ebad/verification")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .body(Body::from(
+                        json!({ "head_sha": "abc", "status": "pass" }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11470,7 +12065,14 @@ mod tests {
 
         let tel_url = format!("http://{addr}/api/v1/web/telemetry");
         let client = reqwest::Client::new();
-        let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+        let before: Value = client
+            .get(&tel_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(before["websocket"]["ws_events_active"], 1);
 
         // Send masked RFC 6455 Close(1000) frame and verify clean Close echo (0x88) before TCP shutdown
@@ -11494,14 +12096,24 @@ mod tests {
         let mut released = false;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            let after: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+            let after: Value = client
+                .get(&tel_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
             if after["websocket"]["ws_events_active"] == 0 {
                 released = true;
                 break;
             }
         }
         server.abort();
-        assert!(released, "ws_events_active should return to 0 on client close");
+        assert!(
+            released,
+            "ws_events_active should return to 0 on client close"
+        );
     }
 
     #[tokio::test]
@@ -11593,7 +12205,10 @@ mod tests {
         let full_lib_bytes = cache.get_library_full_json(&st).await.unwrap();
         let parsed_lib: Value = serde_json::from_slice(&full_lib_bytes).unwrap();
         assert_eq!(parsed_lib["total"], 1);
-        assert_eq!(parsed_lib["items"][0], enrich_library_item_value(&item, now));
+        assert_eq!(
+            parsed_lib["items"][0],
+            enrich_library_item_value(&item, now)
+        );
 
         let cache2 = Arc::new(WebReadCache::new());
         let resp = api_wanted_missing(
@@ -11831,7 +12446,12 @@ mod tests {
                     "coverage": { "total_items": 10, "missing_poster": 1, "missing_fanart": 2 }
                 }))
             }
-            async fn metadata_lookup(&self, kind: &str, query: &str, _year: Option<i32>) -> Result<Value> {
+            async fn metadata_lookup(
+                &self,
+                kind: &str,
+                query: &str,
+                _year: Option<i32>,
+            ) -> Result<Value> {
                 Ok(json!({
                     "kind": kind,
                     "query": query,
@@ -12197,7 +12817,14 @@ mod tests {
             status_calls: AtomicU64::new(0),
             queue_calls: AtomicU64::new(0),
             transfers: vec![
-                make_transfer("h1", "Show.S01E01", Some("tv-sonarr"), &[], "downloading", None),
+                make_transfer(
+                    "h1",
+                    "Show.S01E01",
+                    Some("tv-sonarr"),
+                    &[],
+                    "downloading",
+                    None,
+                ),
                 make_transfer("h2", "Show.S01E02", Some("tv"), &[], "seeding", None),
                 make_transfer("h3", "Movie.2025", Some("radarr"), &[], "error", None),
             ],
@@ -12443,7 +13070,11 @@ mod tests {
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]
             }
-            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
                 Err(MonarrError::Policy("denied".into()))
             }
             async fn get_redacted_config(&self) -> Result<Value> {
@@ -12472,10 +13103,18 @@ mod tests {
             async fn mediaserver_status(&self) -> Result<Value> {
                 Err(MonarrError::NotFound("no media server".into()))
             }
-            async fn activity_history(&self, _item_id: Option<&str>, limit: usize) -> Result<Value> {
+            async fn activity_history(
+                &self,
+                _item_id: Option<&str>,
+                limit: usize,
+            ) -> Result<Value> {
                 Ok(json!({ "limit": limit }))
             }
-            async fn horizon_conflicts(&self, _status: Option<&str>, limit: usize) -> Result<Value> {
+            async fn horizon_conflicts(
+                &self,
+                _status: Option<&str>,
+                limit: usize,
+            ) -> Result<Value> {
                 Ok(json!({ "limit": limit }))
             }
             async fn horizon_audit(&self, limit: usize) -> Result<Value> {
@@ -12650,10 +13289,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
 
-        for uri in [
-            "/api/v1/transfers?offset=0",
-            "/api/v1/library?offset=0",
-        ] {
+        for uri in ["/api/v1/transfers?offset=0", "/api/v1/library?offset=0"] {
             let r = ok_app
                 .clone()
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -12666,7 +13302,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(v.get("limit").is_none(), "{uri} must not serialize limit: null");
+            assert!(
+                v.get("limit").is_none(),
+                "{uri} must not serialize limit: null"
+            );
         }
 
         for uri in [
@@ -12702,7 +13341,11 @@ mod tests {
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]
             }
-            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
                 Err(MonarrError::Policy("unused".into()))
             }
             async fn get_redacted_config(&self) -> Result<Value> {
@@ -13149,10 +13792,11 @@ mod tests {
                 id: u64,
                 label: &str,
             ) -> Result<Value> {
-                self.tag_update_calls
-                    .lock()
-                    .unwrap()
-                    .push((domain.to_string(), id, label.to_string()));
+                self.tag_update_calls.lock().unwrap().push((
+                    domain.to_string(),
+                    id,
+                    label.to_string(),
+                ));
                 Ok(json!({ "id": id, "label": label, "domain": domain }))
             }
             async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
@@ -13194,7 +13838,9 @@ mod tests {
             }
             async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
                 self.movie_list_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": tmdb_id.unwrap_or(329865) }]))
+                Ok(
+                    json!([{ "id": 329865, "title": "Arrival", "tmdbId": tmdb_id.unwrap_or(329865) }]),
+                )
             }
             async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
                 Ok(json!({ "id": 329866, "title": body["title"] }))
@@ -13553,12 +14199,7 @@ mod tests {
                 "sonarr-k",
                 Body::from(r#"{"label":"t2"}"#),
             ),
-            (
-                "DELETE",
-                "/sonarr/api/v3/tag/7",
-                "sonarr-k",
-                Body::empty(),
-            ),
+            ("DELETE", "/sonarr/api/v3/tag/7", "sonarr-k", Body::empty()),
         ];
         let mut expected_series_calls = 2;
         for (method, uri, key, body) in sonarr_writes {
@@ -13629,12 +14270,7 @@ mod tests {
                 "radarr-k",
                 Body::from(r#"{"label":"r2"}"#),
             ),
-            (
-                "DELETE",
-                "/radarr/api/v3/tag/7",
-                "radarr-k",
-                Body::empty(),
-            ),
+            ("DELETE", "/radarr/api/v3/tag/7", "radarr-k", Body::empty()),
         ];
         let mut expected_movie_calls = 2;
         for (method, uri, key, body) in radarr_writes {
@@ -13674,8 +14310,16 @@ mod tests {
                 "/api/v1/movies/radarr:329865",
                 r#"{"monitored":true}"#,
             ),
-            ("POST", "/api/v1/tv/sonarr:15/monitor", r#"{"monitor_type":"all"}"#),
-            ("POST", "/api/v1/library", r#"{"kind":"movie","title":"Arrival"}"#),
+            (
+                "POST",
+                "/api/v1/tv/sonarr:15/monitor",
+                r#"{"monitor_type":"all"}"#,
+            ),
+            (
+                "POST",
+                "/api/v1/library",
+                r#"{"kind":"movie","title":"Arrival"}"#,
+            ),
         ] {
             let w = app
                 .clone()
@@ -13864,7 +14508,9 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(lib_json["items"][0]["metadata_json"].get("poster_url").is_none());
+        assert!(lib_json["items"][0]["metadata_json"]
+            .get("poster_url")
+            .is_none());
         assert_eq!(
             lib_json["items"][0]["metadata_json"]["fanart_url"],
             "/api/v1/artwork/mov%3A1?kind=fanart&exp=1999999999&sig=valid-sig"
@@ -13914,7 +14560,9 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(det_json["item"]["metadata_json"].get("poster_url").is_none());
+        assert!(det_json["item"]["metadata_json"]
+            .get("poster_url")
+            .is_none());
         assert_eq!(
             det_json["item"]["metadata_json"]["fanart_url"],
             "https://image.tmdb.org/t/p/w1280/ok.jpg"
@@ -13942,5 +14590,519 @@ mod tests {
             cand_json["candidates"][1]["url"],
             "/api/v1/artwork/mov%3A1?exp=1999999999&sig=cand-sig"
         );
+    }
+
+    #[tokio::test]
+    async fn api_indexer_test_returns_structured_ok_false_for_credential_and_indexer_errors() {
+        struct IndexerTestControl;
+
+        #[async_trait]
+        impl ControlPlane for IndexerTestControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(vec![])
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![])
+            }
+            async fn test_indexer(&self, id: &str) -> Result<String> {
+                match id {
+                    "btn-rpc" => Ok("BTN JSON-RPC v1 OK".to_string()),
+                    "ptp-native" => Err(MonarrError::Config(
+                        "PTP indexer 'ptp-native' has identical ApiUser and ApiKey".to_string(),
+                    )),
+                    "hdbits-native" => Err(MonarrError::Indexer {
+                        indexer: "hdbits-native".to_string(),
+                        message: "HTTP 401 unauthorized".to_string(),
+                    }),
+                    _ => Err(MonarrError::NotFound(format!("indexer '{id}' not found"))),
+                }
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("idx-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(IndexerTestControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers/btn-rpc/test")
+                    .header(header::AUTHORIZATION, "Bearer idx-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["message"], "BTN JSON-RPC v1 OK");
+
+        for (id, expected_substr) in [
+            ("ptp-native", "identical ApiUser and ApiKey"),
+            ("hdbits-native", "HTTP 401 unauthorized"),
+        ] {
+            let err_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/indexers/{id}/test"))
+                        .header(header::AUTHORIZATION, "Bearer idx-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(err_resp.status(), StatusCode::OK);
+            let err_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(err_resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(err_json["ok"], false);
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(expected_substr),
+                "expected error for {id} to contain {expected_substr:?}, got {err_json}"
+            );
+        }
+
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers/unknown-idx/test")
+                    .header(header::AUTHORIZATION, "Bearer idx-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_and_mcp_hardening_enforces_host_guard_rate_limit_headers_and_payload_limits() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let mcp = McpServer::new(Arc::clone(&control));
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("hardened-token")),
+                enable_ui: false,
+                enable_mcp_http: true,
+                allowed_hosts: vec!["monarr.home.arpa".to_string()],
+                auth_max_failures: 3,
+                auth_ban_secs: 60,
+                ..Default::default()
+            },
+            control,
+            mcp: Some(mcp),
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // 1. DNS-rebinding Host guard rejects unknown external Hostnames (403) and allows localhost / allowed_hosts.
+        let evil_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::HOST, "evil.attacker.com:8787")
+                    .header(header::AUTHORIZATION, "Bearer hardened-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evil_host.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            evil_host
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let allowed_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .header(header::HOST, "monarr.home.arpa:8787")
+                    .header(header::AUTHORIZATION, "Bearer hardened-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_host.status(), StatusCode::OK);
+        assert_eq!(
+            allowed_host
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            allowed_host
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            allowed_host
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // 2. HTTP /mcp enforces Content-Type: application/json (415) and MAX_MCP_MESSAGE_BYTES (413).
+        let wrong_ct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost:8787")
+                    .header(header::AUTHORIZATION, "Bearer hardened-token")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let too_large_body = vec![b' '; monarr_mcp::MAX_MCP_MESSAGE_BYTES + 16];
+        let too_large = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost:8787")
+                    .header(header::AUTHORIZATION, "Bearer hardened-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(too_large_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. AuthRateLimiter locks out repeated bad tokens with 429 + Retry-After.
+        let attacker_ip = SocketAddr::from(([198, 51, 100, 9], 44444));
+        for _ in 0..3 {
+            let mut bad_req = Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "localhost:8787")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap();
+            bad_req.extensions_mut().insert(ConnectInfo(attacker_ip));
+            let resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let mut locked_req = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::HOST, "localhost:8787")
+            .header(header::AUTHORIZATION, "Bearer hardened-token")
+            .body(Body::empty())
+            .unwrap();
+        locked_req.extensions_mut().insert(ConnectInfo(attacker_ip));
+        let locked_resp = app.oneshot(locked_req).await.unwrap();
+        assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked_resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn guardian_prune_selected_and_history_endpoints_forward_hashes_and_limit() {
+        struct GuardianControl;
+        #[async_trait]
+        impl ControlPlane for GuardianControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("not used".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn guardian_prune_selected(
+                &self,
+                dry_run: Option<bool>,
+                policy: Option<DeletePolicy>,
+                info_hashes: Option<Vec<String>>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "dry_run": dry_run.unwrap_or(true),
+                    "policy_used": policy.unwrap_or(DeletePolicy::SafeHardlink),
+                    "pruned": info_hashes.unwrap_or_default(),
+                    "items": [],
+                }))
+            }
+            async fn guardian_history(&self, limit: usize) -> Result<Value> {
+                Ok(json!({
+                    "limit": limit,
+                    "entries": [
+                        {
+                            "id": "log-1",
+                            "info_hash": "abc123",
+                            "classification": "Unregistered",
+                            "action": "pruned",
+                            "dry_run": false,
+                            "reason": "tracker reported unregistered",
+                            "created_at": "2026-12-04T18:00:00Z"
+                        }
+                    ]
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("g-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(GuardianControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let prune_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::AUTHORIZATION, "Bearer g-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"dry_run":false,"delete_policy":"torrent_only","info_hashes":["abc123"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prune_resp.status(), StatusCode::OK);
+        let prune_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(prune_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prune_body["dry_run"], false);
+        assert_eq!(prune_body["policy_used"], "torrent_only");
+        assert_eq!(prune_body["pruned"], json!(["abc123"]));
+
+        let hist_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/guardian/history?limit=999")
+                    .header(header::AUTHORIZATION, "Bearer g-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let hist_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(hist_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hist_body["limit"], 200);
+        assert_eq!(hist_body["entries"][0]["action"], "pruned");
+    }
+
+    #[tokio::test]
+    async fn api_transfer_bindings_and_node_priority_enforce_auth_and_validate_inputs() {
+        struct ProvenanceControl;
+        #[async_trait]
+        impl ControlPlane for ProvenanceControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("not used".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn bind_transfer_files(&self, info_hash: &str, req: Value) -> Result<Value> {
+                Ok(json!({ "info_hash": info_hash, "bindings_received": req["bindings"].as_array().map(|a| a.len()).unwrap_or(0) }))
+            }
+            async fn set_library_node_priority(
+                &self,
+                item_id: &str,
+                node_id: &str,
+                priority: u8,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "catalog_item_id": item_id,
+                    "catalog_node_id": node_id,
+                    "priority": priority
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("p-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(ProvenanceControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/transfers/abc123/bindings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"bindings":[{"file_index":0,"catalog_item_id":"i1"}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let bind_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/transfers/abc123/bindings")
+                    .header(header::AUTHORIZATION, "Bearer p-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"bindings":[{"file_index":0,"catalog_item_id":"item-1","catalog_node_id":"ep-1"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bind_ok.status(), StatusCode::OK);
+        let bind_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bind_ok.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bind_body["info_hash"], "abc123");
+        assert_eq!(bind_body["bindings_received"], 1);
+
+        let bad_prio = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/item-1/nodes/ep-1/priority")
+                    .header(header::AUTHORIZATION, "Bearer p-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"priority":"ultra"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_prio.status(), StatusCode::BAD_REQUEST);
+
+        let prio_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/library/item-1/nodes/ep-1/priority")
+                    .header(header::AUTHORIZATION, "Bearer p-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"priority":"high"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prio_ok.status(), StatusCode::OK);
+        let prio_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(prio_ok.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prio_body["priority"], 6);
     }
 }

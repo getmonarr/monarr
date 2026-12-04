@@ -20,6 +20,7 @@ members = [
     "crates/monarr-maker",
     "crates/monarr-mediaserver",
     "crates/monarr-plex",
+    "crates/monarr-transition",
     "crates/monarr-web",
     "crates/monarr-mcp",
     "bin/monarr",
@@ -60,6 +61,7 @@ monarr-unpack = { path = "crates/monarr-unpack" }
 monarr-maker = { path = "crates/monarr-maker" }
 monarr-mediaserver = { path = "crates/monarr-mediaserver" }
 monarr-plex = { path = "crates/monarr-plex" }
+monarr-transition = { path = "crates/monarr-transition" }
 monarr-web = { path = "crates/monarr-web" }
 monarr-mcp = { path = "crates/monarr-mcp" }
 

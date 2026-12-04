@@ -243,10 +243,18 @@ impl QbittorrentBackend {
             if let Ok(rows) = serde_json::from_str::<Vec<QbitFileJson>>(&files_body) {
                 let files: Vec<TransferFile> = rows
                     .into_iter()
-                    .map(|f| TransferFile {
+                    .enumerate()
+                    .map(|(i, f)| TransferFile {
+                        index: f.index.unwrap_or(i),
                         path: info.save_path.join(&f.name),
                         size_bytes: f.size,
+                        verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round()
+                            as u64,
                         progress: f.progress,
+                        priority: f
+                            .priority
+                            .and_then(monarr_core::TransferFilePriority::from_u8)
+                            .unwrap_or_default(),
                     })
                     .collect();
                 if !files.is_empty() {

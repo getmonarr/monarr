@@ -3,6 +3,7 @@ mod email;
 mod email_template;
 mod globe;
 mod runtime;
+mod transition;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -179,6 +180,77 @@ enum Commands {
     Db {
         #[command(subcommand)]
         action: DbCommands,
+    },
+    /// Zero-config *arr stack transition service (discover, shadow sync, parity, cutover, rollback)
+    Transition {
+        #[command(subcommand)]
+        action: TransitionCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TransitionCommands {
+    /// Show current transition session status, phase, and rollback snapshots
+    Status,
+    /// Auto-discover local Docker / Compose / Unraid / native *arr stacks (read-only)
+    Discover {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        #[arg(long = "compose")]
+        compose: Vec<PathBuf>,
+        #[arg(long)]
+        docker_socket: Option<PathBuf>,
+        #[arg(long)]
+        no_localhost: bool,
+        #[arg(long = "remote")]
+        remote: Vec<String>,
+    },
+    /// Sync discovered stack into Monarr shadow mode (dry_run/read_only/listen_only)
+    Shadow {
+        #[arg(long)]
+        write_config: Option<PathBuf>,
+        /// Persist and execute Shadow Sync (omit for dry-run preview)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Evaluate Parity Scorecard against discovered upstream stack
+    Parity,
+    /// Progressively cut over selected domains to active Monarr control (dry-run by default)
+    Cutover {
+        /// Comma-separated or repeated domains (tv,movies,music,books,subtitles,indexers,racer,crossseed,requests,retention,transfers,compat_shims,plex)
+        #[arg(long = "domain")]
+        domains: Vec<String>,
+        #[arg(long, default_value_t = true)]
+        compat_shims: bool,
+        #[arg(long)]
+        migrate_transfers: bool,
+        /// Apply cutover (omit for safe dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Roll back Monarr to a pre-cutover snapshot (dry-run by default)
+    Rollback {
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Apply rollback (omit for safe dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Print or export secret-free monarr.toml, docker-compose.monarr.yml, proxy snippets, and runbooks
+    Artifacts {
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// One-command guided transition: Discover -> Shadow Sync -> Parity Scorecard
+    Run {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        #[arg(long = "compose")]
+        compose: Vec<PathBuf>,
+        #[arg(long)]
+        write_config: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -776,9 +848,7 @@ async fn async_main() -> Result<()> {
                 Ok((busy, log, checkpointed)) => {
                     info!(
                         busy,
-                        log,
-                        checkpointed,
-                        "SQLite WAL truncated on graceful shutdown"
+                        log, checkpointed, "SQLite WAL truncated on graceful shutdown"
                     );
                 }
                 Err(e) => {
@@ -890,7 +960,9 @@ async fn async_main() -> Result<()> {
                 PlexCommands::Status => rt.plex_status().await?,
                 PlexCommands::Sections => {
                     let st = rt.plex_status().await?;
-                    st.get("sections").cloned().unwrap_or_else(|| serde_json::json!([]))
+                    st.get("sections")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([]))
                 }
                 PlexCommands::Drift => rt.plex_drift().await?,
                 PlexCommands::Scan {
@@ -1105,6 +1177,132 @@ async fn async_main() -> Result<()> {
                     );
                 }
             }
+            return Ok(());
+        }
+        Commands::Transition { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let rt = MonarrRuntime::build(cfg).await?;
+            let out = match action {
+                TransitionCommands::Status => rt.transition_status().await?,
+                TransitionCommands::Discover {
+                    roots,
+                    compose,
+                    docker_socket,
+                    no_localhost,
+                    remote,
+                } => {
+                    let remote_apps: Vec<serde_json::Value> = remote
+                        .into_iter()
+                        .filter_map(|spec| {
+                            let (k, u) = spec.split_once('=')?;
+                            Some(serde_json::json!({ "kind": k.trim(), "url": u.trim() }))
+                        })
+                        .collect();
+                    rt.transition_discover(serde_json::json!({
+                        "search_roots": roots,
+                        "compose_files": compose,
+                        "docker_socket": docker_socket,
+                        "probe_localhost": !no_localhost,
+                        "use_default_paths": true,
+                        "remote_apps": remote_apps,
+                    }))
+                    .await?
+                }
+                TransitionCommands::Shadow {
+                    write_config,
+                    apply,
+                } => {
+                    rt.transition_shadow_sync(serde_json::json!({
+                        "dry_run": !apply,
+                        "write_config_path": write_config,
+                    }))
+                    .await?
+                }
+                TransitionCommands::Parity => rt.transition_parity().await?,
+                TransitionCommands::Cutover {
+                    domains,
+                    compat_shims,
+                    migrate_transfers,
+                    apply,
+                } => {
+                    let flat_domains: Vec<String> = domains
+                        .into_iter()
+                        .flat_map(|d| {
+                            d.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    rt.transition_cutover(serde_json::json!({
+                        "domains": flat_domains,
+                        "enable_compat_shims": compat_shims,
+                        "migrate_non_whitelist_transfers": migrate_transfers,
+                        "dry_run": !apply,
+                    }))
+                    .await?
+                }
+                TransitionCommands::Rollback { snapshot, apply } => {
+                    rt.transition_rollback(serde_json::json!({
+                        "snapshot_id": snapshot,
+                        "dry_run": !apply,
+                    }))
+                    .await?
+                }
+                TransitionCommands::Artifacts { out_dir } => {
+                    let art = rt.transition_artifacts().await?;
+                    if let Some(dir) = out_dir {
+                        std::fs::create_dir_all(&dir)?;
+                        if let Some(toml_s) = art.get("monarr_toml").and_then(|v| v.as_str()) {
+                            std::fs::write(dir.join("monarr.toml"), toml_s)?;
+                        }
+                        if let Some(comp_s) = art.get("docker_compose_yml").and_then(|v| v.as_str())
+                        {
+                            std::fs::write(dir.join("docker-compose.monarr.yml"), comp_s)?;
+                        }
+                        if let Some(caddy_s) = art.get("caddy_snippet").and_then(|v| v.as_str()) {
+                            std::fs::write(dir.join("Caddyfile.monarr"), caddy_s)?;
+                        }
+                        if let Some(nginx_s) = art.get("nginx_snippet").and_then(|v| v.as_str()) {
+                            std::fs::write(dir.join("nginx.monarr.conf"), nginx_s)?;
+                        }
+                        if let Some(traefik_s) = art.get("traefik_snippet").and_then(|v| v.as_str())
+                        {
+                            std::fs::write(dir.join("traefik.monarr.yml"), traefik_s)?;
+                        }
+                    }
+                    art
+                }
+                TransitionCommands::Run {
+                    roots,
+                    compose,
+                    write_config,
+                    apply,
+                } => {
+                    let disc = rt
+                        .transition_discover(serde_json::json!({
+                            "search_roots": roots,
+                            "compose_files": compose,
+                            "probe_localhost": true,
+                            "use_default_paths": true,
+                        }))
+                        .await?;
+                    let shadow = rt
+                        .transition_shadow_sync(serde_json::json!({
+                            "dry_run": !apply,
+                            "write_config_path": write_config,
+                        }))
+                        .await?;
+                    let parity = rt.transition_parity().await?;
+                    serde_json::json!({
+                        "discovery": disc,
+                        "shadow_sync": shadow,
+                        "parity": parity,
+                        "next_step": "Review parity scorecard above, then run `monarr transition cutover` (dry-run) or `--apply` when ready."
+                    })
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
             return Ok(());
         }
     }

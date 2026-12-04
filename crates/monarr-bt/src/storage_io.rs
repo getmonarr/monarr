@@ -2,7 +2,7 @@ use crate::metainfo::TorrentMetainfo;
 use crate::telemetry::BtTelemetryCounters;
 use crate::wire::BLOCK_SIZE;
 use bytes::Bytes;
-use monarr_core::{MonarrError, Result};
+use monarr_core::{MonarrError, Result, TransferFilePriority};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -149,6 +149,7 @@ pub struct V2PieceSlot {
 
 #[derive(Debug, Clone)]
 pub struct PieceMap {
+    pub save_root: PathBuf,
     pub files: Vec<MappedFile>,
     pub total_size: u64,
     pub piece_length: u64,
@@ -199,6 +200,7 @@ impl PieceMap {
         }
 
         Self {
+            save_root: save_path.to_path_buf(),
             files,
             total_size: meta.total_size,
             piece_length: meta.piece_length.max(1),
@@ -266,6 +268,108 @@ impl PieceMap {
             }
         }
         sum
+    }
+
+    /// Compute exact verified bytes per mapped file in `self.files` order from `bf`,
+    /// accounting accurately for pieces that span multi-file boundaries.
+    pub fn file_verified_bytes(&self, bf: &Bitfield) -> Vec<u64> {
+        let mut out = vec![0u64; self.files.len()];
+        if self.piece_count == 0 || self.files.is_empty() {
+            return out;
+        }
+        if self.is_v2_only {
+            let mut by_path: HashMap<&Path, usize> = HashMap::with_capacity(self.files.len());
+            for (idx, f) in self.files.iter().enumerate() {
+                by_path.insert(f.path.as_path(), idx);
+            }
+            for (p_idx, slot) in self.v2_slots.iter().enumerate() {
+                if bf.has(p_idx as u32) {
+                    if let Some(&f_idx) = by_path.get(slot.path.as_path()) {
+                        out[f_idx] = out[f_idx].saturating_add(slot.len as u64);
+                    }
+                }
+            }
+            return out;
+        }
+        for (f_idx, f) in self.files.iter().enumerate() {
+            if f.length == 0 {
+                continue;
+            }
+            let f_start = f.start_offset;
+            let f_end = f.start_offset.saturating_add(f.length);
+            let first_p = (f_start / self.piece_length) as usize;
+            let last_p = ((f_end.saturating_sub(1)) / self.piece_length)
+                .min((self.piece_count - 1) as u64) as usize;
+            let mut sum = 0u64;
+            for p in first_p..=last_p {
+                if bf.has(p as u32) {
+                    let p_start = (p as u64).saturating_mul(self.piece_length);
+                    let p_len = self.piece_size(p as u32).unwrap_or(0) as u64;
+                    let p_end = p_start.saturating_add(p_len);
+                    let overlap_start = p_start.max(f_start);
+                    let overlap_end = p_end.min(f_end);
+                    if overlap_end > overlap_start {
+                        sum = sum.saturating_add(overlap_end - overlap_start);
+                    }
+                }
+            }
+            out[f_idx] = sum.min(f.length);
+        }
+        out
+    }
+
+    /// Derive per-piece priority bytes (`0` = skip, `1` = normal, `6` = high, `7` = maximal)
+    /// taking the maximum priority of any file overlapping each piece so shared boundary
+    /// pieces are never dropped when an adjacent file is set to `DoNotDownload`.
+    pub fn piece_priorities_from_files(&self, file_priorities: &[TransferFilePriority]) -> Vec<u8> {
+        if self.piece_count == 0 {
+            return Vec::new();
+        }
+        if self.files.is_empty() {
+            return vec![TransferFilePriority::Normal.as_u8(); self.piece_count];
+        }
+        let mut out = vec![0u8; self.piece_count];
+        if self.is_v2_only {
+            let mut by_path: HashMap<&Path, usize> = HashMap::with_capacity(self.files.len());
+            for (idx, f) in self.files.iter().enumerate() {
+                by_path.insert(f.path.as_path(), idx);
+            }
+            for (p_idx, slot) in self.v2_slots.iter().enumerate() {
+                if let Some(&f_idx) = by_path.get(slot.path.as_path()) {
+                    let p = file_priorities
+                        .get(f_idx)
+                        .copied()
+                        .unwrap_or(TransferFilePriority::Normal)
+                        .as_u8();
+                    if let Some(cell) = out.get_mut(p_idx) {
+                        *cell = (*cell).max(p);
+                    }
+                }
+            }
+            return out;
+        }
+        for (f_idx, f) in self.files.iter().enumerate() {
+            if f.length == 0 {
+                continue;
+            }
+            let prio = file_priorities
+                .get(f_idx)
+                .copied()
+                .unwrap_or(TransferFilePriority::Normal)
+                .as_u8();
+            if prio == 0 {
+                continue;
+            }
+            let f_start = f.start_offset;
+            let f_end = f.start_offset.saturating_add(f.length);
+            let first_p = (f_start / self.piece_length) as usize;
+            let last_p = ((f_end.saturating_sub(1)) / self.piece_length)
+                .min((self.piece_count - 1) as u64) as usize;
+            for slot in &mut out[first_p..=last_p] {
+                *slot = (*slot).max(prio);
+            }
+        }
+        out
     }
 
     pub fn map_range(&self, global_offset: u64, len: usize) -> Result<Vec<FileSlice>> {
@@ -405,6 +509,26 @@ impl BlockCache {
         self.entries.retain(|k, _| &k.info_hash != info_hash);
         self.used_bytes = self.entries.values().map(|e| e.data.len()).sum();
     }
+
+    fn set_max_bytes(&mut self, new_max: usize) {
+        self.max_bytes = new_max;
+        while self.used_bytes > self.max_bytes {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
+            }
+        }
+        if self.entries.capacity() > self.entries.len().saturating_mul(2).max(16) {
+            self.entries.shrink_to_fit();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -432,7 +556,7 @@ impl FileHandlePool {
         }
     }
 
-    fn get_or_open(&self, path: &Path, need_write: bool) -> Result<Arc<File>> {
+    fn get_or_open(&self, save_root: &Path, path: &Path, need_write: bool) -> Result<Arc<File>> {
         if let Ok(mut g) = self.inner.lock() {
             let mut next_tick = g.tick;
             if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
@@ -452,6 +576,7 @@ impl FileHandlePool {
         if let Some(ref c) = self.counters {
             c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
         }
+        ensure_no_symlink_escape(save_root, path)?;
         if need_write {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -652,6 +777,85 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64> {
     Ok(avail_kib.saturating_mul(1024))
 }
 
+/// Reject any torrent file or parent directory path that escapes `save_root` via
+/// path traversal (`..`) or a pre-existing symlink strictly inside `save_root`.
+/// Ancestor symlinks *above* `save_root` (e.g. macOS `/var -> /private/var`) are allowed.
+pub fn ensure_no_symlink_escape(save_root: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(save_root).map_err(|_| {
+        MonarrError::Storage(format!(
+            "symlink escape guard: target '{}' is outside save_root '{}'",
+            target.display(),
+            save_root.display()
+        ))
+    })?;
+
+    let mut cur = save_root.to_path_buf();
+    let mut deepest_existing: Option<PathBuf> = if save_root.exists() {
+        Some(save_root.to_path_buf())
+    } else {
+        None
+    };
+
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(MonarrError::Storage(format!(
+                                "symlink escape blocked at '{}' inside save_root '{}'",
+                                cur.display(),
+                                save_root.display()
+                            )));
+                        }
+                        deepest_existing = Some(cur.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink metadata check failed on '{}': {e}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(MonarrError::Storage(format!(
+                    "unsafe path component in '{}' relative to '{}'",
+                    target.display(),
+                    save_root.display()
+                )));
+            }
+        }
+    }
+
+    if let Some(existing) = deepest_existing {
+        let root_probe = if save_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            save_root
+        };
+        if let (Ok(canon_root), Ok(canon_existing)) = (
+            std::fs::canonicalize(root_probe),
+            std::fs::canonicalize(&existing),
+        ) {
+            if !canon_existing.starts_with(&canon_root) {
+                return Err(MonarrError::Storage(format!(
+                    "canonical path '{}' escapes save_root '{}'",
+                    canon_existing.display(),
+                    canon_root.display()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct DiskIoEngine {
     cache: Arc<Mutex<BlockCache>>,
@@ -696,6 +900,7 @@ impl DiskIoEngine {
     pub async fn preallocate_files(&self, map: Arc<PieceMap>) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             for f in &map.files {
+                ensure_no_symlink_escape(&map.save_root, &f.path)?;
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -717,6 +922,7 @@ impl DiskIoEngine {
     pub async fn sync_torrent_files(&self, map: Arc<PieceMap>) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             for f in &map.files {
+                ensure_no_symlink_escape(&map.save_root, &f.path)?;
                 if !f.path.exists() {
                     continue;
                 }
@@ -748,6 +954,17 @@ impl DiskIoEngine {
             entry_count: g.entries.len(),
             hits: g.hits,
             misses: g.misses,
+        }
+    }
+
+    /// Dynamically adjust the in-memory read block cache ceiling and immediately evict
+    /// LRU entries down to `new_max_bytes` (clamped at 256 KiB floor) on memory pressure.
+    pub fn set_cache_limit_bytes(&self, new_max_bytes: usize) {
+        let clamped = new_max_bytes.max(256 * 1024);
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.max_bytes != clamped {
+                cache.set_max_bytes(clamped);
+            }
         }
     }
 
@@ -817,7 +1034,7 @@ impl DiskIoEngine {
         tokio::task::spawn_blocking(move || -> Result<Bytes> {
             if let Some(ra_len) = single_file_ra {
                 let s = &slices[0];
-                let file = pool.get_or_open(&s.path, false)?;
+                let file = pool.get_or_open(&map.save_root, &s.path, false)?;
                 let mut ra_buf = vec![0u8; ra_len];
                 read_exact_at_file(&file, s.file_offset, &mut ra_buf)?;
                 let requested = Bytes::copy_from_slice(&ra_buf[..len as usize]);
@@ -842,7 +1059,7 @@ impl DiskIoEngine {
             let mut out = vec![0u8; len as usize];
             let mut pos = 0usize;
             for slice in slices {
-                let file = pool.get_or_open(&slice.path, false)?;
+                let file = pool.get_or_open(&map.save_root, &slice.path, false)?;
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
@@ -994,7 +1211,7 @@ impl DiskIoEngine {
 
                 let mut pos = 0usize;
                 for slice in slices {
-                    let file = pool.get_or_open(&slice.path, true)?;
+                    let file = pool.get_or_open(&map.save_root, &slice.path, true)?;
                     write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
                     pos += slice.len;
                 }
@@ -1034,6 +1251,10 @@ impl DiskIoEngine {
                     let mut pos = 0usize;
                     let mut ok = true;
                     for slice in slices {
+                        if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
+                            ok = false;
+                            break;
+                        }
                         let Ok(mut f) = File::open(&slice.path) else {
                             ok = false;
                             break;
@@ -1056,6 +1277,10 @@ impl DiskIoEngine {
                     let mut hasher = Sha1::new();
                     let mut ok = true;
                     for slice in slices {
+                        if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
+                            ok = false;
+                            break;
+                        }
                         let Ok(mut f) = File::open(&slice.path) else {
                             ok = false;
                             break;
@@ -1380,5 +1605,122 @@ mod tests {
             .await
             .unwrap();
         disk.sync_torrent_files(map).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escape_guard_blocks_parent_dir_and_leaf_symlinks_inside_save_root() {
+        use std::os::unix::fs::symlink;
+
+        let save_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, b"untouched").unwrap();
+
+        // Plant a symlink directory inside save_root pointing outside.
+        symlink(outside.path(), save_root.path().join("Test.Release")).unwrap();
+
+        let data: Vec<u8> = (0..32 * 1024usize).map(|i| (i % 199) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..16 * 1024], &data[16 * 1024..], 32 * 1024);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, save_root.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+
+        let err = disk
+            .preallocate_files(Arc::clone(&map))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink escape blocked"),
+            "unexpected preallocate error: {err}"
+        );
+
+        let write_err = disk
+            .write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            write_err.to_string().contains("symlink escape blocked"),
+            "unexpected write error: {write_err}"
+        );
+
+        // Replace directory symlink with real directory, but plant leaf file symlink.
+        std::fs::remove_file(save_root.path().join("Test.Release")).unwrap();
+        std::fs::create_dir_all(save_root.path().join("Test.Release")).unwrap();
+        symlink(
+            &outside_file,
+            save_root.path().join("Test.Release/disc1.mkv"),
+        )
+        .unwrap();
+
+        let leaf_err = disk
+            .write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data)
+            .await
+            .unwrap_err();
+        assert!(
+            leaf_err.to_string().contains("symlink escape blocked"),
+            "unexpected leaf symlink error: {leaf_err}"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+
+        // verify_bitfield also refuses symlinked files rather than reading outside save_root.
+        let bf = disk.verify_bitfield(map).await.unwrap();
+        assert_eq!(bf.count_ones(), 0);
+    }
+
+    #[test]
+    fn symlink_escape_guard_rejects_path_outside_save_root() {
+        let save_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let err = ensure_no_symlink_escape(save_root.path(), &outside.path().join("evil.bin"))
+            .unwrap_err();
+        assert!(err.to_string().contains("outside save_root"));
+    }
+
+    #[tokio::test]
+    async fn set_cache_limit_bytes_evicts_cached_blocks_immediately() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..128 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..64 * 1024], &data[64 * 1024..], 128 * 1024);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(2 * 1024 * 1024);
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data)
+            .await
+            .unwrap();
+        let _ = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        let _ = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 32_768, 16_384)
+            .await
+            .unwrap();
+        assert!(disk.cache_stats().used_bytes > 0);
+
+        disk.set_cache_limit_bytes(256 * 1024);
+        assert_eq!(disk.cache_stats().max_bytes, 256 * 1024);
+        disk.set_cache_limit_bytes(0); // Clamped to 256 KiB floor safely
+        assert_eq!(disk.cache_stats().max_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn piece_map_computes_exact_per_file_progress_and_boundary_priorities() {
+        let f1 = vec![0x11u8; 20_000];
+        let f2 = vec![0x22u8; 15_000];
+        let meta = make_multifile_metainfo(&f1, &f2, 16_384);
+        let dir = tempdir().unwrap();
+        let map = PieceMap::from_metainfo(&meta, dir.path());
+
+        // Piece 0 (0..16384): 100% in f1
+        // Piece 1 (16384..32768): 3616 bytes in f1 + 12768 bytes in f2
+        // Piece 2 (32768..35000): 2232 bytes in f2
+        let mut bf = Bitfield::new(3);
+        bf.set(1);
+        assert_eq!(map.file_verified_bytes(&bf), vec![3_616, 12_768]);
+
+        let prios = map.piece_priorities_from_files(&[
+            TransferFilePriority::DoNotDownload,
+            TransferFilePriority::High,
+        ]);
+        assert_eq!(prios, vec![0, 6, 6]);
     }
 }

@@ -135,6 +135,8 @@ impl InFlightPiece {
 pub struct PiecePicker {
     have: Bitfield,
     piece_sizes: Vec<usize>,
+    piece_priorities: Vec<u8>,
+    has_custom_priorities: bool,
     availability: Vec<u32>,
     in_flight: BTreeMap<u32, InFlightPiece>,
     max_in_flight_pieces: usize,
@@ -181,6 +183,8 @@ impl PiecePicker {
         Self {
             have,
             piece_sizes,
+            piece_priorities: vec![1u8; count],
+            has_custom_priorities: false,
             availability: vec![0; count],
             in_flight: BTreeMap::new(),
             max_in_flight_pieces,
@@ -273,7 +277,7 @@ impl PiecePicker {
     fn effective_max_in_flight(&self) -> usize {
         let mem_bytes = (self.dials.in_flight_mem_budget_mib.load(Ordering::Relaxed) as usize)
             .saturating_mul(1024 * 1024);
-        let cap = (self.dials.max_in_flight_pieces_cap.load(Ordering::Relaxed) as usize).max(32);
+        let cap = (self.dials.max_in_flight_pieces_cap.load(Ordering::Relaxed) as usize).max(16);
         let active_dl = self
             .active_downloading_swarms
             .as_ref()
@@ -281,11 +285,19 @@ impl PiecePicker {
             .unwrap_or(1)
             .max(1);
         if active_dl <= 1 {
-            (mem_bytes / self.piece_length_hint.max(16_384))
-                .clamp(32, cap)
-                .max(self.max_in_flight_pieces.min(cap))
+            let by_mem = (mem_bytes / self.piece_length_hint.max(16_384)).clamp(8, cap);
+            if mem_bytes < 64 * 1024 * 1024 {
+                by_mem
+            } else {
+                by_mem.max(self.max_in_flight_pieces.min(cap))
+            }
         } else {
-            let per_swarm_mem = (mem_bytes / active_dl).max(4 * 1024 * 1024);
+            let floor_mem = if mem_bytes <= 32 * 1024 * 1024 {
+                2 * 1024 * 1024
+            } else {
+                4 * 1024 * 1024
+            };
+            let per_swarm_mem = (mem_bytes / active_dl).max(floor_mem);
             (per_swarm_mem / self.piece_length_hint.max(16_384)).clamp(4, cap)
         }
     }
@@ -317,6 +329,67 @@ impl PiecePicker {
         self.have.is_complete()
     }
 
+    /// True when every wanted piece (priority > 0) has been verified.
+    pub fn is_wanted_complete(&self) -> bool {
+        if !self.has_custom_priorities {
+            return self.have.is_complete();
+        }
+        (0..self.piece_sizes.len()).all(|idx| !self.is_piece_wanted(idx) || self.have.has(idx as u32))
+    }
+
+    fn is_piece_wanted(&self, idx: usize) -> bool {
+        self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+    }
+
+    /// Update per-piece selection priorities (`0` = DoNotDownload, `1` = Normal, `6` = High, `7` = Maximal).
+    /// Drops any in-flight piece whose priority becomes `0` and rebuilds the availability histogram.
+    pub fn set_piece_priorities(&mut self, mut priorities: Vec<u8>) {
+        priorities.resize(self.piece_sizes.len(), 1);
+        self.has_custom_priorities = priorities.iter().any(|&p| p != 1);
+        self.piece_priorities = priorities;
+
+        let to_drop: Vec<u32> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&p| !self.is_piece_wanted(p as usize))
+            .collect();
+        for piece_idx in to_drop {
+            if let Some(piece) = self.in_flight.remove(&piece_idx) {
+                for b in &piece.blocks {
+                    if !b.received {
+                        for &(pk, _) in &b.requested_by {
+                            self.pending_timeout_cancels.push((
+                                pk,
+                                piece_idx,
+                                b.begin,
+                                b.length,
+                            ));
+                        }
+                    }
+                }
+                self.release_piece_buf(piece.data);
+            }
+        }
+
+        self.unopened_avail_hist.clear();
+        self.unopened_avail_hist.push(0);
+        self.min_unopened_avail = 0;
+        let mut rem = 0u64;
+        for idx in 0..self.piece_sizes.len() {
+            let p = idx as u32;
+            if !self.have.has(p) && self.is_piece_wanted(idx) {
+                rem = rem.saturating_add(self.piece_sizes[idx] as u64);
+                if !self.in_flight.contains_key(&p) {
+                    let av = self.availability[idx];
+                    self.hist_inc(av);
+                }
+            }
+        }
+        self.remaining_bytes = rem;
+        self.known_min_avail = self.sync_min_unopened_avail().max(1);
+    }
+
     pub fn take_timeout_cancels(&mut self) -> Vec<(u64, u32, u32, u32)> {
         std::mem::take(&mut self.pending_timeout_cancels)
     }
@@ -346,7 +419,11 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_add(1);
                 self.availability[idx] = new_avail;
-                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                if new_avail != old_avail
+                    && !self.have.has(p)
+                    && !self.in_flight.contains_key(&p)
+                    && self.is_piece_wanted(idx)
+                {
                     self.hist_dec(old_avail);
                     self.hist_inc(new_avail);
                 }
@@ -363,6 +440,7 @@ impl PiecePicker {
             if new_avail != old_avail
                 && !self.have.has(index)
                 && !self.in_flight.contains_key(&index)
+                && self.is_piece_wanted(idx)
             {
                 self.hist_dec(old_avail);
                 self.hist_inc(new_avail);
@@ -377,7 +455,11 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_sub(1);
                 self.availability[idx] = new_avail;
-                if new_avail != old_avail && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                if new_avail != old_avail
+                    && !self.have.has(p)
+                    && !self.in_flight.contains_key(&p)
+                    && self.is_piece_wanted(idx)
+                {
                     self.hist_dec(old_avail);
                     self.hist_inc(new_avail);
                 }
@@ -460,7 +542,7 @@ impl PiecePicker {
         swarm_rate_bps: u64,
         peer_in_flight_hint: Option<usize>,
     ) -> Vec<BlockRequest> {
-        if max_count == 0 || self.is_complete() {
+        if max_count == 0 || self.is_wanted_complete() {
             return Vec::new();
         }
 
@@ -470,7 +552,15 @@ impl PiecePicker {
 
         let endgame_thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
         let expiry_thresh = endgame_thresh.max(24);
-        let any_unopened = self.have.count_ones() + self.in_flight.len() < self.piece_sizes.len();
+        let any_unopened = if !self.has_custom_priorities {
+            self.have.count_ones() + self.in_flight.len() < self.piece_sizes.len()
+        } else {
+            (0..self.piece_sizes.len()).any(|idx| {
+                self.is_piece_wanted(idx)
+                    && !self.have.has(idx as u32)
+                    && !self.in_flight.contains_key(&(idx as u32))
+            })
+        };
         let in_tight_endgame =
             !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= expiry_thresh;
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
@@ -716,6 +806,7 @@ impl PiecePicker {
                 break;
             }
             let mut best_avail = u32::MAX;
+            let mut best_prio = 0u8;
             let mut picks: Vec<u32> = Vec::with_capacity(pieces_want);
 
             let mut offset = 0usize;
@@ -731,9 +822,11 @@ impl PiecePicker {
                     continue;
                 }
                 scan_iters_accum += 1;
+                let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
                 let avail = self.availability[idx];
                 let piece_idx = idx as u32;
-                if avail == 0
+                if prio == 0
+                    || avail == 0
                     || self.have.has(piece_idx)
                     || self.in_flight.contains_key(&piece_idx)
                     || !peer_bf.has(piece_idx)
@@ -741,14 +834,18 @@ impl PiecePicker {
                     offset += 1;
                     continue;
                 }
-                if avail < best_avail {
+                if prio > best_prio || (prio == best_prio && avail < best_avail) {
+                    best_prio = prio;
                     best_avail = avail;
                     picks.clear();
                     picks.push(piece_idx);
-                } else if avail == best_avail && picks.len() < pieces_want {
+                } else if prio == best_prio && avail == best_avail && picks.len() < pieces_want {
                     picks.push(piece_idx);
                 }
-                if best_avail <= exact_min && picks.len() >= pieces_want {
+                if !self.has_custom_priorities
+                    && best_avail <= exact_min
+                    && picks.len() >= pieces_want
+                {
                     break;
                 }
                 offset += 1;
@@ -2154,5 +2251,39 @@ mod tests {
             delta < n as u64,
             "expected early break on exact_min=3, scanned {delta}"
         );
+    }
+
+    #[test]
+    fn custom_piece_priorities_skip_unwanted_prefer_high_and_complete_when_wanted_verified() {
+        let map = dummy_map(4, 16_384, 4 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(4), &map);
+        let full = Bitfield::full(4);
+        picker.on_peer_bitfield(&full);
+        picker.set_piece_priorities(vec![0, 1, 6, 7]);
+        assert!(!picker.is_wanted_complete());
+
+        let now = Instant::now();
+        let r1 = picker.next_requests(1, &full, 1, now);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].index, 3, "maximal priority piece 3 must be picked first");
+
+        let r2 = picker.next_requests(2, &full, 1, now);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].index, 2, "high priority piece 2 must be picked second");
+
+        let r3 = picker.next_requests(3, &full, 1, now);
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].index, 1, "normal priority piece 1 must be picked third");
+
+        // Piece 0 has priority 0 (DoNotDownload), so nothing else is requested.
+        let r4 = picker.next_requests(4, &full, 1, now);
+        assert!(r4.is_empty());
+
+        picker.commit_verified_piece(3);
+        picker.commit_verified_piece(2);
+        assert!(!picker.is_wanted_complete());
+        picker.commit_verified_piece(1);
+        assert!(picker.is_wanted_complete());
+        assert!(!picker.is_complete());
     }
 }

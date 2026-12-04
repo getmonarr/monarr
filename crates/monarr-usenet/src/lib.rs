@@ -343,9 +343,13 @@ impl JobRecord {
                     (fs.completed_segments as f64 / fs.total_segments as f64).min(1.0)
                 };
                 files.push(TransferFile {
+                    index: files.len(),
                     path: save_path.join(name),
                     size_bytes: fs.expected_size,
+                    verified_bytes: ((fs.expected_size as f64) * progress.clamp(0.0, 1.0)).round()
+                        as u64,
                     progress,
+                    priority: monarr_core::TransferFilePriority::Normal,
                 });
             }
         }

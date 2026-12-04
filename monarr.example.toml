@@ -222,6 +222,9 @@ max_size_diff_bytes = 5242880
 dry_run = true
 # When true, refuse dry_run = false overrides via REST or MCP.
 lock_dry_run = false
+# Explicit opt-in for scheduled background pruning (default false = surface proposals for manual approval).
+# Scheduled auto-pruning only executes when auto_prune = true, dry_run = false, and lock_dry_run = false.
+auto_prune = false
 enforce_hnr = true
 check_interval_secs = 3600
 default_min_seed_hours = 72.0

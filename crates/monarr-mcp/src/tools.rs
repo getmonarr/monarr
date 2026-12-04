@@ -9,6 +9,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
                 | "monarr_transfer_limits"
                 | "monarr_transfer_route"
                 | "monarr_transfer_migrate"
+                | "monarr_transfer_bind"
         )
     {
         return "bt";
@@ -56,6 +57,12 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
             | "monarr_config_patch"
             | "monarr_arr_discover"
             | "monarr_arr_port"
+            | "monarr_transition_status"
+            | "monarr_transition_discover"
+            | "monarr_transition_parity"
+            | "monarr_transition_shadow"
+            | "monarr_transition_cutover"
+            | "monarr_transition_rollback"
     ) {
         return "core";
     }
@@ -75,6 +82,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
                 | "monarr_wanted_list"
                 | "monarr_rename_preview"
                 | "monarr_profiles_list"
+                | "monarr_node_priority"
         )
     {
         return "media";
@@ -105,6 +113,9 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_btn_intel"
             | "monarr_crossseed_btn_hashes"
             | "monarr_arr_discover"
+            | "monarr_transition_status"
+            | "monarr_transition_discover"
+            | "monarr_transition_parity"
             | "monarr_indexers_sync"
             | "monarr_library_discover"
             | "monarr_metadata_status"
@@ -159,6 +170,8 @@ fn annotations_for_tool(name: &str) -> Value {
             "monarr_module_toggle"
                 | "monarr_transfer_limits"
                 | "monarr_transfer_route"
+                | "monarr_transfer_bind"
+                | "monarr_node_priority"
                 | "monarr_bt_dials_tune"
                 | "monarr_bt_rl_control"
                 | "monarr_bt_strict_mode"
@@ -209,25 +222,29 @@ fn attach_tool_annotations(tools: &mut [Value]) {
     }
 }
 
+pub fn is_tool_allowed_for_sets(name: &str, toolsets: &[String]) -> bool {
+    let wanted: Vec<String> = toolsets
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return true;
+    }
+    let set = toolset_for_tool(name);
+    wanted.iter().any(|w| w == set)
+}
+
 pub fn tool_definitions_for_sets(toolsets: &[String]) -> Value {
     let mut all = match all_tool_definitions() {
         Value::Array(arr) => arr,
         _ => Vec::new(),
     };
-    if !toolsets.is_empty() {
-        let wanted: Vec<String> = toolsets
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !wanted.is_empty() {
-            all.retain(|t| {
-                t.get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|n| wanted.iter().any(|w| w == toolset_for_tool(n)))
-            });
-        }
-    }
+    all.retain(|t| {
+        t.get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| is_tool_allowed_for_sets(n, toolsets))
+    });
     attach_tool_annotations(&mut all);
     Value::Array(all)
 }
@@ -586,12 +603,51 @@ pub fn all_tool_definitions() -> Value {
     if let Value::Array(bt_ops) = json!([
         {
             "name": "monarr_transfer_inspect",
-            "description": "Inspect live details for a transfer: files, trackers, peers, limits, and BitTorrent flags.",
+            "description": "Inspect live details and bidirectional provenance (bound library items, per-file episode slots, (dev, ino) cross-seed siblings, HnR safety) for a transfer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["info_hash"],
                 "properties": {
                     "info_hash": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_transfer_bind",
+            "description": "Manually bind or remap (info_hash, file_index) torrent file slots to a library catalog item and optional episode/season nodes (locked as manual_override).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["info_hash", "catalog_item_id"],
+                "properties": {
+                    "info_hash": { "type": "string" },
+                    "catalog_item_id": { "type": "string" },
+                    "node_ids": { "type": "array", "items": { "type": "string" } },
+                    "file_index": { "type": "integer", "minimum": 0 },
+                    "catalog_node_id": { "type": "string" },
+                    "slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["file_index"],
+                            "properties": {
+                                "file_index": { "type": "integer", "minimum": 0 },
+                                "catalog_node_id": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "name": "monarr_node_priority",
+            "description": "Set download priority (skip/normal/high/maximal or 0/1/6/7) for a specific library episode or season node across every torrent bound to it.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id", "node_id", "priority"],
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "priority": { "description": "0|1|6|7 or skip|normal|high|maximal" }
                 }
             }
         },
@@ -1265,6 +1321,66 @@ pub fn all_tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "quality": { "type": "string" },
                     "channel_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_transition_status",
+            "description": "Inspect the current zero-config *arr transition session phase, discovery report, parity scorecard, and rollback snapshots.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_transition_discover",
+            "description": "Run read-only multi-source discovery (Docker socket, docker-compose, Unraid XML, local configs, SQLite snapshots, localhost probes) and seal harvested secrets into the AES-256-GCM vault.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "search_roots": { "type": "array", "items": { "type": "string" } },
+                    "compose_files": { "type": "array", "items": { "type": "string" } },
+                    "probe_localhost": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_transition_parity",
+            "description": "Compute the weighted Parity Scorecard comparing discovered upstream *arr stacks against Monarr's imported state, hardlink proof, and strict-whitelist safety.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_transition_shadow",
+            "description": "Apply synthesized shadow config (read_only/dry_run/listen_only), persist native indexers, and run read-only upstream syncs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": true },
+                    "write_config_path": { "type": "string" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_transition_cutover",
+            "description": "Progressively cut over selected domains to active Monarr control, returning stop commands for legacy services and reverse-proxy snippets (dry_run=true by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domains": { "type": "array", "items": { "type": "string" } },
+                    "enable_compat_shims": { "type": "boolean", "default": true },
+                    "migrate_non_whitelist_transfers": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_transition_rollback",
+            "description": "Restore Monarr to a pre-cutover snapshot (shadow/dry_run) and emit legacy restart commands (dry_run=true by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "snapshot_id": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string" }
                 }
             }
         }),

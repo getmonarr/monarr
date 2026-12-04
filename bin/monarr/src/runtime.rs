@@ -1,6 +1,14 @@
 use async_trait::async_trait;
 use monarr_core::config::ArrAppKind;
 #[cfg(any(
+    feature = "media-tv",
+    feature = "media-movies",
+    feature = "media-music",
+    feature = "media-books",
+    feature = "media-subtitles"
+))]
+use monarr_core::CatalogItem;
+#[cfg(any(
     feature = "bt-native",
     feature = "bt-external",
     feature = "usenet",
@@ -26,14 +34,6 @@ use monarr_core::{
     AddTransferRequest, TransferAction, TransferBackend, TransferBackendKind, TransferFilePriority,
     TransferInfo, TransferMigrationRequest, TransferTuningPatch,
 };
-#[cfg(any(
-    feature = "media-tv",
-    feature = "media-movies",
-    feature = "media-music",
-    feature = "media-books",
-    feature = "media-subtitles"
-))]
-use monarr_core::CatalogItem;
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, ModuleRegistry};
 use monarr_storage::StorageEngine;
@@ -104,9 +104,7 @@ use monarr_mcp::McpServer;
     feature = "media-books",
     feature = "media-subtitles"
 ))]
-use monarr_media::{
-    AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager,
-};
+use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
 #[cfg(feature = "mediaserver")]
 use monarr_mediaserver::MediaServerEngine;
 #[cfg(feature = "plex")]
@@ -266,7 +264,10 @@ impl MonarrRuntime {
         if let Ok(Some(val)) = db.get_kv("plex:runtime_config").await {
             if let Ok(saved) = serde_json::from_value::<serde_json::Value>(val) {
                 if cfg.plex.url.is_none() {
-                    cfg.plex.url = saved.get("url").and_then(Value::as_str).map(ToOwned::to_owned);
+                    cfg.plex.url = saved
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
                 }
                 if cfg.plex.machine_id.is_none() {
                     cfg.plex.machine_id = saved
@@ -309,8 +310,12 @@ impl MonarrRuntime {
                 warn!(error = %e, "ignoring invalid persisted runtime:config_overlay");
             }
         }
+        crate::transition::hydrate_vault_secrets_into_config(&db, &vault, &mut cfg).await;
         if cfg.media.opensubtitles_api_key.is_none() {
-            if let Ok(Some(blob)) = db.get_vault_secret_blob("media.opensubtitles_api_key").await {
+            if let Ok(Some(blob)) = db
+                .get_vault_secret_blob("media.opensubtitles_api_key")
+                .await
+            {
                 if let Ok(secret) =
                     vault.open("media.opensubtitles_api_key", &blob.ciphertext, &blob.nonce)
                 {
@@ -525,7 +530,11 @@ impl MonarrRuntime {
 
         let hmac_hex = db
             .get_or_init_kv_string("artwork.hmac_secret", || {
-                format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
             })
             .await
             .unwrap_or_else(|_| "monarr-ephemeral-artwork-hmac-key".to_string());
@@ -651,13 +660,15 @@ impl MonarrRuntime {
                 let parsed: Vec<monarr_core::config::RacerFilterConfig> = db_filters
                     .into_iter()
                     .filter_map(|row| {
-                        serde_json::from_value::<monarr_core::config::RacerFilterConfig>(row.filter_json)
-                            .ok()
-                            .map(|mut fc| {
-                                fc.name = row.name;
-                                fc.enabled = row.enabled;
-                                fc
-                            })
+                        serde_json::from_value::<monarr_core::config::RacerFilterConfig>(
+                            row.filter_json,
+                        )
+                        .ok()
+                        .map(|mut fc| {
+                            fc.name = row.name;
+                            fc.enabled = row.enabled;
+                            fc
+                        })
                     })
                     .collect();
                 if !parsed.is_empty() {
@@ -701,9 +712,13 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "plex")]
-        let plex =
-            PlexEngine::new_with_artwork(&cfg, db.clone(), events.clone(), Arc::clone(&artwork_store))
-                .await?;
+        let plex = PlexEngine::new_with_artwork(
+            &cfg,
+            db.clone(),
+            events.clone(),
+            Arc::clone(&artwork_store),
+        )
+        .await?;
         #[cfg(feature = "plex")]
         registry
             .register(
@@ -1488,7 +1503,9 @@ impl MonarrRuntime {
         ))]
         {
             let stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            runtime.media.set_stream_deferral_flag(Arc::clone(&stream_flag));
+            runtime
+                .media
+                .set_stream_deferral_flag(Arc::clone(&stream_flag));
             let mut rx = defer_events.subscribe();
             let d_cfg = Arc::clone(&runtime.config);
             tokio::spawn(async move {
@@ -1537,9 +1554,7 @@ impl MonarrRuntime {
 
         match runtime.wire_ptp_secret().await {
             Ok(true) => {
-                tracing::info!(
-                    "vault: wired ptp.api_user + ptp.api_key -> ptp-native indexer"
-                );
+                tracing::info!("vault: wired ptp.api_user + ptp.api_key -> ptp-native indexer");
             }
             Ok(false) => {}
             Err(err) => {
@@ -1662,7 +1677,9 @@ impl MonarrRuntime {
                 .set_btn_rpc_client(Some(Arc::clone(&client)))
                 .await;
             #[cfg(feature = "crossseed")]
-            self.crossseed.set_btn_rpc_client(Some(Arc::clone(&client))).await;
+            self.crossseed
+                .set_btn_rpc_client(Some(Arc::clone(&client)))
+                .await;
             #[cfg(not(test))]
             {
                 let warm_client = Arc::clone(&client);
@@ -1775,12 +1792,18 @@ impl MonarrRuntime {
                         continue;
                     }
                 };
-                let api_key = self.open_slot_for_native(&row.id, row.api_key_slot.as_deref()).await;
+                let api_key = self
+                    .open_slot_for_native(&row.id, row.api_key_slot.as_deref())
+                    .await;
                 let api_user = self
                     .open_slot_for_native(&row.id, row.api_user_slot.as_deref())
                     .await;
-                let passkey = self.open_slot_for_native(&row.id, row.passkey_slot.as_deref()).await;
-                let cookie = self.open_slot_for_native(&row.id, row.cookie_slot.as_deref()).await;
+                let passkey = self
+                    .open_slot_for_native(&row.id, row.passkey_slot.as_deref())
+                    .await;
+                let cookie = self
+                    .open_slot_for_native(&row.id, row.cookie_slot.as_deref())
+                    .await;
 
                 let cfg = monarr_core::config::IndexerConfig {
                     id: row.id.clone(),
@@ -1858,7 +1881,7 @@ impl MonarrRuntime {
         roots
     }
 
-    async fn ensure_mutations_allowed(&self, action: &str) -> Result<()> {
+    pub(crate) async fn ensure_mutations_allowed(&self, action: &str) -> Result<()> {
         if self.config.read().await.general.lock_runtime_mutations {
             return Err(MonarrError::Policy(format!(
                 "runtime mutations are locked in config; '{action}' refused"
@@ -2266,7 +2289,8 @@ impl ControlPlane for MonarrRuntime {
                 feature = "media-subtitles"
             ))]
             if patch.get("general").is_some() {
-                self.media.set_mutation_policy(cfg.general.mutation_policy());
+                self.media
+                    .set_mutation_policy(cfg.general.mutation_policy());
             }
             #[cfg(any(
                 feature = "bt-native",
@@ -2374,7 +2398,8 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
-        self.ensure_mutations_allowed("upsert_native_indexer").await?;
+        self.ensure_mutations_allowed("upsert_native_indexer")
+            .await?;
 
         let preset_id = req
             .get("preset_id")
@@ -2397,8 +2422,10 @@ impl ControlPlane for MonarrRuntime {
 
         let kind = match req.get("kind").filter(|v| !v.is_null()) {
             Some(Value::String(s)) => parse_indexer_kind(s)?,
-            Some(other) => serde_json::from_value::<monarr_core::config::IndexerKind>(other.clone())
-                .map_err(|e| MonarrError::Parse(format!("invalid indexer `kind`: {e}")))?,
+            Some(other) => {
+                serde_json::from_value::<monarr_core::config::IndexerKind>(other.clone())
+                    .map_err(|e| MonarrError::Parse(format!("invalid indexer `kind`: {e}")))?
+            }
             None => preset_spec
                 .as_ref()
                 .map(|p| p.kind)
@@ -2449,18 +2476,18 @@ impl ControlPlane for MonarrRuntime {
             .and_then(|v| i32::try_from(v).ok())
             .unwrap_or_else(|| existing.as_ref().map(|r| r.priority).unwrap_or(25));
 
-        let categories: Vec<u32> = if let Some(arr) = req.get("categories").and_then(Value::as_array)
-        {
-            arr.iter()
-                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-                .collect()
-        } else if let Some(ref ex) = existing {
-            ex.categories.clone()
-        } else if let Some(ref p) = preset_spec {
-            p.default_categories.clone()
-        } else {
-            Vec::new()
-        };
+        let categories: Vec<u32> =
+            if let Some(arr) = req.get("categories").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            } else if let Some(ref ex) = existing {
+                ex.categories.clone()
+            } else if let Some(ref p) = preset_spec {
+                p.default_categories.clone()
+            } else {
+                Vec::new()
+            };
 
         let requests_per_minute = req
             .get("requests_per_minute")
@@ -2471,7 +2498,12 @@ impl ControlPlane for MonarrRuntime {
                 existing
                     .as_ref()
                     .map(|r| r.requests_per_minute)
-                    .or_else(|| preset_spec.as_ref().map(|p| p.default_rpm).filter(|&v| v > 0))
+                    .or_else(|| {
+                        preset_spec
+                            .as_ref()
+                            .map(|p| p.default_rpm)
+                            .filter(|&v| v > 0)
+                    })
                     .unwrap_or(10)
             });
         let burst = req
@@ -2483,7 +2515,12 @@ impl ControlPlane for MonarrRuntime {
                 existing
                     .as_ref()
                     .map(|r| r.burst)
-                    .or_else(|| preset_spec.as_ref().map(|p| p.default_burst).filter(|&v| v > 0))
+                    .or_else(|| {
+                        preset_spec
+                            .as_ref()
+                            .map(|p| p.default_burst)
+                            .filter(|&v| v > 0)
+                    })
                     .unwrap_or(3)
             });
         let max_queries_per_hour = match req.get("max_queries_per_hour") {
@@ -2677,7 +2714,8 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn delete_native_indexer(&self, id: &str) -> Result<Value> {
-        self.ensure_mutations_allowed("delete_native_indexer").await?;
+        self.ensure_mutations_allowed("delete_native_indexer")
+            .await?;
         let id = validate_secret_key(id)?;
         let existing = self.db.get_native_indexer(&id).await?;
         let deleted = self.db.delete_native_indexer(&id).await?;
@@ -2766,7 +2804,21 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
         let detail = self.transfers.inspect_transfer(info_hash).await?;
-        serde_json::to_value(detail).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut val =
+            serde_json::to_value(&detail).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        #[cfg(any(
+            feature = "media-tv",
+            feature = "media-movies",
+            feature = "media-music",
+            feature = "media-books",
+            feature = "media-subtitles"
+        ))]
+        if let Some(obj) = val.as_object_mut() {
+            if let Ok(prov) = self.media.provenance_for_transfer(info_hash, &detail).await {
+                obj.insert("provenance".to_string(), prov);
+            }
+        }
+        Ok(val)
     }
 
     #[cfg(any(
@@ -3187,10 +3239,7 @@ impl ControlPlane for MonarrRuntime {
         let (arr_sync, qb_urls, qb_ids, has_qbit, plex_url, has_plex) = {
             let cfg = self.config.read().await;
             let eff_plex = cfg.effective_plex_config();
-            let plex_ok = eff_plex
-                .url
-                .as_ref()
-                .is_some_and(|u| !u.trim().is_empty())
+            let plex_ok = eff_plex.url.as_ref().is_some_and(|u| !u.trim().is_empty())
                 && eff_plex.token.as_ref().is_some_and(|t| !t.is_empty());
             let mut qb_urls = Vec::new();
             let mut qb_ids = Vec::new();
@@ -3238,9 +3287,7 @@ impl ControlPlane for MonarrRuntime {
             .client_versions()
             .await
             .into_iter()
-            .find(|c| {
-                c.backend == monarr_core::TransferBackendKind::Qbittorrent && c.reachable
-            });
+            .find(|c| c.backend == monarr_core::TransferBackendKind::Qbittorrent && c.reachable);
         #[cfg(not(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -3716,13 +3763,32 @@ impl ControlPlane for MonarrRuntime {
         dry_run: Option<bool>,
         policy: Option<DeletePolicy>,
     ) -> Result<Value> {
+        self.guardian_prune_selected(dry_run, policy, None).await
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_prune_selected(
+        &self,
+        dry_run: Option<bool>,
+        policy: Option<DeletePolicy>,
+        info_hashes: Option<Vec<String>>,
+    ) -> Result<Value> {
         let cfg_dry_run = self.config.read().await.guardian.dry_run;
         let effective_dry_run = dry_run.unwrap_or(cfg_dry_run);
         if !effective_dry_run {
             self.ensure_mutations_allowed("guardian_prune").await?;
         }
-        let rep = self.guardian.prune(dry_run, policy).await?;
+        let rep = self
+            .guardian
+            .prune_selected(dry_run, policy, info_hashes.as_deref())
+            .await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_history(&self, limit: usize) -> Result<Value> {
+        let entries = self.guardian.recent_audit_log(limit).await?;
+        Ok(serde_json::json!({ "entries": entries }))
     }
 
     #[cfg(feature = "guardian")]
@@ -3849,10 +3915,16 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
         let prov = self.media.provenance_for_item(item_id).await?;
-        let mut val = serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let mut val =
+            serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
         #[cfg(feature = "plex")]
         if let Some(obj) = val.as_object_mut() {
-            let plex_item = self.db.get_plex_item_for_catalog(item_id).await.ok().flatten();
+            let plex_item = self
+                .db
+                .get_plex_item_for_catalog(item_id)
+                .await
+                .ok()
+                .flatten();
             let snap = self.plex.status_snapshot().await;
             let machine_id = match snap.health {
                 monarr_plex::PlexHealth::Connected { machine_id, .. } => Some(machine_id),
@@ -3881,6 +3953,87 @@ impl ControlPlane for MonarrRuntime {
             obj.insert("plex".to_string(), plex_obj);
         }
         Ok(val)
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn bind_transfer_files(&self, info_hash: &str, req: Value) -> Result<Value> {
+        let item_id = req
+            .get("catalog_item_id")
+            .or_else(|| req.get("item_id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MonarrError::Parse("missing 'catalog_item_id'".into()))?;
+        self.ensure_item_mutations_allowed(item_id, "bind_transfer_files")
+            .await?;
+        let node_ids: Vec<String> = req
+            .get("node_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut slots: Vec<(usize, Option<String>)> = req
+            .get("slots")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        let idx = entry.get("file_index").and_then(|v| v.as_u64())? as usize;
+                        let nid = entry
+                            .get("catalog_node_id")
+                            .or_else(|| entry.get("node_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        Some((idx, nid))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if slots.is_empty() {
+            if let Some(idx) = req.get("file_index").and_then(|v| v.as_u64()) {
+                let nid = req
+                    .get("catalog_node_id")
+                    .or_else(|| req.get("node_id"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                slots.push((idx as usize, nid));
+            }
+        }
+        self.media
+            .bind_transfer_files(info_hash, item_id, slots, node_ids)
+            .await
+    }
+
+    #[cfg(any(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-music",
+        feature = "media-books",
+        feature = "media-subtitles"
+    ))]
+    async fn set_library_node_priority(
+        &self,
+        item_id: &str,
+        node_id: &str,
+        priority: u8,
+    ) -> Result<Value> {
+        self.ensure_item_mutations_allowed(item_id, "set_library_node_priority")
+            .await?;
+        let prio = TransferFilePriority::from_u8(priority).ok_or_else(|| {
+            MonarrError::Config(format!(
+                "invalid file priority {priority}; expected 0 (skip), 1 (normal), 6 (high), or 7 (maximal)"
+            ))
+        })?;
+        self.media
+            .set_node_file_priority(item_id, node_id, prio)
+            .await
     }
 
     #[cfg(any(
@@ -4123,7 +4276,8 @@ impl ControlPlane for MonarrRuntime {
                 .unwrap_or_default()
         };
         let execution_plan = engine.build_execution_plan(&rep, &allowed_categories);
-        let mut val = serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let mut val =
+            serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert(
                 "execution_plan".to_string(),
@@ -4168,7 +4322,8 @@ impl ControlPlane for MonarrRuntime {
     async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
         let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
         if dry_run == Some(false) {
-            self.ensure_mutations_allowed("execute_transcode_job").await?;
+            self.ensure_mutations_allowed("execute_transcode_job")
+                .await?;
         }
         let job: monarr_core::TranscodeJob = if req.get("source_path").is_some() {
             serde_json::from_value(req)
@@ -4184,9 +4339,10 @@ impl ControlPlane for MonarrRuntime {
             let mf_id = row.media_file_id.clone().ok_or_else(|| {
                 MonarrError::Parse(format!("transcode job '{job_id}' missing media_file_id"))
             })?;
-            let mf = self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
-                MonarrError::NotFound(format!("media file '{mf_id}' not found"))
-            })?;
+            let mf =
+                self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
+                    MonarrError::NotFound(format!("media file '{mf_id}' not found"))
+                })?;
             monarr_core::TranscodeJob {
                 id: row.id,
                 media_file_id: mf.id,
@@ -4205,7 +4361,10 @@ impl ControlPlane for MonarrRuntime {
                 "execute_transcode_job requires either full TranscodeJob or 'job_id'".to_string(),
             ));
         };
-        let outcome = self.tdarr.execute_transcode_job(&job, None, dry_run).await?;
+        let outcome = self
+            .tdarr
+            .execute_transcode_job(&job, None, dry_run)
+            .await?;
         serde_json::to_value(outcome).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -4289,7 +4448,8 @@ impl ControlPlane for MonarrRuntime {
             dry_run.unwrap_or(cfg.arr.collections.dry_run)
         };
         if !effective_dry_run {
-            self.ensure_mutations_allowed("sync_collections_to_plex").await?;
+            self.ensure_mutations_allowed("sync_collections_to_plex")
+                .await?;
         }
         let (plex_url, plex_token, section_id) = {
             let cfg = self.config.read().await;
@@ -4309,16 +4469,25 @@ impl ControlPlane for MonarrRuntime {
                 })
                 .filter(|(u, t)| !u.is_empty() && !t.is_empty())
                 .ok_or_else(|| {
-                    MonarrError::Config("Plex URL and token must be configured to sync collections".into())
+                    MonarrError::Config(
+                        "Plex URL and token must be configured to sync collections".into(),
+                    )
                 })?;
             let section_id = req
                 .get("section_id")
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok())
-                .or_else(|| cfg.media.resolved_plex_movie_section_ids().into_iter().next())
+                .or_else(|| {
+                    cfg.media
+                        .resolved_plex_movie_section_ids()
+                        .into_iter()
+                        .next()
+                })
                 .or_else(|| cfg.media.resolved_plex_tv_section_ids().into_iter().next())
                 .ok_or_else(|| {
-                    MonarrError::Config("No Plex section_id provided or configured in [media]".into())
+                    MonarrError::Config(
+                        "No Plex section_id provided or configured in [media]".into(),
+                    )
                 })?;
             (plex_url, plex_token, section_id)
         };
@@ -4906,11 +5075,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn blocklist_remove(&self, id: &str) -> Result<Value> {
-        let entry = self
-            .db
-            .get_blocklist_entry(id)
-            .await
-            .unwrap_or_default();
+        let entry = self.db.get_blocklist_entry(id).await.unwrap_or_default();
         if let Some(item_id) = entry.and_then(|e| e.catalog_item_id) {
             self.ensure_item_mutations_allowed(&item_id, "blocklist_remove")
                 .await?;
@@ -5746,7 +5911,8 @@ impl ControlPlane for MonarrRuntime {
             None => self.config.read().await.media.movie_automation_dry_run,
         };
         if !effective_dry {
-            self.ensure_movie_mutations_allowed("movie_rss_sync").await?;
+            self.ensure_movie_mutations_allowed("movie_rss_sync")
+                .await?;
         }
         let rep = self.media.run_movie_rss_sync_cycle(dry_run).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -5862,11 +6028,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "media-books",
         feature = "media-subtitles"
     ))]
-    async fn manual_import_preview(
-        &self,
-        folder: &str,
-        kind: Option<MediaKind>,
-    ) -> Result<Value> {
+    async fn manual_import_preview(&self, folder: &str, kind: Option<MediaKind>) -> Result<Value> {
         self.media
             .manual_import_preview(std::path::Path::new(folder), kind)
             .await
@@ -5888,8 +6050,9 @@ impl ControlPlane for MonarrRuntime {
                 .cloned()
                 .unwrap_or_else(|| json!([]))
         };
-        let items: Vec<monarr_media::ManualImportExecuteItem> = serde_json::from_value(items_val)
-            .map_err(|e| MonarrError::Parse(format!("invalid manual import payload: {e}")))?;
+        let items: Vec<monarr_media::ManualImportExecuteItem> =
+            serde_json::from_value(items_val)
+                .map_err(|e| MonarrError::Parse(format!("invalid manual import payload: {e}")))?;
         let mut checked_items = std::collections::HashSet::new();
         for item in &items {
             if !checked_items.insert(item.catalog_item_id.clone()) {
@@ -5945,7 +6108,9 @@ impl ControlPlane for MonarrRuntime {
         tmdb_id: Option<u64>,
         imdb_id: Option<&str>,
     ) -> Result<Value> {
-        self.media.radarr_compat_lookup(term, tmdb_id, imdb_id).await
+        self.media
+            .radarr_compat_lookup(term, tmdb_id, imdb_id)
+            .await
     }
 
     #[cfg(feature = "media-movies")]
@@ -5992,7 +6157,9 @@ impl ControlPlane for MonarrRuntime {
         movie_id: Option<u64>,
         file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
-        self.media.radarr_compat_movie_files(movie_id, file_ids).await
+        self.media
+            .radarr_compat_movie_files(movie_id, file_ids)
+            .await
     }
 
     #[cfg(feature = "media-movies")]
@@ -6040,7 +6207,9 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
-        self.media.arr_compat_quality_profiles(MediaKind::Movie).await
+        self.media
+            .arr_compat_quality_profiles(MediaKind::Movie)
+            .await
     }
 
     #[cfg(feature = "media-movies")]
@@ -6432,7 +6601,10 @@ impl ControlPlane for MonarrRuntime {
             .tvdb_api_key
             .as_ref()
             .is_some_and(|s| !s.expose_secret().trim().is_empty());
-        let sidecar_policy = match (cfg.media.artwork_sidecar_read, cfg.media.artwork_sidecar_write) {
+        let sidecar_policy = match (
+            cfg.media.artwork_sidecar_read,
+            cfg.media.artwork_sidecar_write,
+        ) {
             (true, true) => "read_write",
             (true, false) => "read_only",
             (false, true) => "write_only",
@@ -7145,8 +7317,10 @@ impl ControlPlane for MonarrRuntime {
             let mut cfg = self.config.write().await;
             cfg.media.opensubtitles_api_key = Some(secret);
             #[cfg(feature = "media-subtitles")]
-            self.bazarr
-                .update_config(cfg.media.subtitle_languages.clone(), Some(raw_value.to_string()));
+            self.bazarr.update_config(
+                cfg.media.subtitle_languages.clone(),
+                Some(raw_value.to_string()),
+            );
             true
         } else {
             false
@@ -7240,76 +7414,77 @@ impl ControlPlane for MonarrRuntime {
     async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
         let mut shown = self.load_shown_vault_slots().await;
         let prev_hidden = self.load_hidden_vault_slots().await;
-        let mut hidden: Vec<String> = if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let raw = item.as_str().ok_or_else(|| {
-                    MonarrError::Parse("hidden entries must be strings".into())
-                })?;
-                out.push(validate_secret_key(raw)?);
-            }
-            if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
-                let mut explicit_shown = Vec::with_capacity(shown_arr.len());
-                for item in shown_arr {
+        let mut hidden: Vec<String> =
+            if let Some(arr) = req.get("hidden").and_then(Value::as_array) {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
                     let raw = item.as_str().ok_or_else(|| {
-                        MonarrError::Parse("shown entries must be strings".into())
+                        MonarrError::Parse("hidden entries must be strings".into())
                     })?;
-                    explicit_shown.push(validate_secret_key(raw)?);
+                    out.push(validate_secret_key(raw)?);
                 }
-                shown = explicit_shown;
-            } else {
-                for id in &prev_hidden {
-                    if !out.contains(id) {
-                        shown.push(id.clone());
+                if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
+                    let mut explicit_shown = Vec::with_capacity(shown_arr.len());
+                    for item in shown_arr {
+                        let raw = item.as_str().ok_or_else(|| {
+                            MonarrError::Parse("shown entries must be strings".into())
+                        })?;
+                        explicit_shown.push(validate_secret_key(raw)?);
                     }
-                }
-            }
-            shown.retain(|id| !out.contains(id));
-            out
-        } else if let Some(action) = req.get("action").and_then(Value::as_str) {
-            let mut current = prev_hidden;
-            match action {
-                "hide" => {
-                    let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
-                        MonarrError::Parse("missing `id` for action=hide".into())
-                    })?;
-                    let target = validate_secret_key(raw)?;
-                    current.push(target.clone());
-                    shown.retain(|item| item != &target);
-                }
-                "show" => {
-                    let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
-                        MonarrError::Parse("missing `id` for action=show".into())
-                    })?;
-                    let target = validate_secret_key(raw)?;
-                    current.retain(|item| item != &target);
-                    shown.push(target);
-                }
-                "reset" => {
-                    current.clear();
-                    if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
-                        let mut explicit_shown = Vec::with_capacity(shown_arr.len());
-                        for item in shown_arr {
-                            let raw = item.as_str().ok_or_else(|| {
-                                MonarrError::Parse("shown entries must be strings".into())
-                            })?;
-                            explicit_shown.push(validate_secret_key(raw)?);
+                    shown = explicit_shown;
+                } else {
+                    for id in &prev_hidden {
+                        if !out.contains(id) {
+                            shown.push(id.clone());
                         }
-                        shown = explicit_shown;
                     }
                 }
-                other => {
-                    return Err(MonarrError::Parse(format!(
+                shown.retain(|id| !out.contains(id));
+                out
+            } else if let Some(action) = req.get("action").and_then(Value::as_str) {
+                let mut current = prev_hidden;
+                match action {
+                    "hide" => {
+                        let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
+                            MonarrError::Parse("missing `id` for action=hide".into())
+                        })?;
+                        let target = validate_secret_key(raw)?;
+                        current.push(target.clone());
+                        shown.retain(|item| item != &target);
+                    }
+                    "show" => {
+                        let raw = req.get("id").and_then(Value::as_str).ok_or_else(|| {
+                            MonarrError::Parse("missing `id` for action=show".into())
+                        })?;
+                        let target = validate_secret_key(raw)?;
+                        current.retain(|item| item != &target);
+                        shown.push(target);
+                    }
+                    "reset" => {
+                        current.clear();
+                        if let Some(shown_arr) = req.get("shown").and_then(Value::as_array) {
+                            let mut explicit_shown = Vec::with_capacity(shown_arr.len());
+                            for item in shown_arr {
+                                let raw = item.as_str().ok_or_else(|| {
+                                    MonarrError::Parse("shown entries must be strings".into())
+                                })?;
+                                explicit_shown.push(validate_secret_key(raw)?);
+                            }
+                            shown = explicit_shown;
+                        }
+                    }
+                    other => {
+                        return Err(MonarrError::Parse(format!(
                         "unsupported visibility action '{other}': expected hide, show, or reset"
                     )));
+                    }
                 }
-            }
-            current
-        } else {
-            return Err(MonarrError::Parse(
-                "expected `hidden` array or `action` in visibility request".into(),
-            ));
-        };
+                current
+            } else {
+                return Err(MonarrError::Parse(
+                    "expected `hidden` array or `action` in visibility request".into(),
+                ));
+            };
 
         hidden.sort();
         hidden.dedup();
@@ -7734,24 +7909,29 @@ impl ControlPlane for MonarrRuntime {
             dedicated_plex_configured || media_plex_configured || effective_plex_configured;
         let plex_tv_sections_count = cfg.media.resolved_plex_tv_section_ids().len();
         let plex_movie_sections_count = cfg.media.resolved_plex_movie_section_ids().len();
-        let configured_media_roots: Vec<std::path::PathBuf> =
-            if !cfg.storage.media_roots.is_empty() {
-                cfg.storage.media_roots.clone()
-            } else if !cfg.media.discovery_roots.is_empty() {
-                cfg.media.discovery_roots.clone()
-            } else {
-                vec![cfg.media.tv_root.clone(), cfg.media.movie_root.clone()]
-            };
+        let configured_media_roots: Vec<std::path::PathBuf> = if !cfg.storage.media_roots.is_empty()
+        {
+            cfg.storage.media_roots.clone()
+        } else if !cfg.media.discovery_roots.is_empty() {
+            cfg.media.discovery_roots.clone()
+        } else {
+            vec![cfg.media.tv_root.clone(), cfg.media.movie_root.clone()]
+        };
         let plex_mappings_count = cfg.plex.path_mappings.len();
         let mapping_checks: Vec<(String, String)> = cfg
             .plex
             .path_mappings
             .iter()
-            .map(|m| (m.monarr_prefix.trim().to_string(), m.plex_prefix.trim().to_string()))
+            .map(|m| {
+                (
+                    m.monarr_prefix.trim().to_string(),
+                    m.plex_prefix.trim().to_string(),
+                )
+            })
             .collect();
         let (media_roots_exist, plex_mappings_valid) = tokio::task::spawn_blocking(move || {
-            let roots_ok =
-                !configured_media_roots.is_empty() && configured_media_roots.iter().all(|p| p.exists());
+            let roots_ok = !configured_media_roots.is_empty()
+                && configured_media_roots.iter().all(|p| p.exists());
             let mappings_ok = mapping_checks.iter().all(|(monarr_p, plex_p)| {
                 !monarr_p.is_empty()
                     && !plex_p.is_empty()
@@ -7774,7 +7954,8 @@ impl ControlPlane for MonarrRuntime {
         let tv_canary_count = cfg.media.tv_canary_item_ids.len();
         let movie_canary_count = cfg.media.movie_canary_item_ids.len();
         let guardian_locked = cfg.guardian.dry_run || cfg.guardian.lock_dry_run;
-        let bt_strict_mode = format!("{:?}", cfg.bt_native.private_tracker_mode).to_ascii_lowercase();
+        let bt_strict_mode =
+            format!("{:?}", cfg.bt_native.private_tracker_mode).to_ascii_lowercase();
         let rss_mib = read_linux_rss_mib();
 
         let mut checks = Vec::new();
@@ -7925,10 +8106,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_scan(&self, req: Value) -> Result<Value> {
-        let dry_run = req
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         if !dry_run {
             self.ensure_mutations_allowed("plex_scan").await?;
         }
@@ -7948,9 +8126,9 @@ impl ControlPlane for MonarrRuntime {
     async fn plex_test(&self, req: Value) -> Result<Value> {
         let url = req.get("url").and_then(Value::as_str);
         let token = req.get("token").and_then(Value::as_str);
-        let mappings = req
-            .get("path_mappings")
-            .and_then(|v| serde_json::from_value::<Vec<monarr_core::PlexPathMapping>>(v.clone()).ok());
+        let mappings = req.get("path_mappings").and_then(|v| {
+            serde_json::from_value::<Vec<monarr_core::PlexPathMapping>>(v.clone()).ok()
+        });
         self.plex
             .test_connection_and_mappings(url, token, mappings)
             .await
@@ -7982,12 +8160,7 @@ impl ControlPlane for MonarrRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        check
-                            .servers
-                            .iter()
-                            .find_map(|s| s.recommended_url.clone())
-                    });
+                    .or_else(|| check.servers.iter().find_map(|s| s.recommended_url.clone()));
                 let machine_id = check
                     .servers
                     .iter()
@@ -8154,14 +8327,13 @@ impl ControlPlane for MonarrRuntime {
             self.artwork_enrichment_cache.invalidate();
             return serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()));
         }
-        let kind = req
-            .get("kind")
-            .and_then(Value::as_str)
-            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+        let kind = req.get("kind").and_then(Value::as_str).and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
                 "tv" | "series" => Some(MediaKind::Tv),
                 "movie" | "movies" => Some(MediaKind::Movie),
                 _ => None,
-            });
+            }
+        });
         let missing_only = req
             .get("missing_only")
             .and_then(Value::as_bool)
@@ -8200,10 +8372,7 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("artwork_pin").await?;
-        let kind = req
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("poster");
+        let kind = req.get("kind").and_then(Value::as_str).unwrap_or("poster");
         let season = req
             .get("season")
             .and_then(Value::as_i64)
@@ -8214,10 +8383,7 @@ impl ControlPlane for MonarrRuntime {
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or("custom");
-        let source_ref = req
-            .get("source_ref")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let source_ref = req.get("source_ref").and_then(Value::as_str).unwrap_or("");
         let res = self
             .media
             .artwork_pin(item_id, kind, source, source_ref, season, unpin)
@@ -8250,37 +8416,37 @@ impl ControlPlane for MonarrRuntime {
                 "invalid or expired artwork signature".into(),
             ));
         }
-        let artwork_mode = self.config.read().await.effective_plex_config().artwork_mode;
+        let artwork_mode = self
+            .config
+            .read()
+            .await
+            .effective_plex_config()
+            .artwork_mode;
         let prefer_plex = artwork_mode.eq_ignore_ascii_case("prefer_plex");
         let allow_plex = !artwork_mode.eq_ignore_ascii_case("off") || source == Some("plex");
         let kind_owned = kind.to_string();
         let item_owned = item_id.to_string();
         self.media
-            .fetch_unified_artwork_bytes(
-                item_id,
-                kind,
-                season,
-                source,
-                prefer_plex,
-                move || {
-                    let kind_s = kind_owned.clone();
-                    let item_s = item_owned.clone();
-                    async move {
-                        if !allow_plex {
-                            return Err(MonarrError::NotFound("Plex artwork disabled".into()));
-                        }
-                        #[cfg(feature = "plex")]
-                        {
-                            self.plex.get_signed_artwork_bytes_for(&item_s, &kind_s).await
-                        }
-                        #[cfg(not(feature = "plex"))]
-                        {
-                            let _ = (kind_s, item_s);
-                            Err(MonarrError::ModuleUnavailable("plex".into()))
-                        }
+            .fetch_unified_artwork_bytes(item_id, kind, season, source, prefer_plex, move || {
+                let kind_s = kind_owned.clone();
+                let item_s = item_owned.clone();
+                async move {
+                    if !allow_plex {
+                        return Err(MonarrError::NotFound("Plex artwork disabled".into()));
                     }
-                },
-            )
+                    #[cfg(feature = "plex")]
+                    {
+                        self.plex
+                            .get_signed_artwork_bytes_for(&item_s, &kind_s)
+                            .await
+                    }
+                    #[cfg(not(feature = "plex"))]
+                    {
+                        let _ = (kind_s, item_s);
+                        Err(MonarrError::ModuleUnavailable("plex".into()))
+                    }
+                }
+            })
             .await
     }
 
@@ -8297,6 +8463,31 @@ impl ControlPlane for MonarrRuntime {
         self.artwork_enrichment_cache
             .store_if_gen(expected_gen, val.clone());
         Ok(val)
+    }
+
+    async fn transition_status(&self) -> Result<Value> {
+        self.transition_status_impl().await
+    }
+    async fn transition_discover(&self, req: Value) -> Result<Value> {
+        self.transition_discover_impl(req).await
+    }
+    async fn transition_submit_secrets(&self, req: Value) -> Result<Value> {
+        self.transition_submit_secrets_impl(req).await
+    }
+    async fn transition_shadow_sync(&self, req: Value) -> Result<Value> {
+        self.transition_shadow_sync_impl(req).await
+    }
+    async fn transition_parity(&self) -> Result<Value> {
+        self.transition_parity_impl().await
+    }
+    async fn transition_cutover(&self, req: Value) -> Result<Value> {
+        self.transition_cutover_impl(req).await
+    }
+    async fn transition_rollback(&self, req: Value) -> Result<Value> {
+        self.transition_rollback_impl(req).await
+    }
+    async fn transition_artifacts(&self) -> Result<Value> {
+        self.transition_artifacts_impl().await
     }
 }
 
@@ -8351,50 +8542,51 @@ impl MonarrRuntime {
             let cid = it.id;
             let px_opt = plex_map.get(&cid);
 
-            let resolve_slot = |kind: &str, meta_key: &str| -> (Option<String>, Option<String>, bool) {
-                let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
-                let px_has = px_opt.is_some_and(|p| {
-                    if kind == "fanart" {
-                        p.art_path.as_deref().is_some_and(|s| !s.is_empty())
-                    } else {
-                        p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
-                    }
-                });
-                let meta_has = it
-                    .metadata_json
-                    .get(meta_key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
+            let resolve_slot =
+                |kind: &str, meta_key: &str| -> (Option<String>, Option<String>, bool) {
+                    let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
+                    let px_has = px_opt.is_some_and(|p| {
+                        if kind == "fanart" {
+                            p.art_path.as_deref().is_some_and(|s| !s.is_empty())
+                        } else {
+                            p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
+                        }
+                    });
+                    let meta_has = it
+                        .metadata_json
+                        .get(meta_key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
 
-                if let Some(row) = row_opt {
-                    if row.pinned {
+                    if let Some(row) = row_opt {
+                        if row.pinned {
+                            let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                            return (Some(signed), Some(row.source.clone()), true);
+                        }
+                        if plex_mode == "prefer_plex" && px_has {
+                            let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                            return (Some(signed), Some("plex".to_string()), false);
+                        }
+                        if row.source == "plex" && plex_mode == "off" && !meta_has {
+                            return (None, None, false);
+                        }
                         let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        return (Some(signed), Some(row.source.clone()), true);
+                        return (Some(signed), Some(row.source.clone()), false);
                     }
                     if plex_mode == "prefer_plex" && px_has {
                         let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
                         return (Some(signed), Some("plex".to_string()), false);
                     }
-                    if row.source == "plex" && plex_mode == "off" && !meta_has {
-                        return (None, None, false);
+                    if meta_has {
+                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                        return (Some(signed), Some("native".to_string()), false);
                     }
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some(row.source.clone()), false);
-                }
-                if plex_mode == "prefer_plex" && px_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("plex".to_string()), false);
-                }
-                if meta_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("native".to_string()), false);
-                }
-                if plex_mode != "off" && px_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("plex".to_string()), false);
-                }
-                (None, None, false)
-            };
+                    if plex_mode != "off" && px_has {
+                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                        return (Some(signed), Some("plex".to_string()), false);
+                    }
+                    (None, None, false)
+                };
 
             let (signed_poster, poster_src, poster_pinned) = resolve_slot("poster", "poster_url");
             let (signed_fanart, fanart_src, fanart_pinned) = resolve_slot("fanart", "fanart_url");
@@ -8787,24 +8979,20 @@ impl MonarrRuntime {
                     })),
                 }
             }
-            "btn.api_key"
-            | "ptp.api_user"
-            | "ptp.api_key"
-            | "hdbits.username"
-            | "hdbits.passkey"
-            | "bhd.api_key"
-            | "bhd.rss_key"
-            | "filelist.username"
-            | "filelist.passkey" => Ok(self
-                .verify_indexer_secret_live(key)
-                .await?
-                .unwrap_or_else(|| {
-                    json!({
-                        "ok": false,
-                        "supported": false,
-                        "error": format!("Live verification is not supported for `{key}`.")
-                    })
-                })),
+            "btn.api_key" | "ptp.api_user" | "ptp.api_key" | "hdbits.username"
+            | "hdbits.passkey" | "bhd.api_key" | "bhd.rss_key" | "filelist.username"
+            | "filelist.passkey" => {
+                Ok(self
+                    .verify_indexer_secret_live(key)
+                    .await?
+                    .unwrap_or_else(|| {
+                        json!({
+                            "ok": false,
+                            "supported": false,
+                            "error": format!("Live verification is not supported for `{key}`.")
+                        })
+                    }))
+            }
             _ => Ok(json!({
                 "ok": false,
                 "supported": false,
@@ -8883,10 +9071,9 @@ impl MonarrRuntime {
                             )
                             .await
                             {
-                                Ok(info) => Ok(Some(format_verify_ok(
-                                    "HDBits credentials verified",
-                                    info,
-                                ))),
+                                Ok(info) => {
+                                    Ok(Some(format_verify_ok("HDBits credentials verified", info)))
+                                }
                                 Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
                             }
                         }
@@ -8900,22 +9087,20 @@ impl MonarrRuntime {
                     let api_key = self.open_vault_secret_opt("bhd.api_key").await?;
                     let rss_key = self.open_vault_secret_opt("bhd.rss_key").await?;
                     match api_key {
-                        Some(k) => {
-                            match monarr_indexers::bhd::BeyondHdAdapter::verify_credentials(
-                                &self.http_client_no_proxy,
-                                k.expose_secret(),
-                                rss_key.as_ref().map(|s| s.expose_secret()),
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(info) => Ok(Some(format_verify_ok(
-                                    "BeyondHD credentials verified",
-                                    info,
-                                ))),
-                                Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
-                            }
-                        }
+                        Some(k) => match monarr_indexers::bhd::BeyondHdAdapter::verify_credentials(
+                            &self.http_client_no_proxy,
+                            k.expose_secret(),
+                            rss_key.as_ref().map(|s| s.expose_secret()),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(info) => Ok(Some(format_verify_ok(
+                                "BeyondHD credentials verified",
+                                info,
+                            ))),
+                            Err(e) => Ok(Some(json!({ "ok": false, "error": e.to_string() }))),
+                        },
                         None => Ok(Some(json!({
                             "ok": false,
                             "error": "Save `bhd.api_key` to verify live."
@@ -8976,7 +9161,12 @@ impl MonarrRuntime {
         if let Some(prev) = existing_slot.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(Some(prev.to_string()));
         }
-        if self.db.get_vault_secret_blob(canonical_slot).await?.is_some() {
+        if self
+            .db
+            .get_vault_secret_blob(canonical_slot)
+            .await?
+            .is_some()
+        {
             return Ok(Some(canonical_slot.to_string()));
         }
         Ok(None)
@@ -9409,11 +9599,19 @@ impl RequestCatalogProvisioner for MediaRequestProvisioner {
         };
         let mut hints = monarr_media::metadata::AddItemMetadataHints::default();
         if let Some(ext) = req.external_id.as_deref().map(str::trim) {
-            if let Some(id) = ext.strip_prefix("tmdb:").and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(id) = ext
+                .strip_prefix("tmdb:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 hints.tmdb_id = Some(id);
-            } else if let Some(id) = ext.strip_prefix("tvdb:").and_then(|s| s.parse::<u64>().ok()) {
+            } else if let Some(id) = ext
+                .strip_prefix("tvdb:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 hints.tvdb_id = Some(id);
-            } else if let Some(id) = ext.strip_prefix("tvmaze:").and_then(|s| s.parse::<u64>().ok())
+            } else if let Some(id) = ext
+                .strip_prefix("tvmaze:")
+                .and_then(|s| s.parse::<u64>().ok())
             {
                 hints.tvmaze_id = Some(id);
             } else if let Some(id) = ext.strip_prefix("imdb:") {
@@ -9471,7 +9669,7 @@ fn is_secret_config_key(key: &str) -> bool {
     )
 }
 
-fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
+pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
     match val {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
@@ -9487,12 +9685,14 @@ fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_config_patch_for_overlay).collect()),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(sanitize_config_patch_for_overlay).collect())
+        }
         other => other.clone(),
     }
 }
 
-fn merge_json_overlay(target: &mut Value, patch: &Value) {
+pub(crate) fn merge_json_overlay(target: &mut Value, patch: &Value) {
     match (target, patch) {
         (Value::Object(t_map), Value::Object(p_map)) => {
             for (k, v) in p_map {
@@ -9628,7 +9828,10 @@ fn canonical_slots_for_indexer(
                 slots.passkey = "hdbits.passkey".to_string();
             }
             IndexerKind::BeyondHd
-                if matches!(id_lower.as_str(), "bhd" | "beyondhd" | "beyond_hd" | "beyond-hd") =>
+                if matches!(
+                    id_lower.as_str(),
+                    "bhd" | "beyondhd" | "beyond_hd" | "beyond-hd"
+                ) =>
             {
                 slots.api_key = "bhd.api_key".to_string();
                 slots.passkey = "bhd.rss_key".to_string();
@@ -9882,19 +10085,16 @@ mod tests {
             .await
             .expect("set ptp.api_user");
         assert_eq!(res1["verify_result"]["ok"], false);
-        assert!(
-            res1["verify_result"]["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Save both `ptp.api_user` and `ptp.api_key` to verify live.")
-        );
-        assert!(
-            !rt.indexers
-                .list_status()
-                .await
-                .iter()
-                .any(|s| s.id == "ptp-native")
-        );
+        assert!(res1["verify_result"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Save both `ptp.api_user` and `ptp.api_key` to verify live."));
+        assert!(!rt
+            .indexers
+            .list_status()
+            .await
+            .iter()
+            .any(|s| s.id == "ptp-native"));
 
         let res2 = rt
             .secrets_set(
@@ -9917,13 +10117,12 @@ mod tests {
         rt.secrets_delete("ptp.api_key")
             .await
             .expect("delete ptp.api_key");
-        assert!(
-            !rt.indexers
-                .list_status()
-                .await
-                .iter()
-                .any(|s| s.id == "ptp-native")
-        );
+        assert!(!rt
+            .indexers
+            .list_status()
+            .await
+            .iter()
+            .any(|s| s.id == "ptp-native"));
     }
 
     #[tokio::test]
@@ -9968,7 +10167,10 @@ mod tests {
             .await
             .unwrap()
             .expect("db row");
-        assert_eq!(row.api_key_slot.as_deref(), Some("indexer.my-tracker.api_key"));
+        assert_eq!(
+            row.api_key_slot.as_deref(),
+            Some("indexer.my-tracker.api_key")
+        );
 
         // Edit without credentials must preserve slot ref
         let updated = rt
@@ -10003,14 +10205,18 @@ mod tests {
             .await
             .expect("delete custom");
         assert_eq!(del["deleted"], true);
-        assert!(rt.db.get_native_indexer("my-tracker").await.unwrap().is_none());
-        assert!(
-            rt.db
-                .get_vault_secret_blob("indexer.my-tracker.api_key")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(rt
+            .db
+            .get_native_indexer("my-tracker")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(rt
+            .db
+            .get_vault_secret_blob("indexer.my-tracker.api_key")
+            .await
+            .unwrap()
+            .is_none());
 
         // Preset PTP uses canonical ptp.* slots and delete preserves canonical vault secrets
         let ptp_res = rt
@@ -10029,7 +10235,12 @@ mod tests {
         assert_eq!(ptp_row.api_key_slot.as_deref(), Some("ptp.api_key"));
 
         rt.delete_native_indexer("ptp").await.expect("delete ptp");
-        assert!(rt.db.get_vault_secret_blob("ptp.api_key").await.unwrap().is_some());
+        assert!(rt
+            .db
+            .get_vault_secret_blob("ptp.api_key")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -10154,7 +10365,10 @@ mod tests {
         let invalid = rt.secrets_test("bad key!").await;
         assert!(invalid.is_err());
 
-        let missing_ptp = rt.secrets_test("ptp.api_key").await.expect("secrets_test ptp");
+        let missing_ptp = rt
+            .secrets_test("ptp.api_key")
+            .await
+            .expect("secrets_test ptp");
         assert_eq!(missing_ptp["ok"], false);
         assert!(missing_ptp["error"]
             .as_str()
@@ -10175,11 +10389,11 @@ mod tests {
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         // When movie shadow mutations are disabled, both radarr and sonarr tag creation fail closed.
-        let err_radarr = rt
-            .arr_compat_tag_create("radarr", "hdr")
-            .await
-            .unwrap_err();
-        assert!(matches!(err_radarr, MonarrError::Policy(_)), "got {err_radarr:?}");
+        let err_radarr = rt.arr_compat_tag_create("radarr", "hdr").await.unwrap_err();
+        assert!(
+            matches!(err_radarr, MonarrError::Policy(_)),
+            "got {err_radarr:?}"
+        );
 
         // Enable movie shadow mutations while keeping TV locked.
         {
@@ -10335,8 +10549,14 @@ mod tests {
             }
         }
 
-        let res = rt.wanted_unreleased(Some(MediaKind::Tv), None).await.unwrap();
-        assert_eq!(res["count"], 2, "must deduplicate fs:tv vs sonarr: episodes");
+        let res = rt
+            .wanted_unreleased(Some(MediaKind::Tv), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res["count"], 2,
+            "must deduplicate fs:tv vs sonarr: episodes"
+        );
         assert_eq!(res["stage_counts"]["upcoming"], 2);
         assert_eq!(res["stage_counts"]["total"], 2);
         let items = res["items"].as_array().unwrap();
@@ -10481,11 +10701,17 @@ mod tests {
             .unwrap();
 
         let cached = rt.library_artwork_enrichment().await.unwrap();
-        assert!(cached["items"].get("radarr:2").is_none(), "should return cached snapshot within TTL");
+        assert!(
+            cached["items"].get("radarr:2").is_none(),
+            "should return cached snapshot within TTL"
+        );
 
         rt.artwork_enrichment_cache.invalidate();
         let refreshed = rt.library_artwork_enrichment().await.unwrap();
-        assert!(refreshed["items"].get("radarr:2").is_some(), "should reflect new item after invalidation");
+        assert!(
+            refreshed["items"].get("radarr:2").is_some(),
+            "should reflect new item after invalidation"
+        );
     }
 
     fn assert_no_unsigned_artwork_urls(val: &Value) {
@@ -10609,7 +10835,15 @@ mod tests {
 
         let tag = rt.arr_compat_tag_create("radarr", "remux").await.unwrap();
         let tid = tag["id"].as_u64().unwrap();
-        assert_eq!(rt.arr_compat_tags("radarr").await.unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            rt.arr_compat_tags("radarr")
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let tag_upd = rt
             .arr_compat_tag_update("radarr", tid, "remux-4k")
             .await
@@ -10617,7 +10851,13 @@ mod tests {
         assert_eq!(tag_upd["label"], "remux-4k");
         let tag_del = rt.arr_compat_tag_delete("radarr", tid).await.unwrap();
         assert_eq!(tag_del["deleted"], true);
-        assert!(rt.arr_compat_tags("radarr").await.unwrap().as_array().unwrap().is_empty());
+        assert!(rt
+            .arr_compat_tags("radarr")
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         let ser_del = rt
             .sonarr_compat_series_delete(66, false, true)
@@ -10695,10 +10935,12 @@ mod tests {
                 allowed_write_categories: Vec::new(),
                 audit_concurrency: 4,
             });
-            cfg.racer.irc_networks.push(monarr_core::config::IrcNetworkConfig {
-                nickserv_password: Some(SecretString::new("irc-fallback-secret-mnop")),
-                ..Default::default()
-            });
+            cfg.racer
+                .irc_networks
+                .push(monarr_core::config::IrcNetworkConfig {
+                    nickserv_password: Some(SecretString::new("irc-fallback-secret-mnop")),
+                    ..Default::default()
+                });
         }
 
         let listed = rt.secrets_list().await.unwrap();

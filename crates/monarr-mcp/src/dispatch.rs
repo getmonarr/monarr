@@ -215,6 +215,50 @@ impl McpServer {
                 let detail = self.control.inspect_transfer(hash).await?;
                 Ok(self.fence_payload(detail))
             }
+            "monarr_transfer_bind" => {
+                self.check_read_only(name, "transfer_bind").await?;
+                let hash = args
+                    .get("info_hash")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                let res = self.control.bind_transfer_files(hash, args.clone()).await?;
+                self.audit(name, hash, false, true, "ok", "bound transfer file slots")
+                    .await;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_node_priority" => {
+                self.check_read_only(name, "node_priority").await?;
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MonarrError::Parse("missing 'node_id'".into()))?;
+                let prio = args
+                    .get("priority")
+                    .and_then(monarr_core::TransferFilePriority::from_json_value)
+                    .ok_or_else(|| {
+                        MonarrError::Config(
+                            "missing or invalid 'priority' (expected 0/1/6/7 or skip/normal/high/maximal)".into(),
+                        )
+                    })?;
+                let res = self
+                    .control
+                    .set_library_node_priority(item_id, node_id, prio.as_u8())
+                    .await?;
+                self.audit(
+                    name,
+                    &format!("{item_id}:{node_id}"),
+                    false,
+                    true,
+                    "ok",
+                    "updated node file priority",
+                )
+                .await;
+                Ok(self.fence_payload(res))
+            }
             "monarr_transfer_tune" => {
                 self.check_read_only(name, "transfer_tune").await?;
                 let hash = args
@@ -771,6 +815,119 @@ impl McpServer {
             }
             "monarr_arr_port" => {
                 let res = self.control.port_local_arr(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_status" => {
+                let res = self.control.transition_status().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_discover" => {
+                let res = self.control.transition_discover(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_parity" => {
+                let res = self.control.transition_parity().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_shadow" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !dry {
+                    self.check_read_only(name, "transition_shadow").await?;
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            "transition_shadow",
+                            &args,
+                            "Re-invoke with confirm_token to execute Shadow Sync.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.transition_shadow_sync(args).await?;
+                if !dry {
+                    self.audit(
+                        name,
+                        "transition_shadow",
+                        false,
+                        true,
+                        "ok",
+                        "shadow sync applied",
+                    )
+                    .await;
+                }
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_cutover" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !dry {
+                    self.check_read_only(name, "transition_cutover").await?;
+                    let fp = format!("transition_cutover:{args}");
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &fp,
+                            &args,
+                            "Re-invoke with confirm_token to execute progressive cutover.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.transition_cutover(args).await?;
+                if !dry {
+                    self.audit(
+                        name,
+                        "transition_cutover",
+                        false,
+                        true,
+                        "ok",
+                        "cutover applied",
+                    )
+                    .await;
+                }
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transition_rollback" => {
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !dry {
+                    self.check_read_only(name, "transition_rollback").await?;
+                    let fp = format!("transition_rollback:{args}");
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &fp,
+                            &args,
+                            "Re-invoke with confirm_token to execute transition rollback.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.transition_rollback(args).await?;
+                if !dry {
+                    self.audit(
+                        name,
+                        "transition_rollback",
+                        false,
+                        true,
+                        "ok",
+                        "rollback applied",
+                    )
+                    .await;
+                }
                 Ok(self.fence_payload(res))
             }
             "monarr_indexers_sync" => {
