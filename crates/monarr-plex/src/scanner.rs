@@ -1,7 +1,7 @@
 use crate::client::{PlexClient, PlexSection};
 use chrono::{DateTime, Utc};
 use monarr_core::config::PlexPathMapping;
-use monarr_core::{EventBus, MonarrEvent, Result};
+use monarr_core::{EventBus, MediaKind, MonarrEvent, Result};
 use monarr_db::plex::PlexSectionRow;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -325,6 +325,23 @@ pub fn resolve_sections_for_import(
     configured_sections: &[u32],
     is_movie: bool,
 ) -> Vec<(String, Option<String>)> {
+    let kind = if is_movie {
+        MediaKind::Movie
+    } else {
+        MediaKind::Tv
+    };
+    resolve_sections_for_import_kind(mapper, dest_path, sections, configured_sections, kind)
+}
+
+/// Resolve target Plex section keys for an imported Monarr file path using full `MediaKind`.
+/// Maps `MediaKind::ChannelFeed` (YouTube/podcast video feeds) cleanly into matching Plex TV/show sections.
+pub fn resolve_sections_for_import_kind(
+    mapper: &PathMapper,
+    dest_path: &Path,
+    sections: &[PlexSectionRow],
+    configured_sections: &[u32],
+    kind: MediaKind,
+) -> Vec<(String, Option<String>)> {
     let dir_path = dest_path.parent().unwrap_or(dest_path);
     let mapped_dir = mapper.map_to_plex(dir_path);
 
@@ -333,7 +350,18 @@ pub fn resolve_sections_for_import(
     }
 
     // Fallback when sections haven't synced or locations don't match: pick matching section types.
-    let target_type = if is_movie { "movie" } else { "show" };
+    let target_type = match kind {
+        MediaKind::Movie | MediaKind::Adult => "movie",
+        MediaKind::Music => "artist",
+        MediaKind::Tv
+        | MediaKind::ChannelFeed
+        | MediaKind::Book
+        | MediaKind::Audiobook
+        | MediaKind::Comic
+        | MediaKind::Manga
+        | MediaKind::Subtitle
+        | MediaKind::LiveChannel => "show",
+    };
     let typed: Vec<&PlexSectionRow> = sections
         .iter()
         .filter(|s| s.section_type.eq_ignore_ascii_case(target_type))
@@ -345,6 +373,27 @@ pub fn resolve_sections_for_import(
         })
         .collect();
     if !typed.is_empty() {
+        if kind == MediaKind::ChannelFeed && typed.len() > 1 {
+            let feed_preferred: Vec<&PlexSectionRow> = typed
+                .iter()
+                .copied()
+                .filter(|s| {
+                    let t = s.title.to_ascii_lowercase();
+                    t.contains("youtube")
+                        || t.contains("feed")
+                        || s.locations.iter().any(|l| {
+                            let ll = l.to_ascii_lowercase();
+                            ll.contains("youtube") || ll.contains("feeds")
+                        })
+                })
+                .collect();
+            if !feed_preferred.is_empty() {
+                return feed_preferred
+                    .into_iter()
+                    .map(|s| (s.section_key.clone(), Some(mapped_dir.clone())))
+                    .collect();
+            }
+        }
         return typed
             .into_iter()
             .map(|s| (s.section_key.clone(), Some(mapped_dir.clone())))
@@ -358,4 +407,63 @@ pub fn resolve_sections_for_import(
             .collect();
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_section(key: &str, title: &str, section_type: &str, locs: &[&str]) -> PlexSectionRow {
+        PlexSectionRow {
+            section_key: key.to_string(),
+            title: title.to_string(),
+            section_type: section_type.to_string(),
+            uuid: Some(format!("uuid-{key}")),
+            locations: locs.iter().map(|s| (*s).to_string()).collect(),
+            item_count: 0,
+            last_synced_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn resolves_channel_feed_imports_into_matching_show_sections() {
+        let mapper = PathMapper::new(vec![PlexPathMapping {
+            monarr_prefix: "/data/tv".into(),
+            plex_prefix: "/media/tv".into(),
+        }]);
+        let sections = vec![
+            sample_section("1", "Movies", "movie", &["/media/movies"]),
+            sample_section("2", "TV Shows", "show", &["/media/tv"]),
+            sample_section("3", "YouTube Feeds", "show", &["/media/tv/feeds"]),
+        ];
+
+        // Exact longest-prefix path match selects section 3 ("YouTube Feeds").
+        let exact = resolve_sections_for_import_kind(
+            &mapper,
+            Path::new("/data/tv/feeds/Veritasium/Season 2026/Ep01.mkv"),
+            &sections,
+            &[],
+            MediaKind::ChannelFeed,
+        );
+        assert_eq!(
+            exact,
+            vec![(
+                "3".to_string(),
+                Some("/media/tv/feeds/Veritasium/Season 2026".to_string())
+            )]
+        );
+
+        // Fallback when path doesn't match location prefixes still prefers YouTube/Feeds show section.
+        let fallback = resolve_sections_for_import_kind(
+            &mapper,
+            Path::new("/unmapped/channel/Ep02.mkv"),
+            &sections,
+            &[],
+            MediaKind::ChannelFeed,
+        );
+        assert_eq!(
+            fallback,
+            vec![("3".to_string(), Some("/unmapped/channel".to_string()))]
+        );
+    }
 }
