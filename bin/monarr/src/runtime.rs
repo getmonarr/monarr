@@ -182,6 +182,7 @@ impl ArtworkEnrichmentCache {
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
+    pub telemetry_db: monarr_db::TelemetryDb,
     pub vault: SecretVault,
     pub storage: StorageEngine,
     pub artwork_store: Arc<monarr_storage::ArtworkStore>,
@@ -272,7 +273,9 @@ pub struct MonarrRuntime {
 
 impl MonarrRuntime {
     pub async fn build(mut cfg: MonarrConfig) -> Result<Arc<Self>> {
-        let db = Database::open(&cfg.resolved_db_path())?;
+        let db_path = cfg.resolved_db_path();
+        let db = Database::open(&db_path)?;
+        let telemetry_db = monarr_db::TelemetryDb::open_sibling(&db_path)?;
         let vault = match SecretVault::load_or_init(&cfg.general.data_dir) {
             Ok(v) => v,
             Err(err) => {
@@ -1299,6 +1302,7 @@ impl MonarrRuntime {
         let runtime = Arc::new(Self {
             config: shared_cfg,
             db,
+            telemetry_db,
             vault,
             storage,
             artwork_store,
@@ -2137,7 +2141,7 @@ impl MonarrRuntime {
         ))]
         {
             let g_cfg = Arc::clone(&runtime.config);
-            let g_db = runtime.db.clone();
+            let g_tel_db = runtime.telemetry_db.clone();
             let g_svc = Arc::clone(&runtime.globe);
             let g_transfers = runtime.transfers.clone();
             tokio::spawn(async move {
@@ -2153,14 +2157,12 @@ impl MonarrRuntime {
                     };
                     if enabled {
                         if let Ok(batches) = g_transfers.list_all_peers().await {
-                            if let Err(e) = g_svc.flush_history_tick(&batches, &g_db).await {
-                                warn!(error = %e, "globe history flush failed");
-                            }
+                            g_svc.flush_history_tick_to_telemetry(&batches, &g_tel_db);
                         }
                         ticks = ticks.wrapping_add(1);
                         if ticks % 60 == 0 {
-                            if let Err(e) = g_db.prune_globe_hourly(retain_days).await {
-                                warn!(error = %e, "globe hourly prune failed");
+                            if let Err(e) = g_tel_db.prune_older_than(retain_days as i64).await {
+                                warn!(error = %e, "telemetry_db globe hourly prune failed");
                             }
                         }
                     }

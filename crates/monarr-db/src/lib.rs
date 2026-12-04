@@ -2,11 +2,13 @@ pub mod globe;
 pub mod horizon;
 pub mod metadata;
 pub mod plex;
+pub mod telemetry_db;
 pub mod youtube;
 
 pub use globe::GlobeFlowDeltaRow;
 pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRow};
 pub use rusqlite;
+pub use telemetry_db::{TelemetryDb, TelemetryWriteOp};
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
@@ -1560,9 +1562,14 @@ impl Database {
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
+            let wait_started = std::time::Instant::now();
             let mut guard = conn
                 .lock()
                 .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
+            let wait_ms = wait_started.elapsed().as_millis();
+            if wait_ms >= 25 {
+                tracing::warn!(wait_ms, "monarr-db mutex contention detected");
+            }
             f(&mut guard.conn)
         })
         .await

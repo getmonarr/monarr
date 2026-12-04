@@ -577,11 +577,7 @@ impl GlobeService {
         }
     }
 
-    pub async fn flush_history_tick(
-        &self,
-        batches: &[TorrentPeerBatch],
-        db: &Database,
-    ) -> Result<usize> {
+    fn collect_history_tick_rows(&self, batches: &[TorrentPeerBatch]) -> Vec<GlobeFlowDeltaRow> {
         let now = Utc::now();
         let mut agg: HashMap<(String, String), GlobeFlowDeltaRow> = HashMap::new();
         let mut next_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
@@ -670,12 +666,32 @@ impl GlobeService {
             *g = next_counters;
         }
 
-        let rows: Vec<GlobeFlowDeltaRow> = agg.into_values().collect();
+        agg.into_values().collect()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn flush_history_tick(
+        &self,
+        batches: &[TorrentPeerBatch],
+        db: &Database,
+    ) -> Result<usize> {
+        let rows = self.collect_history_tick_rows(batches);
         let count = rows.len();
         if !rows.is_empty() {
             db.record_globe_flow_deltas(rows).await?;
         }
         Ok(count)
+    }
+
+    pub fn flush_history_tick_to_telemetry(
+        &self,
+        batches: &[TorrentPeerBatch],
+        telemetry_db: &monarr_db::TelemetryDb,
+    ) -> usize {
+        let rows = self.collect_history_tick_rows(batches);
+        let count = rows.len();
+        telemetry_db.enqueue_globe_deltas(rows);
+        count
     }
 
     pub async fn download_free_atlas(

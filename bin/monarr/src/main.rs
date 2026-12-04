@@ -905,6 +905,9 @@ async fn async_main() -> Result<()> {
             shutdown_signal().await;
             info!("shutdown signal received; flushing active modules and announces");
             rt.registry.shutdown_all(shutdown_timeout).await;
+            if let Err(e) = rt.telemetry_db.flush().await {
+                tracing::warn!(error = %e, "telemetry_db coalescer flush on shutdown failed");
+            }
             match rt.db.checkpoint_truncate().await {
                 Ok((busy, log, checkpointed)) => {
                     info!(
