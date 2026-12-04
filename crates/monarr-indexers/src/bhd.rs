@@ -1,9 +1,10 @@
+use crate::categories::{bhd_categories_param, bhd_native_to_newznab};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_embedded_urls, IndexerClient, MediaKind, MonarrError, ReleaseCandidate, Result,
-    SearchQuery,
+    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, ResolvedDownloadSpec,
+    Result, SearchQuery, SecretString,
 };
 use reqwest::Client;
 use serde_json::Value;
@@ -234,6 +235,12 @@ impl BeyondHdAdapter {
                 .and_then(parse_val_string)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+            let categories = item
+                .get("category")
+                .and_then(parse_val_string)
+                .map(|c| bhd_native_to_newznab(&c))
+                .unwrap_or_default();
+
             out.push(ReleaseCandidate {
                 id,
                 indexer_id: indexer_id.to_string(),
@@ -248,7 +255,7 @@ impl BeyondHdAdapter {
                 download_volume_factor: if is_freeleech { 0.0 } else { 1.0 },
                 upload_volume_factor: 1.0,
                 published_at,
-                categories: Vec::new(),
+                categories,
                 imdb_id,
                 tmdb_id,
                 tvdb_id: None,
@@ -275,21 +282,13 @@ impl BeyondHdAdapter {
         if let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
             body.insert("tmdb_id".to_string(), serde_json::json!(tmdb));
         }
-        let cats = match query.kind {
-            Some(MediaKind::Movie) => Some("Movies".to_string()),
-            Some(MediaKind::Tv) => Some("TV".to_string()),
-            _ => None,
+        let raw_cats = if !query.categories.is_empty() {
+            &query.categories
+        } else {
+            &self.cfg.categories
         };
-        if let Some(c) = cats {
+        if let Some(c) = bhd_categories_param(query.kind, raw_cats) {
             body.insert("categories".to_string(), Value::String(c));
-        } else if !query.categories.is_empty() {
-            let joined = query
-                .categories
-                .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            body.insert("categories".to_string(), Value::String(joined));
         }
         Value::Object(body)
     }
@@ -360,6 +359,29 @@ impl IndexerClient for BeyondHdAdapter {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         Ok(format!("BeyondHD OK ({count} sample results)"))
+    }
+
+    async fn resolve_torrent_download(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let tid = torrent_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("invalid BeyondHD torrent_id '{torrent_id}'"),
+            })?;
+        let (_, rss_key) = self.credentials()?;
+        let rss = rss_key.ok_or_else(|| MonarrError::Config(format!(
+            "BeyondHD indexer '{}' requires rss_key/passkey for direct download resolution",
+            self.cfg.id
+        )))?;
+        let base = self.base_url();
+        Ok(ResolvedDownloadSpec {
+            url: SecretString::new(format!("{base}/torrent/download/{tid}.{rss}")),
+            headers: Vec::new(),
+            no_proxy: true,
+        })
     }
 }
 
@@ -432,7 +454,7 @@ mod tests {
     use super::*;
     use axum::{extract::Path, http::StatusCode, routing::post, Json, Router};
     use monarr_core::config::IndexerKind;
-    use monarr_core::SecretString;
+    use monarr_core::{MediaKind, SecretString};
     use tokio::net::TcpListener;
 
     fn test_http() -> Client {

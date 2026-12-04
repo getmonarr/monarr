@@ -1,8 +1,10 @@
-use crate::metainfo::TorrentMetainfo;
+use crate::merkle::compute_piece_merkle_root;
+use crate::metainfo::{TorrentMetainfo, TorrentVersion};
+use crate::partfile::PartfileStore;
 use crate::telemetry::BtTelemetryCounters;
 use crate::wire::BLOCK_SIZE;
 use bytes::Bytes;
-use monarr_core::{MonarrError, Result, TransferFilePriority};
+use monarr_core::{MonarrError, Result, TransferContentLayout, TransferFilePriority};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -127,13 +129,16 @@ impl Bitfield {
 
 #[derive(Debug, Clone)]
 pub struct MappedFile {
+    pub file_idx: usize,
     pub path: PathBuf,
     pub start_offset: u64,
     pub length: u64,
+    pub is_padding: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct FileSlice {
+    pub file_idx: usize,
     pub path: PathBuf,
     pub file_offset: u64,
     pub len: usize,
@@ -141,10 +146,11 @@ pub struct FileSlice {
 
 #[derive(Debug, Clone)]
 pub struct V2PieceSlot {
-    pub hash: [u8; 32],
+    pub file_idx: usize,
     pub path: PathBuf,
     pub file_offset: u64,
     pub len: usize,
+    pub expected_root: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,67 +161,91 @@ pub struct PieceMap {
     pub piece_length: u64,
     pub piece_count: usize,
     pub pieces_v1: Vec<[u8; 20]>,
-    pub is_v2_only: bool,
-    pub v2_slots: Vec<V2PieceSlot>,
+    pub v2_pieces: Vec<V2PieceSlot>,
+    pub is_pure_v2: bool,
 }
 
 impl PieceMap {
     pub fn from_metainfo(meta: &TorrentMetainfo, save_path: &Path) -> Self {
+        Self::from_metainfo_with_layout(meta, save_path, TransferContentLayout::Original)
+    }
+
+    pub fn from_metainfo_with_layout(
+        meta: &TorrentMetainfo,
+        save_path: &Path,
+        layout: TransferContentLayout,
+    ) -> Self {
         let mut cursor = 0u64;
-        let resolved = meta.resolved_file_paths(save_path);
+        let resolved = meta.resolved_file_paths_with_layout(save_path, layout);
         let files: Vec<MappedFile> = resolved
             .into_iter()
-            .map(|(path, length)| {
+            .enumerate()
+            .map(|(file_idx, (path, length))| {
+                let is_padding = meta.files.get(file_idx).is_some_and(|f| f.is_padding);
                 let mf = MappedFile {
+                    file_idx,
                     path,
                     start_offset: cursor,
                     length,
+                    is_padding,
                 };
                 cursor = cursor.saturating_add(length);
                 mf
             })
             .collect();
-
-        let mut v2_slots = Vec::new();
-        if meta.is_v2_only {
-            let mut v2_idx = 0usize;
-            for f in &files {
-                if f.length == 0 {
+        let piece_length = meta.piece_length.max(1);
+        let is_pure_v2 =
+            meta.pieces_v1.is_empty() && meta.protocol_version == TorrentVersion::V2;
+        let mut v2_pieces = Vec::new();
+        if is_pure_v2 {
+            for mf in &files {
+                if mf.is_padding || mf.length == 0 {
                     continue;
                 }
-                let mut f_off = 0u64;
-                while f_off < f.length {
-                    let take = (f.length - f_off).min(meta.piece_length.max(1)) as usize;
-                    let hash = meta.pieces_v2.get(v2_idx).copied().unwrap_or([0u8; 32]);
-                    v2_slots.push(V2PieceSlot {
-                        hash,
-                        path: f.path.clone(),
-                        file_offset: f_off,
-                        len: take,
+                let root = meta
+                    .files
+                    .get(mf.file_idx)
+                    .and_then(|f| f.pieces_root);
+                let layer = root.and_then(|r| meta.piece_layers.get(&r));
+                let num_p = mf.length.div_ceil(piece_length) as usize;
+                for p_i in 0..num_p {
+                    let off = (p_i as u64) * piece_length;
+                    let len = (mf.length - off).min(piece_length) as usize;
+                    let expected_root = layer
+                        .and_then(|h| h.get(p_i).copied())
+                        .or_else(|| if num_p == 1 { root } else { None });
+                    v2_pieces.push(V2PieceSlot {
+                        file_idx: mf.file_idx,
+                        path: mf.path.clone(),
+                        file_offset: off,
+                        len,
+                        expected_root,
                     });
-                    f_off += take as u64;
-                    v2_idx += 1;
                 }
             }
         }
-
+        let piece_count = if is_pure_v2 {
+            v2_pieces.len()
+        } else {
+            meta.pieces_v1.len()
+        };
         Self {
             save_root: save_path.to_path_buf(),
             files,
             total_size: meta.total_size,
-            piece_length: meta.piece_length.max(1),
-            piece_count: meta.piece_count(),
+            piece_length,
+            piece_count,
             pieces_v1: meta.pieces_v1.clone(),
-            is_v2_only: meta.is_v2_only,
-            v2_slots,
+            v2_pieces,
+            is_pure_v2,
         }
     }
 
     pub fn piece_size(&self, index: u32) -> Option<usize> {
-        if self.is_v2_only {
-            return self.v2_slots.get(index as usize).map(|s| s.len);
-        }
         let idx = index as usize;
+        if self.is_pure_v2 {
+            return self.v2_pieces.get(idx).map(|s| s.len);
+        }
         if idx >= self.piece_count || self.total_size == 0 {
             return None;
         }
@@ -232,32 +262,9 @@ impl PieceMap {
     }
 
     pub fn expected_v2_hash(&self, index: u32) -> Option<[u8; 32]> {
-        self.v2_slots.get(index as usize).map(|s| s.hash)
-    }
-
-    pub fn map_piece_slices(&self, piece: u32, begin: u32, len: usize) -> Result<Vec<FileSlice>> {
-        if self.is_v2_only {
-            let slot = self
-                .v2_slots
-                .get(piece as usize)
-                .ok_or_else(|| MonarrError::Storage(format!("invalid v2 piece index {piece}")))?;
-            let end = (begin as usize)
-                .checked_add(len)
-                .ok_or_else(|| MonarrError::Storage("v2 piece offset overflow".into()))?;
-            if end > slot.len {
-                return Err(MonarrError::Storage(format!(
-                    "v2 slice [{begin}, {end}) exceeds piece len {}",
-                    slot.len
-                )));
-            }
-            return Ok(vec![FileSlice {
-                path: slot.path.clone(),
-                file_offset: slot.file_offset + begin as u64,
-                len,
-            }]);
-        }
-        let global_offset = (piece as u64) * self.piece_length + (begin as u64);
-        self.map_range(global_offset, len)
+        self.v2_pieces
+            .get(index as usize)
+            .and_then(|s| s.expected_root)
     }
 
     pub fn verified_bytes(&self, bf: &Bitfield) -> u64 {
@@ -277,16 +284,10 @@ impl PieceMap {
         if self.piece_count == 0 || self.files.is_empty() {
             return out;
         }
-        if self.is_v2_only {
-            let mut by_path: HashMap<&Path, usize> = HashMap::with_capacity(self.files.len());
-            for (idx, f) in self.files.iter().enumerate() {
-                by_path.insert(f.path.as_path(), idx);
-            }
-            for (p_idx, slot) in self.v2_slots.iter().enumerate() {
-                if bf.has(p_idx as u32) {
-                    if let Some(&f_idx) = by_path.get(slot.path.as_path()) {
-                        out[f_idx] = out[f_idx].saturating_add(slot.len as u64);
-                    }
+        if self.is_pure_v2 {
+            for (p_idx, slot) in self.v2_pieces.iter().enumerate() {
+                if bf.has(p_idx as u32) && slot.file_idx < out.len() {
+                    out[slot.file_idx] = out[slot.file_idx].saturating_add(slot.len as u64);
                 }
             }
             return out;
@@ -329,21 +330,15 @@ impl PieceMap {
             return vec![TransferFilePriority::Normal.as_u8(); self.piece_count];
         }
         let mut out = vec![0u8; self.piece_count];
-        if self.is_v2_only {
-            let mut by_path: HashMap<&Path, usize> = HashMap::with_capacity(self.files.len());
-            for (idx, f) in self.files.iter().enumerate() {
-                by_path.insert(f.path.as_path(), idx);
-            }
-            for (p_idx, slot) in self.v2_slots.iter().enumerate() {
-                if let Some(&f_idx) = by_path.get(slot.path.as_path()) {
-                    let p = file_priorities
-                        .get(f_idx)
-                        .copied()
-                        .unwrap_or(TransferFilePriority::Normal)
-                        .as_u8();
-                    if let Some(cell) = out.get_mut(p_idx) {
-                        *cell = (*cell).max(p);
-                    }
+        if self.is_pure_v2 {
+            for (p_idx, slot) in self.v2_pieces.iter().enumerate() {
+                let p = file_priorities
+                    .get(slot.file_idx)
+                    .copied()
+                    .unwrap_or(TransferFilePriority::Normal)
+                    .as_u8();
+                if let Some(cell) = out.get_mut(p_idx) {
+                    *cell = (*cell).max(p);
                 }
             }
             return out;
@@ -365,11 +360,70 @@ impl PieceMap {
             let first_p = (f_start / self.piece_length) as usize;
             let last_p = ((f_end.saturating_sub(1)) / self.piece_length)
                 .min((self.piece_count - 1) as u64) as usize;
-            for slot in &mut out[first_p..=last_p] {
-                *slot = (*slot).max(prio);
+            for cell in out.iter_mut().take(last_p + 1).skip(first_p) {
+                *cell = (*cell).max(prio);
             }
         }
         out
+    }
+
+    pub fn map_piece_slice(&self, piece: u32, begin: u32, len: usize) -> Result<Vec<FileSlice>> {
+        if self.is_pure_v2 {
+            let slot = self
+                .v2_pieces
+                .get(piece as usize)
+                .ok_or_else(|| MonarrError::Storage(format!("invalid v2 piece {piece}")))?;
+            if (begin as usize).saturating_add(len) > slot.len {
+                return Err(MonarrError::Storage("v2 piece slice out of bounds".into()));
+            }
+            return Ok(vec![FileSlice {
+                file_idx: slot.file_idx,
+                path: slot.path.clone(),
+                file_offset: slot.file_offset + begin as u64,
+                len,
+            }]);
+        }
+        let global_offset = (piece as u64) * self.piece_length + (begin as u64);
+        self.map_range(global_offset, len)
+    }
+
+    pub fn files_for_piece(&self, piece: u32) -> Vec<usize> {
+        let Some(sz) = self.piece_size(piece) else {
+            return Vec::new();
+        };
+        if sz == 0 {
+            return Vec::new();
+        }
+        self.map_piece_slice(piece, 0, sz)
+            .map(|slices| slices.into_iter().map(|s| s.file_idx).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn piece_range_for_file(&self, file_idx: usize) -> Option<(u32, u32)> {
+        if self.piece_count == 0 {
+            return None;
+        }
+        if self.is_pure_v2 {
+            let mut first = None;
+            let mut last = None;
+            for (idx, s) in self.v2_pieces.iter().enumerate() {
+                if s.file_idx == file_idx {
+                    if first.is_none() {
+                        first = Some(idx as u32);
+                    }
+                    last = Some(idx as u32);
+                }
+            }
+            return first.zip(last);
+        }
+        let mf = self.files.get(file_idx)?;
+        if mf.length == 0 {
+            return None;
+        }
+        let start_p = (mf.start_offset / self.piece_length) as u32;
+        let end_byte = mf.start_offset.saturating_add(mf.length).saturating_sub(1);
+        let end_p = (end_byte / self.piece_length) as u32;
+        Some((start_p, end_p.min((self.piece_count - 1) as u32)))
     }
 
     pub fn map_range(&self, global_offset: u64, len: usize) -> Result<Vec<FileSlice>> {
@@ -400,6 +454,7 @@ impl PieceMap {
             let avail = (f_end - cursor) as usize;
             let take = avail.min(remaining);
             slices.push(FileSlice {
+                file_idx: f.file_idx,
                 path: f.path.clone(),
                 file_offset,
                 len: take,
@@ -511,7 +566,7 @@ impl BlockCache {
     }
 
     fn set_max_bytes(&mut self, new_max: usize) {
-        self.max_bytes = new_max;
+        self.max_bytes = new_max.max(64 * 1024);
         while self.used_bytes > self.max_bytes {
             let Some(evict_key) = self
                 .entries
@@ -862,6 +917,7 @@ pub struct DiskIoEngine {
     pool: Arc<FileHandlePool>,
     write_byte_sem: Arc<Semaphore>,
     write_worker_sem: Arc<Semaphore>,
+    write_queue_max_bytes: usize,
 }
 
 impl Default for DiskIoEngine {
@@ -872,24 +928,42 @@ impl Default for DiskIoEngine {
 
 impl DiskIoEngine {
     pub fn new(max_cache_bytes: usize) -> Self {
-        Self::build(max_cache_bytes, None)
+        Self::build(max_cache_bytes, WRITE_QUEUE_MAX_BYTES, None)
     }
 
     pub fn with_counters(max_cache_bytes: usize, counters: Arc<BtTelemetryCounters>) -> Self {
-        Self::build(max_cache_bytes, Some(counters))
+        Self::build(max_cache_bytes, WRITE_QUEUE_MAX_BYTES, Some(counters))
     }
 
-    fn build(max_cache_bytes: usize, counters: Option<Arc<BtTelemetryCounters>>) -> Self {
+    pub fn with_counters_and_limits(
+        max_cache_bytes: usize,
+        write_queue_max_bytes: usize,
+        counters: Arc<BtTelemetryCounters>,
+    ) -> Self {
+        Self::build(max_cache_bytes, write_queue_max_bytes, Some(counters))
+    }
+
+    fn build(
+        max_cache_bytes: usize,
+        write_queue_max_bytes: usize,
+        counters: Option<Arc<BtTelemetryCounters>>,
+    ) -> Self {
+        let write_max = write_queue_max_bytes.max(4 * 1024 * 1024);
         Self {
             cache: Arc::new(Mutex::new(BlockCache::new(max_cache_bytes.max(64 * 1024)))),
             pool: Arc::new(FileHandlePool::new(MAX_OPEN_FILES, counters)),
-            write_byte_sem: Arc::new(Semaphore::new(WRITE_QUEUE_MAX_BYTES)),
+            write_byte_sem: Arc::new(Semaphore::new(write_max)),
             write_worker_sem: Arc::new(Semaphore::new(WRITE_WORKERS)),
+            write_queue_max_bytes: write_max,
         }
     }
 
+    pub fn write_queue_max_bytes(&self) -> usize {
+        self.write_queue_max_bytes
+    }
+
     pub async fn acquire_write_budget(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
-        let permits = bytes.clamp(1, WRITE_QUEUE_MAX_BYTES) as u32;
+        let permits = bytes.clamp(1, self.write_queue_max_bytes) as u32;
         self.write_byte_sem
             .clone()
             .acquire_many_owned(permits)
@@ -898,8 +972,22 @@ impl DiskIoEngine {
     }
 
     pub async fn preallocate_files(&self, map: Arc<PieceMap>) -> Result<()> {
+        self.preallocate_files_filtered(map, Vec::new()).await
+    }
+
+    pub async fn preallocate_files_filtered(
+        &self,
+        map: Arc<PieceMap>,
+        file_priorities: Vec<TransferFilePriority>,
+    ) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             for f in &map.files {
+                if f.is_padding
+                    || file_priorities.get(f.file_idx).copied()
+                        == Some(TransferFilePriority::DoNotDownload)
+                {
+                    continue;
+                }
                 ensure_no_symlink_escape(&map.save_root, &f.path)?;
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -938,6 +1026,17 @@ impl DiskIoEngine {
         .map_err(|e| MonarrError::Internal(format!("sync_torrent_files join error: {e}")))?
     }
 
+    /// Dynamically adjust the in-memory read block cache ceiling and immediately evict
+    /// LRU entries down to `new_max_bytes` (clamped at 256 KiB floor) on memory pressure.
+    pub fn set_cache_limit_bytes(&self, new_max_bytes: usize) {
+        let clamped = new_max_bytes.max(256 * 1024);
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.max_bytes != clamped {
+                cache.set_max_bytes(clamped);
+            }
+        }
+    }
+
     pub fn cache_stats(&self) -> DiskCacheStats {
         let Ok(g) = self.cache.lock() else {
             return DiskCacheStats {
@@ -957,17 +1056,6 @@ impl DiskIoEngine {
         }
     }
 
-    /// Dynamically adjust the in-memory read block cache ceiling and immediately evict
-    /// LRU entries down to `new_max_bytes` (clamped at 256 KiB floor) on memory pressure.
-    pub fn set_cache_limit_bytes(&self, new_max_bytes: usize) {
-        let clamped = new_max_bytes.max(256 * 1024);
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.max_bytes != clamped {
-                cache.set_max_bytes(clamped);
-            }
-        }
-    }
-
     /// Evict cached blocks and open OS file handles for a deleted or recycled torrent
     /// so subsequent re-downloads cannot write into unlinked inodes or read stale cache blocks.
     pub fn invalidate_torrent(&self, info_hash: &[u8; 20], paths: &[PathBuf]) {
@@ -984,6 +1072,21 @@ impl DiskIoEngine {
         piece: u32,
         begin: u32,
         len: u32,
+    ) -> Result<Bytes> {
+        self.read_block_with_partfile(info_hash, map, piece, begin, len, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_block_with_partfile(
+        &self,
+        info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        begin: u32,
+        len: u32,
+        file_priorities: Option<Vec<TransferFilePriority>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
     ) -> Result<Bytes> {
         let piece_sz = map
             .piece_size(piece)
@@ -1009,16 +1112,27 @@ impl DiskIoEngine {
             }
         }
 
-        let slices = map.map_piece_slices(piece, begin, len as usize)?;
+        let full_piece_slices = map.map_piece_slice(piece, 0, piece_sz)?;
+        let slices = map.map_piece_slice(piece, begin, len as usize)?;
         let cache = Arc::clone(&self.cache);
         let pool = Arc::clone(&self.pool);
 
+        let is_skipped = |file_idx: usize| -> bool {
+            file_priorities
+                .as_ref()
+                .and_then(|p| p.get(file_idx).copied())
+                == Some(TransferFilePriority::DoNotDownload)
+        };
+
         // Compute bounded single-file sequential read-ahead inside current piece & file bounds.
-        let single_file_ra = if slices.len() == 1 && len == BLOCK_SIZE {
+        let single_file_ra = if slices.len() == 1
+            && len == BLOCK_SIZE
+            && !is_skipped(slices[0].file_idx)
+        {
             let s = &slices[0];
             map.files
                 .iter()
-                .find(|mf| mf.path == s.path && s.file_offset < mf.length)
+                .find(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
                 .map(|mf| {
                     let file_rem = (mf.length - s.file_offset) as usize;
                     let piece_rem = piece_sz.saturating_sub(begin as usize);
@@ -1059,6 +1173,36 @@ impl DiskIoEngine {
             let mut out = vec![0u8; len as usize];
             let mut pos = 0usize;
             for slice in slices {
+                let skipped = file_priorities
+                    .as_ref()
+                    .and_then(|p| p.get(slice.file_idx).copied())
+                    == Some(TransferFilePriority::DoNotDownload);
+                if skipped && !slice.path.exists() {
+                    if let Some((ref pf_store, ref pf_hash)) = partfile {
+                        let slice_base_off = full_piece_slices
+                            .iter()
+                            .find(|fs| fs.file_idx == slice.file_idx)
+                            .map(|fs| fs.file_offset)
+                            .unwrap_or(slice.file_offset);
+                        let offset_in_slice =
+                            slice.file_offset.saturating_sub(slice_base_off) as usize;
+                        if let Some(buf) = pf_store.read_slice(
+                            pf_hash,
+                            piece,
+                            slice.file_idx,
+                            offset_in_slice,
+                            slice.len,
+                        )? {
+                            out[pos..pos + slice.len].copy_from_slice(&buf);
+                            pos += slice.len;
+                            continue;
+                        }
+                    }
+                    return Err(MonarrError::Storage(format!(
+                        "missing boundary partfile slice piece={piece} file_idx={}",
+                        slice.file_idx
+                    )));
+                }
                 let file = pool.get_or_open(&map.save_root, &slice.path, false)?;
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
@@ -1098,12 +1242,37 @@ impl DiskIoEngine {
 
     pub async fn write_verified_piece_guarded(
         &self,
+        info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        data: Vec<u8>,
+        buf_pool: Option<Arc<PieceBufferPool>>,
+        delete_gate: Option<Arc<std::sync::RwLock<bool>>>,
+    ) -> Result<()> {
+        self.write_verified_piece_with_partfile(
+            info_hash,
+            map,
+            piece,
+            data,
+            buf_pool,
+            delete_gate,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_verified_piece_with_partfile(
+        &self,
         _info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
         buf_pool: Option<Arc<PieceBufferPool>>,
         delete_gate: Option<Arc<std::sync::RwLock<bool>>>,
+        file_priorities: Option<Vec<TransferFilePriority>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
     ) -> Result<()> {
         if delete_gate
             .as_ref()
@@ -1131,41 +1300,83 @@ impl DiskIoEngine {
             });
         }
 
-        // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes
-        // verification and corrupt pieces release their buffer without consuming a disk worker slot.
-        let (data, hash_ok) = if map.is_v2_only {
-            let expected_v2 = map
-                .expected_v2_hash(piece)
-                .ok_or_else(|| MonarrError::Storage(format!("missing BEP-52 hash for piece {piece}")))?;
-            let plen = map.piece_length;
-            tokio::task::spawn_blocking(move || {
-                let ok = crate::merkle::compute_piece_hash_v2(&data, plen) == expected_v2;
-                (data, ok)
+        if map.is_pure_v2 {
+            let expected_v2 = map.expected_v2_hash(piece).ok_or_else(|| {
+                MonarrError::Storage(format!("missing BEP-52 hash for piece {piece}"))
+            })?;
+            let piece_len = map.piece_length as usize;
+            let (d, ok) = tokio::task::spawn_blocking(move || {
+                let got = compute_piece_merkle_root(&data, piece_len);
+                (data, got == expected_v2)
             })
             .await
-            .map_err(|e| MonarrError::Internal(format!("sha256 merkle verify join error: {e}")))?
+            .map_err(|e| MonarrError::Internal(format!("sha256 verify join error: {e}")))?;
+            if !ok {
+                if let Some(bp) = buf_pool {
+                    bp.release(d);
+                }
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!("SHA-256 Merkle mismatch on piece {piece}"),
+                });
+            }
+            return self
+                .commit_verified_piece_slices(
+                    d,
+                    map,
+                    piece,
+                    buf_pool,
+                    delete_gate,
+                    file_priorities,
+                    partfile,
+                )
+                .await;
         } else {
             let expected_hash = *map
                 .expected_hash(piece)
                 .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
-            tokio::task::spawn_blocking(move || {
+            // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes SHA-1
+            // verification and corrupt pieces release their buffer without consuming a disk worker slot.
+            let (d, ok) = tokio::task::spawn_blocking(move || {
                 let ok = Sha1::digest(&data).as_slice() == expected_hash;
                 (data, ok)
             })
             .await
-            .map_err(|e| MonarrError::Internal(format!("sha1 verify join error: {e}")))?
-        };
-
-        if !hash_ok {
-            if let Some(bp) = buf_pool {
-                bp.release(data);
+            .map_err(|e| MonarrError::Internal(format!("sha1 verify join error: {e}")))?;
+            if !ok {
+                if let Some(bp) = buf_pool {
+                    bp.release(d);
+                }
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!("SHA-1 mismatch on piece {piece}"),
+                });
             }
-            return Err(MonarrError::Transfer {
-                backend: "native_bt".into(),
-                message: format!("SHA-1 mismatch on piece {piece}"),
-            });
+            return self
+                .commit_verified_piece_slices(
+                    d,
+                    map,
+                    piece,
+                    buf_pool,
+                    delete_gate,
+                    file_priorities,
+                    partfile,
+                )
+                .await;
         }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_verified_piece_slices(
+        &self,
+        data: Vec<u8>,
+        map: Arc<PieceMap>,
+        piece: u32,
+        buf_pool: Option<Arc<PieceBufferPool>>,
+        delete_gate: Option<Arc<std::sync::RwLock<bool>>>,
+        file_priorities: Option<Vec<TransferFilePriority>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
+    ) -> Result<()> {
         if delete_gate
             .as_ref()
             .and_then(|g| g.read().ok())
@@ -1207,12 +1418,32 @@ impl DiskIoEngine {
                 return Ok(());
             }
             let res = (|| -> Result<()> {
-                let slices = map.map_piece_slices(piece, 0, data.len())?;
+                let slices = map.map_piece_slice(piece, 0, data.len())?;
 
                 let mut pos = 0usize;
                 for slice in slices {
-                    let file = pool.get_or_open(&map.save_root, &slice.path, true)?;
-                    write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                    let is_padding = map
+                        .files
+                        .get(slice.file_idx)
+                        .is_some_and(|mf| mf.is_padding);
+                    let skipped = is_padding
+                        || file_priorities
+                            .as_ref()
+                            .and_then(|p| p.get(slice.file_idx).copied())
+                            == Some(TransferFilePriority::DoNotDownload);
+                    if skipped {
+                        if let Some((ref pf_store, ref pf_hash)) = partfile {
+                            pf_store.write_slice(
+                                pf_hash,
+                                piece,
+                                slice.file_idx,
+                                &data[pos..pos + slice.len],
+                            )?;
+                        }
+                    } else {
+                        let file = pool.get_or_open(&map.save_root, &slice.path, true)?;
+                        write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                    }
                     pos += slice.len;
                 }
                 Ok(())
@@ -1228,84 +1459,126 @@ impl DiskIoEngine {
     }
 
     pub async fn verify_bitfield(&self, map: Arc<PieceMap>) -> Result<Bitfield> {
+        self.verify_bitfield_with_partfile(map, None, None).await
+    }
+
+    pub async fn verify_bitfield_with_partfile(
+        &self,
+        map: Arc<PieceMap>,
+        file_priorities: Option<Vec<TransferFilePriority>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
+    ) -> Result<Bitfield> {
         tokio::task::spawn_blocking(move || -> Result<Bitfield> {
             let mut bf = Bitfield::new(map.piece_count);
             if map.piece_count == 0 || map.total_size == 0 {
                 return Ok(bf);
             }
             let mut buf = vec![0u8; 64 * 1024];
+            let mut open_files: HashMap<PathBuf, Option<File>> = HashMap::new();
             for idx in 0..map.piece_count {
                 let piece_idx = idx as u32;
                 let Some(piece_sz) = map.piece_size(piece_idx) else {
                     continue;
                 };
-                let Ok(slices) = map.map_piece_slices(piece_idx, 0, piece_sz) else {
+                let Ok(slices) = map.map_piece_slice(piece_idx, 0, piece_sz) else {
                     continue;
                 };
 
-                if map.is_v2_only {
+                if map.is_pure_v2 {
                     let Some(expected_v2) = map.expected_v2_hash(piece_idx) else {
                         continue;
                     };
-                    let mut piece_data = vec![0u8; piece_sz];
+                    let mut piece_buf = vec![0u8; piece_sz];
                     let mut pos = 0usize;
                     let mut ok = true;
                     for slice in slices {
-                        if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
-                            ok = false;
-                            break;
+                        if !open_files.contains_key(&slice.path) {
+                            if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            if open_files.len() >= 64 {
+                                open_files.clear();
+                            }
+                            open_files.insert(slice.path.clone(), File::open(&slice.path).ok());
                         }
-                        let Ok(mut f) = File::open(&slice.path) else {
+                        let Some(Some(f)) = open_files.get_mut(&slice.path) else {
                             ok = false;
                             break;
                         };
                         if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
-                            || f.read_exact(&mut piece_data[pos..pos + slice.len]).is_err()
+                            || f.read_exact(&mut piece_buf[pos..pos + slice.len]).is_err()
                         {
                             ok = false;
                             break;
                         }
                         pos += slice.len;
                     }
-                    if ok && crate::merkle::compute_piece_hash_v2(&piece_data, map.piece_length) == expected_v2 {
+                    if ok
+                        && compute_piece_merkle_root(&piece_buf, map.piece_length as usize)
+                            == expected_v2
+                    {
                         bf.set(piece_idx);
                     }
-                } else {
-                    let Some(expected) = map.expected_hash(piece_idx) else {
-                        continue;
-                    };
-                    let mut hasher = Sha1::new();
-                    let mut ok = true;
-                    for slice in slices {
+                    continue;
+                }
+
+                let Some(expected) = map.expected_hash(piece_idx) else {
+                    continue;
+                };
+                let mut hasher = Sha1::new();
+                let mut ok = true;
+                for slice in slices {
+                    let skipped = file_priorities
+                        .as_ref()
+                        .and_then(|p| p.get(slice.file_idx).copied())
+                        == Some(TransferFilePriority::DoNotDownload);
+                    if skipped && !slice.path.exists() {
+                        if let Some((ref pf_store, ref pf_hash)) = partfile {
+                            if let Ok(Some(pf_bytes)) =
+                                pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
+                            {
+                                hasher.update(&pf_bytes);
+                                continue;
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if !open_files.contains_key(&slice.path) {
                         if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
                             ok = false;
                             break;
                         }
-                        let Ok(mut f) = File::open(&slice.path) else {
+                        if open_files.len() >= 64 {
+                            open_files.clear();
+                        }
+                        open_files.insert(slice.path.clone(), File::open(&slice.path).ok());
+                    }
+                    let Some(Some(f)) = open_files.get_mut(&slice.path) else {
+                        ok = false;
+                        break;
+                    };
+                    if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let mut rem = slice.len;
+                    while rem > 0 {
+                        let chunk = rem.min(buf.len());
+                        if f.read_exact(&mut buf[..chunk]).is_err() {
                             ok = false;
                             break;
-                        };
-                        if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
-                            ok = false;
-                            break;
                         }
-                        let mut rem = slice.len;
-                        while rem > 0 {
-                            let chunk = rem.min(buf.len());
-                            if f.read_exact(&mut buf[..chunk]).is_err() {
-                                ok = false;
-                                break;
-                            }
-                            hasher.update(&buf[..chunk]);
-                            rem -= chunk;
-                        }
-                        if !ok {
-                            break;
-                        }
+                        hasher.update(&buf[..chunk]);
+                        rem -= chunk;
                     }
-                    if ok && hasher.finalize().as_slice() == expected {
-                        bf.set(piece_idx);
+                    if !ok {
+                        break;
                     }
+                }
+                if ok && hasher.finalize().as_slice() == expected {
+                    bf.set(piece_idx);
                 }
             }
             Ok(bf)

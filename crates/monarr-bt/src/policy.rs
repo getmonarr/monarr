@@ -17,6 +17,7 @@ pub struct SwarmPolicy {
     pub pex_enabled: bool,
     pub lsd_enabled: bool,
     pub bep10_enabled: bool,
+    pub metadata_exchange_enabled: bool,
     pub webseed_enabled: bool,
     pub allow_fallback_trackers: bool,
 }
@@ -49,6 +50,7 @@ impl SwarmPolicy {
                 pex_enabled: false,
                 lsd_enabled: false,
                 bep10_enabled: false,
+                metadata_exchange_enabled: false,
                 webseed_enabled: false,
                 allow_fallback_trackers: false,
             }
@@ -59,16 +61,19 @@ impl SwarmPolicy {
                 pex_enabled: false,
                 lsd_enabled: false,
                 bep10_enabled: false,
+                metadata_exchange_enabled: false,
                 webseed_enabled: false,
                 allow_fallback_trackers: true,
             }
         } else {
+            let metadata_exchange_enabled = true;
             Self {
                 is_private: false,
                 dht_enabled: cfg.enable_dht_public,
                 pex_enabled: cfg.enable_pex_public,
                 lsd_enabled: cfg.enable_lsd_public,
-                bep10_enabled: cfg.enable_pex_public,
+                bep10_enabled: cfg.enable_pex_public || metadata_exchange_enabled,
+                metadata_exchange_enabled,
                 webseed_enabled: cfg.enable_webseeds_public && !meta.url_list.is_empty(),
                 allow_fallback_trackers: true,
             }

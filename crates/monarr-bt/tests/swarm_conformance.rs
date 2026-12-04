@@ -241,6 +241,12 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -282,6 +288,12 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -532,6 +544,12 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -569,6 +587,12 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -668,6 +692,12 @@ async fn strict_whitelist_duplicate_redaction_and_resume_permissions() {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -696,6 +726,12 @@ async fn strict_whitelist_duplicate_redaction_and_resume_permissions() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -710,6 +746,12 @@ async fn strict_whitelist_duplicate_redaction_and_resume_permissions() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap_err();
@@ -805,7 +847,7 @@ async fn tracker_session_http_503_does_not_mutate_before_ack_and_retries_cleanly
     });
 
     let announce_url = format!("http://{addr}/announce");
-    let http = reqwest::Client::builder().build().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let mut session = TrackerSession::new(false);
     let initial_key = session.session_key.clone();
 
@@ -956,6 +998,12 @@ async fn slow_tracker_does_not_block_add_transfer_and_completes_started_in_backg
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1118,6 +1166,12 @@ async fn trickled_piece_frame_across_pump_tick_does_not_corrupt_framing() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1316,6 +1370,12 @@ async fn btn_kill_switch_drops_dht_socket_and_bep10_immediately() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1485,6 +1545,12 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1626,6 +1692,12 @@ async fn high_latency_loopback_bdp_completes_cleanly() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1716,6 +1788,12 @@ async fn ssrf_defaults_redirect_block_and_free_space_guard() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap_err();
@@ -1822,6 +1900,12 @@ async fn bep19_webseed_completes_public_torrent_and_refuses_private_torrent() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();
@@ -1861,6 +1945,12 @@ async fn bep19_webseed_completes_public_torrent_and_refuses_private_torrent() {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         })
         .await
         .unwrap();

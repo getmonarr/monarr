@@ -22,6 +22,14 @@ pub enum MonarrEvent {
         download_url: String,
         size_bytes: u64,
         is_freeleech: bool,
+        #[serde(default)]
+        announce_id: Option<String>,
+        #[serde(default)]
+        filter_id: Option<String>,
+        #[serde(default)]
+        target_catalog: Option<String>,
+        #[serde(default)]
+        category_override: Option<String>,
         at: DateTime<Utc>,
     },
     TransferAdded {
@@ -43,6 +51,20 @@ pub enum MonarrEvent {
         source_path: PathBuf,
         dest_path: PathBuf,
         hardlinked: bool,
+        #[serde(default)]
+        media_file_id: Option<String>,
+        #[serde(default)]
+        is_upgrade: bool,
+        #[serde(default)]
+        quality_label: Option<String>,
+        #[serde(default)]
+        release_group: Option<String>,
+        #[serde(default)]
+        custom_format_score: Option<i32>,
+        #[serde(default)]
+        season: Option<i32>,
+        #[serde(default)]
+        episode: Option<i32>,
         at: DateTime<Utc>,
     },
     CrossSeedMatched {
@@ -174,6 +196,142 @@ pub enum MonarrEvent {
         pr_url: Option<String>,
         at: DateTime<Utc>,
     },
+    CatalogItemAdded {
+        catalog_item_id: String,
+        kind: MediaKind,
+        title: String,
+        external_id: Option<String>,
+        at: DateTime<Utc>,
+    },
+    CatalogItemDeleted {
+        catalog_item_id: String,
+        kind: MediaKind,
+        title: String,
+        deleted_files: usize,
+        added_exclusion: bool,
+        at: DateTime<Utc>,
+    },
+    MediaFileDeleted {
+        catalog_item_id: String,
+        media_file_id: String,
+        old_path: String,
+        replaced_by_upgrade: bool,
+        at: DateTime<Utc>,
+    },
+    FileRenamed {
+        catalog_item_id: String,
+        media_file_id: String,
+        old_path: String,
+        new_path: String,
+        at: DateTime<Utc>,
+    },
+    MediaProbed {
+        catalog_item_id: String,
+        media_file_id: String,
+        kind: MediaKind,
+        at: DateTime<Utc>,
+    },
+    TransferFailed {
+        info_hash: String,
+        catalog_item_id: Option<String>,
+        #[serde(default)]
+        node_ids: Vec<String>,
+        kind: Option<MediaKind>,
+        release_title: String,
+        category: Option<String>,
+        verdict: String,
+        reason: String,
+        should_blocklist: bool,
+        already_blocklisted: bool,
+        auto_retry: bool,
+        at: DateTime<Utc>,
+    },
+    TransferShareLimitReached {
+        info_hash: String,
+        name: String,
+        backend: TransferBackendKind,
+        reason: String,
+        ratio: f64,
+        seed_time_secs: u64,
+        inactive_secs: u64,
+        at: DateTime<Utc>,
+    },
+    IndexerRssPolled {
+        indexer_id: String,
+        new_items: usize,
+    },
+    RacerActionExecuted {
+        announce_id: String,
+        filter_id: String,
+        filter_name: String,
+        action_type: String,
+        tracker: String,
+        title: String,
+        status: String,
+        detail: Option<String>,
+        at: DateTime<Utc>,
+    },
+    IrcConnectionChanged {
+        network_id: String,
+        network_name: String,
+        connected: bool,
+        reason: Option<String>,
+        at: DateTime<Utc>,
+    },
+    MediaRequestUpdated {
+        request_id: String,
+        kind: MediaKind,
+        title: String,
+        status: String,
+        requested_by: String,
+        actor: Option<String>,
+        reason: Option<String>,
+        at: DateTime<Utc>,
+    },
+    MediaIssueReported {
+        issue_id: String,
+        kind: MediaKind,
+        title: String,
+        issue_type: String,
+        reported_by: String,
+        message: String,
+        at: DateTime<Utc>,
+    },
+    MediaIssueResolved {
+        issue_id: String,
+        kind: MediaKind,
+        title: String,
+        resolved_by: String,
+        resolution_note: Option<String>,
+        at: DateTime<Utc>,
+    },
+    PlexLibrarySynced {
+        sections_synced: usize,
+        items_synced: usize,
+        matched_count: usize,
+        at: DateTime<Utc>,
+    },
+    FeedDownloadProgress {
+        source_kind: String,
+        item_id: String,
+        channel_id: Option<String>,
+        title: String,
+        stage: String,
+        percent: Option<f32>,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: Option<u64>,
+        eta_secs: Option<u64>,
+        at: DateTime<Utc>,
+    },
+    GuardianAutomationCompleted {
+        tags_added: usize,
+        tags_removed: usize,
+        categories_updated: usize,
+        share_limits_updated: usize,
+        dry_run: bool,
+        at: DateTime<Utc>,
+    },
 }
 
 pub const RECENT_HISTORY_CAP: usize = 64;
@@ -197,11 +355,15 @@ impl EventBus {
         if let MonarrEvent::ReleaseAnnounced { download_url, .. } = &mut event {
             *download_url = crate::secret::redact_url_secrets(download_url);
         }
-        if let Ok(mut buf) = self.recent.write() {
-            while buf.len() >= RECENT_HISTORY_CAP {
-                buf.pop_front();
+        // High-frequency download progress ticks stream live over broadcast without evicting
+        // operational history from the bounded 64-slot ring.
+        if !matches!(event, MonarrEvent::FeedDownloadProgress { .. }) {
+            if let Ok(mut buf) = self.recent.write() {
+                while buf.len() >= RECENT_HISTORY_CAP {
+                    buf.pop_front();
+                }
+                buf.push_back(event.clone());
             }
-            buf.push_back(event.clone());
         }
         // Best effort: no subscribers is normal during boot or headless CLI runs.
         let _ = self.tx.send(event);
@@ -275,6 +437,10 @@ mod tests {
                 .into(),
             size_bytes: 1024,
             is_freeleech: true,
+            announce_id: None,
+            filter_id: None,
+            target_catalog: None,
+            category_override: None,
             at: Utc::now(),
         });
 
@@ -290,5 +456,26 @@ mod tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn feed_download_progress_is_not_stored_in_recent_ring() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        bus.publish(MonarrEvent::FeedDownloadProgress {
+            source_kind: "youtube".into(),
+            item_id: "vid1".into(),
+            channel_id: Some("ch1".into()),
+            title: "Episode".into(),
+            stage: "downloading".into(),
+            percent: Some(42.5),
+            downloaded_bytes: 1024,
+            total_bytes: Some(2048),
+            speed_bps: Some(512),
+            eta_secs: Some(2),
+            at: Utc::now(),
+        });
+        assert!(rx.try_recv().is_ok());
+        assert!(bus.recent(10).is_empty());
     }
 }

@@ -32,36 +32,86 @@ fn error_capture_slot() -> &'static StdRwLock<Option<mpsc::Sender<CapturedLogErr
     ERROR_CAPTURE_TX.get_or_init(|| StdRwLock::new(None))
 }
 
-/// Redact common secret query parameters and bearer/API tokens embedded in prose log messages
-/// without collapsing the surrounding diagnostic message.
+const MAX_LIMITER_LAST_SEEN: usize = 512;
+
+/// Redact common secret query parameters, tracker URL passkeys, and bearer/API/cookie headers
+/// embedded in prose log messages without collapsing the surrounding diagnostic message.
 pub fn scrub_log_secrets(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let url_scrubbed = monarr_core::redact_embedded_urls(input);
+    let mut out = String::with_capacity(url_scrubbed.len());
+    let mut rest = url_scrubbed.as_str();
+    let kv_needles = [
+        "apikey=",
+        "api_key=",
+        "passkey=",
+        "authkey=",
+        "torrent_pass=",
+        "irckey=",
+        "rsskey=",
+        "rss_key=",
+        "client_secret=",
+        "token=",
+        "password=",
+        "secret=",
+    ];
+    let header_needles = [
+        ("bearer ", false),
+        ("basic ", false),
+        ("x-api-key:", false),
+        ("cookie:", true),
+    ];
+
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
-        let needles = [
-            "apikey=",
-            "api_key=",
-            "passkey=",
-            "authkey=",
-            "token=",
-            "password=",
-            "secret=",
-        ];
-        let next_hit = needles
+        let next_kv = kv_needles
             .iter()
-            .filter_map(|needle| lower.find(needle).map(|idx| (idx, needle.len())))
-            .min_by_key(|(idx, _)| *idx);
-        let Some((idx, klen)) = next_hit else {
+            .filter_map(|needle| lower.find(needle).map(|idx| (idx, needle.len(), false, false)))
+            .min_by_key(|(idx, _, _, _)| *idx);
+        let next_hdr = header_needles
+            .iter()
+            .filter_map(|(needle, is_cookie)| {
+                lower
+                    .find(needle)
+                    .map(|idx| (idx, needle.len(), true, *is_cookie))
+            })
+            .min_by_key(|(idx, _, _, _)| *idx);
+
+        let next_hit = match (next_kv, next_hdr) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let Some((idx, klen, is_header, is_cookie)) = next_hit else {
             out.push_str(rest);
             break;
         };
-        out.push_str(&rest[..idx + klen]);
+
+        let mut prefix_end = idx + klen;
+        if is_header {
+            while let Some(b) = rest.as_bytes().get(prefix_end) {
+                if *b == b' ' || *b == b'\t' {
+                    prefix_end += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        out.push_str(&rest[..prefix_end]);
         out.push_str("[REDACTED]");
-        let after_key = &rest[idx + klen..];
-        let val_end = after_key
-            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | ',' | ';'))
-            .unwrap_or(after_key.len());
+        let after_key = &rest[prefix_end..];
+        let val_end = if is_cookie {
+            after_key
+                .find(|c: char| matches!(c, '\r' | '\n' | '"' | '\''))
+                .unwrap_or(after_key.len())
+        } else {
+            after_key
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(after_key.len())
+        };
         rest = &after_key[val_end..];
     }
     out
@@ -390,12 +440,30 @@ impl AutoTriageLimiter {
                 break;
             }
         }
+        self.last_seen
+            .retain(|_, ts| now.saturating_duration_since(*ts) < self.cooldown);
         if self.recent_dispatches.len() >= self.max_per_hour {
             return false;
         }
         if let Some(&prev) = self.last_seen.get(fingerprint) {
             if now.saturating_duration_since(prev) < self.cooldown {
                 return false;
+            }
+        }
+        if !self.last_seen.contains_key(fingerprint)
+            && self.last_seen.len() >= MAX_LIMITER_LAST_SEEN
+        {
+            while self.last_seen.len() >= MAX_LIMITER_LAST_SEEN {
+                if let Some(oldest_k) = self
+                    .last_seen
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.last_seen.remove(&oldest_k);
+                } else {
+                    break;
+                }
             }
         }
         self.last_seen.insert(fingerprint.to_string(), now);
@@ -471,12 +539,14 @@ pub fn spawn_auto_triage_watcher(
                             let client = http.clone();
                             tokio::spawn(async move {
                                 let url = format!("{}/v1/incidents/resolve", base_url.trim_end_matches('/'));
+                                let mut payload = json!({
+                                    "fingerprint": res.fingerprint,
+                                    "resolution_reason": res.reason,
+                                });
+                                monarr_core::secret::redact_json_secrets(&mut payload);
                                 let _ = client
                                     .post(&url)
-                                    .json(&json!({
-                                        "fingerprint": res.fingerprint,
-                                        "resolution_reason": res.reason,
-                                    }))
+                                    .json(&payload)
                                     .send()
                                     .await;
                             });
@@ -518,7 +588,7 @@ pub fn spawn_auto_triage_watcher(
                     tokio::spawn(async move {
                         let modules = control_clone.list_modules().await;
                         let recent_events = events_clone.recent(15);
-                        let payload = json!({
+                        let mut payload = json!({
                             "fingerprint": incident.fingerprint,
                             "severity": incident.severity,
                             "event_type": incident.event_type,
@@ -533,9 +603,11 @@ pub fn spawn_auto_triage_watcher(
                             "cooldown_secs": cooldown_secs,
                             "async_mode": true,
                         });
+                        monarr_core::secret::redact_json_secrets(&mut payload);
                         let url = format!("{}/v1/auto-remediate", base_url.trim_end_matches('/'));
                         if let Err(err) = client.post(&url).json(&payload).send().await {
-                            warn!(error = %err, url = %url, "failed dispatching auto-triage incident to assistant sidecar");
+                            let clean_err = scrub_log_secrets(&err.to_string());
+                            warn!(error = %clean_err, "failed dispatching auto-triage incident to assistant sidecar");
                         }
                     });
                 }
@@ -634,34 +706,43 @@ pub fn spawn_burnin_telemetry_heartbeat(
                                 | MonarrEvent::IndexerHealthChanged { healthy: false, .. }
                         ))
                         .count();
-                    let rss_bytes = read_process_rss_bytes();
-                    let db_bytes = file_size_or_zero(&db_path);
-                    let wal_bytes = file_size_or_zero(&wal_path);
-                    let shm_present = shm_path.exists();
-                    let open_fds = count_open_fds();
+                    let failed_module_count = failed_modules.len();
                     let uptime_secs = started.elapsed().as_secs();
-
-                    let sample = json!({
-                        "timestamp": Utc::now().to_rfc3339(),
-                        "uptime_secs": uptime_secs,
-                        "git_sha": git_sha,
-                        "process_rss_bytes": rss_bytes,
-                        "db_bytes": db_bytes,
-                        "db_wal_bytes": wal_bytes,
-                        "db_shm_present": shm_present,
-                        "open_fds": open_fds,
-                        "running_modules": running_modules,
-                        "failed_modules": failed_modules,
-                        "recent_error_events": recent_error_events,
-                    });
-
                     let write_path = telemetry_path.clone();
-                    let line = sample.to_string();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = append_rotated_jsonl(&write_path, &line, 10 * 1024 * 1024) {
-                            warn!(error = %err, path = %write_path.display(), "failed writing burn-in telemetry heartbeat");
-                        }
-                    }).await;
+                    let db_p = db_path.clone();
+                    let wal_p = wal_path.clone();
+                    let shm_p = shm_path.clone();
+                    let timestamp = Utc::now().to_rfc3339();
+                    let (rss_bytes, db_bytes, wal_bytes, shm_present, open_fds) =
+                        tokio::task::spawn_blocking(move || {
+                            let rss_bytes = read_process_rss_bytes();
+                            let db_bytes = file_size_or_zero(&db_p);
+                            let wal_bytes = file_size_or_zero(&wal_p);
+                            let shm_present = shm_p.exists();
+                            let open_fds = count_open_fds();
+                            let sample = json!({
+                                "timestamp": timestamp,
+                                "uptime_secs": uptime_secs,
+                                "git_sha": git_sha,
+                                "process_rss_bytes": rss_bytes,
+                                "db_bytes": db_bytes,
+                                "db_wal_bytes": wal_bytes,
+                                "db_shm_present": shm_present,
+                                "open_fds": open_fds,
+                                "running_modules": running_modules,
+                                "failed_modules": failed_modules,
+                                "recent_error_events": recent_error_events,
+                            });
+                            let line = sample.to_string();
+                            if let Err(err) =
+                                append_rotated_jsonl(&write_path, &line, 10 * 1024 * 1024)
+                            {
+                                warn!(error = %err, path = %write_path.display(), "failed writing burn-in telemetry heartbeat");
+                            }
+                            (rss_bytes, db_bytes, wal_bytes, shm_present, open_fds)
+                        })
+                        .await
+                        .unwrap_or((0, 0, 0, false, 0));
 
                     if tick_count == 1 || tick_count % 5 == 0 {
                         info!(
@@ -672,7 +753,7 @@ pub fn spawn_burnin_telemetry_heartbeat(
                             db_shm_present = shm_present,
                             open_fds,
                             running_modules,
-                            failed_module_count = failed_modules.len(),
+                            failed_module_count,
                             recent_error_events,
                             "burn-in telemetry heartbeat"
                         );
@@ -779,6 +860,13 @@ mod tests {
             source_path: PathBuf::from("/a"),
             dest_path: PathBuf::from("/b"),
             hardlinked: true,
+            media_file_id: None,
+            is_upgrade: false,
+            quality_label: None,
+            release_group: None,
+            custom_format_score: None,
+            season: None,
+            episode: None,
             at: now,
         })
         .is_none());
@@ -790,6 +878,10 @@ mod tests {
             download_url: "https://example.invalid/1".into(),
             size_bytes: 123,
             is_freeleech: true,
+            announce_id: None,
+            filter_id: None,
+            target_catalog: None,
+            category_override: None,
             at: now,
         })
         .is_none());
@@ -846,6 +938,19 @@ mod tests {
         assert!(!scrubbed.contains("PASS999"));
         assert!(scrubbed.contains("HTTP 403"));
         assert!(scrubbed.contains("apikey=[REDACTED]&passkey=[REDACTED]"));
+
+        let path_and_headers = "POST https://tracker.example/0123456789abcdef0123456789abcdef/announce failed; Authorization: Bearer jwt.tok.123, Basic dXNlcjpwYXNz, X-Api-Key: k999, Cookie: sid=abc; uid=42";
+        let scrubbed_hdr = scrub_log_secrets(path_and_headers);
+        assert!(!scrubbed_hdr.contains("0123456789abcdef"));
+        assert!(scrubbed_hdr.contains("REDACTED_KEY"));
+        assert!(!scrubbed_hdr.contains("jwt.tok.123"));
+        assert!(!scrubbed_hdr.contains("dXNlcjpwYXNz"));
+        assert!(!scrubbed_hdr.contains("k999"));
+        assert!(!scrubbed_hdr.contains("sid=abc"));
+        assert!(scrubbed_hdr.contains("Bearer [REDACTED]"));
+        assert!(scrubbed_hdr.contains("Basic [REDACTED]"));
+        assert!(scrubbed_hdr.contains("X-Api-Key: [REDACTED]"));
+        assert!(scrubbed_hdr.contains("Cookie: [REDACTED]"));
     }
 
     #[test]
@@ -876,6 +981,16 @@ mod tests {
 
         // After 1 hour window expires, new dispatches are allowed again
         assert!(lim.allow("fp-a", t0 + Duration::from_secs(3601)));
+
+        // Bound last_seen at MAX_LIMITER_LAST_SEEN (512) and prune expired entries
+        let mut big = AutoTriageLimiter::new(Duration::from_secs(60), 10_000);
+        for i in 0..700 {
+            assert!(big.allow(&format!("fp-{i}"), t0 + Duration::from_millis(i)));
+        }
+        assert!(big.last_seen.len() <= MAX_LIMITER_LAST_SEEN);
+        // After cooldown expires, expired entries are pruned
+        assert!(big.allow("fp-fresh", t0 + Duration::from_secs(120)));
+        assert_eq!(big.last_seen.len(), 1);
     }
 
     #[test]

@@ -24,6 +24,16 @@ impl Handshake {
         enable_extensions: bool,
         enable_fast: bool,
     ) -> Self {
+        Self::new_with_v2_caps(info_hash, peer_id, enable_extensions, enable_fast, false)
+    }
+
+    pub fn new_with_v2_caps(
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        enable_extensions: bool,
+        enable_fast: bool,
+        enable_v2: bool,
+    ) -> Self {
         let mut reserved = [0u8; 8];
         if enable_extensions {
             // BEP-10 extension protocol bit (note: never advertise on private torrents).
@@ -32,6 +42,10 @@ impl Handshake {
         if enable_fast {
             // BEP-6 Fast Extension bit.
             reserved[7] |= 0x04;
+        }
+        if enable_v2 {
+            // BEP-52 BitTorrent v2 capability bit.
+            reserved[7] |= 0x10;
         }
         Self {
             reserved,

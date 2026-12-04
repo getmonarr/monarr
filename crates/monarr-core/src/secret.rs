@@ -168,28 +168,45 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
 
     // Redact long hex/alnum/token passkey path segments common in private tracker announce URLs:
     // e.g. https://tracker.example/announce/<20+ token chars> or /<20+ token chars>/announce
-    let redacted_segments: Vec<String> = parsed
-        .path_segments()
-        .map(|segs| {
-            segs.map(|seg| {
-                if seg.len() >= 20
-                    && seg
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    "REDACTED_KEY".to_string()
-                } else {
-                    seg.to_string()
-                }
+    // Exempt secret-free internal `irc://` locators (`irc://staged/<announce_id>`,
+    // `irc://<tracker>/torrent/<id>`, `irc://<tracker>/hash/<ih>`) so >=20-char IDs/hashes pass cleanly.
+    if !parsed.scheme().eq_ignore_ascii_case("irc") {
+        let redacted_segments: Vec<String> = parsed
+            .path_segments()
+            .map(|segs| {
+                segs.map(|seg| {
+                    if seg.len() >= 20
+                        && seg
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        "REDACTED_KEY".to_string()
+                    } else {
+                        seg.to_string()
+                    }
+                })
+                .collect()
             })
-            .collect()
-        })
-        .unwrap_or_default();
-    if !redacted_segments.is_empty() {
-        parsed.set_path(&format!("/{}", redacted_segments.join("/")));
+            .unwrap_or_default();
+        if !redacted_segments.is_empty() {
+            parsed.set_path(&format!("/{}", redacted_segments.join("/")));
+        }
     }
 
     parsed.to_string()
+}
+
+fn find_http_url_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
+            return Some(i);
+        }
+        if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Redact only `http://` / `https://` URL spans embedded inside prose error messages or logs,
@@ -197,14 +214,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
 pub fn redact_embedded_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
-        let (http_pos, https_pos) = (rest.find("http://"), rest.find("https://"));
-        let start = match (http_pos, https_pos) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => pos,
-        };
+    while let Some(start) = find_http_url_start(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
         let end = after
@@ -286,9 +296,13 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         }
         serde_json::Value::String(s) => {
             let lower = s.to_ascii_lowercase();
-            if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.contains("passkey=")
+            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                && !s.chars().any(char::is_whitespace)
+            {
+                *s = redact_url_secrets(s);
+            } else if lower.contains("http://") || lower.contains("https://") {
+                *s = redact_embedded_urls(s);
+            } else if lower.contains("passkey=")
                 || lower.contains("authkey=")
                 || lower.contains("torrent_pass=")
                 || lower.contains("apikey=")
@@ -380,5 +394,45 @@ mod tests {
         assert!(!s.contains("oauth_cs"));
         assert!(!s.contains("rk123"));
         assert!(!s.contains("au123"));
+    }
+
+    #[test]
+    fn json_redaction_scrubs_embedded_urls_in_prose_strings() {
+        let mut j = serde_json::json!({
+            "summary": "announce failed for https://tracker.example/0123456789abcdef0123456789abcdef/announce (HTTP 502)",
+            "nested": {
+                "msg": "GET https://api.example/rss?apikey=SECRET999 returned 403"
+            }
+        });
+        redact_json_secrets(&mut j);
+        let summary = j["summary"].as_str().unwrap();
+        assert!(!summary.contains("0123456789abcdef"));
+        assert!(summary.contains("REDACTED_KEY"));
+        assert!(summary.contains("announce failed for "));
+        assert!(summary.contains("(HTTP 502)"));
+        let msg = j["nested"]["msg"].as_str().unwrap();
+        assert!(!msg.contains("SECRET999"));
+        assert!(msg.contains("returned 403"));
+    }
+
+    #[test]
+    fn irc_locators_pass_through_without_mangling_long_segments() {
+        let staged = "irc://staged/ann_0123456789abcdef0123456789";
+        assert_eq!(redact_url_secrets(staged), staged);
+
+        let torrent = "irc://btn/torrent/12345678901234567890";
+        assert_eq!(redact_url_secrets(torrent), torrent);
+
+        let hash = "irc://ptp/hash/0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(redact_url_secrets(hash), hash);
+
+        let slug = "irc://bhd/torrent/12345678901234567890?slug=My.Release.2026";
+        assert_eq!(redact_url_secrets(slug), slug);
+
+        // Secret-bearing malformed irc URLs still get userinfo/query redacted.
+        let leaky = redact_url_secrets("irc://user:s3cr3t@btn/torrent/123?passkey=pk999");
+        assert!(!leaky.contains("s3cr3t"));
+        assert!(!leaky.contains("pk999"));
+        assert!(leaky.contains("passkey=REDACTED"));
     }
 }

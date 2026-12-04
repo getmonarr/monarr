@@ -25,6 +25,7 @@ pub const EMAIL_KV_KEY: &str = "email_config";
 pub const EMAIL_PASSWORD_VAULT_KEY: &str = "email.password";
 pub const EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY: &str = "email.muddlemail_provision_token";
 pub const IRC_BRIDGE_KV_KEY: &str = "irc_email_bridge";
+pub const IRC_BRIDGE_PASSWORD_VAULT_KEY: &str = "racer.irc_bridge.password";
 pub const IRC_BRIDGE_THREADS_KV_KEY: &str = "irc_bridge_threads";
 pub const IRC_BRIDGE_SEEN_UIDS_KV_KEY: &str = "irc_bridge_seen_uids";
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -270,6 +271,7 @@ struct StoredIrcBridgeConfig {
     summarize_with_assistant: bool,
     blocked_outbound_channels: Vec<String>,
     max_reply_lines: usize,
+    trusted_authserv_id: Option<String>,
 }
 
 impl Default for StoredIrcBridgeConfig {
@@ -300,7 +302,14 @@ impl StoredIrcBridgeConfig {
             summarize_with_assistant: cfg.summarize_with_assistant,
             blocked_outbound_channels: cfg.blocked_outbound_channels.clone(),
             max_reply_lines: cfg.max_reply_lines,
+            trusted_authserv_id: cfg.trusted_authserv_id.clone(),
         }
+    }
+
+    fn from_config_redacted(cfg: &IrcEmailBridgeConfig) -> Self {
+        let mut stored = Self::from_config(cfg);
+        stored.password = None;
+        stored
     }
 
     fn into_config(self) -> IrcEmailBridgeConfig {
@@ -320,31 +329,88 @@ impl StoredIrcBridgeConfig {
             username: self.username,
             password: self
                 .password
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s != "[REDACTED]")
                 .map(SecretString::new),
             poll_interval_secs: self.poll_interval_secs,
             context_lines: self.context_lines,
             summarize_with_assistant: self.summarize_with_assistant,
             blocked_outbound_channels: self.blocked_outbound_channels,
             max_reply_lines: self.max_reply_lines,
+            trusted_authserv_id: self.trusted_authserv_id,
         }
     }
 }
 
-pub async fn load_irc_bridge_config_from_db(db: &Database) -> Result<Option<IrcEmailBridgeConfig>> {
+pub async fn load_irc_bridge_config_from_db_with_vault(
+    db: &Database,
+    vault: &SecretVault,
+) -> Result<Option<IrcEmailBridgeConfig>> {
     let Some(val) = db.get_kv(IRC_BRIDGE_KV_KEY).await? else {
         return Ok(None);
     };
     let stored: StoredIrcBridgeConfig = serde_json::from_value(val)
         .map_err(|e| MonarrError::Parse(format!("invalid persisted irc_email_bridge: {e}")))?;
-    Ok(Some(stored.into_config()))
+    let had_legacy_plaintext = stored
+        .password
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && s != "[REDACTED]");
+    let mut cfg = stored.into_config();
+
+    if cfg.password.is_none() {
+        if let Some(blob) = db
+            .get_vault_secret_blob(IRC_BRIDGE_PASSWORD_VAULT_KEY)
+            .await?
+        {
+            if let Ok(secret) =
+                vault.open(IRC_BRIDGE_PASSWORD_VAULT_KEY, &blob.ciphertext, &blob.nonce)
+            {
+                cfg.password = Some(secret);
+            }
+        }
+    }
+
+    if had_legacy_plaintext {
+        let _ = save_irc_bridge_config_to_db_with_vault(db, vault, &cfg).await;
+    }
+    Ok(Some(cfg))
 }
 
 pub async fn save_irc_bridge_config_to_db(db: &Database, cfg: &IrcEmailBridgeConfig) -> Result<()> {
-    let stored = StoredIrcBridgeConfig::from_config(cfg);
+    // Never write plaintext bridge password into kv_settings.
+    let stored = StoredIrcBridgeConfig::from_config_redacted(cfg);
     let val = serde_json::to_value(stored)
         .map_err(|e| MonarrError::Parse(format!("failed to serialize irc_email_bridge: {e}")))?;
     db.set_kv(IRC_BRIDGE_KV_KEY, &val).await
+}
+
+pub async fn save_irc_bridge_config_to_db_with_vault(
+    db: &Database,
+    vault: &SecretVault,
+    cfg: &IrcEmailBridgeConfig,
+) -> Result<()> {
+    match cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+    {
+        Some(pw) => {
+            let (ciphertext, nonce) = vault.seal(IRC_BRIDGE_PASSWORD_VAULT_KEY, pw)?;
+            db.upsert_vault_secret(
+                IRC_BRIDGE_PASSWORD_VAULT_KEY,
+                &ciphertext,
+                &nonce,
+                "IRC Email Bridge Password",
+                &mask_secret_hint(pw),
+            )
+            .await?;
+        }
+        None => {
+            let _ = db.delete_vault_secret(IRC_BRIDGE_PASSWORD_VAULT_KEY).await?;
+        }
+    }
+
+    save_irc_bridge_config_to_db(db, cfg).await
 }
 
 pub fn merge_irc_bridge_config(
@@ -421,6 +487,7 @@ pub fn merge_irc_bridge_config(
             .collect();
     }
     opt_str_update(&mut next.username, obj.get("username"));
+    opt_str_update(&mut next.trusted_authserv_id, obj.get("trusted_authserv_id"));
     secret_update(&mut next.password, obj.get("password"));
     if next.username.is_none() && next.bridge_address.is_some() {
         next.username = next.bridge_address.clone();
@@ -1782,6 +1849,8 @@ pub struct InboundBridgeEmail {
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub auth_results: Vec<String>,
+    pub auth_results_pre_received_count: usize,
+    pub has_received_chain: bool,
     pub auto_submitted: Option<String>,
     pub x_autoreply: Option<String>,
     pub precedence: Option<String>,
@@ -1953,7 +2022,7 @@ async fn fetch_unseen_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(out)
 }
 
-fn split_headers_and_body(raw: &str) -> (HashMap<String, Vec<String>>, &str) {
+fn split_headers_and_body_ordered(raw: &str) -> (Vec<(String, String)>, &str) {
     let (hdr_block, body) = if let Some(pos) = raw.find("\r\n\r\n") {
         (&raw[..pos], &raw[pos + 4..])
     } else if let Some(pos) = raw.find("\n\n") {
@@ -1974,14 +2043,20 @@ fn split_headers_and_body(raw: &str) -> (HashMap<String, Vec<String>>, &str) {
         }
     }
 
-    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ordered = Vec::with_capacity(unfolded.len());
     for line in unfolded {
         if let Some((k, v)) = line.split_once(':') {
-            headers
-                .entry(k.trim().to_ascii_lowercase())
-                .or_default()
-                .push(v.trim().to_string());
+            ordered.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
+    }
+    (ordered, body)
+}
+
+fn split_headers_and_body(raw: &str) -> (HashMap<String, Vec<String>>, &str) {
+    let (ordered, body) = split_headers_and_body_ordered(raw);
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in ordered {
+        headers.entry(k).or_default().push(v);
     }
     (headers, body)
 }
@@ -2125,7 +2200,18 @@ fn extract_text_from_mime(raw_part: &str, depth: usize) -> String {
 
 pub fn parse_raw_bridge_email(uid: u64, raw_bytes: &[u8]) -> InboundBridgeEmail {
     let raw = String::from_utf8_lossy(raw_bytes).into_owned();
-    let (headers, _) = split_headers_and_body(&raw);
+    let (ordered_headers, _) = split_headers_and_body_ordered(&raw);
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut has_received_chain = false;
+    let mut auth_results_pre_received_count = 0usize;
+    for (k, v) in ordered_headers {
+        if k == "received" {
+            has_received_chain = true;
+        } else if k == "authentication-results" && !has_received_chain {
+            auth_results_pre_received_count += 1;
+        }
+        headers.entry(k).or_default().push(v);
+    }
     let first = |name: &str| {
         headers
             .get(name)
@@ -2143,6 +2229,8 @@ pub fn parse_raw_bridge_email(uid: u64, raw_bytes: &[u8]) -> InboundBridgeEmail 
             .get("authentication-results")
             .cloned()
             .unwrap_or_default(),
+        auth_results_pre_received_count,
+        has_received_chain,
         auto_submitted: first("auto-submitted"),
         x_autoreply: first("x-autoreply"),
         precedence: first("precedence"),
@@ -2219,15 +2307,227 @@ pub fn extract_bare_email(from_header: &str) -> Option<String> {
     None
 }
 
-pub fn verify_bridge_sender_auth(auth_results_headers: &[String], require_auth: bool) -> bool {
+fn strip_rfc5322_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            if depth == 0 {
+                out.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            if depth == 0 {
+                out.push(ch);
+            }
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && depth == 0 {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            continue;
+        }
+        if !in_quotes {
+            if ch == '(' {
+                depth += 1;
+                out.push(' ');
+                continue;
+            }
+            if ch == ')' && depth > 0 {
+                depth -= 1;
+                out.push(' ');
+                continue;
+            }
+        }
+        if depth == 0 {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_auth_results_header(raw: &str) -> Option<(String, Vec<String>)> {
+    let clean = strip_rfc5322_comments(raw);
+    let (prefix, rest) = clean.split_once(';')?;
+    let authserv_id = prefix.split_whitespace().next()?.trim().to_ascii_lowercase();
+    if authserv_id.is_empty() {
+        return None;
+    }
+    let clauses: Vec<String> = rest
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    Some((authserv_id, clauses))
+}
+
+fn clean_auth_prop_domain(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ';'))
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dom = match trimmed.rsplit_once('@') {
+        Some((_, d)) => d.trim(),
+        None => trimmed.as_str(),
+    };
+    let dom = dom.trim_start_matches('.').trim_end_matches('.');
+    if dom.is_empty() || !dom.contains('.') {
+        None
+    } else {
+        Some(dom.to_string())
+    }
+}
+
+fn verify_parsed_auth_clauses(clauses: &[String], sender_domain: Option<&str>) -> bool {
+    if clauses.is_empty() {
+        return false;
+    }
+    let mut has_dmarc_pass = false;
+    let mut has_aligned_dkim_pass = false;
+
+    for clause in clauses {
+        if clause.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let tokens: Vec<&str> = clause.split_whitespace().collect();
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let Some((raw_method, raw_result)) = first.split_once('=') else {
+            continue;
+        };
+        let method = raw_method
+            .split('/')
+            .next()
+            .unwrap_or(raw_method)
+            .trim()
+            .to_ascii_lowercase();
+        let result = raw_result.trim().to_ascii_lowercase();
+
+        if matches!(result.as_str(), "fail" | "temperror" | "permerror") {
+            return false;
+        }
+
+        if method == "dmarc" && result == "pass" {
+            let mut header_from_ok = true;
+            for tok in &tokens[1..] {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if k.eq_ignore_ascii_case("header.from") {
+                        match (sender_domain, clean_auth_prop_domain(v)) {
+                            (Some(sd), Some(hd)) => {
+                                header_from_ok = hd.eq_ignore_ascii_case(sd);
+                            }
+                            (Some(_), None) => header_from_ok = false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if header_from_ok {
+                has_dmarc_pass = true;
+            }
+        } else if method == "dkim" && result == "pass" {
+            let mut header_d: Option<String> = None;
+            for tok in &tokens[1..] {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if k.eq_ignore_ascii_case("header.d") {
+                        header_d = clean_auth_prop_domain(v);
+                    }
+                }
+            }
+            if let Some(hd) = header_d {
+                let domain_ok = match sender_domain {
+                    Some(sd) => hd.eq_ignore_ascii_case(sd),
+                    None => true,
+                };
+                if domain_ok {
+                    has_aligned_dkim_pass = true;
+                }
+            }
+        }
+    }
+
+    has_dmarc_pass || has_aligned_dkim_pass
+}
+
+pub fn verify_bridge_sender_auth_strict(
+    auth_results_headers: &[String],
+    sender_email: Option<&str>,
+    trusted_authserv_id: Option<&str>,
+    require_auth: bool,
+) -> bool {
     if !require_auth {
         return true;
     }
-    let joined = auth_results_headers.join(" ; ").to_ascii_lowercase();
-    let dkim_pass = joined.contains("dkim=pass");
-    let spf_pass = joined.contains("spf=pass");
-    let dmarc_pass = joined.contains("dmarc=pass");
-    dkim_pass || (spf_pass && dmarc_pass)
+    let sender_domain = sender_email
+        .and_then(|e| e.trim().split_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()))
+        .filter(|d| !d.is_empty());
+    let trusted = trusted_authserv_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let parsed: Vec<(String, Vec<String>)> = auth_results_headers
+        .iter()
+        .filter_map(|h| parse_auth_results_header(h))
+        .collect();
+
+    let selected_clauses = if let Some(ref trusted_id) = trusted {
+        let matching: Vec<&(String, Vec<String>)> = parsed
+            .iter()
+            .filter(|(id, _)| id == trusted_id)
+            .collect();
+        // Reject missing or spoofed duplicate headers for the trusted authserv-id.
+        if matching.len() != 1 {
+            return false;
+        }
+        &matching[0].1
+    } else {
+        // Without a configured trusted authserv-id, only inspect the topmost header and
+        // reject spoofed duplicate Authentication-Results headers.
+        if parsed.len() != 1 {
+            return false;
+        }
+        &parsed[0].1
+    };
+
+    verify_parsed_auth_clauses(selected_clauses, sender_domain.as_deref())
+}
+
+pub fn verify_inbound_bridge_email_auth(
+    msg: &InboundBridgeEmail,
+    sender_email: Option<&str>,
+    trusted_authserv_id: Option<&str>,
+    require_auth: bool,
+) -> bool {
+    if !require_auth {
+        return true;
+    }
+    let trusted = trusted_authserv_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slice: &[String] = if trusted.is_some() || !msg.has_received_chain {
+        &msg.auth_results
+    } else {
+        let n = msg
+            .auth_results_pre_received_count
+            .min(msg.auth_results.len());
+        &msg.auth_results[..n]
+    };
+    verify_bridge_sender_auth_strict(slice, sender_email, trusted, require_auth)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_bridge_sender_auth(auth_results_headers: &[String], require_auth: bool) -> bool {
+    verify_bridge_sender_auth_strict(auth_results_headers, None, None, require_auth)
 }
 
 pub fn extract_thread_id(
@@ -2647,7 +2947,7 @@ mod tests {
             "From: \"Alice\" <alice@example.com>\r\n",
             "Subject: Re: [IRC #BTN #12ab34cd] Message from alice (btn)\r\n",
             "In-Reply-To: <irc-12ab34cd@getmonarr.com>\r\n",
-            "Authentication-Results: mail.muddlemail.com; dkim=pass\r\n",
+            "Authentication-Results: mail.muddlemail.com; dkim=pass header.d=example.com\r\n",
             "Content-Type: multipart/alternative; boundary=\"bnd123\"\r\n\r\n",
             "--bnd123\r\n",
             "Content-Type: text/plain; charset=utf-8\r\n",
@@ -2946,5 +3246,153 @@ mod tests {
         let scrubbed_kv = db.get_kv(EMAIL_KV_KEY).await.unwrap().unwrap().to_string();
         assert!(!scrubbed_kv.contains("legacy-pw-plaintext"));
         assert!(!scrubbed_kv.contains("legacy-tok-plaintext"));
+    }
+
+    #[tokio::test]
+    async fn irc_bridge_password_sealed_in_vault_and_legacy_plaintext_migrated() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+
+        let cfg = IrcEmailBridgeConfig {
+            enabled: true,
+            bridge_address: Some("irc@getmonarr.com".into()),
+            password: Some(SecretString::new("bridge-secret-pw")),
+            trusted_authserv_id: Some("mx.mail.example".into()),
+            ..Default::default()
+        };
+
+        save_irc_bridge_config_to_db_with_vault(&db, &vault, &cfg)
+            .await
+            .unwrap();
+
+        let raw_kv = db.get_kv(IRC_BRIDGE_KV_KEY).await.unwrap().unwrap();
+        assert!(!raw_kv.to_string().contains("bridge-secret-pw"));
+
+        let loaded = load_irc_bridge_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.password.unwrap().expose_secret(), "bridge-secret-pw");
+        assert_eq!(loaded.trusted_authserv_id.as_deref(), Some("mx.mail.example"));
+
+        // Legacy plaintext in kv_settings migrates cleanly and gets scrubbed.
+        let legacy = serde_json::json!({
+            "enabled": true,
+            "bridge_address": "irc@getmonarr.com",
+            "password": "legacy-bridge-pw"
+        });
+        db.set_kv(IRC_BRIDGE_KV_KEY, &legacy).await.unwrap();
+        let _ = db.delete_vault_secret(IRC_BRIDGE_PASSWORD_VAULT_KEY).await;
+
+        let migrated = load_irc_bridge_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(migrated.password.unwrap().expose_secret(), "legacy-bridge-pw");
+        let scrubbed_kv = db
+            .get_kv(IRC_BRIDGE_KV_KEY)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(!scrubbed_kv.contains("legacy-bridge-pw"));
+    }
+
+    #[test]
+    fn rfc8601_auth_rejects_header_prepend_spoofing_domain_mismatch_and_errors() {
+        // 1. Header-prepend spoofing: real MX added dkim=fail at top, attacker appended dkim=pass below
+        assert!(!verify_bridge_sender_auth_strict(
+            &[
+                "mx.mail.example; dkim=fail; spf=fail; dmarc=fail".into(),
+                "mx.mail.example; dkim=pass header.d=example.com".into(),
+            ],
+            Some("alice@example.com"),
+            None,
+            true,
+        ));
+
+        // 2. Duplicate Authentication-Results headers even if topmost passed -> reject spoofed duplicate
+        assert!(!verify_bridge_sender_auth_strict(
+            &[
+                "mx.mail.example; dkim=pass header.d=example.com".into(),
+                "mx.mail.example; dkim=fail".into(),
+            ],
+            Some("alice@example.com"),
+            Some("mx.mail.example"),
+            true,
+        ));
+
+        // 3. Received chain boundary: attacker header below Received: is ignored when no trusted authserv-id
+        let spoofed_below_received = concat!(
+            "Received: from attacker.invalid by mx.mail.example\r\n",
+            "Authentication-Results: mx.mail.example; dkim=pass header.d=example.com\r\n",
+            "From: \"Alice\" <alice@example.com>\r\n\r\n",
+            "hi\r\n"
+        );
+        let parsed_spoof = parse_raw_bridge_email(10, spoofed_below_received.as_bytes());
+        assert!(!verify_inbound_bridge_email_auth(
+            &parsed_spoof,
+            Some("alice@example.com"),
+            None,
+            true,
+        ));
+
+        // Upstream hop Authentication-Results below Received: does NOT fail a legitimate pre-Received header
+        let valid_with_upstream = concat!(
+            "Authentication-Results: mx.mail.example; dkim=pass header.d=gmail.com; dmarc=pass\r\n",
+            "Received: from mail.gmail.com by mx.mail.example\r\n",
+            "Authentication-Results: mx.google.com; dkim=pass header.d=gmail.com\r\n",
+            "From: \"Alice\" <alice@gmail.com>\r\n\r\n",
+            "hi\r\n"
+        );
+        let parsed_valid = parse_raw_bridge_email(11, valid_with_upstream.as_bytes());
+        assert!(verify_inbound_bridge_email_auth(
+            &parsed_valid,
+            Some("alice@gmail.com"),
+            None,
+            true,
+        ));
+
+        // 4. Domain mismatch: DKIM passes for evil.com while From is alice@example.com
+        assert!(!verify_bridge_sender_auth_strict(
+            &["mx.mail.example; dkim=pass header.d=evil.com".into()],
+            Some("alice@example.com"),
+            Some("mx.mail.example"),
+            true,
+        ));
+
+        // 5. Missing header.d= on dkim=pass without dmarc=pass must fail
+        assert!(!verify_bridge_sender_auth_strict(
+            &["mx.mail.example; dkim=pass".into()],
+            Some("alice@example.com"),
+            None,
+            true,
+        ));
+
+        // 6. Any fail / temperror / permerror in selected header rejects even if dkim=pass is present
+        for bad in ["spf=fail", "dmarc=temperror", "dkim=permerror"] {
+            assert!(
+                !verify_bridge_sender_auth_strict(
+                    &[format!(
+                        "mx.mail.example; dkim=pass header.d=example.com; {bad}"
+                    )],
+                    Some("alice@example.com"),
+                    Some("mx.mail.example"),
+                    true,
+                ),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // 7. Trusted authserv-id ignores untrusted header and accepts trusted header
+        assert!(verify_bridge_sender_auth_strict(
+            &[
+                "evil.attacker.com; dmarc=fail".into(),
+                "mx.mail.example; dkim=pass header.d=example.com".into(),
+            ],
+            Some("alice@example.com"),
+            Some("mx.mail.example"),
+            true,
+        ));
     }
 }

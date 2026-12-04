@@ -3,6 +3,7 @@ use crate::arr::{
     ReleaseGateStatus, SafetyVerdict,
 };
 use crate::error::{MonarrError, Result};
+use crate::secret::SecretString;
 use crate::types::{
     AddTransferRequest, CatalogItem, ClientVersionInfo, DeletePolicy, GlobalSpeedLimits,
     MigratedSeedStats, ModuleId, ReleaseCandidate, SearchQuery, TorrentPeerBatch, TransferAction,
@@ -99,7 +100,18 @@ pub trait TransferBackend: Send + Sync {
             first_last_piece_prio: false,
             super_seeding: false,
             auto_tmm: false,
+            inactive_seeding_time_limit_mins: None,
+            inactive_seeding_secs: 0,
+            last_activity_at: None,
+            queue_position: None,
+            content_path: None,
+            info_hash_v2: None,
         })
+    }
+
+    /// Disable client-wide default ratio/seeding-time limits so per-torrent Guardian limits control lifecycle.
+    async fn disable_default_share_limits(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Apply per-transfer tuning parameters (category, tags, limits, flags).
@@ -185,6 +197,13 @@ pub trait TransferBackend: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedDownloadSpec {
+    pub url: SecretString,
+    pub headers: Vec<(String, SecretString)>,
+    pub no_proxy: bool,
+}
+
 /// Unified indexer client trait implemented by Torznab, Newznab, Gazelle, UNIT3D, etc.
 #[async_trait]
 pub trait IndexerClient: Send + Sync {
@@ -194,6 +213,23 @@ pub trait IndexerClient: Send + Sync {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>>;
     async fn test_connection(&self) -> Result<String>;
+
+    /// Optional adapter-specific auth headers required when fetching a `.torrent`/`.nzb`
+    /// URL emitted by this adapter (e.g., Gazelle `Authorization`/`Cookie`, PTP headers).
+    fn download_auth_headers(&self) -> Vec<(String, SecretString)> {
+        Vec::new()
+    }
+
+    /// Optional direct torrent-ID -> download spec resolution for IRC racer (`monarr-indexers::irc_resolve`).
+    async fn resolve_torrent_download(&self, _torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        Err(MonarrError::Indexer {
+            indexer: self.id().to_string(),
+            message: format!(
+                "direct torrent-id download resolution not supported by {}",
+                self.kind_label()
+            ),
+        })
+    }
 }
 
 /// First-principles contract capturing how each catalog `*arr` domain differs on top of the

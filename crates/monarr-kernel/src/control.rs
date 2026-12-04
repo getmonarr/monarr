@@ -4,6 +4,7 @@ use monarr_core::{
     MonarrError, Result, SearchQuery, TransferAction, TransferInfo,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Decoupled control-plane interface consumed by `monarr-web` and `monarr-mcp`
 /// and implemented by `bin/monarr` according to compiled Cargo features + runtime toggles.
@@ -1016,5 +1017,585 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn transition_artifacts(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 01–02: Library, Sonarr v4 & Radarr v5 Operations
+    // -------------------------------------------------------------------------
+
+    async fn list_catalog_wall_items(&self, _kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn catalog_delete_preview(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_catalog_item(&self, _id: &str, _opts: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn bulk_delete_catalog_items(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_media_file(
+        &self,
+        _item_id: &str,
+        _file_id: &str,
+        _opts: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn probe_media_file(&self, _item_id: &str, _file_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn update_tv_series(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn bulk_edit_tv_series(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn set_tv_season_monitored(
+        &self,
+        _id: &str,
+        _season: i32,
+        _monitored: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
+    async fn list_import_lists(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn upsert_import_list(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_import_list(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn sync_import_list(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn list_import_exclusions(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn add_import_exclusion(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_import_exclusion(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn upsert_delay_profile(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_delay_profile(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn upsert_release_profile(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn delete_release_profile(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn movie_update_patch(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn get_movie_collection_detail(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn update_movie_collection(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn sync_movie_collections(
+        &self,
+        _collection_id: Option<&str>,
+        _force: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+    async fn movie_discover_recommendations(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 03: Prowlarr Indexer Hub, Telemetry & Torznab Proxy
+    // -------------------------------------------------------------------------
+
+    async fn patch_runtime_indexer(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn reset_indexer_circuit(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn indexer_telemetry_summary(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn torznab_proxy_request(
+        &self,
+        _indexer_id: Option<&str>,
+        _query_params: BTreeMap<String, String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+    async fn torznab_download_request(
+        &self,
+        _indexer_id: &str,
+        _token: &str,
+    ) -> Result<(Vec<u8>, String, String)> {
+        Err(MonarrError::ModuleUnavailable("indexers".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 04: Recyclarr Scoring, Naming Preview & YAML Policy Sync
+    // -------------------------------------------------------------------------
+
+    async fn delete_quality_profile(
+        &self,
+        _id: &str,
+        _reassign_to: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn delete_custom_format(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn preview_naming(&self, _kind: MediaKind, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn list_policy_configs(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn upsert_policy_config(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn delete_policy_config(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+    async fn import_recyclarr_yaml(&self, _yaml: &str, _dry_run: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 05: Autobrr Racer Networks, Filters, Actions & Announces
+    // -------------------------------------------------------------------------
+
+    async fn racer_definitions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_list_networks(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_upsert_network(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_delete_network(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_reconnect_network(
+        &self,
+        _id: &str,
+        _ack_kill_switch: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_list_filters(&self) -> Result<Value> {
+        self.list_racer_filters().await
+    }
+    async fn racer_upsert_filter(&self, _req: Value) -> Result<Value> {
+        self.upsert_racer_filter(_req).await
+    }
+    async fn racer_delete_filter(&self, _id: &str) -> Result<Value> {
+        self.delete_racer_filter(_id).await
+    }
+    async fn racer_test_filter(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_list_actions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_upsert_action(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_delete_action(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_query_announces(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_replay_announce(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+    async fn racer_set_listen_only(&self, _listen_only: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("racer".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 06: ytdl-sub Presets, Cookies, Importer & RSS Feeds
+    // -------------------------------------------------------------------------
+
+    async fn youtube_list_presets(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_upsert_preset(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_delete_preset(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_preview_preset(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_import_ytdl_sub(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_save_cookies(&self, _raw: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_clear_cookies(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_progress(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_list_feeds(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_add_feed(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_update_feed(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_delete_feed(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_poll_feed(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_list_items(&self, _feed_id: &str, _status: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn rss_item_action(&self, _id: &str, _action: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 07: Cross-Seed Matcher, Search/Webhook/Announce & Season Pack
+    // -------------------------------------------------------------------------
+
+    async fn crossseed_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_matches(&self, _filter: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_search_scan(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_webhook(&self, _payload: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_announce(&self, _payload: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_plan_season_pack(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+    async fn crossseed_diagnose_links(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 08: Guardian Automation, Orphans & Cleanuperr
+    // -------------------------------------------------------------------------
+
+    async fn guardian_rules_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_upsert_rule(&self, _kind: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_delete_rule(&self, _kind: &str, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_run_automation(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_scan_orphans(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_stage_orphans(
+        &self,
+        _ids: Option<Vec<String>>,
+        _dry_run: Option<bool>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_restore_orphan(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn guardian_purge_orphans(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("guardian".into()))
+    }
+    async fn cleanuperr_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+    }
+    async fn cleanuperr_history(&self, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 09: Bazarr Subtitles & PostProcess Worker Pool
+    // -------------------------------------------------------------------------
+
+    async fn subtitles_list_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_upsert_profile(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_delete_profile(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_set_item_profile(
+        &self,
+        _item_id: &str,
+        _profile_id: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_item_tracks(&self, _item_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_search_item(
+        &self,
+        _item_id: &str,
+        _file_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_download(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_sync(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_blacklist(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn subtitles_history(&self, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+    }
+    async fn postprocess_list_jobs(
+        &self,
+        _status: Option<&str>,
+        _limit: usize,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+    }
+    async fn postprocess_enqueue_job(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+    }
+    async fn postprocess_retry_job(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+    }
+    async fn postprocess_cancel_job(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 10: Seerr Auth, Users, Invites, Quotas, Issues & Notifications
+    // -------------------------------------------------------------------------
+
+    async fn seerr_auth_check(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_authenticate_local(
+        &self,
+        _username: &str,
+        _password: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_validate_session(&self, _token: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_logout_session(&self, _token: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_list_users(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_create_user(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_update_user(&self, _id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_delete_user(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_create_invite(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_list_invites(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_delete_invite(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_redeem_invite(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_user_quota(&self, _user_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_submit_rich_request(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_approve_request_rich(&self, _id: &str, _opts: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_list_issues(&self, _filter: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_report_issue(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_add_issue_comment(&self, _issue_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn seerr_resolve_issue(&self, _issue_id: &str, _resolved_by: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn notification_list_channels(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn notification_upsert_channel(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn notification_delete_channel(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn notification_test_channel(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+    async fn notification_list_deliveries(&self, _limit: usize) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("notifications".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 11: qBittorrent & Native BitTorrent Deep Control
+    // -------------------------------------------------------------------------
+
+    async fn bt_piece_states(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_list_categories(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_upsert_category(
+        &self,
+        _name: &str,
+        _save_path: &str,
+        _download_path: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_remove_categories(&self, _names: Vec<String>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_list_tags(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_create_tags(&self, _tags: Vec<String>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_delete_tags(&self, _tags: Vec<String>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_set_queue_priority(&self, _info_hash: &str, _op: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_rename_file(
+        &self,
+        _info_hash: &str,
+        _old_path: &str,
+        _new_path: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_rename_folder(
+        &self,
+        _info_hash: &str,
+        _old_path: &str,
+        _new_path: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_reannounce(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_export_torrent(&self, _info_hash: &str) -> Result<Vec<u8>> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_set_share_limits(
+        &self,
+        _info_hash: &str,
+        _ratio_limit: Option<f64>,
+        _seed_time_mins: Option<i64>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_set_file_priority(
+        &self,
+        _info_hash: &str,
+        _file_indices: Vec<usize>,
+        _prio: u8,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_toggle_sequential(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_toggle_first_last(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transfers".into()))
+    }
+    async fn bt_queue_prefs_get(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+    async fn bt_queue_prefs_save(&self, _prefs: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 12: Kometa Collections, YAML Rules & Poster Overlays
+    // -------------------------------------------------------------------------
+
+    async fn kometa_list_rules(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_upsert_rule(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_delete_rule(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_import_yaml(&self, _yaml: &str, _dry_run: bool) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_dry_run(&self, _rule_ids: Option<Vec<String>>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_sync_plex(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_overlay_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_overlay_preview(&self, _item_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_overlay_apply(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+    async fn kometa_overlay_reset(&self, _item_id: Option<&str>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("collections".into()))
     }
 }

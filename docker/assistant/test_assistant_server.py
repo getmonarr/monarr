@@ -686,6 +686,68 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         resp_body = json.loads(h_bad.wfile.getvalue().decode("utf-8"))
         self.assertFalse(resp_body["ok"])
 
+    def test_agy_429_resource_exhausted_retries_once_with_fallback_model(self):
+        # 1) Diagnose model hits RESOURCE_EXHAUSTED (error_code: 429) -> retries once on distinct fallback
+        calls_diag = []
+        logged_events = []
+
+        def diag_run(cmd, cwd=None, timeout=90):
+            calls_diag.append(cmd)
+            model_idx = cmd.index("--model") + 1
+            used_model = cmd[model_idx]
+            if len(calls_diag) == 1:
+                self.assertEqual(used_model, "gemini-4-hydrogen-medium")
+                return 1, "", '{"error":{"error_code":429,"status":"RESOURCE_EXHAUSTED"}}'
+            self.assertEqual(used_model, "gemini-4-neon-medium")
+            return 0, "diagnose-ok", ""
+
+        def capture_log(level, event, **fields):
+            logged_events.append({"level": level, "event": event, **fields})
+
+        with patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+             patch.object(assistant_server, "find_agy_bin", return_value="/usr/local/bin/agy-guard"), \
+             patch.object(assistant_server, "run_cmd", side_effect=diag_run), \
+             patch.object(assistant_server, "log_event", side_effect=capture_log):
+            ok, out, err, auth_req, backend, used_model = assistant_server.run_backend_prompt(
+                "diagnose this error", mode="diagnose"
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(out, "diagnose-ok")
+        self.assertEqual(err, "")
+        self.assertFalse(auth_req)
+        self.assertEqual(backend, "agy")
+        self.assertEqual(used_model, "gemini-4-neon-medium")
+        self.assertEqual(len(calls_diag), 2)
+        fb_events = [e for e in logged_events if e["event"] == "agy_model_429_fallback"]
+        self.assertEqual(len(fb_events), 1)
+        self.assertEqual(fb_events[0]["primary_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(fb_events[0]["fallback_model"], "gemini-4-neon-medium")
+        self.assertEqual(fb_events[0]["mode"], "diagnose")
+
+        # 2) Repair model hits 429 twice -> uses configured DEFAULT_REPAIR_FALLBACK_MODEL once and stops
+        calls_repair = []
+
+        def repair_run(cmd, cwd=None, timeout=90):
+            calls_repair.append(cmd)
+            return 1, "", "RESOURCE_EXHAUSTED: error_code: 429"
+
+        with patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+             patch.object(assistant_server, "DEFAULT_REPAIR_FALLBACK_MODEL", "gemini-3-flash"), \
+             patch.object(assistant_server, "find_agy_bin", return_value="/usr/local/bin/agy-guard"), \
+             patch.object(assistant_server, "run_cmd", side_effect=repair_run):
+            ok_r, _, err_r, auth_r, _, model_r = assistant_server.run_backend_prompt(
+                "fix bug", mode="repair"
+            )
+
+        self.assertFalse(ok_r)
+        self.assertFalse(auth_r)
+        self.assertIn("RESOURCE_EXHAUSTED", err_r)
+        self.assertEqual(model_r, "gemini-3-flash")
+        self.assertEqual(len(calls_repair), 2)
+        self.assertEqual(calls_repair[0][calls_repair[0].index("--model") + 1], "gemini-4-neon-medium")
+        self.assertEqual(calls_repair[1][calls_repair[1].index("--model") + 1], "gemini-3-flash")
+
 
 if __name__ == "__main__":
     unittest.main()

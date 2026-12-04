@@ -1,103 +1,71 @@
-use async_trait::async_trait;
-use base64::Engine as _;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use monarr_core::config::{IrcNetworkConfig, RacerConfig, RacerFilterConfig};
-use monarr_core::{
-    redact_url_secrets, EventBus, Module, ModuleId, MonarrError, MonarrEvent, Result, SecretString,
+pub mod actions;
+pub mod definitions;
+pub mod filters;
+pub mod irc;
+pub mod irc_resolve;
+pub mod store;
+
+pub use actions::{
+    is_strict_whitelist_tracker_key, render_allowlisted_template, ActionExecutionDeps,
+    ActionExecutor, ActionJob, ActionPipeline, RacerActionSpec, RacerCrossSeedRequest,
+    RacerCrossSeedSink, RacerNotificationSink, RacerWebhookDispatch, ACTION_CONCURRENCY_MAX,
+    ACTION_QUEUE_CAP, MAX_WEBHOOK_PAYLOAD_BYTES,
 };
-use quick_xml::events::Event as XmlEvent;
-use quick_xml::Reader;
-use regex::Regex;
-use rustls::pki_types::ServerName;
+pub use definitions::{
+    compile_bounded_regex, enrich_announce_metadata, extract_torrent_id,
+    is_non_release_irc_message, is_non_torrent_url, parse_announce_body,
+    parse_announce_for_network, parse_announce_for_network_with_def, parse_btn_announce,
+    parse_ptp_announce, parse_size_to_bytes, parse_with_compiled_definition, shared_definitions,
+    strip_irc_formatting, url_contains_sensitive_params, AnnounceMetadata, AnnounceParseMode,
+    AnnouncePatternDef, BtnAnnounceMetadata, BtnMultiLineAssembler, CompiledDefinition,
+    CompiledPattern, DefinitionRegistry, DefinitionSummary, IrcAnnounce, IrcIndexerDefinition,
+    MultiLineAssembler, ParsedAnnounce, TrackerSafetyProfile,
+};
+pub use filters::{
+    compile_filters, evaluate_compiled_filters, evaluate_filters, matches_btn_extended_filter,
+    AutobrrFilterConfig, BtnExtendedFilter, CompiledFilter, CompiledFilterMatch,
+    DuplicateAnnounceCache, FilterMatch, FilterRateLimiter, FilterRejection, FilterTestResult,
+    MAX_COMPILED_FILTERS,
+};
+pub use irc::{
+    is_announce_sender_allowed, is_blocked_btn_autojoin_channel, is_blocked_btn_reply_target,
+    is_forbidden_irc_invite, jittered_backoff, message_mentions_nick, parse_channel_and_key,
+    parse_ctcp, parse_irc_invite, parse_irc_privmsg, run_irc_network, AuthorizedIrcOutbound,
+    ChannelHistoryRing, ChannelTranscriptLine, EmailBridgeReplyProof, IrcHost, IrcNickGuard,
+    NetworkTelemetry, OutboundAuditEntry, RacerNetworkSupervisor, SaslMechanism,
+    SupervisedNetworkSpec,
+};
+pub use irc_resolve::{
+    normalize_tracker_key, AnnounceSecretCache, InMemorySecretProvider, RacerAnnounceResolver,
+    StagedDownloadSpec, TrackerSecretProvider, VaultSecretProvider, ANNOUNCE_SECRET_CACHE_CAP,
+    ANNOUNCE_SECRET_TTL,
+};
+pub use store::{
+    generate_announce_id, validate_action_upsert, validate_network_upsert,
+    ActionExecutionSummary, RacerActionRow, RacerActionUpsert, RacerAnnounceQuery,
+    RacerAnnounceRow, RacerAnnounceStats, RacerNetworkRow, RacerNetworkUpsert, RacerStore,
+    KV_RACER_LISTEN_ONLY, MAX_RACER_ANNOUNCES_QUERY_LIMIT, MAX_RACER_ANNOUNCES_ROWS,
+};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use monarr_core::config::{RacerConfig, RacerFilterConfig};
+use monarr_core::{
+    redact_url_secrets, EventBus, IrcAnnounceLocator, Module, ModuleId, MonarrError, MonarrEvent,
+    Result, SecretString,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::sync::Notify;
-use tokio_rustls::TlsConnector;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 const RECENT_ANNOUNCE_CAP: usize = 50;
-const CHANNEL_TRANSCRIPT_CAP: usize = 50;
 const OUTBOUND_AUDIT_CAP: usize = 50;
-
-/// Proof that an outbound IRC `PRIVMSG` originated from an authenticated inbound email reply.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmailBridgeReplyProof {
-    pub email_uid: u64,
-    pub thread_id: String,
-    pub sender_email: String,
-}
-
-#[derive(Debug, Clone)]
-struct AuthorizedIrcOutbound {
-    pub target: String,
-    pub line: String,
-    pub proof: EmailBridgeReplyProof,
-}
-
-/// Audit entry recorded whenever an email-authorized reply is written to IRC.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OutboundAuditEntry {
-    pub at: DateTime<Utc>,
-    pub network: String,
-    pub target: String,
-    pub email_uid: u64,
-    pub thread_id: String,
-    pub sender_email: String,
-    pub preview: String,
-}
-
-/// Live ring-buffered IRC channel transcript line for status inspection and screen grabs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelTranscriptLine {
-    pub at: DateTime<Utc>,
-    pub kind: String,
-    pub sender: String,
-    pub text: String,
-    pub is_self: bool,
-    pub authorized_email_uid: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BtnAnnounceMetadata {
-    pub category: Option<String>,
-    pub series: Option<String>,
-    pub release_title: Option<String>,
-    pub fasttorrent: bool,
-    pub foreign: bool,
-    pub dual_audio: bool,
-    pub uploader: Option<String>,
-    pub resolution: Option<String>,
-    pub source: Option<String>,
-    pub codec: Option<String>,
-    pub container: Option<String>,
-    pub tvdb_id: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IrcAnnounce {
-    pub tracker: String,
-    pub title: String,
-    pub download_url: String,
-    pub size_bytes: u64,
-    pub is_freeleech: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<BtnAnnounceMetadata>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FilterMatch {
-    pub filter_name: String,
-    pub delay_secs: u64,
-    pub category: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservedAnnounce {
@@ -109,1217 +77,29 @@ pub struct ObservedAnnounce {
     pub at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NetworkTelemetry {
-    pub connected: bool,
-    pub tracker_preset: String,
-    pub server: String,
-    pub port: u16,
-    pub nick: String,
-    pub join_on_invite_only: bool,
-    pub configured_channels: Vec<String>,
-    pub joined_channels: BTreeSet<String>,
-    pub reconnect_count: u64,
-    pub announces_seen: u64,
-    pub invites_sent_last_hour: usize,
-    pub last_connected_at: Option<DateTime<Utc>>,
-    pub last_announce_at: Option<DateTime<Utc>>,
-    pub last_error: Option<String>,
-}
-
-/// Strip mIRC color/bold/italic/underline/reverse/reset control codes cleanly.
-pub fn strip_irc_formatting(raw: &str) -> String {
-    static COLOR_RE: OnceLock<Regex> = OnceLock::new();
-    let re = COLOR_RE.get_or_init(|| {
-        Regex::new(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04[0-9A-Fa-f]{0,6}(?:,[0-9A-Fa-f]{0,6})?|[\x02\x0f\x16\x1d\x1f]").unwrap()
-    });
-    re.replace_all(raw, "").into_owned()
-}
-
-/// Parse standard IRC `PRIVMSG` lines (`:nick!user@host PRIVMSG #chan :message`)
-/// into `(sender_nick, channel, body)`.
-pub fn parse_irc_privmsg(line: &str) -> Option<(String, String, String)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let rest = trimmed.strip_prefix(':')?;
-    let (prefix, after_prefix) = rest.split_once(' ')?;
-    let nick = prefix.split('!').next()?.to_string();
-    let after_cmd = after_prefix.strip_prefix("PRIVMSG ")?;
-    let (chan, msg) = after_cmd.split_once(" :")?;
-    Some((nick, chan.to_string(), msg.to_string()))
-}
-
-/// Parse IRC `INVITE` lines (`:bot!user@host INVITE target :#channel` or `INVITE target #channel`)
-/// into `(sender_nick, channel)`.
-pub fn parse_irc_invite(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let rest = trimmed.strip_prefix(':')?;
-    let (prefix, after_prefix) = rest.split_once(' ')?;
-    let sender = prefix.split('!').next()?.to_string();
-    let after_cmd = after_prefix.strip_prefix("INVITE ")?;
-    let (_target, chan_part) = after_cmd.split_once(' ')?;
-    let channel = chan_part.trim().trim_start_matches(':').trim().to_string();
-    if channel.is_empty() {
-        return None;
-    }
-    Some((sender, channel))
-}
-
-fn parse_size_to_bytes(raw: &str) -> u64 {
-    static SIZE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = SIZE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|b)\b").unwrap()
-    });
-    let Some(caps) = re.captures(raw) else {
-        return 0;
-    };
-    let val: f64 = caps
-        .get(1)
-        .and_then(|m| m.as_str().parse().ok())
-        .unwrap_or(0.0);
-    let unit = caps
-        .get(2)
-        .map(|m| m.as_str().to_ascii_lowercase())
-        .unwrap_or_default();
-    let mult: f64 = match unit.as_str() {
-        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        "tb" => 1_000_000_000_000.0,
-        "gib" => 1024.0 * 1024.0 * 1024.0,
-        "gb" => 1_000_000_000.0,
-        "mib" => 1024.0 * 1024.0,
-        "mb" => 1_000_000.0,
-        "kib" => 1024.0,
-        "kb" => 1_000.0,
-        _ => 1.0,
-    };
-    (val * mult) as u64
-}
-
-fn extract_torrent_id(body: &str) -> Option<String> {
-    static TORRENTID_RE: OnceLock<Regex> = OnceLock::new();
-    static ACTION_DL_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static DOWNLOAD_ID_RE: OnceLock<Regex> = OnceLock::new();
-    let tid_re = TORRENTID_RE.get_or_init(|| Regex::new(r"(?i)\btorrentid=(\d+)").unwrap());
-    if let Some(caps) = tid_re.captures(body) {
-        return caps.get(1).map(|m| m.as_str().to_string());
-    }
-    // BTN Line 4 carries groupId (`id=7338`) and torrentId (`action=download&id=9116`);
-    // prefer `action=download&...id=` so we never mistake groupId for torrentId.
-    let action_re = ACTION_DL_ID_RE
-        .get_or_init(|| Regex::new(r"(?i)action=download&(?:[^&\s]*&)*id=(\d+)").unwrap());
-    if let Some(caps) = action_re.captures(body) {
-        return caps.get(1).map(|m| m.as_str().to_string());
-    }
-    let dl_re = DOWNLOAD_ID_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:download\.php\?id=|torrents\.php\?(?:[^&\s]*&)*id=)(\d+)").unwrap()
-    });
-    dl_re
-        .captures(body)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
-}
-
-fn is_non_torrent_url(url_lower: &str) -> bool {
-    const NON_TORRENT_PATHS: &[&str] = &[
-        "requests.php",
-        "forums.php",
-        "collages.php",
-        "user.php",
-        "wiki.php",
-        "staff.php",
-        "blog.php",
-        "rules.php",
-        "kb.php",
-        "inbox.php",
-        "comments.php",
-        "reports.php",
-    ];
-    NON_TORRENT_PATHS.iter().any(|p| url_lower.contains(p))
-}
-
-fn is_non_release_irc_message(clean: &str) -> bool {
-    static NOTICE_RE: OnceLock<Regex> = OnceLock::new();
-    let notice_re = NOTICE_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:^|[\[\|\s:])(?:new\s+request|filled\s+request|request\s+filled|new\s+collage|new\s+forum(?:\s+(?:post|thread|topic))?|forum\s+(?:post|thread|topic))\b|(?i)^forum(?:\s*[:!\[|]|\s+)|(?i)\[\s*(?:request|forum|collage)\s*\]",
-        )
-        .unwrap()
-    });
-    if notice_re.is_match(clean.trim()) {
-        return true;
-    }
-    let lower = clean.to_ascii_lowercase();
-    is_non_torrent_url(&lower)
-}
-
-fn extract_valid_torrent_url(clean: &str) -> Option<String> {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
-    for m in url_re.find_iter(clean) {
-        let candidate = m.as_str().trim_end_matches([',', ';', ')', ']', '\'', '"']);
-        let lower = candidate.to_ascii_lowercase();
-        if is_non_torrent_url(&lower) {
-            continue;
-        }
-        let is_torrent_link = (lower.contains("torrents.php")
-            && (lower.contains("torrentid=")
-                || lower.contains("action=download")
-                || lower.contains("id=")))
-            || (lower.contains("download.php") && (lower.contains("id=") || lower.contains("tid=")))
-            || (lower.contains("details.php") && (lower.contains("id=") || lower.contains("tid=")))
-            || lower.contains("/torrent/")
-            || lower.contains("/torrents/")
-            || lower.contains("/download/")
-            || lower.contains("/dl/")
-            || lower.contains(".torrent")
-            || lower.contains("torrentid=")
-            || lower.contains("action=download");
-        if is_torrent_link {
-            return Some(candidate.to_string());
-        }
-    }
-    None
-}
-
-fn extract_btn_torrent_id(clean: &str) -> Option<String> {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
-    let has_btn_torrent_url = url_re.find_iter(clean).any(|m| {
-        let lower = m
-            .as_str()
-            .trim_end_matches([',', ';', ')', ']', '\'', '"'])
-            .to_ascii_lowercase();
-        !is_non_torrent_url(&lower)
-            && lower.contains("torrents.php")
-            && (lower.contains("torrentid=")
-                || lower.contains("action=download")
-                || lower.contains("id="))
-    });
-    if !has_btn_torrent_url {
-        return None;
-    }
-    extract_torrent_id(clean)
-}
-
-#[derive(Debug, Clone)]
-struct PendingBtnAnnounce {
-    tracker: String,
-    release_name: String,
-    size_bytes: u64,
-    metadata: BtnAnnounceMetadata,
-    started_at: Instant,
-}
-
-fn extract_bracket_field(line: &str, key: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    let needle = format!("{}:", key.to_ascii_lowercase());
-    let start = lower.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let val = rest[..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
-}
-
-fn enrich_btn_metadata(meta: &mut BtnAnnounceMetadata, text: &str) {
-    let low = text.to_ascii_lowercase();
-    if low.contains("[ episode ]") || low.contains(" | episode |") || low.starts_with("episode ") {
-        meta.category = Some("Episode".to_string());
-    } else if low.contains("[ season ]")
-        || low.contains(" | season |")
-        || low.starts_with("season ")
-    {
-        meta.category = Some("Season".to_string());
-    }
-    if low.contains("fasttorrent") {
-        meta.fasttorrent = true;
-    }
-    if low.contains("foreign") {
-        meta.foreign = true;
-    }
-    if low.contains("dual audio") || low.contains("dual-audio") || low.contains("dualaudio") {
-        meta.dual_audio = true;
-    }
-    if meta.uploader.is_none() {
-        if let Some(up) = extract_bracket_field(text, "Uploader") {
-            let cleaned = up.split('|').next().unwrap_or("").trim().to_string();
-            if !cleaned.is_empty() {
-                meta.uploader = Some(cleaned);
-            }
-        }
-    }
-    if meta.tvdb_id.is_none() {
-        if let Some(tvdb) = extract_bracket_field(text, "TVDB") {
-            let digits: String = tvdb.chars().take_while(|c| c.is_ascii_digit()).collect();
-            meta.tvdb_id = digits.parse::<u64>().ok();
-        }
-    }
-    if meta.release_title.is_none() {
-        meta.release_title = extract_bracket_field(text, "Title");
-    }
-    if meta.series.is_none() {
-        meta.series = extract_bracket_field(text, "Series");
-    }
-    for res in ["2160p", "1080p", "1080i", "720p"] {
-        if low.contains(res) && meta.resolution.is_none() {
-            meta.resolution = Some(res.to_string());
-        }
-    }
-    for src in ["web-dl", "webrip", "hdtv", "bluray", "bdrip"] {
-        if low.contains(src) && meta.source.is_none() {
-            meta.source = Some(src.to_string());
-        }
-    }
-    for codec in ["h.265", "x265", "hevc", "h.264", "x264", "av1"] {
-        if low.contains(codec) && meta.codec.is_none() {
-            meta.codec = Some(codec.to_string());
-        }
-    }
-    for cont in ["mkv", "mp4", "avi", "m2ts"] {
-        if low.contains(cont) && meta.container.is_none() {
-            meta.container = Some(cont.to_string());
-        }
-    }
-}
-
-/// Stateful multi-line accumulator for BTN's 4-line `Barney` announce blocks in `#BTN-Announce`.
-#[derive(Debug, Default)]
-pub struct BtnMultiLineAssembler {
-    pending: Option<PendingBtnAnnounce>,
-}
-
-impl BtnMultiLineAssembler {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub fn flush_stale(&mut self, max_age: Duration) -> Option<IrcAnnounce> {
-        let is_stale = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.started_at.elapsed() >= max_age);
-        if !is_stale {
-            return None;
-        }
-        self.pending.take().map(|p| IrcAnnounce {
-            tracker: p.tracker,
-            title: p.release_name,
-            download_url: "irc://btn/announce".to_string(),
-            size_bytes: p.size_bytes,
-            is_freeleech: true,
-            metadata: Some(p.metadata),
-        })
-    }
-
-    pub fn feed(&mut self, net: &IrcNetworkConfig, raw_body: &str) -> Vec<IrcAnnounce> {
-        let is_btn_preset = net.announce_regex.is_none()
-            && net
-                .tracker_preset
-                .as_deref()
-                .map(|p| p.trim().eq_ignore_ascii_case("btn"))
-                .unwrap_or(false);
-        if !is_btn_preset {
-            return parse_announce_for_network(net, raw_body)
-                .into_iter()
-                .collect();
-        }
-
-        let clean_owned = strip_irc_formatting(raw_body);
-        let clean = clean_owned.trim();
-        if clean.is_empty() {
-            return Vec::new();
-        }
-
-        static LINE1_RE: OnceLock<Regex> = OnceLock::new();
-        static LINE2_RE: OnceLock<Regex> = OnceLock::new();
-        let line1_re = LINE1_RE
-            .get_or_init(|| Regex::new(r"(?i)^NOW BROADCASTING!\s*\[\s*(.+?)\s*\]$").unwrap());
-        let line2_re =
-            LINE2_RE.get_or_init(|| Regex::new(r"(?i)^\[ Title: .* \] \[ Series: .* \]$").unwrap());
-
-        let mut emitted = Vec::new();
-        if let Some(caps) = line1_re.captures(clean) {
-            if let Some(prev) = self.pending.take() {
-                emitted.push(IrcAnnounce {
-                    tracker: prev.tracker,
-                    title: prev.release_name,
-                    download_url: "irc://btn/announce".to_string(),
-                    size_bytes: prev.size_bytes,
-                    is_freeleech: true,
-                    metadata: Some(prev.metadata),
-                });
-            }
-            if let Some(rel) = caps.get(1).map(|m| m.as_str().trim().to_string()) {
-                if !rel.is_empty() {
-                    let mut meta = BtnAnnounceMetadata::default();
-                    enrich_btn_metadata(&mut meta, &rel);
-                    self.pending = Some(PendingBtnAnnounce {
-                        tracker: net.name.clone(),
-                        release_name: rel,
-                        size_bytes: 0,
-                        metadata: meta,
-                        started_at: Instant::now(),
-                    });
-                }
-            }
-            return emitted;
-        }
-
-        if let Some(ref mut p) = self.pending {
-            if line2_re.is_match(clean) {
-                enrich_btn_metadata(&mut p.metadata, clean);
-                return emitted;
-            }
-            if !is_non_release_irc_message(clean)
-                && (clean.contains("torrents.php")
-                    || clean.contains("action=download")
-                    || clean.contains("torrentid="))
-            {
-                enrich_btn_metadata(&mut p.metadata, clean);
-                if let Some(id) = extract_torrent_id(clean) {
-                    let finished = self.pending.take().unwrap();
-                    emitted.push(IrcAnnounce {
-                        tracker: finished.tracker,
-                        title: finished.release_name,
-                        download_url: format!("irc://btn/torrent/{id}"),
-                        size_bytes: finished.size_bytes,
-                        is_freeleech: true,
-                        metadata: Some(finished.metadata),
-                    });
-                    return emitted;
-                }
-            }
-            enrich_btn_metadata(&mut p.metadata, clean);
-            let sz = parse_size_to_bytes(clean);
-            if sz > 0 {
-                p.size_bytes = sz;
-            }
-            return emitted;
-        }
-
-        if !is_non_release_irc_message(clean)
-            && clean.contains(" | ")
-            && clean.to_ascii_lowercase().contains("torrents.php")
-        {
-            if let Some(ann) = parse_btn_announce(&net.name, clean) {
-                emitted.push(ann);
-            }
-        }
-        emitted
-    }
-}
-
-/// Case-insensitive ASCII word-boundary nick mention match (`testusr`, `@testusr`, `testusr:`).
-pub fn message_mentions_nick(clean_msg: &str, nick: &str) -> bool {
-    let needle = nick.trim();
-    if needle.is_empty() || clean_msg.is_empty() {
-        return false;
-    }
-    let hay_lower = clean_msg.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    let bytes = hay_lower.as_bytes();
-    let nlen = needle_lower.len();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-
-    let mut offset = 0;
-    while let Some(pos) = hay_lower[offset..].find(&needle_lower) {
-        let start = offset + pos;
-        let end = start + nlen;
-        let left_ok = start == 0 || !is_ident(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-        while offset < bytes.len() && !hay_lower.is_char_boundary(offset) {
-            offset += 1;
-        }
-        if offset >= bytes.len() {
-            break;
-        }
-    }
-    false
-}
-
-fn known_tracker_network(net: &IrcNetworkConfig) -> Option<&'static str> {
-    let preset = net
-        .tracker_preset
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let name = net.name.trim().to_ascii_lowercase();
-    for candidate in [preset.as_str(), name.as_str()] {
-        match candidate {
-            "btn" | "broadcasthenet" => return Some("btn"),
-            "ptp" | "passthepopcorn" => return Some("ptp"),
-            "hdbits" | "hdb" => return Some("hdbits"),
-            "bhd" | "beyondhd" => return Some("bhd"),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn is_announce_sender_allowed(net: &IrcNetworkConfig, nick: &str) -> bool {
-    if nick.eq_ignore_ascii_case(&net.nick) {
-        return false;
-    }
-    if let Some(bot) = net
-        .announce_bot
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-    {
-        return bot.eq_ignore_ascii_case(nick);
-    }
-    if net.announce_regex.is_some() {
-        return true;
-    }
-    match known_tracker_network(net) {
-        Some("btn") => nick.eq_ignore_ascii_case("Barney") || nick.eq_ignore_ascii_case("BroBot"),
-        Some("ptp") => nick.eq_ignore_ascii_case("Hummingbird"),
-        Some("hdbits") => nick.eq_ignore_ascii_case("HDBits") || nick.eq_ignore_ascii_case("Announce"),
-        Some("bhd") => {
-            nick.eq_ignore_ascii_case("BHD")
-                || nick.eq_ignore_ascii_case("BeyondHD")
-                || nick.eq_ignore_ascii_case("Announce")
-        }
-        _ => true,
-    }
-}
-
-fn is_ignored_mention_sender(sender: &str, net: &IrcNetworkConfig) -> bool {
-    if sender.eq_ignore_ascii_case(&net.nick) {
-        return true;
-    }
-    if net
-        .announce_bot
-        .as_deref()
-        .is_some_and(|b| b.eq_ignore_ascii_case(sender))
-    {
-        return true;
-    }
-    if net
-        .invite_bot
-        .as_deref()
-        .is_some_and(|b| b.eq_ignore_ascii_case(sender))
-    {
-        return true;
-    }
-    [
-        "nickserv", "chanserv", "hostserv", "operserv", "memoserv", "global", "cableguy",
-    ]
-    .iter()
-    .any(|svc| sender.eq_ignore_ascii_case(svc))
-}
-
-fn parse_irc_prefix_nick(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix(':')?;
-    let prefix = rest.split_whitespace().next()?;
-    Some(prefix.split('!').next().unwrap_or(prefix))
-}
-
-fn parse_irc_notice(line: &str) -> Option<(String, String, String)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let rest = trimmed.strip_prefix(':')?;
-    let (prefix, after_prefix) = rest.split_once(' ')?;
-    let nick = prefix.split('!').next()?.to_string();
-    let after_cmd = after_prefix.strip_prefix("NOTICE ")?;
-    let (target, msg) = after_cmd.split_once(" :")?;
-    Some((nick, target.to_string(), msg.to_string()))
-}
-
-fn redact_irc_line(line: &str, net: &IrcNetworkConfig) -> String {
-    let mut out = line.to_string();
-    for secret in [
-        net.nickserv_password.as_ref().map(|s| s.expose_secret()),
-        net.sasl_password.as_ref().map(|s| s.expose_secret()),
-        net.invite_command.as_ref().map(|s| s.expose_secret()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let s = secret.trim();
-        if !s.is_empty() {
-            out = out.replace(s, "[REDACTED]");
-        }
-    }
-    out
-}
-
-fn parse_btn_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
-    if clean.trim().is_empty() || is_non_release_irc_message(clean) {
-        return None;
-    }
-    let tid = extract_btn_torrent_id(clean)?;
-    let download_url = format!("irc://btn/torrent/{tid}");
-    let is_freeleech = true; // Verified BTN torrent release (BTN is ratio-less / freeleech)
-    let size_bytes = parse_size_to_bytes(clean);
-
-    // Pick the release-title segment from BTN's pipe-delimited announce line.
-    static SXXEXX_RE: OnceLock<Regex> = OnceLock::new();
-    let sxe_re = SXXEXX_RE.get_or_init(|| Regex::new(r"(?i)\bS\d{1,3}E\d{1,3}\b").unwrap());
-    let parts: Vec<&str> = clean
-        .split('|')
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with("http://")
-                && !s.starts_with("https://")
-                && !s.chars().all(|c| c.is_ascii_digit())
-        })
-        .collect();
-
-    let title = parts
-        .iter()
-        .find(|p| p.contains('.') && sxe_re.is_match(p))
-        .map(|s| (*s).to_string())
-        .or_else(|| {
-            parts
-                .iter()
-                .find(|p| !p.contains(" / ") && p.contains('.') && p.len() > 16)
-                .map(|s| (*s).to_string())
-        })
-        .or_else(|| {
-            if let Some(show) = parts.first() {
-                if let Some(ep) = parts.iter().find(|p| sxe_re.is_match(p)) {
-                    Some(format!("{show} {ep}"))
-                } else {
-                    Some((*show).to_string())
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| clean.trim().to_string());
-
-    if title.is_empty() {
-        return None;
-    }
-
-    let mut metadata = BtnAnnounceMetadata::default();
-    enrich_btn_metadata(&mut metadata, clean);
-
-    Some(IrcAnnounce {
-        tracker: tracker.to_string(),
-        title,
-        download_url,
-        size_bytes,
-        is_freeleech,
-        metadata: Some(metadata),
-    })
-}
-
-fn parse_ptp_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
-    if clean.trim().is_empty() || is_non_release_irc_message(clean) {
-        return None;
-    }
-    static FL_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let fl_re = FL_RE.get_or_init(|| Regex::new(r"(?i)\b(fl|freeleech)\b").unwrap());
-    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
-
-    let valid_url = extract_valid_torrent_url(clean);
-    if url_re.is_match(clean) && valid_url.is_none() {
-        return None;
-    }
-    let tid = extract_torrent_id(clean);
-    let download_url = match (tid, valid_url) {
-        (Some(ref id), _) => format!("irc://ptp/torrent/{id}"),
-        (None, Some(url)) => url,
-        (None, None) => return None,
-    };
-    let size_bytes = parse_size_to_bytes(clean);
-    let is_freeleech = fl_re.is_match(clean);
-
-    let stripped = url_re.replace_all(clean, " ");
-    let title = stripped
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(['-', '|', ':', '/'])
-        .trim()
-        .to_string();
-    if title.is_empty() {
-        return None;
-    }
-
-    let mut metadata = BtnAnnounceMetadata::default();
-    enrich_btn_metadata(&mut metadata, clean);
-
-    Some(IrcAnnounce {
-        tracker: tracker.to_string(),
-        title,
-        download_url,
-        size_bytes,
-        is_freeleech,
-        metadata: Some(metadata),
-    })
-}
-
-/// Dispatch announce parsing according to `IrcNetworkConfig::tracker_preset`
-/// (`"btn"`, `"ptp"`, or `"generic"`). Strips mIRC color codes before parsing.
-pub fn parse_announce_for_network(net: &IrcNetworkConfig, raw_body: &str) -> Option<IrcAnnounce> {
-    let clean = strip_irc_formatting(raw_body);
-    if is_non_release_irc_message(&clean) {
-        return None;
-    }
-    if net.announce_regex.is_some() {
-        return parse_announce_body(&net.name, &clean, net.announce_regex.as_deref());
-    }
-    let preset = net
-        .tracker_preset
-        .as_deref()
-        .unwrap_or("generic")
-        .trim()
-        .to_ascii_lowercase();
-    match preset.as_str() {
-        "btn" => parse_btn_announce(&net.name, &clean),
-        "ptp" => parse_ptp_announce(&net.name, &clean),
-        _ => parse_announce_body(&net.name, &clean, None),
-    }
-}
-
-/// Parse an IRC announce message body into an `IrcAnnounce`.
-/// When `custom_regex` is provided, uses named capture groups `title`, `url`,
-/// and optional `size` and `fl`.
-pub fn parse_announce_body(
-    tracker: &str,
-    body: &str,
-    custom_regex: Option<&str>,
-) -> Option<IrcAnnounce> {
-    let clean = strip_irc_formatting(body);
-    if clean.trim().is_empty() || is_non_release_irc_message(&clean) {
-        return None;
-    }
-    if let Some(pat) = custom_regex {
-        let re = Regex::new(pat).ok()?;
-        let caps = re.captures(&clean)?;
-        let title = caps.name("title")?.as_str().trim().to_string();
-        if title.is_empty() {
-            return None;
-        }
-        let download_url = caps
-            .name("url")
-            .map(|m| m.as_str().trim().to_string())
-            .unwrap_or_else(|| format!("irc://{tracker}/announce"));
-        if is_non_torrent_url(&download_url.to_ascii_lowercase()) {
-            return None;
-        }
-        let size_bytes = caps
-            .name("size")
-            .map(|m| parse_size_to_bytes(m.as_str()))
-            .unwrap_or(0);
-        let is_freeleech = caps
-            .name("fl")
-            .map(|m| !m.as_str().trim().is_empty())
-            .unwrap_or(false);
-        return Some(IrcAnnounce {
-            tracker: tracker.to_string(),
-            title,
-            download_url,
-            size_bytes,
-            is_freeleech,
-            metadata: None,
-        });
-    }
-
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    static FL_RE: OnceLock<Regex> = OnceLock::new();
-    static SIZE_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-
-    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
-    let fl_re = FL_RE.get_or_init(|| Regex::new(r"(?i)\b(fl|freeleech)\b").unwrap());
-    let size_tag_re = SIZE_TAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)[\[\(]?\d+(?:\.\d+)?\s*(?:tib|tb|gib|gb|mib|mb|kib|kb|b)[\]\)]?").unwrap()
-    });
-    let prefix_re =
-        PREFIX_RE.get_or_init(|| Regex::new(r"(?i)^(?:new|uploaded|torrent):\s*").unwrap());
-
-    let valid_url = extract_valid_torrent_url(&clean);
-    if url_re.is_match(&clean) && valid_url.is_none() {
-        return None;
-    }
-    let tid = extract_torrent_id(&clean);
-    let download_url = match (valid_url, tid) {
-        (Some(url), _) => url,
-        (None, Some(id)) => format!("irc://{tracker}/torrent/{id}"),
-        (None, None) => return None,
-    };
-    let size_bytes = parse_size_to_bytes(&clean);
-    let is_freeleech = fl_re.is_match(&clean);
-
-    let without_url = url_re.replace(&clean, " ");
-    let without_size = size_tag_re.replace_all(&without_url, " ");
-    let without_fl = without_size
-        .replace("[FL]", " ")
-        .replace("[fl]", " ")
-        .replace("[Freeleech]", " ")
-        .replace("[FREELEECH]", " ");
-    let trimmed = prefix_re.replace(without_fl.trim(), "");
-    let title = trimmed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(['-', '|', ':'])
-        .trim()
-        .to_string();
-
-    if title.is_empty() {
-        return None;
-    }
-
-    let mut metadata = BtnAnnounceMetadata::default();
-    enrich_btn_metadata(&mut metadata, &clean);
-
-    Some(IrcAnnounce {
-        tracker: tracker.to_string(),
-        title,
-        download_url,
-        size_bytes,
-        is_freeleech,
-        metadata: Some(metadata),
-    })
-}
-
-pub fn evaluate_filters(
-    announce: &IrcAnnounce,
-    filters: &[RacerFilterConfig],
-) -> Option<FilterMatch> {
-    evaluate_filters_with_rule(announce, filters).map(|(m, _)| m)
-}
-
-fn evaluate_filters_with_rule<'a>(
-    announce: &IrcAnnounce,
-    filters: &'a [RacerFilterConfig],
-) -> Option<(FilterMatch, &'a RacerFilterConfig)> {
-    let size_mb = announce.size_bytes / (1024 * 1024);
-    for f in filters {
-        if !f.enabled {
-            continue;
-        }
-        if let Some(ref tr) = f.tracker {
-            if !announce.tracker.eq_ignore_ascii_case(tr) {
-                continue;
-            }
-        }
-        if f.freeleech_only && !announce.is_freeleech {
-            continue;
-        }
-        if let Some(min) = f.min_size_mb {
-            if size_mb < min {
-                continue;
-            }
-        }
-        if let Some(max) = f.max_size_mb {
-            if size_mb > max {
-                continue;
-            }
-        }
-        if let Some(ref inc) = f.title_regex {
-            let Ok(re) = Regex::new(inc) else {
-                continue;
-            };
-            if !re.is_match(&announce.title) {
-                continue;
-            }
-        }
-        if let Some(ref exc) = f.exclude_regex {
-            let Ok(re) = Regex::new(exc) else {
-                continue;
-            };
-            if re.is_match(&announce.title) {
-                continue;
-            }
-        }
-        if !matches_btn_extended_filter(
-            announce,
-            &BtnExtendedFilter {
-                except_uploaders: f.except_uploaders.clone(),
-                exclude_foreign: f.exclude_foreign,
-                require_dual_audio: f.require_dual_audio,
-                fasttorrent_only: f.fasttorrent_only,
-                categories: f.categories.clone(),
-            },
-        ) {
-            continue;
-        }
-        return Some((
-            FilterMatch {
-                filter_name: f.name.clone(),
-                delay_secs: f.delay_secs,
-                category: f.category.clone(),
-            },
-            f,
-        ));
-    }
-    None
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BtnExtendedFilter {
-    pub except_uploaders: Vec<String>,
-    pub exclude_foreign: bool,
-    pub require_dual_audio: bool,
-    pub fasttorrent_only: bool,
-    pub categories: Vec<String>,
-}
-
-pub fn matches_btn_extended_filter(announce: &IrcAnnounce, filter: &BtnExtendedFilter) -> bool {
-    let Some(ref meta) = announce.metadata else {
-        return !filter.require_dual_audio
-            && !filter.fasttorrent_only
-            && filter.categories.is_empty();
-    };
-    if let Some(ref uploader) = meta.uploader {
-        if filter
-            .except_uploaders
-            .iter()
-            .any(|u| u.trim().eq_ignore_ascii_case(uploader.trim()))
-        {
-            return false;
-        }
-    }
-    if filter.exclude_foreign && meta.foreign {
-        return false;
-    }
-    if filter.require_dual_audio && !meta.dual_audio {
-        return false;
-    }
-    if filter.fasttorrent_only && !meta.fasttorrent {
-        return false;
-    }
-    if !filter.categories.is_empty() {
-        let Some(ref cat) = meta.category else {
-            return false;
-        };
-        if !filter
-            .categories
-            .iter()
-            .any(|c| c.trim().eq_ignore_ascii_case(cat.trim()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Reject sending any IRC `PRIVMSG` to `CableGuy` or containing `IRCKey` (e.g. `ENTER #chan user irckey`).
-pub fn is_forbidden_irc_invite(bot: &str, cmd: &str) -> bool {
-    let bot_low = bot.trim().to_ascii_lowercase();
-    let cmd_low = cmd.trim().to_ascii_lowercase();
-    bot_low == "cableguy"
-        || cmd_low.contains("cableguy")
-        || cmd_low.contains("irckey")
-        || cmd_low.contains("irc_key")
-        || cmd_low.contains("irc key")
-}
-
-/// Never auto-join `#BTN-Support` (BTN rules forbid automated bots/idle lurking in support).
-pub fn is_blocked_btn_autojoin_channel(chan: &str) -> bool {
-    chan.trim().eq_ignore_ascii_case("#BTN-Support")
-}
-
-/// Block outbound IRC messages to `#BTN-Announce` and `#BTN-Support`.
-pub fn is_blocked_btn_reply_target(target: &str) -> bool {
-    let t = target.trim();
-    t.eq_ignore_ascii_case("#BTN-Announce") || t.eq_ignore_ascii_case("#BTN-Support")
-}
-
-fn active_irc_nicks() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
-    static ACTIVE: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
-
-struct IrcNickGuard {
-    key: (String, String),
-}
-
-impl IrcNickGuard {
-    fn acquire(server: &str, port: u16, nick: &str) -> std::result::Result<Self, String> {
-        let key = (
-            format!("{}:{}", server.trim().to_ascii_lowercase(), port),
-            nick.trim().to_ascii_lowercase(),
-        );
-        let mut guard = active_irc_nicks().lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.insert(key.clone()) {
-            return Err(format!(
-                "single-instance IRC nick lock already held for '{nick}' on {server}:{port} (refusing clone connection)"
-            ));
-        }
-        Ok(Self { key })
-    }
-}
-
-impl Drop for IrcNickGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = active_irc_nicks().lock() {
-            guard.remove(&self.key);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BtnRssItem {
-    pub title: String,
-    pub download_url: SecretString,
-    pub torrent_id: Option<String>,
-    pub series_key: String,
-    pub season: Option<u32>,
-    pub episode: Option<u32>,
-    pub is_proper_or_repack: bool,
-    pub size_bytes: u64,
-    pub pub_date: Option<String>,
-}
-
-/// BTN RSS Notification feed parser with:
-/// - `authkey` rotation circuit breaker (halts auto-grabbing if unexpected `authkey` mutation occurs),
-/// - smart `(series_key, season, episode)` dedup permitting `PROPER`/`REPACK`.
-#[derive(Debug, Default)]
-pub struct BtnRssNotificationFeed {
-    pinned_authkey_hash: Option<String>,
-    halted_reason: Option<String>,
-    seen_episodes: std::collections::HashSet<(String, u32, u32)>,
-}
-
-impl BtnRssNotificationFeed {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_halted(&self) -> Option<&str> {
-        self.halted_reason.as_deref()
-    }
-
-    fn hash_token(token: &str) -> String {
-        hex_digest(token.as_bytes())
-    }
-
-    fn extract_authkey(url: &str) -> Option<String> {
-        let query = url.split('?').nth(1)?;
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.eq_ignore_ascii_case("authkey") && !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
-                }
-            }
-        }
-        None
-    }
-
-    fn extract_episode_key(title: &str) -> (String, Option<u32>, Option<u32>, bool) {
-        static SXXEXX_RE: OnceLock<Regex> = OnceLock::new();
-        let re = SXXEXX_RE.get_or_init(|| Regex::new(r"(?i)\bS(\d{1,3})E(\d{1,3})\b").unwrap());
-        let low = title.to_ascii_lowercase();
-        let is_proper = low.contains("proper") || low.contains("repack");
-        if let Some(caps) = re.captures(title) {
-            let full_m = caps.get(0).unwrap();
-            let prefix = title[..full_m.start()]
-                .trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace())
-                .to_ascii_lowercase();
-            let season = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
-            let episode = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
-            return (prefix, season, episode, is_proper);
-        }
-        (low, None, None, is_proper)
-    }
-
-    pub fn parse_and_filter(&mut self, xml: &str) -> Result<Vec<BtnRssItem>> {
-        if let Some(ref reason) = self.halted_reason {
-            return Err(MonarrError::Policy(reason.clone()));
-        }
-
-        let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-        let mut buf = Vec::new();
-        let mut items = Vec::new();
-        let mut in_item = false;
-        let mut current_tag = String::new();
-        let mut cur_title = String::new();
-        let mut cur_link = String::new();
-        let mut cur_pub_date = String::new();
-        let mut cur_size = 0u64;
-
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(XmlEvent::Start(ref e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                    if tag == "item" {
-                        in_item = true;
-                        cur_title.clear();
-                        cur_link.clear();
-                        cur_pub_date.clear();
-                        cur_size = 0;
-                    } else if in_item {
-                        current_tag = tag.clone();
-                        if tag == "enclosure" {
-                            for attr in e.attributes().flatten() {
-                                let k =
-                                    String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                                let v = attr
-                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                    .map(|s| s.into_owned())
-                                    .unwrap_or_else(|_| {
-                                        String::from_utf8_lossy(attr.value.as_ref()).to_string()
-                                    });
-                                if k == "url" && cur_link.is_empty() {
-                                    cur_link = v;
-                                } else if k == "length" {
-                                    cur_size = v.parse::<u64>().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(XmlEvent::Empty(ref e)) => {
-                    if in_item {
-                        let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                        if tag == "enclosure" {
-                            for attr in e.attributes().flatten() {
-                                let k =
-                                    String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                                let v = attr
-                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                    .map(|s| s.into_owned())
-                                    .unwrap_or_else(|_| {
-                                        String::from_utf8_lossy(attr.value.as_ref()).to_string()
-                                    });
-                                if k == "url" && cur_link.is_empty() {
-                                    cur_link = v;
-                                } else if k == "length" {
-                                    cur_size = v.parse::<u64>().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(XmlEvent::Text(ref t)) => {
-                    if in_item {
-                        let txt = t
-                            .decode()
-                            .map(|s| s.into_owned())
-                            .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).to_string());
-                        match current_tag.as_str() {
-                            "title" => cur_title.push_str(&txt),
-                            "link" => cur_link.push_str(&txt),
-                            "pubdate" => cur_pub_date.push_str(&txt),
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(XmlEvent::GeneralRef(ref g)) => {
-                    if in_item {
-                        let entity = g.decode().map(|s| s.into_owned()).unwrap_or_default();
-                        let ch = match entity.as_str() {
-                            "amp" => "&",
-                            "lt" => "<",
-                            "gt" => ">",
-                            "quot" => "\"",
-                            "apos" => "'",
-                            _ => "",
-                        };
-                        match current_tag.as_str() {
-                            "title" => cur_title.push_str(ch),
-                            "link" => cur_link.push_str(ch),
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(XmlEvent::End(ref e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                    if tag == "item" && in_item {
-                        in_item = false;
-                        if let Some(ak) = Self::extract_authkey(&cur_link) {
-                            let h = Self::hash_token(&ak);
-                            match &self.pinned_authkey_hash {
-                                None => self.pinned_authkey_hash = Some(h),
-                                Some(prev) if prev != &h => {
-                                    let reason = "BTN RSS authkey rotation detected; halting RSS auto-grabber until feed credentials are verified".to_string();
-                                    self.halted_reason = Some(reason.clone());
-                                    return Err(MonarrError::Policy(reason));
-                                }
-                                _ => {}
-                            }
-                        }
-                        let (series_key, season, episode, is_proper_or_repack) =
-                            Self::extract_episode_key(&cur_title);
-                        let allow = match (season, episode) {
-                            (Some(s), Some(ep)) => {
-                                let key = (series_key.clone(), s, ep);
-                                if self.seen_episodes.contains(&key) && !is_proper_or_repack {
-                                    false
-                                } else {
-                                    self.seen_episodes.insert(key);
-                                    true
-                                }
-                            }
-                            _ => true,
-                        };
-                        if allow && !cur_title.trim().is_empty() && !cur_link.trim().is_empty() {
-                            items.push(BtnRssItem {
-                                title: cur_title.trim().to_string(),
-                                torrent_id: extract_torrent_id(&cur_link),
-                                download_url: SecretString::new(cur_link.trim().to_string()),
-                                series_key,
-                                season,
-                                episode,
-                                is_proper_or_repack,
-                                size_bytes: cur_size,
-                                pub_date: if cur_pub_date.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(cur_pub_date.trim().to_string())
-                                },
-                            });
-                        }
-                    }
-                    current_tag.clear();
-                }
-                Ok(XmlEvent::Eof) => break,
-                Err(e) => {
-                    return Err(MonarrError::Parse(format!("BTN RSS XML parse error: {e}")));
-                }
-                _ => {}
-            }
-            buf.clear();
-        }
-        Ok(items)
-    }
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 type RecentAuthorizedSends = Arc<Mutex<VecDeque<(DateTime<Utc>, String, String, String)>>>;
 
 #[derive(Clone)]
 pub struct RacerEngine {
     cfg: RacerConfig,
+    listen_only: Arc<AtomicBool>,
     filters: Arc<std::sync::RwLock<Vec<RacerFilterConfig>>>,
+    compiled_filters: Arc<std::sync::RwLock<Vec<CompiledFilter>>>,
+    actions_by_filter: Arc<std::sync::RwLock<HashMap<String, Vec<RacerActionRow>>>>,
+    secret_cache: Arc<AnnounceSecretCache>,
+    store: Arc<std::sync::RwLock<Option<Arc<RacerStore>>>>,
+    action_pipeline: Arc<std::sync::RwLock<Option<ActionPipeline>>>,
     events: EventBus,
-    grab_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
+    rate_limiter: Arc<Mutex<FilterRateLimiter>>,
+    dup_cache: Arc<Mutex<DuplicateAnnounceCache>>,
     invite_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
     mention_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
-    outbound_txs:
-        Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<AuthorizedIrcOutbound>>>>,
+    outbound_txs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AuthorizedIrcOutbound>>>>,
     telemetry: Arc<Mutex<HashMap<String, NetworkTelemetry>>>,
     recent_announces: Arc<Mutex<VecDeque<ObservedAnnounce>>>,
     kill_switched: Arc<AtomicBool>,
     kill_switch_reason: Arc<Mutex<Option<String>>>,
+    network_kill_switches: Arc<Mutex<HashMap<String, String>>>,
     disconnect_notify: Arc<Notify>,
     outbound_audit: Arc<Mutex<VecDeque<OutboundAuditEntry>>>,
     outbound_messages_sent: Arc<AtomicU64>,
@@ -1349,11 +129,22 @@ impl RacerEngine {
             );
         }
         let init_filters = cfg.filters.clone();
+        let autobrr_filters: Vec<AutobrrFilterConfig> =
+            init_filters.iter().map(AutobrrFilterConfig::from).collect();
+        let compiled = compile_filters(&autobrr_filters).unwrap_or_default();
+        let listen_only = Arc::new(AtomicBool::new(cfg.listen_only));
         Self {
             cfg,
+            listen_only,
             filters: Arc::new(std::sync::RwLock::new(init_filters)),
+            compiled_filters: Arc::new(std::sync::RwLock::new(compiled)),
+            actions_by_filter: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            secret_cache: Arc::new(AnnounceSecretCache::new()),
+            store: Arc::new(std::sync::RwLock::new(None)),
+            action_pipeline: Arc::new(std::sync::RwLock::new(None)),
             events,
-            grab_history: Arc::new(Mutex::new(HashMap::new())),
+            rate_limiter: Arc::new(Mutex::new(FilterRateLimiter::new())),
+            dup_cache: Arc::new(Mutex::new(DuplicateAnnounceCache::new())),
             invite_history: Arc::new(Mutex::new(HashMap::new())),
             mention_history: Arc::new(Mutex::new(HashMap::new())),
             outbound_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -1361,6 +152,7 @@ impl RacerEngine {
             recent_announces: Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_ANNOUNCE_CAP))),
             kill_switched: Arc::new(AtomicBool::new(false)),
             kill_switch_reason: Arc::new(Mutex::new(None)),
+            network_kill_switches: Arc::new(Mutex::new(HashMap::new())),
             disconnect_notify: Arc::new(Notify::new()),
             outbound_audit: Arc::new(Mutex::new(VecDeque::with_capacity(OUTBOUND_AUDIT_CAP))),
             outbound_messages_sent: Arc::new(AtomicU64::new(0)),
@@ -1369,14 +161,165 @@ impl RacerEngine {
         }
     }
 
+    pub fn secret_cache(&self) -> &Arc<AnnounceSecretCache> {
+        &self.secret_cache
+    }
+
+    pub fn attach_store(&self, store: Arc<RacerStore>) {
+        if let Ok(mut guard) = self.store.write() {
+            *guard = Some(store);
+        }
+    }
+
+    pub fn attach_action_pipeline(&self, pipeline: ActionPipeline) {
+        if let Ok(mut guard) = self.action_pipeline.write() {
+            *guard = Some(pipeline);
+        }
+    }
+
+    pub fn start_action_pipeline(&self, deps: ActionExecutionDeps, cancel: CancellationToken) {
+        let pipe = ActionPipeline::spawn(deps, cancel);
+        self.attach_action_pipeline(pipe);
+    }
+
+    pub fn is_listen_only(&self) -> bool {
+        self.listen_only.load(Ordering::SeqCst)
+    }
+
+    pub fn set_listen_only(&self, listen_only: bool) {
+        self.listen_only.store(listen_only, Ordering::SeqCst);
+    }
+
     pub fn is_kill_switched(&self) -> bool {
         self.kill_switched.load(Ordering::SeqCst)
     }
 
+    pub fn is_network_kill_switched(&self, network: &str) -> bool {
+        let key = network.to_ascii_lowercase();
+        self.network_kill_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    fn network_kill_switch_reason(&self, network: &str) -> Option<String> {
+        let key = network.to_ascii_lowercase();
+        self.network_kill_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    pub fn clear_network_kill_switch_flag(&self, network: &str) {
+        let key = network.to_ascii_lowercase();
+        self.network_kill_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// Scopes an outbound-proof violation or policy disconnect strictly to `network`
+    /// without tripping the global `kill_switched` circuit across all other IRC networks.
+    pub fn trigger_network_disconnect(&self, network: &str, reason: impl Into<String>) {
+        let reason_str = reason.into();
+        error!(
+            network = %network,
+            reason = %reason_str,
+            "PER-NETWORK IRC KILL-SWITCH TRIGGERED: disconnecting network immediately"
+        );
+        {
+            let mut nks = self
+                .network_kill_switches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nks.entry(network.to_ascii_lowercase())
+                .or_insert_with(|| reason_str.clone());
+        }
+        {
+            let mut txs = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
+            txs.retain(|k, _| !k.eq_ignore_ascii_case(network));
+        }
+        {
+            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = tel.get_mut(network) {
+                t.connected = false;
+                t.joined_channels.clear();
+                t.last_error = Some(reason_str.clone());
+            }
+        }
+        self.record_channel_line(
+            network,
+            "#kill-switch",
+            ChannelTranscriptLine {
+                at: Utc::now(),
+                kind: "kill_switch".to_string(),
+                sender: "GUARD".to_string(),
+                text: reason_str,
+                is_self: false,
+                authorized_email_uid: None,
+            },
+        );
+        self.disconnect_notify.notify_waiters();
+    }
+
     pub fn set_filters(&self, filters: Vec<RacerFilterConfig>) {
+        let autobrr: Vec<AutobrrFilterConfig> =
+            filters.iter().map(AutobrrFilterConfig::from).collect();
+        if let Ok(compiled) = compile_filters(&autobrr) {
+            if let Ok(mut guard) = self.compiled_filters.write() {
+                *guard = compiled;
+            }
+        }
         if let Ok(mut guard) = self.filters.write() {
             *guard = filters;
         }
+    }
+
+    pub fn set_autobrr_filters(&self, filters: Vec<AutobrrFilterConfig>) -> Result<()> {
+        let compiled = compile_filters(&filters)?;
+        if let Ok(mut guard) = self.compiled_filters.write() {
+            *guard = compiled;
+        }
+        Ok(())
+    }
+
+    pub fn set_filter_actions(&self, actions: HashMap<String, Vec<RacerActionRow>>) {
+        if let Ok(mut guard) = self.actions_by_filter.write() {
+            *guard = actions;
+        }
+    }
+
+    pub async fn reload_from_store(&self) -> Result<()> {
+        let store = self
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| MonarrError::Config("RacerStore not attached".into()))?;
+        let lo = store.get_listen_only(self.cfg.listen_only).await?;
+        self.set_listen_only(lo);
+
+        let rows = store.list_filters().await?;
+        let mut autobrr = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cfg: AutobrrFilterConfig = serde_json::from_value(row.filter_json)
+                .map_err(|e| MonarrError::Parse(format!("invalid filter {}: {e}", row.id)))?;
+            cfg.id = Some(row.id);
+            cfg.name = row.name;
+            cfg.enabled = row.enabled;
+            cfg.priority = row.priority;
+            autobrr.push(cfg);
+        }
+        self.set_autobrr_filters(autobrr)?;
+
+        let all_actions = store.list_actions(None).await?;
+        let mut grouped: HashMap<String, Vec<RacerActionRow>> = HashMap::new();
+        for act in all_actions {
+            grouped.entry(act.filter_id.clone()).or_default().push(act);
+        }
+        self.set_filter_actions(grouped);
+        Ok(())
     }
 
     pub fn current_filters(&self) -> Vec<RacerFilterConfig> {
@@ -1384,6 +327,18 @@ impl RacerEngine {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn test_filters(&self, announce: &IrcAnnounce) -> FilterTestResult {
+        let guard = self
+            .compiled_filters
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        evaluate_compiled_filters(announce, &guard)
+    }
+
+    pub fn build_supervisor(&self, cancel: CancellationToken) -> RacerNetworkSupervisor {
+        RacerNetworkSupervisor::new(Arc::new(self.clone()), cancel)
     }
 
     /// Immediately trips the emergency IRC kill-switch and notifies all active IRC connections to disconnect.
@@ -1443,8 +398,8 @@ impl RacerEngine {
             .unwrap_or_else(|e| e.into_inner());
         let buf = guard
             .entry(key)
-            .or_insert_with(|| VecDeque::with_capacity(CHANNEL_TRANSCRIPT_CAP));
-        while buf.len() >= CHANNEL_TRANSCRIPT_CAP {
+            .or_insert_with(|| VecDeque::with_capacity(irc::MAX_CHANNEL_HISTORY_LINES));
+        while buf.len() >= irc::MAX_CHANNEL_HISTORY_LINES {
             buf.pop_front();
         }
         buf.push_back(line);
@@ -1568,21 +523,22 @@ impl RacerEngine {
         blocked_channels: &[String],
         proof: EmailBridgeReplyProof,
     ) -> std::result::Result<usize, String> {
-        if self.is_kill_switched() {
+        if self.is_kill_switched() || self.is_network_kill_switched(network) {
             return Err(
-                "IRC emergency kill-switch is active; outbound replies disabled".to_string(),
+                "IRC emergency kill-switch is active for this network; outbound replies disabled"
+                    .to_string(),
             );
         }
         if proof.email_uid == 0
             || proof.thread_id.trim().is_empty()
             || proof.sender_email.trim().is_empty()
         {
-            self.trigger_emergency_disconnect(
+            self.trigger_network_disconnect(
                 network,
                 "attempted outbound IRC reply without verified email-bridge proof",
             );
             return Err(
-                "outbound IRC reply rejected: missing verified email-bridge proof (kill-switch triggered)"
+                "outbound IRC reply rejected: missing verified email-bridge proof (network disconnected)"
                     .to_string(),
             );
         }
@@ -1705,16 +661,31 @@ impl RacerEngine {
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect()
         };
+        let network_kill_switches: BTreeMap<String, String> = {
+            let guard = self
+                .network_kill_switches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let filter_count = self
+            .compiled_filters
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0);
         json!({
-            "listen_only": self.cfg.listen_only,
+            "listen_only": self.is_listen_only(),
             "kill_switched": self.is_kill_switched(),
             "kill_switch_reason": kill_switch_reason,
+            "network_kill_switches": network_kill_switches,
             "outbound_messages_sent": self.outbound_messages_sent.load(Ordering::Relaxed),
             "outbound_audit": outbound_audit,
             "networks": networks,
             "recent_announces": recent,
             "channel_transcripts": channel_transcripts,
-            "filter_count": self.current_filters().len(),
+            "filter_count": filter_count,
+            "definitions_count": shared_definitions().len(),
+            "staged_secrets_count": self.secret_cache.len(),
         })
     }
 
@@ -1767,10 +738,123 @@ impl RacerEngine {
         }
     }
 
-    pub fn process_announce(&self, announce: IrcAnnounce) -> Option<FilterMatch> {
+    fn sanitize_and_stage_locator(
+        &self,
+        announce_id: &str,
+        tracker_key: &str,
+        announce: &mut IrcAnnounce,
+        raw_secret_url: Option<SecretString>,
+    ) {
+        if let Some(secret_url) = raw_secret_url {
+            let staged_uri = self.secret_cache.stage_url(
+                announce_id,
+                tracker_key,
+                secret_url,
+                true,
+            );
+            if !IrcAnnounceLocator::is_irc_locator(&announce.download_url)
+                || announce.download_url.ends_with("/pending")
+            {
+                announce.download_url = staged_uri;
+            }
+            return;
+        }
+        if !IrcAnnounceLocator::is_irc_locator(&announce.download_url)
+            && url_contains_sensitive_params(&announce.download_url)
+        {
+            let secret = SecretString::new(announce.download_url.clone());
+            announce.download_url =
+                self.secret_cache
+                    .stage_url(announce_id, tracker_key, secret, true);
+        }
+    }
+
+    fn persist_announce_async(&self, row: RacerAnnounceRow) {
+        let Some(store) = self
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = store
+                    .insert_announce_and_prune(&row, MAX_RACER_ANNOUNCES_ROWS)
+                    .await
+                {
+                    warn!(error = %e, "failed persisting racer_announces row");
+                }
+            });
+        }
+    }
+
+    fn build_announce_row(
+        announce_id: &str,
+        origin: (&str, &str, &str),
+        announce: &IrcAnnounce,
+        matched: Option<(&str, &str)>,
+        decision: &str,
+        rejection_reason: Option<String>,
+    ) -> RacerAnnounceRow {
+        let (channel, sender, tracker_key) = origin;
+        let safe_locator = if IrcAnnounceLocator::is_irc_locator(&announce.download_url) {
+            announce.download_url.clone()
+        } else {
+            redact_url_secrets(&announce.download_url)
+        };
+        RacerAnnounceRow {
+            id: announce_id.to_string(),
+            network_id: Some(announce.tracker.clone()),
+            tracker_key: tracker_key.to_string(),
+            channel: channel.to_string(),
+            sender: sender.to_string(),
+            title: announce.title.clone(),
+            category: announce.metadata.as_ref().and_then(|m| m.category.clone()),
+            size_bytes: announce.size_bytes,
+            is_freeleech: announce.is_freeleech,
+            is_fasttorrent: announce.metadata.as_ref().is_some_and(|m| m.fasttorrent),
+            uploader: announce.metadata.as_ref().and_then(|m| m.uploader.clone()),
+            info_hash: announce.metadata.as_ref().and_then(|m| m.info_hash.clone()),
+            download_locator: safe_locator,
+            matched_filter_id: matched.map(|(id, _)| id.to_string()),
+            matched_filter_name: matched.map(|(_, name)| name.to_string()),
+            decision: decision.to_string(),
+            rejection_reason,
+            action_summary: Vec::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn process_parsed_announce(
+        &self,
+        channel: &str,
+        sender: &str,
+        mut parsed: ParsedAnnounce,
+    ) -> Option<FilterMatch> {
+        let announce_id = generate_announce_id();
+        self.sanitize_and_stage_locator(
+            &announce_id,
+            &parsed.tracker_key,
+            &mut parsed.announce,
+            parsed.raw_secret_url.take(),
+        );
+        let announce = parsed.announce;
+        let tracker_key = parsed.tracker_key;
+        let origin = (channel, sender, tracker_key.as_str());
+
         self.record_observation(&announce.tracker, &announce);
 
-        if self.cfg.listen_only {
+        if self.is_listen_only() {
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                None,
+                "listen_only",
+                None,
+            ));
             self.events.publish(MonarrEvent::ReleaseAnnounced {
                 source: "racer:listen_only".to_string(),
                 tracker: announce.tracker,
@@ -1778,13 +862,30 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: Some(announce_id),
+                filter_id: None,
+                target_catalog: None,
+                category_override: None,
                 at: Utc::now(),
             });
             return None;
         }
 
-        let active_filters = self.current_filters();
-        if active_filters.is_empty() {
+        let compiled_filters = self
+            .compiled_filters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if compiled_filters.is_empty() {
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                None,
+                "matched",
+                None,
+            ));
             self.events.publish(MonarrEvent::ReleaseAnnounced {
                 source: "racer:catalog".to_string(),
                 tracker: announce.tracker,
@@ -1792,6 +893,10 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: Some(announce_id),
+                filter_id: None,
+                target_catalog: Some("auto".to_string()),
+                category_override: None,
                 at: Utc::now(),
             });
             return Some(FilterMatch {
@@ -1801,35 +906,150 @@ impl RacerEngine {
             });
         }
 
-        let (matched, rule) = {
-            let (m, r) = evaluate_filters_with_rule(&announce, &active_filters)?;
-            (m, r.clone())
+        let eval = evaluate_compiled_filters(&announce, &compiled_filters);
+        let Some(matched) = eval.matched else {
+            let reason_summary = eval
+                .rejections
+                .iter()
+                .take(4)
+                .map(|r| format!("{}: {}", r.filter_name, r.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                None,
+                "rejected",
+                if reason_summary.is_empty() {
+                    None
+                } else {
+                    Some(reason_summary)
+                },
+            ));
+            return None;
         };
 
-        if let Some(cap) = rule.max_grabs_per_hour {
-            let now = Utc::now();
-            let cutoff = now - ChronoDuration::hours(1);
-            let mut guard = self.grab_history.lock().unwrap_or_else(|e| e.into_inner());
-            let q = guard.entry(matched.filter_name.clone()).or_default();
-            while q.front().is_some_and(|t| *t < cutoff) {
-                q.pop_front();
-            }
-            if q.len() >= cap as usize {
-                debug!(
-                    filter = %matched.filter_name,
-                    cap,
-                    title = %announce.title,
-                    "racer rate limit hit; suppressing announce"
-                );
+        let matched_filter_cfg = compiled_filters
+            .iter()
+            .find(|f| f.id == matched.filter_id);
+
+        if let Some(window_hours) = matched.dedup_window_hours {
+            let ih = announce
+                .metadata
+                .as_ref()
+                .and_then(|m| m.info_hash.as_deref());
+            let mut dup = self.dup_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if dup.check_and_record(&tracker_key, &announce.title, ih, window_hours) {
+                self.persist_announce_async(Self::build_announce_row(
+                    &announce_id,
+                    origin,
+                    &announce,
+                    Some((&matched.filter_id, &matched.filter_name)),
+                    "duplicate",
+                    Some("duplicate release within dedup_window_hours".to_string()),
+                ));
                 return None;
             }
-            q.push_back(now);
         }
 
+        if let Some(f) = matched_filter_cfg {
+            let hourly = f.effective_hourly_limit();
+            let daily = f.cfg.max_downloads_per_day;
+            let weekly = f.cfg.max_downloads_per_week;
+            if hourly.is_some() || daily.is_some() || weekly.is_some() {
+                let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(limit_reason) =
+                    rl.check_and_record(&matched.filter_id, hourly, daily, weekly)
+                {
+                    debug!(
+                        filter = %matched.filter_name,
+                        reason = %limit_reason,
+                        title = %announce.title,
+                        "racer rate limit hit; suppressing announce"
+                    );
+                    self.persist_announce_async(Self::build_announce_row(
+                        &announce_id,
+                        origin,
+                        &announce,
+                        Some((&matched.filter_id, &matched.filter_name)),
+                        "rate_limited",
+                        Some(limit_reason.to_string()),
+                    ));
+                    return None;
+                }
+            }
+        }
+
+        let configured_actions: Vec<RacerActionRow> = self
+            .actions_by_filter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&matched.filter_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let has_explicit_actions = configured_actions.iter().any(|a| a.enabled);
+        let pipeline = self
+            .action_pipeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if has_explicit_actions {
+            if let Some(pipe) = pipeline {
+                let job = ActionJob {
+                    announce_id: announce_id.clone(),
+                    tracker_key: tracker_key.clone(),
+                    filter_id: matched.filter_id.clone(),
+                    filter_name: matched.filter_name.clone(),
+                    announce: announce.clone(),
+                    actions: configured_actions,
+                    dry_run: false,
+                };
+                if let Err(e) = pipe.try_enqueue(job) {
+                    warn!(error = %e, "racer action queue saturated; dropping job");
+                    self.persist_announce_async(Self::build_announce_row(
+                        &announce_id,
+                        origin,
+                        &announce,
+                        Some((&matched.filter_id, &matched.filter_name)),
+                        "queue_saturated",
+                        Some(e.to_string()),
+                    ));
+                    return None;
+                }
+                self.persist_announce_async(Self::build_announce_row(
+                    &announce_id,
+                    origin,
+                    &announce,
+                    Some((&matched.filter_id, &matched.filter_name)),
+                    "matched",
+                    None,
+                ));
+                return Some(matched.into());
+            }
+        }
+
+        // Legacy / default implicit InternalCatalog action path:
+        self.persist_announce_async(Self::build_announce_row(
+            &announce_id,
+            origin,
+            &announce,
+            Some((&matched.filter_id, &matched.filter_name)),
+            "matched",
+            None,
+        ));
+
         let source = format!("racer:{}", matched.filter_name);
-        if matched.delay_secs > 0 {
+        let filter_id = Some(matched.filter_id.clone());
+        let category_override = matched.category.clone();
+        let target_catalog = matched.target_catalog.clone();
+        let legacy_match: FilterMatch = matched.into();
+
+        if legacy_match.delay_secs > 0 {
             let eng = self.clone();
-            let delay = Duration::from_secs(matched.delay_secs);
+            let delay = Duration::from_secs(legacy_match.delay_secs);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     tokio::time::sleep(delay).await;
@@ -1841,6 +1061,10 @@ impl RacerEngine {
                             download_url: announce.download_url,
                             size_bytes: announce.size_bytes,
                             is_freeleech: announce.is_freeleech,
+                            announce_id: Some(announce_id),
+                            filter_id,
+                            target_catalog,
+                            category_override,
                             at: Utc::now(),
                         });
                     }
@@ -1854,764 +1078,148 @@ impl RacerEngine {
                 download_url: announce.download_url,
                 size_bytes: announce.size_bytes,
                 is_freeleech: announce.is_freeleech,
+                announce_id: Some(announce_id),
+                filter_id,
+                target_catalog,
+                category_override,
                 at: Utc::now(),
             });
         }
-        Some(matched)
+        Some(legacy_match)
+    }
+
+    pub fn process_announce(&self, announce: IrcAnnounce) -> Option<FilterMatch> {
+        let tracker_key = normalize_tracker_key(&announce.tracker);
+        self.process_parsed_announce(
+            "#announce",
+            "bot",
+            ParsedAnnounce {
+                announce,
+                tracker_key,
+                raw_secret_url: None,
+            },
+        )
     }
 }
 
-fn jittered_backoff(secs: u64) -> Duration {
-    use std::sync::atomic::AtomicU64;
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let base_ms = secs.saturating_mul(1000).max(100);
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0)
-        ^ COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let permille = (n % 501) as i64 - 250;
-    let jittered_ms = ((base_ms as i128 * (1000 + permille as i128)) / 1000).max(100) as u64;
-    Duration::from_millis(jittered_ms)
-}
-
-async fn run_irc_network(net: IrcNetworkConfig, engine: RacerEngine, cancel: CancellationToken) {
-    let base_delay = net.reconnect_delay_secs.max(1);
-    let max_delay = net.max_reconnect_delay_secs.max(base_delay);
-    let mut current_delay = base_delay;
-
-    loop {
-        if cancel.is_cancelled() || engine.is_kill_switched() {
-            break;
-        }
-        let started = Instant::now();
-        let outcome = connect_and_run_irc(&net, &engine, &cancel).await;
-        {
-            let mut tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = tel.get_mut(&net.name) {
-                t.connected = false;
-                t.joined_channels.clear();
-                t.reconnect_count += 1;
-                t.last_error = outcome.as_ref().err().cloned();
-            }
-        }
-        if cancel.is_cancelled() || engine.is_kill_switched() {
-            break;
-        }
-        if started.elapsed() >= Duration::from_secs(300) {
-            current_delay = base_delay;
-        } else {
-            current_delay = (current_delay.saturating_mul(2)).min(max_delay);
-        }
-        let wait = jittered_backoff(current_delay);
-        if let Err(e) = outcome {
-            warn!(
-                network = %net.name,
-                server = %net.server,
-                backoff_secs = wait.as_secs_f64(),
-                error = %e,
-                "IRC connection closed; waiting before reconnect"
-            );
-        } else {
-            debug!(
-                network = %net.name,
-                backoff_secs = wait.as_secs_f64(),
-                "IRC stream ended; waiting before reconnect"
-            );
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(wait) => {}
-        }
-    }
-}
-
-async fn connect_and_run_irc(
-    net: &IrcNetworkConfig,
-    engine: &RacerEngine,
-    cancel: &CancellationToken,
-) -> std::result::Result<(), String> {
-    let _nick_guard = IrcNickGuard::acquire(&net.server, net.port, &net.nick)?;
-    let tcp = TcpStream::connect((net.server.as_str(), net.port))
-        .await
-        .map_err(|e| format!("tcp connect failed: {e}"))?;
-    if net.use_tls {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("tls protocol config failed: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = ServerName::try_from(net.server.clone())
-            .map_err(|e| format!("invalid TLS server name '{}': {e}", net.server))?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("tls handshake failed: {e}"))?;
-        handle_irc_io(tls_stream, net, engine, cancel).await
-    } else {
-        handle_irc_io(tcp, net, engine, cancel).await
-    }
-}
-
-/// Strict listen-only IRC session handler (with optional authenticated user email-reply routing).
-/// Unsolicited outbound frames are strictly limited to: SASL auth, NICK/USER, optional single
-/// NickServ IDENTIFY, optional rate-capped invite-bot request, deduplicated JOIN, PONG, and QUIT.
-/// Never emits unsolicited channel PRIVMSG/NOTICE, WHO/WHOIS/NAMES/LIST, or CTCP replies.
-async fn handle_irc_io<S>(
-    stream: S,
-    net: &IrcNetworkConfig,
-    engine: &RacerEngine,
-    cancel: &CancellationToken,
-) -> std::result::Result<(), String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (tx_out, mut rx_out) = tokio::sync::mpsc::unbounded_channel::<AuthorizedIrcOutbound>();
-    {
-        let mut guard = engine
-            .outbound_txs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(net.name.clone(), tx_out);
+impl IrcHost for RacerEngine {
+    fn is_kill_switched(&self) -> bool {
+        self.is_kill_switched()
     }
 
-    let result = handle_irc_io_inner(stream, net, engine, cancel, &mut rx_out).await;
-
-    {
-        let mut guard = engine
-            .outbound_txs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.remove(&net.name);
-    }
-    result
-}
-
-const MAX_CHANNEL_HISTORY_KEYS: usize = 256;
-const MAX_CHANNEL_HISTORY_LINES: usize = 50;
-
-#[derive(Debug, Default)]
-struct ChannelHistoryRing {
-    entries: HashMap<String, VecDeque<String>>,
-    order: VecDeque<String>,
-}
-
-impl ChannelHistoryRing {
-    fn push(&mut self, key: String, line: String) {
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= MAX_CHANNEL_HISTORY_KEYS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            self.order.push_back(key.clone());
-        }
-        let buf = self.entries.entry(key).or_default();
-        while buf.len() >= MAX_CHANNEL_HISTORY_LINES {
-            buf.pop_front();
-        }
-        buf.push_back(line);
+    fn is_network_kill_switched(&self, network: &str) -> bool {
+        self.is_network_kill_switched(network)
     }
 
-    fn snapshot(&self, key: &str) -> Vec<String> {
-        self.entries
-            .get(key)
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
+    fn network_kill_switch_reason(&self, network: &str) -> Option<String> {
+        self.network_kill_switch_reason(network)
     }
-}
 
-fn has_irc_control_chars(val: &str) -> bool {
-    val.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
-}
-
-fn sanitize_irc_field(val: &str) -> String {
-    val.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect()
-}
-
-async fn write_irc_line<W: AsyncWrite + Unpin>(
-    write_half: &mut W,
-    raw_cmd: &str,
-) -> std::result::Result<(), String> {
-    let clean = sanitize_irc_field(raw_cmd);
-    if clean.is_empty() {
-        return Ok(());
+    fn disconnect_notify(&self) -> &Arc<Notify> {
+        &self.disconnect_notify
     }
-    let wire = format!("{clean}\r\n");
-    write_half
-        .write_all(wire.as_bytes())
-        .await
-        .map_err(|e| e.to_string())
-}
 
-async fn handle_irc_io_inner<S>(
-    stream: S,
-    net: &IrcNetworkConfig,
-    engine: &RacerEngine,
-    cancel: &CancellationToken,
-    rx_out: &mut tokio::sync::mpsc::UnboundedReceiver<AuthorizedIrcOutbound>,
-) -> std::result::Result<(), String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if has_irc_control_chars(&net.nick) || net.nick.trim().is_empty() {
-        return Err("invalid IRC nick (empty or contains control characters)".to_string());
+    fn register_outbound_tx(&self, network: &str, tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>) {
+        let mut guard = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(network.to_string(), tx);
     }
-    let safe_nick = sanitize_irc_field(net.nick.trim());
 
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut lines = BufReader::new(read_half).lines();
-
-    let use_sasl = net.sasl_username.is_some() && net.sasl_password.is_some();
-    if use_sasl {
-        write_irc_line(&mut write_half, "CAP REQ :sasl").await?;
+    fn unregister_outbound_tx(&self, network: &str) {
+        let mut guard = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(network);
     }
-    write_irc_line(&mut write_half, &format!("NICK {safe_nick}")).await?;
-    write_irc_line(&mut write_half, &format!("USER {safe_nick} 0 * :{safe_nick}")).await?;
-    write_half.flush().await.map_err(|e| e.to_string())?;
 
-    let mut welcomed = false;
-    let mut sasl_sent = false;
-    let mut join_sent: BTreeSet<String> = BTreeSet::new();
-    let mut pending_join_at: Option<tokio::time::Instant> = None;
-    let mut assembler = BtnMultiLineAssembler::new();
-    let mut channel_history = ChannelHistoryRing::default();
+    fn was_recently_authorized(&self, network: &str, target: &str, text: &str) -> bool {
+        self.was_recently_authorized(network, target, text)
+    }
 
-    loop {
-        if engine.is_kill_switched() {
-            let _ = write_half.write_all(b"QUIT\r\n").await;
-            let _ = write_half.flush().await;
-            return Err("IRC emergency kill-switch triggered".to_string());
+    fn record_authorized_send(&self, network: &str, out: &AuthorizedIrcOutbound) {
+        self.record_authorized_send(network, out);
+    }
+
+    fn trigger_network_disconnect(&self, network: &str, reason: String) {
+        self.trigger_network_disconnect(network, reason);
+    }
+
+    fn trigger_emergency_disconnect(&self, network: &str, reason: String) {
+        self.trigger_emergency_disconnect(network, reason);
+    }
+
+    fn record_channel_line(&self, network: &str, channel: &str, line: ChannelTranscriptLine) {
+        self.record_channel_line(network, channel, line);
+    }
+
+    fn allow_invite(&self, network: &str, max_per_hour: u32) -> bool {
+        self.allow_invite(network, max_per_hour)
+    }
+
+    fn set_connected(&self, network: &str, connected: bool, error: Option<String>) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = tel.get_mut(network) {
+            t.connected = connected;
+            if connected {
+                t.last_connected_at = Some(Utc::now());
+            }
+            t.last_error = error;
         }
-        let line_opt = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = write_half.write_all(b"QUIT\r\n").await;
-                let _ = write_half.flush().await;
-                return Ok(());
-            }
-            _ = engine.disconnect_notify.notified() => {
-                let _ = write_half
-                    .write_all(b"QUIT\r\n")
-                    .await;
-                let _ = write_half.flush().await;
-                let reason = engine
-                    .kill_switch_reason
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_else(|| "IRC emergency kill-switch triggered".to_string());
-                return Err(reason);
-            }
-            _ = async {
-                match pending_join_at {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                pending_join_at = None;
-                let already_joined: BTreeSet<String> = {
-                    let tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    tel.get(&net.name)
-                        .map(|t| t.joined_channels.iter().map(|c| c.to_ascii_lowercase()).collect())
-                        .unwrap_or_default()
-                };
-                let mut wrote_any = false;
-                for chan in &net.channels {
-                    if has_irc_control_chars(chan) || chan.trim().is_empty() {
-                        warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
-                        continue;
-                    }
-                    if is_blocked_btn_autojoin_channel(chan) {
-                        warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
-                        continue;
-                    }
-                    let safe_chan = sanitize_irc_field(chan.trim());
-                    let key = safe_chan.to_ascii_lowercase();
-                    if !already_joined.contains(&key) && join_sent.insert(key) {
-                        write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
-                        wrote_any = true;
-                        info!(network = %net.name, channel = %safe_chan, "sent single delayed IRC JOIN");
-                    }
-                }
-                if wrote_any {
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                }
-                continue;
-            }
-            _ = async {
-                if assembler.has_pending() {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if let Some(ann) = assembler.flush_stale(Duration::from_secs(5)) {
-                    let _ = engine.process_announce(ann);
-                }
-                continue;
-            }
-            maybe_out = rx_out.recv() => {
-                if let Some(out) = maybe_out {
-                    if engine.is_kill_switched()
-                        || out.proof.email_uid == 0
-                        || out.proof.thread_id.trim().is_empty()
-                        || out.proof.sender_email.trim().is_empty()
-                        || has_irc_control_chars(&out.target)
-                        || out.target.trim().is_empty()
-                        || is_blocked_btn_reply_target(&out.target)
-                    {
-                        let reason = format!(
-                            "blocked unverified outbound IRC PRIVMSG to '{}' (email_uid={})",
-                            sanitize_irc_field(&out.target),
-                            out.proof.email_uid
-                        );
-                        engine.trigger_emergency_disconnect(&net.name, reason.clone());
-                        let _ = write_half
-                            .write_all(b"QUIT\r\n")
-                            .await;
-                        let _ = write_half.flush().await;
-                        return Err(reason);
-                    }
-                    let safe_target = sanitize_irc_field(out.target.trim());
-                    let safe_line = sanitize_irc_field(&out.line);
-                    if safe_line.trim().is_empty() {
-                        continue;
-                    }
-                    engine.record_authorized_send(&net.name, &out);
-                    write_irc_line(
-                        &mut write_half,
-                        &format!("PRIVMSG {safe_target} :{safe_line}"),
-                    )
-                    .await?;
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                    let hist_key = safe_target.to_ascii_lowercase();
-                    let entry = format!("[{}] <{}> {}", Utc::now().format("%H:%MZ"), safe_nick, safe_line);
-                    channel_history.push(hist_key, entry);
-                    if out.target.starts_with('#') {
-                        engine.record_channel_line(
-                            &net.name,
-                            &out.target,
-                            ChannelTranscriptLine {
-                                at: Utc::now(),
-                                kind: "privmsg".to_string(),
-                                sender: net.nick.clone(),
-                                text: out.line.clone(),
-                                is_self: true,
-                                authorized_email_uid: Some(out.proof.email_uid),
-                            },
-                        );
-                    }
-                    info!(
-                        network = %net.name,
-                        target = %out.target,
-                        email_uid = out.proof.email_uid,
-                        thread_id = %out.proof.thread_id,
-                        "sent email-authorized IRC bridge reply"
-                    );
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                }
-                continue;
-            }
-            res = lines.next_line() => res.map_err(|e| e.to_string())?,
-        };
-        let Some(line) = line_opt else {
-            return Ok(());
-        };
+    }
 
-        if let Some(ping_rest) = line.strip_prefix("PING ") {
-            let safe_ping = sanitize_irc_field(ping_rest);
-            write_irc_line(&mut write_half, &format!("PONG {safe_ping}")).await?;
-            write_half.flush().await.map_err(|e| e.to_string())?;
-            continue;
-        }
-
-        if use_sasl
-            && !sasl_sent
-            && line.contains(" CAP ")
-            && line.contains(" ACK ")
-            && line.contains("sasl")
-        {
-            write_half
-                .write_all(b"AUTHENTICATE PLAIN\r\n")
-                .await
-                .map_err(|e| e.to_string())?;
-            write_half.flush().await.map_err(|e| e.to_string())?;
-            continue;
-        }
-
-        if use_sasl && !sasl_sent && line.starts_with("AUTHENTICATE +") {
-            if let (Some(user), Some(pass)) = (&net.sasl_username, &net.sasl_password) {
-                let raw = format!("\0{user}\0{}", pass.expose_secret());
-                let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-                let cmd = format!("AUTHENTICATE {b64}\r\nCAP END\r\n");
-                write_half
-                    .write_all(cmd.as_bytes())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                write_half.flush().await.map_err(|e| e.to_string())?;
-                sasl_sent = true;
-            }
-            continue;
-        }
-
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        let cmd_tok = tokens.get(1).copied();
-
-        if !welcomed && matches!(cmd_tok, Some("001" | "376" | "422")) {
-            welcomed = true;
-            {
-                let mut tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = tel.get_mut(&net.name) {
-                    t.connected = true;
-                    t.last_connected_at = Some(Utc::now());
-                    t.last_error = None;
-                }
-            }
-            let mut has_pending_auth = false;
-            if let Some(ref pw) = net.nickserv_password {
-                let pw_str = sanitize_irc_field(pw.expose_secret().trim());
-                if !pw_str.is_empty() {
-                    write_irc_line(&mut write_half, &format!("PRIVMSG NickServ :IDENTIFY {pw_str}"))
-                        .await?;
-                    has_pending_auth = true;
-                    info!(network = %net.name, "sent NickServ IDENTIFY");
-                }
-            }
-            if let (Some(bot), Some(cmd)) = (&net.invite_bot, &net.invite_command) {
-                let bot_raw = bot.trim();
-                let cmd_raw = cmd.expose_secret().trim();
-                let safe_bot = sanitize_irc_field(bot_raw);
-                let safe_cmd = sanitize_irc_field(cmd_raw);
-                if is_forbidden_irc_invite(&safe_bot, &safe_cmd) {
-                    error!(
-                        network = %net.name,
-                        invite_bot = %safe_bot,
-                        "blocked forbidden IRC invite to CableGuy or containing IRCKey"
-                    );
-                } else if has_irc_control_chars(bot_raw) {
-                    warn!(network = %net.name, "blocked IRC invite_bot containing control characters");
-                } else if !safe_bot.is_empty() && !safe_cmd.is_empty() {
-                    has_pending_auth = true;
-                    if engine.allow_invite(&net.name, net.max_invites_per_hour) {
-                        write_irc_line(
-                            &mut write_half,
-                            &format!("PRIVMSG {safe_bot} :{safe_cmd}"),
-                        )
-                        .await?;
-                        info!(network = %net.name, invite_bot = %safe_bot, "sent single rate-capped IRC invite request");
-                    } else {
-                        warn!(network = %net.name, max_invites = net.max_invites_per_hour, "IRC invite rate limit reached; suppressing invite command");
-                    }
-                }
-            }
-            if !net.join_on_invite_only {
-                if has_pending_auth {
-                    pending_join_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
-                } else {
-                    for chan in &net.channels {
-                        if has_irc_control_chars(chan) || chan.trim().is_empty() {
-                            warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
-                            continue;
-                        }
-                        if is_blocked_btn_autojoin_channel(chan) {
-                            warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
-                            continue;
-                        }
-                        let safe_chan = sanitize_irc_field(chan.trim());
-                        let key = safe_chan.to_ascii_lowercase();
-                        if join_sent.insert(key) {
-                            write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
-                        }
-                    }
-                }
-            }
-            write_half.flush().await.map_err(|e| e.to_string())?;
-            continue;
-        }
-
-        if cmd_tok == Some("396") {
-            let clean_line = redact_irc_line(&strip_irc_formatting(&line), net);
-            info!(network = %net.name, line = %clean_line, "IRC vHost/cloak applied");
-            if let Some(existing) = pending_join_at {
-                pending_join_at =
-                    Some(existing.min(tokio::time::Instant::now() + Duration::from_secs(1)));
-            }
-            continue;
-        }
-
-        if cmd_tok == Some("332") {
-            // Format: :<server> 332 <nick> <#chan> :<topic>
-            if let Some(chan_raw) = tokens.get(3) {
-                let chan = chan_raw.trim_start_matches(':');
-                if chan.starts_with('#') {
-                    if let Some((_, topic_raw)) = line
-                        .strip_prefix(':')
-                        .and_then(|rest| rest.split_once(" :"))
-                    {
-                        let clean_topic = redact_irc_line(&strip_irc_formatting(topic_raw), net)
-                            .trim()
-                            .to_string();
-                        if !clean_topic.is_empty() {
-                            engine.record_channel_line(
-                                &net.name,
-                                chan,
-                                ChannelTranscriptLine {
-                                    at: Utc::now(),
-                                    kind: "topic".to_string(),
-                                    sender: "TOPIC".to_string(),
-                                    text: clean_topic,
-                                    is_self: false,
-                                    authorized_email_uid: None,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if cmd_tok == Some("433") {
-            let clean_line = redact_irc_line(&strip_irc_formatting(&line), net);
-            warn!(network = %net.name, line = %clean_line, "IRC 433 nickname in use; closing cleanly for exponential backoff");
-            let _ = write_half.write_all(b"QUIT\r\n").await;
-            let _ = write_half.flush().await;
-            return Err("IRC 433 nickname already in use; backing off".to_string());
-        }
-
-        if let Some(code) = cmd_tok.filter(|c| matches!(*c, "471" | "473" | "474" | "475" | "477"))
-        {
-            let clean_line = redact_irc_line(&strip_irc_formatting(&line), net);
-            warn!(network = %net.name, code = %code, line = %clean_line, "IRC server notice/error");
-            continue;
-        }
-
-        if let Some((sender, target, notice_body)) = parse_irc_notice(&line) {
-            if sender.eq_ignore_ascii_case(&net.nick) {
-                let clean_body = strip_irc_formatting(&notice_body).trim().to_string();
-                if !engine.was_recently_authorized(&net.name, &target, &clean_body) {
-                    let preview: String = clean_body.chars().take(120).collect();
-                    let reason = format!(
-                        "unauthorized self-speech NOTICE observed from '{sender}' to '{target}': {preview}"
-                    );
-                    engine.trigger_emergency_disconnect(&net.name, reason.clone());
-                    let _ = write_half.write_all(b"QUIT\r\n").await;
-                    let _ = write_half.flush().await;
-                    return Err(reason);
-                }
-            }
-            if sender.eq_ignore_ascii_case("NickServ") || sender.eq_ignore_ascii_case("CableGuy") {
-                let clean_notice = redact_irc_line(&strip_irc_formatting(&notice_body), net);
-                info!(network = %net.name, sender = %sender, notice = %clean_notice, "IRC service notice");
-                let low = clean_notice.to_ascii_lowercase();
-                if sender.eq_ignore_ascii_case("NickServ")
-                    && (low.contains("identified")
-                        || low.contains("password accepted")
-                        || low.contains("logged in")
-                        || low.contains("now recognized"))
-                {
-                    if let Some(existing) = pending_join_at {
-                        pending_join_at = Some(
-                            existing.min(tokio::time::Instant::now() + Duration::from_secs(1)),
-                        );
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Some((sender, invited_chan)) = parse_irc_invite(&line) {
-            if has_irc_control_chars(&invited_chan)
-                || invited_chan.trim().is_empty()
-                || is_blocked_btn_autojoin_channel(&invited_chan)
-                || is_forbidden_irc_invite(&sender, &invited_chan)
-            {
-                warn!(
-                    network = %net.name,
-                    sender = %sender,
-                    channel = %sanitize_irc_field(&invited_chan),
-                    "blocked forbidden or invalid IRC INVITE"
-                );
-                continue;
-            }
-            let safe_chan = sanitize_irc_field(invited_chan.trim());
-            if net.channels.is_empty()
-                || net
-                    .channels
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&safe_chan))
-            {
-                let key = safe_chan.to_ascii_lowercase();
-                let already_joined = {
-                    let tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    tel.get(&net.name).is_some_and(|t| {
-                        t.joined_channels
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(&safe_chan))
-                    })
-                };
-                if !already_joined && join_sent.insert(key) {
-                    write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                    info!(network = %net.name, channel = %safe_chan, "joined invited IRC channel");
-                }
-            }
-            continue;
-        }
-
-        if cmd_tok == Some("JOIN") {
-            let is_self = parse_irc_prefix_nick(&line)
-                .map(|n| n.eq_ignore_ascii_case(&net.nick))
-                .unwrap_or(false);
-            if is_self {
-                if let Some(chan_raw) = tokens.get(2) {
-                    let chan = chan_raw.trim_start_matches(':').to_string();
-                    if !chan.is_empty() {
-                        let mut tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(t) = tel.get_mut(&net.name) {
-                            t.joined_channels.insert(chan.clone());
-                        }
-                        drop(tel);
-                        engine.record_channel_line(
-                            &net.name,
-                            &chan,
-                            ChannelTranscriptLine {
-                                at: Utc::now(),
-                                kind: "join".to_string(),
-                                sender: net.nick.clone(),
-                                text: String::new(),
-                                is_self: true,
-                                authorized_email_uid: None,
-                            },
-                        );
-                        info!(network = %net.name, channel = %chan, "joined IRC channel");
-                    }
-                }
-            }
-            continue;
-        }
-
-        if cmd_tok == Some("PART") {
-            let is_self = parse_irc_prefix_nick(&line)
-                .map(|n| n.eq_ignore_ascii_case(&net.nick))
-                .unwrap_or(false);
-            if is_self {
-                if let Some(chan_raw) = tokens.get(2) {
-                    let chan = chan_raw.trim_start_matches(':');
-                    join_sent.remove(&chan.to_ascii_lowercase());
-                    let mut tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(t) = tel.get_mut(&net.name) {
-                        t.joined_channels.retain(|c| !c.eq_ignore_ascii_case(chan));
-                    }
-                }
-            }
-            continue;
-        }
-
-        if cmd_tok == Some("KICK") {
-            if let (Some(chan_raw), Some(target)) = (tokens.get(2), tokens.get(3)) {
-                if target.eq_ignore_ascii_case(&net.nick) {
-                    let chan = chan_raw.trim_start_matches(':');
-                    join_sent.remove(&chan.to_ascii_lowercase());
-                    let mut tel = engine.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(t) = tel.get_mut(&net.name) {
-                        t.joined_channels.retain(|c| !c.eq_ignore_ascii_case(chan));
-                    }
-                    warn!(network = %net.name, channel = %chan, "kicked from IRC channel");
-                }
-            }
-            continue;
-        }
-
-        if let Some((nick, chan, msg)) = parse_irc_privmsg(&line) {
-            let unwrapped = if let Some(rest) = msg.strip_prefix("\x01ACTION ") {
-                rest.trim_end_matches('\x01')
-            } else if msg.starts_with('\x01') {
-                continue;
+    fn set_channel_joined(&self, network: &str, channel: &str, joined: bool) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = tel.get_mut(network) {
+            if joined {
+                t.joined_channels.insert(channel.to_string());
             } else {
-                msg.as_str()
-            };
-            let clean_unredacted = strip_irc_formatting(unwrapped).trim().to_string();
-            let clean = redact_irc_line(&strip_irc_formatting(unwrapped), net)
-                .trim()
-                .to_string();
-
-            // Self-speech / echo watchdog: any outbound PRIVMSG or server echo from our own nick
-            // that does NOT match an email-authorized send within 60s trips the emergency kill-switch.
-            if nick.eq_ignore_ascii_case(&net.nick)
-                && !engine.was_recently_authorized(&net.name, &chan, &clean_unredacted)
-            {
-                let preview: String = clean.chars().take(120).collect();
-                let reason = format!(
-                    "unauthorized self-speech PRIVMSG observed from '{nick}' in '{chan}': {preview}"
-                );
-                engine.trigger_emergency_disconnect(&net.name, reason.clone());
-                let _ = write_half.write_all(b"QUIT\r\n").await;
-                let _ = write_half.flush().await;
-                return Err(reason);
-            }
-
-            if chan.starts_with('#') && !clean.is_empty() {
-                engine.record_channel_line(
-                    &net.name,
-                    &chan,
-                    ChannelTranscriptLine {
-                        at: Utc::now(),
-                        kind: "privmsg".to_string(),
-                        sender: nick.clone(),
-                        text: clean.clone(),
-                        is_self: nick.eq_ignore_ascii_case(&net.nick),
-                        authorized_email_uid: None,
-                    },
-                );
-            }
-
-            let bot_ok = is_announce_sender_allowed(net, &nick);
-            let chan_ok = chan.starts_with('#')
-                && (net.channels.is_empty()
-                    || net.channels.iter().any(|c| c.eq_ignore_ascii_case(&chan)));
-            if bot_ok && chan_ok {
-                for ann in assembler.feed(net, &msg) {
-                    let _ = engine.process_announce(ann);
-                }
-            }
-
-            if !is_ignored_mention_sender(&nick, net) && !clean.is_empty() {
-                let is_dm = chan.eq_ignore_ascii_case(&net.nick);
-                let is_mention = chan.starts_with('#') && message_mentions_nick(&clean, &net.nick);
-                let hist_key = if is_dm {
-                    nick.to_ascii_lowercase()
-                } else {
-                    chan.to_ascii_lowercase()
-                };
-
-                if is_dm || is_mention {
-                    let ctx_snapshot = channel_history.snapshot(&hist_key);
-                    engine.publish_irc_mention(
-                        &net.name,
-                        if is_dm { "DM" } else { &chan },
-                        &nick,
-                        is_dm,
-                        clean.clone(),
-                        ctx_snapshot,
-                    );
-                }
-
-                let hist_entry = format!("[{}] <{}> {}", Utc::now().format("%H:%MZ"), nick, clean);
-                channel_history.push(hist_key, hist_entry);
+                t.joined_channels
+                    .retain(|c| !c.eq_ignore_ascii_case(channel));
             }
         }
+    }
+
+    fn record_reconnect(&self, network: &str, error: Option<String>) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = tel.get_mut(network) {
+            t.connected = false;
+            t.joined_channels.clear();
+            t.reconnect_count += 1;
+            t.last_error = error;
+        }
+    }
+
+    fn on_announce(&self, _network: &str, channel: &str, sender: &str, parsed: ParsedAnnounce) {
+        let _ = self.process_parsed_announce(channel, sender, parsed);
+    }
+
+    fn publish_mention(
+        &self,
+        network: &str,
+        channel: &str,
+        sender: &str,
+        is_dm: bool,
+        message: String,
+        context_lines: Vec<String>,
+    ) {
+        let _ = self.publish_irc_mention(network, channel, sender, is_dm, message, context_lines);
+    }
+
+    fn emit_connection_changed(
+        &self,
+        network_id: &str,
+        network_name: &str,
+        connected: bool,
+        reason: Option<String>,
+    ) {
+        self.events.publish(MonarrEvent::IrcConnectionChanged {
+            network_id: network_id.to_string(),
+            network_name: network_name.to_string(),
+            connected,
+            reason,
+            at: Utc::now(),
+        });
+    }
+
+    fn clear_network_kill_switch(&self, network: &str) {
+        self.clear_network_kill_switch_flag(network);
     }
 }
 
@@ -2626,21 +1234,23 @@ impl Module for RacerEngine {
     }
 
     fn description(&self) -> &'static str {
-        "Listen-only real-time IRC announce observer for BTN/PTP release-timing metrics"
+        "Real-time multi-network IRC announce listener, Autobrr filter engine, and action pipeline"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         debug!(
-            listen_only = self.cfg.listen_only,
+            listen_only = self.is_listen_only(),
             networks = self.cfg.irc_networks.len(),
-            filters = self.cfg.filters.len(),
+            filters = self.current_filters().len(),
             "racer module active"
         );
+        let host: Arc<dyn IrcHost> = Arc::new(self.clone());
         let mut handles = Vec::with_capacity(self.cfg.irc_networks.len());
         for net in &self.cfg.irc_networks {
+            let spec = SupervisedNetworkSpec::from_config(net.clone());
             handles.push(tokio::spawn(run_irc_network(
-                net.clone(),
-                self.clone(),
+                spec,
+                Arc::clone(&host),
                 cancel.clone(),
             )));
         }
@@ -2667,7 +1277,17 @@ impl Module for RacerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monarr_core::SecretString;
+    use crate::irc::MAX_CHANNEL_HISTORY_KEYS;
+    use monarr_core::config::IrcNetworkConfig;
+    use monarr_core::irc_locator::AnnounceDownloadResolver;
+    use monarr_core::{
+        AddTransferRequest, DeletePolicy, SecretString, SecretVault, TransferAction,
+        TransferBackend, TransferBackendKind, TransferInfo, TransferState, TransferTuningPatch,
+        DEFAULT_MAX_TORRENT_BYTES,
+    };
+    use monarr_db::Database;
+    use monarr_kernel::http::HttpClientPool;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[test]
     fn strips_mirc_colors_and_parses_btn_and_ptp_announces() {
@@ -2698,6 +1318,89 @@ mod tests {
         assert!(ptp.title.contains("Sinners [2025]"));
         assert_eq!(ptp.download_url, "irc://ptp/torrent/778899");
         assert!(ptp.is_freeleech);
+    }
+
+    #[test]
+    fn parses_all_tracker_families_and_strips_secrets() {
+        let defs = shared_definitions();
+        assert!(defs.len() >= 14);
+
+        let tl_net = IrcNetworkConfig {
+            name: "torrentleech".into(),
+            tracker_preset: Some("torrentleech".into()),
+            ..Default::default()
+        };
+        let tl = parse_announce_for_network(
+            &tl_net,
+            "New Torrent Announcement: <Movies/HD> Name:'Dune.Part.Two.2024.2160p.WEB-DL.H265-GRP' uploaded by 'Anon' freeleech - https://www.torrentleech.org/torrent/5123456 - Size: 18.4 GiB",
+        )
+        .unwrap();
+        assert_eq!(tl.download_url, "irc://torrentleech/torrent/5123456");
+        assert!(tl.is_freeleech);
+        assert_eq!(tl.metadata.as_ref().unwrap().category.as_deref(), Some("Movies/HD"));
+        assert_eq!(tl.metadata.as_ref().unwrap().uploader.as_deref(), Some("Anon"));
+
+        let ipt_net = IrcNetworkConfig {
+            name: "ipt".into(),
+            tracker_preset: Some("ipt".into()),
+            ..Default::default()
+        };
+        let ipt = parse_announce_for_network(
+            &ipt_net,
+            "New [Movie/4K] Blade.Runner.2049.2017.2160p.UHD.BluRay-GRP - 42.1 GiB - https://iptorrents.com/t/887766 - Freeleech",
+        )
+        .unwrap();
+        assert_eq!(ipt.download_url, "irc://ipt/torrent/887766");
+        assert!(ipt.is_freeleech);
+
+        let hdt_net = IrcNetworkConfig {
+            name: "hdt".into(),
+            tracker_preset: Some("hdt".into()),
+            ..Default::default()
+        };
+        let hdt = parse_announce_for_network(
+            &hdt_net,
+            "[Movie/Blu-ray] Alien.1979.1080p.BluRay.x264-GRP [14.2 GiB] [Free] https://hd-torrents.org/details.php?id=998877",
+        )
+        .unwrap();
+        assert_eq!(hdt.download_url, "irc://hdt/torrent/998877");
+        assert!(hdt.is_freeleech);
+
+        let red_net = IrcNetworkConfig {
+            name: "red".into(),
+            tracker_preset: Some("red".into()),
+            ..Default::default()
+        };
+        let red = parse_announce_for_network(
+            &red_net,
+            "TORRENT: Artist - Album [2024] [Album] - FLAC / Lossless / WEB - https://redacted.sh/torrents.php?id=100&torrentid=202020 - 350 MiB",
+        )
+        .unwrap();
+        assert_eq!(red.download_url, "irc://red/torrent/202020");
+
+        let ops_net = IrcNetworkConfig {
+            name: "ops".into(),
+            tracker_preset: Some("ops".into()),
+            ..Default::default()
+        };
+        let ops = parse_announce_for_network(
+            &ops_net,
+            "TORRENT: Composer - Symphony [2025] [Album] - FLAC / 24bit Lossless / WEB - https://orpheus.network/torrents.php?id=11&torrentid=303030 - 600 MiB",
+        )
+        .unwrap();
+        assert_eq!(ops.download_url, "irc://ops/torrent/303030");
+
+        let ab_net = IrcNetworkConfig {
+            name: "animebytes".into(),
+            tracker_preset: Some("animebytes".into()),
+            ..Default::default()
+        };
+        let ab = parse_announce_for_network(
+            &ab_net,
+            "New Torrent: Frieren - Episode 01 [Anime] | 1.4 GiB | https://animebytes.tv/torrent/778899/download",
+        )
+        .unwrap();
+        assert_eq!(ab.download_url, "irc://animebytes/torrent/778899");
     }
 
     #[test]
@@ -2738,6 +1441,563 @@ mod tests {
         assert!(engine.process_announce(ann.clone()).is_some());
         assert!(engine.process_announce(ann.clone()).is_some());
         assert!(engine.process_announce(ann).is_none());
+    }
+
+    #[test]
+    fn secret_redaction_stages_http_urls_so_eventbus_never_sees_passkeys() {
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let engine = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events,
+        );
+        let ann = IrcAnnounce {
+            tracker: "generic".into(),
+            title: "Secret.Release.1080p-GRP".into(),
+            download_url: "https://tracker.test/dl?id=42&passkey=ULTRA_SECRET_PK&authkey=AK999"
+                .into(),
+            size_bytes: 1024 * 1024,
+            is_freeleech: true,
+            metadata: None,
+        };
+        let _ = engine.process_announce(ann).unwrap();
+        let ev = rx.try_recv().unwrap();
+        let serialized = serde_json::to_string(&ev).unwrap();
+        assert!(!serialized.contains("ULTRA_SECRET_PK"));
+        assert!(!serialized.contains("AK999"));
+        match ev {
+            MonarrEvent::ReleaseAnnounced {
+                download_url,
+                announce_id,
+                ..
+            } => {
+                let aid = announce_id.expect("announce_id expected");
+                assert_eq!(download_url, format!("irc://staged/{aid}"));
+                let cached = engine.secret_cache().resolve(&aid).unwrap();
+                assert!(cached.download_url.expose_secret().contains("ULTRA_SECRET_PK"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn announce_secret_cache_ttl_lru_eviction_and_resolver_work() {
+        let cache = Arc::new(AnnounceSecretCache::with_capacity_and_ttl(
+            2,
+            Duration::from_millis(60),
+        ));
+        let u1 = cache.stage_url("a1", "generic", SecretString::new("https://t.test/1"), true);
+        let u2 = cache.stage_url("a2", "generic", SecretString::new("https://t.test/2"), true);
+        assert_eq!(u1, "irc://staged/a1");
+        assert_eq!(u2, "irc://staged/a2");
+        assert_eq!(cache.len(), 2);
+        // Touch a1 so a2 is LRU and gets evicted on a3
+        assert!(cache.resolve("a1").is_some());
+        let _ = cache.stage_url("a3", "generic", SecretString::new("https://t.test/3"), true);
+        assert!(cache.resolve("a2").is_none());
+        assert!(cache.resolve("a3").is_some());
+
+        // TTL expiry
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(cache.resolve("a3").is_none());
+
+        // End-to-end resolver HTTP fetch + secret staging + bencode validation + BTN snatch block
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = b"d8:announce19:http://tracker/ann4:infod4:name4:teste";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Disposition: attachment; filename=\"test.torrent\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        let fresh_cache = Arc::new(AnnounceSecretCache::new());
+        let staged_loc = fresh_cache.stage_url(
+            "staged-ok",
+            "generic",
+            SecretString::new(format!("http://127.0.0.1:{}/dl?passkey=SECRET_XYZ", addr.port())),
+            true,
+        );
+        let secrets = Arc::new(InMemorySecretProvider::new());
+        secrets.set("ptp.authkey", "ak_val");
+        secrets.set("ptp.passkey", "pk_val");
+        let resolver = RacerAnnounceResolver::new(fresh_cache, HttpClientPool::new().unwrap())
+            .with_secret_provider(secrets)
+            .with_allow_private_urls(true);
+
+        let ptp_spec = resolver
+            .resolve_announced_download_url("irc://ptp/torrent/12345")
+            .await
+            .unwrap();
+        assert_eq!(
+            ptp_spec.download_url.expose_secret(),
+            "https://passthepopcorn.me/torrents.php?action=download&id=12345&authkey=ak_val&torrent_pass=pk_val"
+        );
+        assert!(ptp_spec.no_proxy);
+
+        let fetched = resolver
+            .fetch_announced_torrent_bytes(&staged_loc, DEFAULT_MAX_TORRENT_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(fetched.filename.as_deref(), Some("test.torrent"));
+        assert!(fetched.bytes.starts_with(b"d"));
+
+        // Zero BTN HTML scraping enforcement
+        let btn_html_err = resolver
+            .resolve_announced_download_url("https://broadcasthe.net/torrents.php?id=777")
+            .await
+            .unwrap_err();
+        assert!(matches!(btn_html_err, MonarrError::Policy(_)));
+    }
+
+    #[test]
+    fn autobrr_complex_filter_matching_works_across_all_fields() {
+        let mut cfg = AutobrrFilterConfig {
+            id: Some("f-complex".into()),
+            name: "4K-WEB-Internal".into(),
+            enabled: true,
+            priority: 1,
+            trackers: vec!["btn".into(), "ptp".into()],
+            match_releases: vec!["*WEB-DL*".into(), "/2160p/".into()],
+            except_releases: vec!["*CAM*".into()],
+            shows: vec!["Severance*".into()],
+            seasons: Some("1-3".into()),
+            episodes: Some("1-10".into()),
+            years: Some("2022-2026".into()),
+            resolutions: vec!["2160p".into()],
+            sources: vec!["WEB-DL".into()],
+            codecs: vec!["x265".into(), "HEVC".into()],
+            containers: vec!["MKV".into()],
+            origins: vec!["INTERNAL".into()],
+            release_types: vec!["Episode".into()],
+            freeleech_only: true,
+            freeleech_percent: Some(100),
+            min_size_mb: Some(500),
+            max_size_mb: Some(10_000),
+            uploaders: vec!["TrustedUp".into()],
+            except_uploaders: vec!["BadUp".into()],
+            tags: vec!["atmos".into()],
+            except_tags: vec!["hc".into()],
+            match_release_groups: vec!["NTb".into()],
+            except_release_groups: vec!["YIFY".into()],
+            ..Default::default()
+        };
+        let compiled = compile_filters(&[cfg.clone()]).unwrap();
+        let good = IrcAnnounce {
+            tracker: "btn".into(),
+            title: "Severance.S02E05.2025.2160p.ATVP.WEB-DL.DDP5.1.Atmos.H.265-NTb".into(),
+            download_url: "irc://btn/torrent/101".into(),
+            size_bytes: 2 * 1024 * 1024 * 1024,
+            is_freeleech: true,
+            metadata: Some(AnnounceMetadata {
+                category: Some("Episode".into()),
+                series: Some("Severance".into()),
+                uploader: Some("TrustedUp".into()),
+                resolution: Some("2160p".into()),
+                source: Some("WEB-DL".into()),
+                codec: Some("HEVC".into()),
+                container: Some("MKV".into()),
+                year: Some(2025),
+                season: Some(2),
+                episode: Some(5),
+                release_group: Some("NTb".into()),
+                origin: Some("INTERNAL".into()),
+                release_type: Some("Episode".into()),
+                freeleech_percent: Some(100),
+                tags: vec!["atmos".into(), "hdr".into()],
+                ..Default::default()
+            }),
+        };
+        assert!(evaluate_compiled_filters(&good, &compiled).matched.is_some());
+
+        // Rejects wrong origin
+        let mut bad_origin = good.clone();
+        bad_origin.metadata.as_mut().unwrap().origin = Some("SCENE".into());
+        let res = evaluate_compiled_filters(&bad_origin, &compiled);
+        assert!(res.matched.is_none());
+        assert_eq!(res.rejections[0].reason, "origin_mismatch");
+
+        // Rejects excluded release group
+        let mut bad_grp = good.clone();
+        bad_grp.metadata.as_mut().unwrap().release_group = Some("YIFY".into());
+        let res_grp = evaluate_compiled_filters(&bad_grp, &compiled);
+        assert!(res_grp.matched.is_none());
+
+        // Rejects external_script safely
+        cfg.external_script = Some("/bin/sh -c evil".into());
+        assert!(matches!(compile_filters(&[cfg]), Err(MonarrError::Policy(_))));
+
+        // Hourly / Daily / Weekly rate limits
+        let mut rl = FilterRateLimiter::new();
+        assert!(rl.check_and_record("f1", Some(2), Some(5), Some(10)).is_ok());
+        assert!(rl.check_and_record("f1", Some(2), Some(5), Some(10)).is_ok());
+        assert_eq!(
+            rl.check_and_record("f1", Some(2), Some(5), Some(10)),
+            Err("rate_limit_hourly")
+        );
+    }
+
+    #[tokio::test]
+    async fn db_0023_crud_and_2000_row_ring_pruning_work() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let vault = Arc::new(SecretVault::ephemeral());
+        let store = RacerStore::with_vault(Arc::clone(&db), Arc::clone(&vault));
+
+        // Rejects CableGuy / IRCKey / #BTN-Support
+        assert!(store
+            .upsert_network(RacerNetworkUpsert {
+                name: "btn-bad".into(),
+                server: "irc.btn.test".into(),
+                nick: "bot".into(),
+                channels: vec!["#BTN-Support".into()],
+                ..Default::default()
+            })
+            .await
+            .is_err());
+        assert!(store
+            .upsert_network(RacerNetworkUpsert {
+                name: "btn-bad2".into(),
+                server: "irc.btn.test".into(),
+                nick: "bot".into(),
+                invite_bot: Some("CableGuy".into()),
+                invite_command: Some(SecretString::new("ENTER")),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        // Valid network seals password in Vault (never plaintext in DB)
+        let net = store
+            .upsert_network(RacerNetworkUpsert {
+                id: Some("net-btn".into()),
+                name: "btn".into(),
+                definition_id: "btn".into(),
+                server: "irc.broadcasthe.net".into(),
+                port: 6697,
+                use_tls: true,
+                nick: "monarr_user".into(),
+                auth_method: "nickserv".into(),
+                channels: vec!["#BTN-Announce".into()],
+                announce_bots: vec!["Barney".into()],
+                password: Some(SecretString::new("SUPER_SECRET_NS_PW")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(net.vault_secret_key.as_deref(), Some("irc.net-btn.nickserv_password"));
+        let list = store.list_networks().await.unwrap();
+        assert_eq!(list.len(), 1);
+        let serialized_nets = serde_json::to_string(&list).unwrap();
+        assert!(!serialized_nets.contains("SUPER_SECRET_NS_PW"));
+
+        // Filter + action CRUD
+        store
+            .upsert_filter(&monarr_db::RacerFilterRow {
+                id: "f-1".into(),
+                name: "TV-4K".into(),
+                enabled: true,
+                priority: 1,
+                filter_json: json!({ "name": "TV-4K", "enabled": true }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let act = store
+            .upsert_action(RacerActionUpsert {
+                id: Some("act-1".into()),
+                filter_id: "f-1".into(),
+                name: "External Sonarr".into(),
+                action_type: "external_arr".into(),
+                enabled: true,
+                priority: 0,
+                continue_on_error: true,
+                delay_secs: 0,
+                max_grabs_per_hour: Some(10),
+                retry_max: 2,
+                retry_backoff_secs: 5,
+                config_json: json!({ "app_kind": "sonarr", "base_url": "http://127.0.0.1:8989" }),
+                api_key: Some(SecretString::new("SONARR_SECRET_KEY")),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            act.config_json["vault_api_key"].as_str(),
+            Some("racer.action.act-1.api_key")
+        );
+        assert!(!serde_json::to_string(&act).unwrap().contains("SONARR_SECRET_KEY"));
+        assert_eq!(store.list_actions(Some("f-1")).await.unwrap().len(), 1);
+
+        // Rejects external_script action
+        assert!(store
+            .upsert_action(RacerActionUpsert {
+                id: None,
+                filter_id: "f-1".into(),
+                name: "bad".into(),
+                action_type: "external_script".into(),
+                enabled: true,
+                priority: 1,
+                continue_on_error: true,
+                delay_secs: 0,
+                max_grabs_per_hour: None,
+                retry_max: 0,
+                retry_backoff_secs: 5,
+                config_json: json!({}),
+                api_key: None,
+            })
+            .await
+            .is_err());
+
+        // Bounded ring pruning (cap 2,000 rows; test with 10 -> 5 cap and check query/stats)
+        for i in 0..10 {
+            let row = RacerAnnounceRow {
+                id: format!("ann-{i:03}"),
+                network_id: Some("net-btn".into()),
+                tracker_key: "btn".into(),
+                channel: "#BTN-Announce".into(),
+                sender: "Barney".into(),
+                title: format!("Show.S01E{i:02}.1080p"),
+                category: Some("Episode".into()),
+                size_bytes: 1_000_000,
+                is_freeleech: true,
+                is_fasttorrent: false,
+                uploader: Some("Up1".into()),
+                info_hash: None,
+                download_locator: format!("irc://btn/torrent/{i}"),
+                matched_filter_id: Some("f-1".into()),
+                matched_filter_name: Some("TV-4K".into()),
+                decision: "matched".into(),
+                rejection_reason: None,
+                action_summary: Vec::new(),
+                created_at: Utc::now() + ChronoDuration::seconds(i as i64),
+            };
+            store.insert_announce_and_prune(&row, 5).await.unwrap();
+        }
+        let queried = store
+            .query_announces(&RacerAnnounceQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(queried.len(), 5);
+        assert_eq!(queried[0].id, "ann-009");
+        assert!(store
+            .is_duplicate_announce("btn", "Show.S01E09.1080p", None, 24)
+            .await
+            .unwrap());
+        let stats = store.announce_stats().await.unwrap();
+        assert_eq!(stats.total_24h, 5);
+
+        assert!(store.delete_network("net-btn").await.unwrap());
+        assert!(store.delete_filter("f-1").await.unwrap());
+        assert!(store.list_actions(None).await.unwrap().is_empty());
+    }
+
+    struct MockTransferClient {
+        added: Arc<Mutex<Vec<AddTransferRequest>>>,
+        tuned: Arc<Mutex<Vec<(String, TransferTuningPatch)>>>,
+    }
+
+    #[async_trait]
+    impl TransferBackend for MockTransferClient {
+        fn kind(&self) -> TransferBackendKind {
+            TransferBackendKind::Qbittorrent
+        }
+        fn name(&self) -> &str {
+            "mock-qbit"
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(Vec::new())
+        }
+        async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
+            Ok(None)
+        }
+        async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            self.added.lock().unwrap().push(req);
+            Ok(TransferInfo {
+                id: "deadbeef01".into(),
+                info_hash: "deadbeef01".into(),
+                name: "Test.Release".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                state: TransferState::Downloading,
+                is_private: true,
+                tracker_domain: Some("broadcasthe.net".into()),
+                tracker_status: None,
+                category: Some("tv-race".into()),
+                tags: vec!["fast".into()],
+                save_path: "/downloads".into(),
+                total_bytes: 1024,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                download_rate_bps: 0,
+                upload_rate_bps: 0,
+                progress: 0.0,
+                ratio: 0.0,
+                seed_time_secs: 0,
+                added_at: Utc::now(),
+                completed_at: None,
+                files: Vec::new(),
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
+            })
+        }
+        async fn control_transfer(
+            &self,
+            _info_hash: &str,
+            _action: TransferAction,
+            _delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn tune_transfer(&self, info_hash: &str, patch: &TransferTuningPatch) -> Result<()> {
+            self.tuned
+                .lock()
+                .unwrap()
+                .push((info_hash.to_string(), patch.clone()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_client_action_isolates_from_internal_catalog_and_blocks_btn_native_bt() {
+        let cache = Arc::new(AnnounceSecretCache::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = b"d8:announce4:test4:infod4:name1:xe";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+        let staged = cache.stage_url(
+            "ann-tc-1",
+            "btn",
+            SecretString::new(format!("http://127.0.0.1:{}/t.torrent", addr.port())),
+            true,
+        );
+        let resolver = Arc::new(
+            RacerAnnounceResolver::new(cache, HttpClientPool::new().unwrap())
+                .with_allow_private_urls(true),
+        );
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let tuned = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn TransferBackend> = Arc::new(MockTransferClient {
+            added: Arc::clone(&added),
+            tuned: Arc::clone(&tuned),
+        });
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            resolver: Some(resolver),
+            transfer_backend: Some(backend),
+            events: events.clone(),
+            ..Default::default()
+        });
+
+        let ann = IrcAnnounce {
+            tracker: "btn".into(),
+            title: "Show.S01E01.1080p".into(),
+            download_url: staged,
+            size_bytes: 1024,
+            is_freeleech: true,
+            metadata: None,
+        };
+
+        // 1) Refuses NativeBt for BTN
+        let blocked_res = exec
+            .execute_job(ActionJob {
+                announce_id: "ann-tc-1".into(),
+                tracker_key: "btn".into(),
+                filter_id: "f1".into(),
+                filter_name: "direct".into(),
+                announce: ann.clone(),
+                actions: vec![RacerActionRow {
+                    id: "a-native".into(),
+                    filter_id: "f1".into(),
+                    name: "bad-native".into(),
+                    action_type: "transfer_client".into(),
+                    enabled: true,
+                    priority: 0,
+                    continue_on_error: true,
+                    delay_secs: 0,
+                    max_grabs_per_hour: None,
+                    retry_max: 0,
+                    retry_backoff_secs: 5,
+                    config_json: json!({ "preferred_backend": "native_bt" }),
+                    updated_at: Utc::now(),
+                }],
+                dry_run: false,
+            })
+            .await;
+        assert_eq!(blocked_res[0].status, "rejected");
+
+        // 2) Valid qBit transfer push + tuning; zero ReleaseAnnounced emitted!
+        let ok_res = exec
+            .execute_job(ActionJob {
+                announce_id: "ann-tc-1".into(),
+                tracker_key: "btn".into(),
+                filter_id: "f1".into(),
+                filter_name: "direct".into(),
+                announce: ann,
+                actions: vec![RacerActionRow {
+                    id: "a-qbit".into(),
+                    filter_id: "f1".into(),
+                    name: "qbit-race".into(),
+                    action_type: "transfer_client".into(),
+                    enabled: true,
+                    priority: 0,
+                    continue_on_error: true,
+                    delay_secs: 0,
+                    max_grabs_per_hour: None,
+                    retry_max: 0,
+                    retry_backoff_secs: 5,
+                    config_json: json!({
+                        "category": "tv-race",
+                        "tags": ["fast"],
+                        "paused": false,
+                        "max_ratio": 2.0,
+                        "max_seeding_time_mins": 1440,
+                        "upload_limit_kib": 5120
+                    }),
+                    updated_at: Utc::now(),
+                }],
+                dry_run: false,
+            })
+            .await;
+        assert_eq!(ok_res[0].status, "succeeded");
+        assert_eq!(added.lock().unwrap().len(), 1);
+        assert_eq!(tuned.lock().unwrap().len(), 1);
+        assert_eq!(tuned.lock().unwrap()[0].1.ratio_limit, Some(2.0));
+        assert_eq!(tuned.lock().unwrap()[0].1.upload_limit_bps, Some(5120 * 1024));
+
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, MonarrEvent::ReleaseAnnounced { .. }));
+        }
     }
 
     #[test]
@@ -2857,26 +2117,29 @@ mod tests {
             let _ = engine.run(cancel_run).await;
         });
 
-        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        match ev {
-            MonarrEvent::ReleaseAnnounced {
+        let mut saw_release = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_release {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let MonarrEvent::ReleaseAnnounced {
                 source,
                 tracker,
                 title,
                 download_url,
                 is_freeleech,
                 ..
-            } => {
+            } = ev
+            {
                 assert_eq!(source, "racer:listen_only");
                 assert_eq!(tracker, "btn");
                 assert_eq!(title, "Abbott.Elementary.S06E07.720p.WEB-DL-NTb");
                 assert_eq!(download_url, "irc://btn/torrent/55555");
                 assert!(is_freeleech);
+                saw_release = true;
             }
-            other => panic!("unexpected event: {other:?}"),
         }
 
         let snap = engine_status.status_snapshot();
@@ -2926,7 +2189,6 @@ mod tests {
         assert_eq!(out[0].size_bytes, 2_450_000_000);
         assert!(out[0].is_freeleech);
 
-        // No TVDB and no size variant
         assert!(asm
             .feed(&net, "NOW BROADCASTING! [ Other Show S01E02 1080p WEB-DL ]")
             .is_empty());
@@ -3036,11 +2298,10 @@ mod tests {
                     .await
                     .unwrap();
                     w.flush().await.unwrap();
-                } else if line.starts_with("PRIVMSG #BTN :on it!") {
+                } else if line == "QUIT" {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
         });
 
         let events = EventBus::default();
@@ -3129,7 +2390,6 @@ mod tests {
             sender_email: "owner@example.com".into(),
         };
 
-        // Send user-approved reply back to #BTN, verify #BTN-Announce is blocked.
         let blocked = engine_ref.send_irc_reply(
             "btn",
             "#BTN-Announce",
@@ -3201,7 +2461,6 @@ mod tests {
                     w.write_all(b":testusr!u@host JOIN :#BTN\r\n")
                         .await
                         .unwrap();
-                    // Unsolicited self-speech / rogue echo that did not come through email bridge:
                     w.write_all(b":testusr!u@host PRIVMSG #BTN :rogue message\r\n")
                         .await
                         .unwrap();
@@ -3252,7 +2511,6 @@ mod tests {
             .unwrap()
             .contains("rogue message"));
 
-        // Subsequent send_irc_reply calls are refused immediately.
         let refused = engine_ref.send_irc_reply(
             "btn",
             "#BTN",
@@ -3271,19 +2529,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_email_proof_rejected_and_trips_kill_switch() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_client_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_clone = Arc::clone(&seen_client_lines);
+    async fn invalid_email_proof_rejected_and_scopes_disconnect_per_network() {
+        let listener_btn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_btn = listener_btn.local_addr().unwrap();
+        let seen_btn_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_btn_clone = Arc::clone(&seen_btn_lines);
 
-        let srv = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
+        let srv_btn = tokio::spawn(async move {
+            let (socket, _) = listener_btn.accept().await.unwrap();
             let (r, mut w) = tokio::io::split(socket);
             let mut lines = BufReader::new(r).lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
-                seen_clone
+                seen_btn_clone
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(line.clone());
@@ -3301,22 +2559,66 @@ mod tests {
             }
         });
 
+        let listener_ptp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ptp = listener_ptp.local_addr().unwrap();
+        let seen_ptp_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ptp_clone = Arc::clone(&seen_ptp_lines);
+
+        let srv_ptp = tokio::spawn(async move {
+            let (socket, _) = listener_ptp.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_ptp_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(line.clone());
+                if line.starts_with("USER ") {
+                    w.write_all(b":irc.ptp 001 testusr2 :Welcome\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":testusr2!u@host JOIN :#PTP\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
         let engine = RacerEngine::new(
             RacerConfig {
                 listen_only: true,
-                irc_networks: vec![IrcNetworkConfig {
-                    name: "btn".into(),
-                    tracker_preset: Some("btn".into()),
-                    server: "127.0.0.1".into(),
-                    port: addr.port(),
-                    use_tls: false,
-                    nick: "testusr".into(),
-                    join_on_invite_only: false,
-                    channels: vec!["#BTN".into()],
-                    reconnect_delay_secs: 1,
-                    max_reconnect_delay_secs: 2,
-                    ..Default::default()
-                }],
+                irc_networks: vec![
+                    IrcNetworkConfig {
+                        name: "btn".into(),
+                        tracker_preset: Some("btn".into()),
+                        server: "127.0.0.1".into(),
+                        port: addr_btn.port(),
+                        use_tls: false,
+                        nick: "testusr".into(),
+                        join_on_invite_only: false,
+                        channels: vec!["#BTN".into()],
+                        reconnect_delay_secs: 1,
+                        max_reconnect_delay_secs: 2,
+                        ..Default::default()
+                    },
+                    IrcNetworkConfig {
+                        name: "ptp".into(),
+                        tracker_preset: Some("ptp".into()),
+                        server: "127.0.0.1".into(),
+                        port: addr_ptp.port(),
+                        use_tls: false,
+                        nick: "testusr2".into(),
+                        join_on_invite_only: false,
+                        channels: vec!["#PTP".into()],
+                        reconnect_delay_secs: 1,
+                        max_reconnect_delay_secs: 2,
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             },
             EventBus::default(),
@@ -3326,11 +2628,11 @@ mod tests {
         let cancel_run = cancel.clone();
         let task = tokio::spawn(async move { engine.run(cancel_run).await });
 
-        // Wait until joined before testing bad proof.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         loop {
             let snap = engine_ref.status_snapshot();
-            if snap["networks"][0]["connected"] == true {
+            let nets = snap["networks"].as_array().unwrap();
+            if nets.len() == 2 && nets.iter().all(|n| n["connected"] == true) {
                 break;
             }
             assert!(
@@ -3352,18 +2654,48 @@ mod tests {
             },
         );
         assert!(err1.is_err());
-        assert!(engine_ref.is_kill_switched());
+        assert!(engine_ref.is_network_kill_switched("btn"));
+        assert!(!engine_ref.is_network_kill_switched("ptp"));
+        assert!(!engine_ref.is_kill_switched());
 
-        tokio::time::timeout(Duration::from_secs(4), task)
-            .await
-            .expect("kill-switch disconnect should terminate network loop")
-            .unwrap()
-            .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_btn).await;
+        let sent_btn = seen_btn_lines.lock().unwrap().clone();
+        assert!(!sent_btn.iter().any(|l| l.starts_with("PRIVMSG #BTN")));
+        assert!(sent_btn.iter().any(|l| l == "QUIT"));
 
-        let sent = seen_client_lines.lock().unwrap().clone();
-        assert!(!sent.iter().any(|l| l.starts_with("PRIVMSG #BTN")));
-        assert!(sent.iter().any(|l| l == "QUIT"));
+        let ok_ptp = engine_ref.send_irc_reply(
+            "ptp",
+            "#PTP",
+            vec!["verified reply".into()],
+            &[],
+            EmailBridgeReplyProof {
+                email_uid: 7,
+                thread_id: "tid-ptp".into(),
+                sender_email: "owner@example.com".into(),
+            },
+        );
+        assert_eq!(ok_ptp, Ok(1));
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if seen_ptp_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "PRIVMSG #PTP :verified reply")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for PTP reply"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_ptp).await;
     }
 
     #[tokio::test]
@@ -3455,7 +2787,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        // Barney must still not emit an IrcMentioned event.
         tokio::time::sleep(Duration::from_millis(50)).await;
         while let Ok(ev) = rx.try_recv() {
             assert!(!matches!(ev, MonarrEvent::IrcMentioned { sender, .. } if sender == "Barney"));
@@ -3466,8 +2797,7 @@ mod tests {
     }
 
     #[test]
-    fn btn_irc_safety_guards_metadata_status_redaction_and_rss_work() {
-        // 1. CableGuy / IRCKey / #BTN-Support guards.
+    fn btn_irc_safety_guards_metadata_and_status_redaction_work() {
         assert!(is_forbidden_irc_invite("CableGuy", "ENTER #BTN-Announce"));
         assert!(is_forbidden_irc_invite("Barney", "IDENTIFY irckey=abc123"));
         assert!(!is_forbidden_irc_invite(
@@ -3479,13 +2809,11 @@ mod tests {
         assert!(is_blocked_btn_reply_target("#BTN-Support"));
         assert!(is_blocked_btn_reply_target("#BTN-Announce"));
 
-        // 2. Single-instance nick lock rejects concurrent duplicate session on same server/nick.
         let g1 = IrcNickGuard::acquire("irc.broadcasthe.net", 6697, "monarr").unwrap();
         assert!(IrcNickGuard::acquire("IRC.BROADCASthe.NET", 6697, "Monarr").is_err());
         drop(g1);
         assert!(IrcNickGuard::acquire("irc.broadcasthe.net", 6697, "monarr").is_ok());
 
-        // 3. BTN Line 2/3 metadata + except_uploaders / dual-audio / foreign filter.
         let mut asm = BtnMultiLineAssembler::new();
         let net = IrcNetworkConfig {
             name: "btn".into(),
@@ -3543,7 +2871,6 @@ mod tests {
             }
         ));
 
-        // 4. Status snapshot redacts secrets in download_url.
         let eng = RacerEngine::new(RacerConfig::default(), EventBus::default());
         let mut with_secret = emitted[0].clone();
         with_secret.download_url =
@@ -3552,24 +2879,6 @@ mod tests {
         let snap = eng.status_snapshot().to_string();
         assert!(!snap.contains("top_secret_auth"));
         assert!(!snap.contains("top_secret_pass"));
-
-        // 5. BTN RSS Notification parser: smart dedup (allows PROPER) + authkey rotation halt.
-        let mut feed = BtnRssNotificationFeed::new();
-        let rss1 = r#"<rss><channel>
-          <item><title>Show.S01E01.720p.WEB-DL-Grp</title><link>https://broadcasthe.net/torrents.php?action=download&amp;id=10&amp;authkey=k1&amp;torrent_pass=p1</link></item>
-          <item><title>Show.S01E01.720p.HDTV-Other</title><link>https://broadcasthe.net/torrents.php?action=download&amp;id=11&amp;authkey=k1&amp;torrent_pass=p1</link></item>
-          <item><title>Show.S01E01.PROPER.720p.WEB-DL-Grp</title><link>https://broadcasthe.net/torrents.php?action=download&amp;id=12&amp;authkey=k1&amp;torrent_pass=p1</link></item>
-        </channel></rss>"#;
-        let items = feed.parse_and_filter(rss1).unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(items[1].is_proper_or_repack);
-
-        let rss_rotated = r#"<rss><channel>
-          <item><title>Show.S01E02.720p.WEB-DL-Grp</title><link>https://broadcasthe.net/torrents.php?action=download&amp;id=13&amp;authkey=DIFFERENT_KEY&amp;torrent_pass=p1</link></item>
-        </channel></rss>"#;
-        let err = feed.parse_and_filter(rss_rotated).unwrap_err();
-        assert!(matches!(err, MonarrError::Policy(_)));
-        assert!(feed.is_halted().is_some());
     }
 
     #[tokio::test]
@@ -3629,7 +2938,6 @@ mod tests {
         };
         let matched = eng.process_announce(matching).unwrap();
         assert_eq!(matched.delay_secs, 1);
-        // Must NOT emit synchronously before 1s delay.
         assert!(rx.try_recv().is_err());
 
         let delayed_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -3641,7 +2949,6 @@ mod tests {
             MonarrEvent::ReleaseAnnounced { ref source, .. } if source == "racer:ft-ep"
         ));
 
-        // Live hot-reload changes active filters cleanly.
         eng.set_filters(vec![RacerFilterConfig {
             name: "season-zero".into(),
             enabled: true,
@@ -3695,7 +3002,6 @@ mod tests {
         assert!(asm
             .feed(&net, "[ Title: Pilot ] [ Series: Some Show ]")
             .is_empty());
-        // Line 3 lacking Uploader/TVDB/[ Episode ]/[ Season ] markers must still parse size_bytes
         assert!(asm.feed(&net, "[ 2026 ] [ 2.50 GiB ]").is_empty());
         let out = asm.feed(
             &net,
@@ -3809,7 +3115,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Non-release notices & non-torrent URLs must return None across BTN/PTP/generic.
         let bad_lines = [
             "NEW REQUEST! | Severance S03 | 2026 | https://broadcasthe.net/requests.php?action=view&id=1234",
             "FILLED REQUEST: Movie [2025] Freeleech https://passthepopcorn.me/requests.php?id=5678",
@@ -3846,13 +3151,11 @@ mod tests {
             );
         }
 
-        // 2. Valid BTN release parses cleanly with is_freeleech = true.
         let valid_btn = "Abbott Elementary | S06E07 | Abbott.Elementary.S06E07.1080p.WEB-DL-NTb | 1.80 GiB | https://broadcasthe.net/torrents.php?id=500&torrentid=991122";
         let btn_ann = parse_announce_for_network(&btn_net, valid_btn).unwrap();
         assert_eq!(btn_ann.download_url, "irc://btn/torrent/991122");
         assert!(btn_ann.is_freeleech);
 
-        // 3. Valid PTP releases preserve accurate is_freeleech (both true and false).
         let valid_ptp_fl = "Heat [1995] - H.264 / MKV / BluRay / 1080p - Freeleech - https://passthepopcorn.me/torrents.php?id=100&torrentid=2001 - 12.5 GiB";
         let ptp_fl = parse_announce_for_network(&ptp_net, valid_ptp_fl).unwrap();
         assert_eq!(ptp_fl.download_url, "irc://ptp/torrent/2001");
@@ -3863,18 +3166,18 @@ mod tests {
         assert_eq!(ptp_non_fl.download_url, "irc://ptp/torrent/2002");
         assert!(!ptp_non_fl.is_freeleech);
 
-        // 4. Known tracker networks with announce_bot = None reject random user nicks.
-        assert!(!is_announce_sender_allowed(&btn_net, "alice"));
-        assert!(is_announce_sender_allowed(&btn_net, "Barney"));
-        assert!(!is_announce_sender_allowed(&ptp_net, "random_user"));
-        assert!(is_announce_sender_allowed(&ptp_net, "Hummingbird"));
+        let defs = shared_definitions();
+        assert!(!is_announce_sender_allowed(&btn_net, defs.get("btn"), &[], "alice"));
+        assert!(is_announce_sender_allowed(&btn_net, defs.get("btn"), &[], "Barney"));
+        assert!(!is_announce_sender_allowed(&ptp_net, defs.get("ptp"), &[], "random_user"));
+        assert!(is_announce_sender_allowed(&ptp_net, defs.get("ptp"), &[], "Hummingbird"));
         let bhd_net = IrcNetworkConfig {
             name: "bhd".into(),
             tracker_preset: Some("bhd".into()),
             ..Default::default()
         };
-        assert!(!is_announce_sender_allowed(&bhd_net, "chat_user"));
-        assert!(is_announce_sender_allowed(&bhd_net, "BHD"));
+        assert!(!is_announce_sender_allowed(&bhd_net, defs.get("bhd"), &[], "chat_user"));
+        assert!(is_announce_sender_allowed(&bhd_net, defs.get("bhd"), &[], "BHD"));
     }
 
     #[tokio::test]
@@ -3890,19 +3193,16 @@ mod tests {
                 if line.starts_with("USER ") {
                     w.write_all(b":irc.test 001 monarr :Welcome\r\n").await.unwrap();
                     w.write_all(b":monarr!u@h JOIN :#BTN-Announce\r\n").await.unwrap();
-                    // Random user chatting with a torrent link must be ignored when announce_bot is None.
                     w.write_all(
                         b":alice!u@h PRIVMSG #BTN-Announce :Show.S01E01.1080p | https://broadcasthe.net/torrents.php?id=1&torrentid=11111\r\n",
                     )
                     .await
                     .unwrap();
-                    // Bot posting a NEW REQUEST! with requests.php must also be ignored.
                     w.write_all(
                         b":Barney!b@h PRIVMSG #BTN-Announce :NEW REQUEST! | Show S02 | 2026 | https://broadcasthe.net/requests.php?id=22222\r\n",
                     )
                     .await
                     .unwrap();
-                    // Valid Barney release must pass through.
                     w.write_all(
                         b":Barney!b@h PRIVMSG #BTN-Announce :Valid.Show.S01E02.1080p.WEB-DL-NTb | 1.2 GiB | https://broadcasthe.net/torrents.php?id=2&torrentid=33333\r\n",
                     )
@@ -3941,26 +3241,732 @@ mod tests {
             let _ = eng.run(cancel_c).await;
         });
 
-        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("expected valid Barney release")
-            .unwrap();
-        match ev {
-            MonarrEvent::ReleaseAnnounced {
+        let mut got = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while got.is_none() {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("expected valid Barney release")
+                .unwrap();
+            if let MonarrEvent::ReleaseAnnounced {
                 title,
                 download_url,
                 is_freeleech,
                 ..
-            } => {
-                assert_eq!(title, "Valid.Show.S01E02.1080p.WEB-DL-NTb");
-                assert_eq!(download_url, "irc://btn/torrent/33333");
-                assert!(is_freeleech);
+            } = ev
+            {
+                got = Some((title, download_url, is_freeleech));
             }
-            other => panic!("unexpected event: {other:?}"),
         }
+        let (title, download_url, is_freeleech) = got.unwrap();
+        assert_eq!(title, "Valid.Show.S01E02.1080p.WEB-DL-NTb");
+        assert_eq!(download_url, "irc://btn/torrent/33333");
+        assert!(is_freeleech);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(rx.try_recv().is_err(), "no spurious announcements should be emitted");
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, MonarrEvent::ReleaseAnnounced { .. }));
+        }
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn sasl_waits_for_903_before_cap_end_and_handles_904_and_cap_nak_and_external() {
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let seen_ok = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ok_clone = Arc::clone(&seen_ok);
+
+        let srv_ok = tokio::spawn(async move {
+            let (socket, _) = listener_ok.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_ok_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * ACK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE PLAIN" {
+                    w.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line.starts_with("AUTHENTICATE ") && line != "AUTHENTICATE PLAIN" {
+                    w.write_all(b":irc.test 903 nick :SASL authentication successful\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "CAP END" {
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_ok = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_ok".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_ok.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("p1")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan secretkey".into()],
+                    reconnect_delay_secs: 1,
+                    max_reconnect_delay_secs: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_ok = CancellationToken::new();
+        let eng_ok_ref = eng_ok.clone();
+        let c_ok = cancel_ok.clone();
+        let t_ok = tokio::spawn(async move { eng_ok.run(c_ok).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_ok.lock().unwrap().iter().any(|l| l == "JOIN #chan secretkey") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for SASL 903 JOIN");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(eng_ok_ref.status_snapshot()["networks"][0]["connected"], true);
+        let lines_ok = seen_ok.lock().unwrap().clone();
+        let auth_pos = lines_ok
+            .iter()
+            .position(|l| l.starts_with("AUTHENTICATE ") && l != "AUTHENTICATE PLAIN")
+            .unwrap();
+        let cap_end_pos = lines_ok.iter().position(|l| l == "CAP END").unwrap();
+        let join_pos = lines_ok.iter().position(|l| l == "JOIN #chan secretkey").unwrap();
+        assert!(auth_pos < cap_end_pos && cap_end_pos < join_pos);
+        cancel_ok.cancel();
+        let _ = t_ok.await;
+        let _ = srv_ok.await;
+
+        // 2) SASL 904 fail
+        let listener_fail = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_fail = listener_fail.local_addr().unwrap();
+        let seen_fail = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_fail_clone = Arc::clone(&seen_fail);
+
+        let srv_fail = tokio::spawn(async move {
+            let (socket, _) = listener_fail.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_fail_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * ACK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE PLAIN" {
+                    w.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line.starts_with("AUTHENTICATE ") && line != "AUTHENTICATE PLAIN" {
+                    w.write_all(b":irc.test 904 nick :SASL authentication failed\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_fail = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_fail".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_fail.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("bad")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan".into()],
+                    reconnect_delay_secs: 5,
+                    max_reconnect_delay_secs: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_fail = CancellationToken::new();
+        let eng_fail_ref = eng_fail.clone();
+        let c_fail = cancel_fail.clone();
+        let t_fail = tokio::spawn(async move { eng_fail.run(c_fail).await });
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_fail.lock().unwrap().iter().any(|l| l == "QUIT") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2, "timed out waiting for SASL 904 QUIT");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let snap_fail = eng_fail_ref.status_snapshot();
+        assert!(snap_fail["networks"][0]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("904"));
+        let lines_fail = seen_fail.lock().unwrap().clone();
+        assert!(!lines_fail.iter().any(|l| l == "CAP END"));
+        assert!(!lines_fail.iter().any(|l| l.starts_with("JOIN ")));
+        cancel_fail.cancel();
+        let _ = t_fail.await;
+        let _ = srv_fail.await;
+
+        // 3) CAP * NAK
+        let listener_nak = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_nak = listener_nak.local_addr().unwrap();
+        let seen_nak = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_nak_clone = Arc::clone(&seen_nak);
+
+        let srv_nak = tokio::spawn(async move {
+            let (socket, _) = listener_nak.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_nak_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * NAK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "CAP END" {
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+
+        let eng_nak = RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![IrcNetworkConfig {
+                    name: "sasl_nak".into(),
+                    server: "127.0.0.1".into(),
+                    port: addr_nak.port(),
+                    use_tls: false,
+                    nick: "nick".into(),
+                    sasl_username: Some("u1".into()),
+                    sasl_password: Some(SecretString::new("p1")),
+                    join_on_invite_only: false,
+                    channels: vec!["#chan".into()],
+                    reconnect_delay_secs: 1,
+                    max_reconnect_delay_secs: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        let cancel_nak = CancellationToken::new();
+        let c_nak = cancel_nak.clone();
+        let t_nak = tokio::spawn(async move { eng_nak.run(c_nak).await });
+
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_nak.lock().unwrap().iter().any(|l| l == "JOIN #chan") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline3, "timed out waiting for CAP NAK JOIN");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_nak.lock().unwrap().iter().any(|l| l == "CAP END"));
+        cancel_nak.cancel();
+        let _ = t_nak.await;
+        let _ = srv_nak.await;
+
+        // 4) SASL EXTERNAL via supervisor
+        let listener_ext = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ext = listener_ext.local_addr().unwrap();
+        let seen_ext = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ext_clone = Arc::clone(&seen_ext);
+        let srv_ext = tokio::spawn(async move {
+            let (socket, _) = listener_ext.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen_ext_clone.lock().unwrap().push(line.clone());
+                if line == "CAP REQ :sasl" {
+                    w.write_all(b":irc.test CAP * ACK :sasl\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE EXTERNAL" {
+                    w.write_all(b"AUTHENTICATE +\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "AUTHENTICATE +" {
+                    w.write_all(b":irc.test 903 nick :SASL EXTERNAL ok\r\n")
+                        .await
+                        .unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "CAP END" {
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                } else if line == "QUIT" {
+                    break;
+                }
+            }
+        });
+        let eng_ext = RacerEngine::new(RacerConfig::default(), EventBus::default());
+        let cancel_ext = CancellationToken::new();
+        let sup = eng_ext.build_supervisor(cancel_ext.clone());
+        let mut spec = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "ext_net".into(),
+            server: "127.0.0.1".into(),
+            port: addr_ext.port(),
+            use_tls: false,
+            nick: "nick".into(),
+            channels: vec!["#ext".into()],
+            reconnect_delay_secs: 1,
+            max_reconnect_delay_secs: 2,
+            ..Default::default()
+        });
+        spec.sasl_mechanism = SaslMechanism::External;
+        sup.reconcile(vec![spec]).await;
+
+        let deadline4 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if seen_ext.lock().unwrap().iter().any(|l| l == "JOIN #ext") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline4, "timed out waiting for SASL EXTERNAL JOIN");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_ext.lock().unwrap().iter().any(|l| l == "AUTHENTICATE EXTERNAL"));
+        sup.stop_all().await;
+        cancel_ext.cancel();
+        let _ = srv_ext.await;
+    }
+
+    struct MockNotifSink(Arc<Mutex<Vec<RacerWebhookDispatch>>>);
+
+    #[async_trait]
+    impl RacerNotificationSink for MockNotifSink {
+        async fn dispatch_webhook(&self, req: RacerWebhookDispatch) -> Result<()> {
+            self.0.lock().unwrap().push(req);
+            Ok(())
+        }
+    }
+
+    struct MockCrossSeedSink(Arc<Mutex<Vec<RacerCrossSeedRequest>>>);
+
+    #[async_trait]
+    impl RacerCrossSeedSink for MockCrossSeedSink {
+        async fn trigger_cross_seed(&self, req: RacerCrossSeedRequest) -> Result<Value> {
+            self.0.lock().unwrap().push(req);
+            Ok(json!({ "matched": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn action_pipeline_runs_webhook_external_arr_cross_seed_and_emits_events() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let arr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let arr_addr = arr_listener.local_addr().unwrap();
+        let seen_arr = Arc::new(Mutex::new(String::new()));
+        let seen_arr_c = Arc::clone(&seen_arr);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = arr_listener.accept().await {
+                let mut all = Vec::new();
+                let mut buf = [0u8; 4096];
+                for _ in 0..4 {
+                    match tokio::time::timeout(Duration::from_millis(50), sock.read(&mut buf)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            all.extend_from_slice(&buf[..n]);
+                            if all.windows(4).any(|w| w == b"\r\n\r\n")
+                                && String::from_utf8_lossy(&all).contains("downloadUrl")
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Err(_)) => break,
+                    }
+                }
+                *seen_arr_c.lock().unwrap() = String::from_utf8_lossy(&all).to_string();
+                let body = r#"{"approved":true,"rejected":false,"rejections":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let notif_log = Arc::new(Mutex::new(Vec::new()));
+        let cs_log = Arc::new(Mutex::new(Vec::new()));
+        let cache = Arc::new(AnnounceSecretCache::new());
+        let secrets = Arc::new(InMemorySecretProvider::new());
+        secrets.set("ptp.authkey", "ak_ext");
+        secrets.set("ptp.passkey", "pk_ext");
+        secrets.set("racer.action.a-arr.api_key", "RADARR_API_SECRET");
+
+        let resolver: Arc<dyn AnnounceDownloadResolver> = Arc::new(
+            RacerAnnounceResolver::new(Arc::clone(&cache), HttpClientPool::new().unwrap())
+                .with_secret_provider(secrets.clone())
+                .with_allow_private_urls(true),
+        );
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+        store
+            .upsert_filter(&monarr_db::RacerFilterRow {
+                id: "f-multi".into(),
+                name: "multi-chain".into(),
+                enabled: true,
+                priority: 1,
+                filter_json: json!({ "name": "multi-chain", "enabled": true }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let ann_row = RacerAnnounceRow {
+            id: "ann-multi-1".into(),
+            network_id: Some("ptp".into()),
+            tracker_key: "ptp".into(),
+            channel: "#ptp-announce".into(),
+            sender: "Hummingbird".into(),
+            title: "Heat.1995.1080p.BluRay".into(),
+            category: Some("Movie".into()),
+            size_bytes: 12_000_000_000,
+            is_freeleech: true,
+            is_fasttorrent: false,
+            uploader: None,
+            info_hash: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+            download_locator: "irc://ptp/torrent/9001".into(),
+            matched_filter_id: Some("f-multi".into()),
+            matched_filter_name: Some("multi-chain".into()),
+            decision: "matched".into(),
+            rejection_reason: None,
+            action_summary: Vec::new(),
+            created_at: Utc::now(),
+        };
+        store.insert_announce_and_prune(&ann_row, 2000).await.unwrap();
+
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            resolver: Some(resolver),
+            transfer_backend: None,
+            notification_sink: Some(Arc::new(MockNotifSink(Arc::clone(&notif_log)))),
+            cross_seed_sink: Some(Arc::new(MockCrossSeedSink(Arc::clone(&cs_log)))),
+            secret_provider: Some(secrets),
+            store: Some(Arc::clone(&store)),
+            http: HttpClientPool::new().unwrap(),
+            events: events.clone(),
+        });
+
+        let actions = vec![
+            RacerActionRow {
+                id: "a-wh".into(),
+                filter_id: "f-multi".into(),
+                name: "discord".into(),
+                action_type: "webhook".into(),
+                enabled: true,
+                priority: 1,
+                continue_on_error: true,
+                delay_secs: 0,
+                max_grabs_per_hour: None,
+                retry_max: 0,
+                retry_backoff_secs: 5,
+                config_json: json!({
+                    "channel_ids": ["ch-1"],
+                    "payload_template": "{\"msg\":\"{{.TorrentName}} on {{.Indexer}}\"}"
+                }),
+                updated_at: Utc::now(),
+            },
+            RacerActionRow {
+                id: "a-arr".into(),
+                filter_id: "f-multi".into(),
+                name: "radarr".into(),
+                action_type: "external_arr".into(),
+                enabled: true,
+                priority: 2,
+                continue_on_error: true,
+                delay_secs: 0,
+                max_grabs_per_hour: None,
+                retry_max: 0,
+                retry_backoff_secs: 5,
+                config_json: json!({
+                    "app_kind": "radarr",
+                    "base_url": format!("http://127.0.0.1:{}", arr_addr.port()),
+                    "vault_api_key": "racer.action.a-arr.api_key",
+                    "allow_private_url": true
+                }),
+                updated_at: Utc::now(),
+            },
+            RacerActionRow {
+                id: "a-cs".into(),
+                filter_id: "f-multi".into(),
+                name: "crossseed".into(),
+                action_type: "cross_seed".into(),
+                enabled: true,
+                priority: 3,
+                continue_on_error: true,
+                delay_secs: 0,
+                max_grabs_per_hour: None,
+                retry_max: 0,
+                retry_backoff_secs: 5,
+                config_json: json!({ "mode": "in_process", "dry_run": true }),
+                updated_at: Utc::now(),
+            },
+        ];
+
+        let summaries = exec
+            .execute_job(ActionJob {
+                announce_id: "ann-multi-1".into(),
+                tracker_key: "ptp".into(),
+                filter_id: "f-multi".into(),
+                filter_name: "multi-chain".into(),
+                announce: IrcAnnounce {
+                    tracker: "ptp".into(),
+                    title: "Heat.1995.1080p.BluRay".into(),
+                    download_url: "irc://ptp/torrent/9001".into(),
+                    size_bytes: 12_000_000_000,
+                    is_freeleech: true,
+                    metadata: Some(AnnounceMetadata {
+                        category: Some("Movie".into()),
+                        info_hash: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+                        ..Default::default()
+                    }),
+                },
+                actions,
+                dry_run: false,
+            })
+            .await;
+
+        assert_eq!(summaries.len(), 3);
+        assert!(
+            summaries.iter().all(|s| s.status == "succeeded"),
+            "unexpected action summaries: {summaries:?}"
+        );
+        assert_eq!(notif_log.lock().unwrap().len(), 1);
+        assert_eq!(
+            notif_log.lock().unwrap()[0].payload_override.as_ref().unwrap()["msg"],
+            "Heat.1995.1080p.BluRay on ptp"
+        );
+        let arr_req = seen_arr.lock().unwrap().clone();
+        assert!(arr_req.contains("X-Api-Key: RADARR_API_SECRET") || arr_req.to_ascii_lowercase().contains("x-api-key: radarr_api_secret"));
+        assert!(arr_req.contains("authkey=ak_ext"));
+        assert_eq!(cs_log.lock().unwrap().len(), 1);
+        assert!(cs_log.lock().unwrap()[0].dry_run);
+
+        let updated = store.get_announce("ann-multi-1").await.unwrap().unwrap();
+        assert_eq!(updated.action_summary.len(), 3);
+
+        let mut action_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MonarrEvent::RacerActionExecuted { .. }) {
+                action_events += 1;
+            }
+        }
+        assert_eq!(action_events, 3);
+    }
+
+    #[tokio::test]
+    async fn resolver_enforces_btn_snatch_guard_json_rpc_hash_and_payload_safety() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.upsert_tracker_snatch(&monarr_db::TrackerSnatchRecord {
+            tracker_domain: "broadcasthe.net".into(),
+            torrent_id: Some("7777".into()),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            release_title: "Already.Snatched.S01E01".into(),
+            size_bytes: 1000,
+            release_kind: "episode".into(),
+            origin: "btn".into(),
+            snatched_at: Utc::now(),
+            seed_time_secs: 0,
+            uploaded_bytes: 0,
+            downloaded_bytes: 0,
+            hnr_active: false,
+            satisfied: true,
+        })
+        .await
+        .unwrap();
+
+        let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..3 {
+                if let Ok((mut sock, _)) = rpc_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req_txt = String::from_utf8_lossy(&buf);
+                    if req_txt.contains("POST ") {
+                        let dl = format!("http://127.0.0.1:{}/torrents.php?action=download&id=8888", rpc_addr.port());
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "result": { "torrents": { "8888": { "DownloadURL": dl } } },
+                            "id": 1
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if idx == 1 {
+                        // Return HTML login page (must be rejected)
+                        let html = "<!DOCTYPE html><html><body>Login</body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Return valid bencoded torrent
+                        let tor = b"d8:announce4:test4:infod4:name1:ae";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            tor.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(tor).await;
+                    }
+                }
+            }
+        });
+
+        let secrets = Arc::new(InMemorySecretProvider::new());
+        secrets.set("btn.api_key", "btn_rpc_key");
+        secrets.set(
+            "custom.hash_download_url_template",
+            "https://custom.test/dl/{hash}?passkey={passkey}",
+        );
+        secrets.set("custom.passkey", "pk_custom");
+
+        let resolver = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        )
+        .with_db(Arc::clone(&db))
+        .with_secret_provider(secrets)
+        .with_allow_private_urls(true)
+        .with_btn_rpc_endpoint(format!("http://127.0.0.1:{}/", rpc_addr.port()));
+
+        // 1) Already snatched BTN torrent must abort immediately (rules.php 1.11)
+        let snatch_err = resolver
+            .resolve_announced_download_url("irc://btn/torrent/7777")
+            .await
+            .unwrap_err();
+        assert!(matches!(snatch_err, MonarrError::Policy(_)));
+
+        // 2) New BTN torrent resolves via JSON-RPC and rejects HTML login response cleanly
+        let html_err = resolver
+            .fetch_announced_torrent_bytes("irc://btn/torrent/8888", DEFAULT_MAX_TORRENT_BYTES)
+            .await
+            .unwrap_err();
+        assert!(matches!(html_err, MonarrError::Parse(_)));
+
+        // 3) Hash locator resolution
+        let hash_spec = resolver
+            .resolve_announced_download_url(
+                "irc://custom/hash/AABBCCDDEEFF00112233445566778899AABBCCDD",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hash_spec.download_url.expose_secret(),
+            "https://custom.test/dl/aabbccddeeff00112233445566778899aabbccdd?passkey=pk_custom"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_reload_from_store_and_toml_migration_work() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let vault = Arc::new(SecretVault::ephemeral());
+        let store = Arc::new(RacerStore::with_vault(Arc::clone(&db), Arc::clone(&vault)));
+
+        let migrated = store
+            .migrate_toml_networks_if_empty(&[IrcNetworkConfig {
+                name: "ptp".into(),
+                tracker_preset: Some("ptp".into()),
+                server: "irc.passthepopcorn.me".into(),
+                port: 7000,
+                use_tls: true,
+                nick: "monarr".into(),
+                nickserv_password: Some(SecretString::new("TOML_NS_SECRET")),
+                channels: vec!["#ptp-announce".into()],
+                announce_bot: Some("Hummingbird".into()),
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        assert_eq!(migrated, 1);
+        // Second call is a no-op
+        assert_eq!(
+            store
+                .migrate_toml_networks_if_empty(&[IrcNetworkConfig::default()])
+                .await
+                .unwrap(),
+            0
+        );
+
+        store.set_listen_only(false).await.unwrap();
+        store
+            .upsert_filter(&monarr_db::RacerFilterRow {
+                id: "f-db".into(),
+                name: "DB-Filter".into(),
+                enabled: true,
+                priority: 1,
+                filter_json: json!({
+                    "name": "DB-Filter",
+                    "enabled": true,
+                    "resolutions": ["1080p"],
+                    "dedup_window_hours": 12
+                }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(RacerConfig::default(), events);
+        eng.attach_store(store);
+        eng.reload_from_store().await.unwrap();
+        assert!(!eng.is_listen_only());
+
+        // Emits IrcConnectionChanged cleanly
+        let sup = eng.build_supervisor(CancellationToken::new());
+        let _ = sup;
+        <RacerEngine as IrcHost>::emit_connection_changed(&eng, "n1", "ptp", true, None);
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev,
+            MonarrEvent::IrcConnectionChanged {
+                connected: true,
+                ..
+            }
+        ));
+
+        // Duplicate suppression inside dedup_window_hours
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Movie.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/42".into(),
+            size_bytes: 1_000_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann.clone()).is_some());
+        assert!(eng.process_announce(ann).is_none());
     }
 }

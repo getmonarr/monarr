@@ -49,7 +49,7 @@ impl PoliteHttpClient {
     }
 
     fn bucket_for(&self, source: &str) -> TokenBucket {
-        let mut map = self.buckets.lock().expect("horizon buckets lock");
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(source.to_string())
             .or_insert_with(|| {
                 // Polite rate limit: TVMaze allows 20 req / 10s; HTML sites kept to <= 20 req / min
@@ -63,7 +63,7 @@ impl PoliteHttpClient {
     }
 
     pub fn breaker_for(&self, source: &str) -> CircuitBreaker {
-        let mut map = self.breakers.lock().expect("horizon breakers lock");
+        let mut map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(source.to_string())
             .or_insert_with(|| CircuitBreaker::new(3, 120, 3600))
             .clone()

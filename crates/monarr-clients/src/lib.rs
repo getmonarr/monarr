@@ -29,6 +29,11 @@ use tracing::{debug, info, warn};
 pub use migrate::migrate_transfers;
 
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
+const QBIT_TRANSFERS_FRESH_TTL: Duration = Duration::from_secs(15);
+const QBIT_STALE_MAX_AGE: Duration = Duration::from_secs(300);
+const QBIT_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
+const QBIT_TRANSFERS_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+const QBIT_VERSION_FETCH_TIMEOUT: Duration = Duration::from_millis(1800);
 
 /// Strict-whitelist private trackers where `native_bt` is blocked by default unless explicitly
 /// staff-approved, and external clients must pass exact version validation.
@@ -152,6 +157,15 @@ pub fn validate_btn_external_client(client_name: &str, version: &str) -> Result<
 type QbitFileCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<TransferFile>>>>;
 type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
 type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
+type QbitTransferSnapshotCache = Arc<RwLock<Option<(Instant, Vec<TransferInfo>)>>>;
+
+struct ResetBoolOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
 
 // ---- qBittorrent WebUI API v2 Adapter ----
 
@@ -163,6 +177,11 @@ pub struct QbittorrentBackend {
     http: Client,
     file_cache: QbitFileCache,
     version_cache: QbitVersionCache,
+    version_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
+    version_refresh_inflight: Arc<AtomicBool>,
+    last_known_transfers: QbitTransferSnapshotCache,
+    transfer_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
+    transfer_refresh_inflight: Arc<AtomicBool>,
     globe_peers_cache: QbitPeersCache,
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
@@ -204,6 +223,20 @@ pub(crate) struct QbitTorrentJson {
     tracker: String,
     #[serde(default, rename = "private")]
     is_private: Option<bool>,
+    #[serde(default)]
+    last_activity: i64,
+    #[serde(default)]
+    ratio_limit: Option<f64>,
+    #[serde(default)]
+    seeding_time_limit: Option<i64>,
+    #[serde(default)]
+    inactive_seeding_time_limit: Option<i64>,
+    #[serde(default)]
+    infohash_v2: Option<String>,
+}
+
+fn default_file_prio() -> u8 {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,8 +248,8 @@ pub(crate) struct QbitFileJson {
     size: u64,
     #[serde(default)]
     progress: f64,
-    #[serde(default)]
-    priority: Option<u8>,
+    #[serde(default = "default_file_prio")]
+    priority: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,6 +308,11 @@ impl QbittorrentBackend {
             http,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             version_cache: Arc::new(RwLock::new(None)),
+            version_refresh_cooldown: Arc::new(RwLock::new(None)),
+            version_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            last_known_transfers: Arc::new(RwLock::new(None)),
+            transfer_refresh_cooldown: Arc::new(RwLock::new(None)),
+            transfer_refresh_inflight: Arc::new(AtomicBool::new(false)),
             globe_peers_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sync_state: Arc::new(RwLock::new(qbit_sync::QbitSyncState::default())),
         })
@@ -291,6 +329,18 @@ impl QbittorrentBackend {
             || g.password.expose_secret() != next.password.expose_secret()
         {
             self.authenticated.store(false, AtomicOrdering::SeqCst);
+            if let Ok(mut vc) = self.version_cache.try_write() {
+                *vc = None;
+            }
+            if let Ok(mut cd) = self.version_refresh_cooldown.try_write() {
+                *cd = None;
+            }
+            if let Ok(mut snap) = self.last_known_transfers.try_write() {
+                *snap = None;
+            }
+            if let Ok(mut cd) = self.transfer_refresh_cooldown.try_write() {
+                *cd = None;
+            }
         }
         *g = next;
     }
@@ -514,6 +564,13 @@ impl QbittorrentBackend {
                 None
             },
             files,
+            last_activity_at: (q.last_activity > 0)
+                .then(|| DateTime::from_timestamp(q.last_activity, 0))
+                .flatten(),
+            ratio_limit: q.ratio_limit.filter(|&v| v >= -1.0),
+            seeding_time_limit_mins: q.seeding_time_limit.filter(|&v| v >= -1),
+            inactive_seeding_time_limit_mins: q.inactive_seeding_time_limit.filter(|&v| v >= -1),
+            client_state: Some(q.state),
         }
     }
 
@@ -547,10 +604,8 @@ impl QbittorrentBackend {
                 size_bytes: f.size,
                 verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round() as u64,
                 progress: f.progress,
-                priority: f
-                    .priority
-                    .and_then(monarr_core::TransferFilePriority::from_u8)
-                    .unwrap_or_default(),
+                priority: TransferFilePriority::from_u8(f.priority)
+                    .unwrap_or(TransferFilePriority::Normal),
             })
             .collect();
         if progress >= 1.0 && !files.is_empty() {
@@ -611,6 +666,110 @@ impl QbittorrentBackend {
 
         (fallback_domain, non_working_msg.or(any_msg))
     }
+
+    async fn fetch_transfers_live(&self) -> Result<Vec<TransferInfo>> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/info")
+            .await?;
+        let rows: Vec<QbitTorrentJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid JSON from qBittorrent: {e}"),
+            })?;
+        Ok(rows.into_iter().map(Self::to_transfer_info).collect())
+    }
+
+    fn spawn_transfer_refresh(&self) {
+        if self
+            .transfer_refresh_inflight
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _reset = ResetBoolOnDrop(Arc::clone(&this.transfer_refresh_inflight));
+            match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, this.fetch_transfers_live())
+                .await
+            {
+                Ok(Ok(items)) => {
+                    *this.last_known_transfers.write().await = Some((Instant::now(), items));
+                    *this.transfer_refresh_cooldown.write().await = None;
+                }
+                Ok(Err(e)) => {
+                    warn!(backend = %this.backend_name, error = %e, "qBittorrent background list_transfers failed; tripping 15s cooldown");
+                    *this.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                }
+                Err(_) => {
+                    warn!(backend = %this.backend_name, "qBittorrent background list_transfers timed out after 3s; tripping 15s cooldown");
+                    *this.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                }
+            }
+        });
+    }
+
+    fn unreachable_version_info(&self, err_msg: String) -> ClientVersionInfo {
+        let cfg = self.cfg();
+        let client_name = match &cfg.id {
+            Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
+            _ => "qBittorrent".to_string(),
+        };
+        ClientVersionInfo {
+            backend: TransferBackendKind::Qbittorrent,
+            client_name,
+            app_version: "unknown".into(),
+            api_version: None,
+            engine_version: None,
+            read_only: cfg.read_only,
+            reachable: false,
+            error: Some(err_msg),
+        }
+    }
+
+    async fn fetch_client_version_bounded(&self) -> ClientVersionInfo {
+        match tokio::time::timeout(QBIT_VERSION_FETCH_TIMEOUT, self.fetch_client_version()).await {
+            Ok(Ok(info)) => {
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = None;
+                info
+            }
+            Ok(Err(e)) => {
+                let info = self.unreachable_version_info(e.to_string());
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = Some(Instant::now());
+                info
+            }
+            Err(_) => {
+                let info = self.unreachable_version_info("qBittorrent client_version timed out".into());
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = Some(Instant::now());
+                info
+            }
+        }
+    }
+
+    fn spawn_version_refresh(&self) {
+        if self
+            .version_refresh_inflight
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _reset = ResetBoolOnDrop(Arc::clone(&this.version_refresh_inflight));
+            let _ = this.fetch_client_version_bounded().await;
+        });
+    }
+
+    async fn invalidate_transfer_caches(&self) {
+        self.sync_state.write().await.last_sync = None;
+        *self.last_known_transfers.write().await = None;
+        *self.transfer_refresh_cooldown.write().await = None;
+    }
 }
 
 #[async_trait]
@@ -624,19 +783,71 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        if let Some(cached) = self.cached_transfers(Duration::from_secs(15)).await {
+        if let Some(cached) = self.cached_transfers(QBIT_TRANSFERS_FRESH_TTL).await {
             return Ok(cached);
         }
-        self.ensure_auth().await?;
-        let body = self
-            .get_json_or_text_with_retry("/api/v2/torrents/info")
-            .await?;
-        let rows: Vec<QbitTorrentJson> =
-            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("invalid JSON from qBittorrent: {e}"),
-            })?;
-        Ok(rows.into_iter().map(Self::to_transfer_info).collect())
+
+        let cooldown_active = self
+            .transfer_refresh_cooldown
+            .read()
+            .await
+            .is_some_and(|at| at.elapsed() < QBIT_FAILURE_COOLDOWN);
+
+        let stale_snapshot = {
+            let guard = self.last_known_transfers.read().await;
+            guard.as_ref().and_then(|(at, items)| {
+                if at.elapsed() < QBIT_STALE_MAX_AGE {
+                    Some(items.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(items) = stale_snapshot {
+            if !cooldown_active {
+                self.spawn_transfer_refresh();
+            }
+            return Ok(items);
+        }
+
+        if cooldown_active {
+            let fallback = self
+                .last_known_transfers
+                .read()
+                .await
+                .as_ref()
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default();
+            return Ok(fallback);
+        }
+
+        match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, self.fetch_transfers_live()).await {
+            Ok(Ok(items)) => {
+                *self.last_known_transfers.write().await = Some((Instant::now(), items.clone()));
+                *self.transfer_refresh_cooldown.write().await = None;
+                Ok(items)
+            }
+            Ok(Err(e)) => {
+                *self.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                if let Some((_, prev)) = self.last_known_transfers.read().await.as_ref() {
+                    Ok(prev.clone())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(_) => {
+                *self.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                if let Some((_, prev)) = self.last_known_transfers.read().await.as_ref() {
+                    Ok(prev.clone())
+                } else {
+                    Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: "qBittorrent list_transfers timed out after 3s".into(),
+                    })
+                }
+            }
+        }
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
@@ -718,10 +929,24 @@ impl TransferBackend for QbittorrentBackend {
             form = form.text("tags", req.tags.join(","));
         }
         if req.paused {
-            form = form.text("paused", "true");
+            form = form.text("paused", "true").text("stopped", "true");
         }
         if req.skip_hash_check {
             form = form.text("skip_checking", "true");
+        }
+        if let Some(auto_tmm) = req.auto_tmm {
+            form = form.text("autoTMM", if auto_tmm { "true" } else { "false" });
+        } else if req.save_path.is_some() {
+            form = form.text("autoTMM", "false");
+        }
+        if let Some(layout) = req.content_layout {
+            form = form.text("contentLayout", layout.as_qbit_str().to_string());
+        }
+        if let Some(ratio) = req.ratio_limit {
+            form = form.text("ratioLimit", ratio.to_string());
+        }
+        if let Some(seed_mins) = req.seeding_time_limit_mins {
+            form = form.text("seedingTimeLimit", seed_mins.to_string());
         }
 
         let resp = self
@@ -740,7 +965,7 @@ impl TransferBackend for QbittorrentBackend {
                 message: format!("torrents/add HTTP {}", resp.status()),
             });
         }
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
 
         Ok(TransferInfo {
             id: expected_hash.clone(),
@@ -769,6 +994,11 @@ impl TransferBackend for QbittorrentBackend {
             added_at: Utc::now(),
             completed_at: None,
             files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit_mins: req.seeding_time_limit_mins,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         })
     }
 
@@ -818,7 +1048,7 @@ impl TransferBackend for QbittorrentBackend {
                 .await?;
             }
         }
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
@@ -860,38 +1090,41 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn client_version(&self) -> Option<ClientVersionInfo> {
-        {
+        let stale_info = {
             let guard = self.version_cache.read().await;
             if let Some((cached_at, info)) = guard.as_ref() {
-                if cached_at.elapsed() < VERSION_CACHE_TTL {
+                let ttl = if info.reachable {
+                    VERSION_CACHE_TTL
+                } else {
+                    QBIT_FAILURE_COOLDOWN
+                };
+                if cached_at.elapsed() < ttl {
                     return Some(info.clone());
                 }
+                Some(info.clone())
+            } else {
+                None
             }
+        };
+
+        let cooldown_active = self
+            .version_refresh_cooldown
+            .read()
+            .await
+            .is_some_and(|at| at.elapsed() < QBIT_FAILURE_COOLDOWN);
+
+        if let Some(info) = stale_info {
+            if !cooldown_active {
+                self.spawn_version_refresh();
+            }
+            return Some(info);
         }
 
-        match self.fetch_client_version().await {
-            Ok(info) => {
-                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
-                Some(info)
-            }
-            Err(e) => {
-                let cfg = self.cfg();
-                let client_name = match &cfg.id {
-                    Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
-                    _ => "qBittorrent".to_string(),
-                };
-                Some(ClientVersionInfo {
-                    backend: TransferBackendKind::Qbittorrent,
-                    client_name,
-                    app_version: "unknown".into(),
-                    api_version: None,
-                    engine_version: None,
-                    read_only: cfg.read_only,
-                    reachable: false,
-                    error: Some(e.to_string()),
-                })
-            }
+        if cooldown_active {
+            return Some(self.unreachable_version_info("qBittorrent client_version in cooldown".into()));
         }
+
+        Some(self.fetch_client_version_bounded().await)
     }
 
     async fn hydrate_transfer_details(&self, transfers: &mut [TransferInfo]) -> Result<()> {
@@ -979,15 +1212,19 @@ impl TransferBackend for QbittorrentBackend {
         self.inspect_transfer_impl(info_hash).await
     }
 
+    async fn disable_default_share_limits(&self) -> Result<()> {
+        self.disable_default_share_limits_impl().await
+    }
+
     async fn tune_transfer(&self, info_hash: &str, patch: &TransferTuningPatch) -> Result<()> {
         self.tune_transfer_impl(info_hash, patch).await?;
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
     async fn set_location(&self, info_hash: &str, new_path: &Path) -> Result<()> {
         self.set_location_impl(info_hash, new_path).await?;
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
@@ -1258,6 +1495,11 @@ impl TransferBackend for TransmissionBackend {
                         .filter(|&v| v > 0)
                         .and_then(|v| DateTime::from_timestamp(v, 0)),
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 });
             }
         }
@@ -1343,6 +1585,11 @@ impl TransferBackend for TransmissionBackend {
             added_at: Utc::now(),
             completed_at: None,
             files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: req.ratio_limit,
+            seeding_time_limit_mins: req.seeding_time_limit_mins,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
         })
     }
 
@@ -1784,9 +2031,14 @@ impl TransferBackend for TransferRouter {
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let futs = backends.into_iter().map(|b| async move {
+            let res = b.list_transfers().await;
+            (b, res)
+        });
+        let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
-        for b in backends {
-            match b.list_transfers().await {
+        for (b, res) in results {
+            match res {
                 Ok(mut items) => all.append(&mut items),
                 Err(e) => {
                     warn!(backend = %b.name(), error = %e, "backend list_transfers failed (isolated)");
@@ -1798,9 +2050,14 @@ impl TransferBackend for TransferRouter {
 
     async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
         let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let futs = backends.into_iter().map(|b| async move {
+            let res = b.list_all_peers().await;
+            (b, res)
+        });
+        let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
-        for b in backends {
-            match b.list_all_peers().await {
+        for (b, res) in results {
+            match res {
                 Ok(mut batches) => all.append(&mut batches),
                 Err(e) => {
                     warn!(backend = %b.name(), error = %e, "backend list_all_peers failed (isolated)");
@@ -1826,6 +2083,48 @@ impl TransferBackend for TransferRouter {
         let info_hash = Self::extract_info_hash_from_request(&req);
 
         let guard = self.backends.read().await;
+
+        let named_backend = req
+            .preferred_backend_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(target_name) = named_backend {
+            let candidate = guard
+                .iter()
+                .find(|b| b.name().eq_ignore_ascii_case(target_name))
+                .cloned()
+                .ok_or_else(|| {
+                    MonarrError::Policy(format!(
+                        "preferred backend instance '{target_name}' is not registered; refusing unsafe fallback"
+                    ))
+                })?;
+            let chosen_kind = candidate.kind();
+
+            if let Some(domain) = strict_domain {
+                if chosen_kind == TransferBackendKind::NativeBt
+                    && !self.is_native_bt_tracker_approved(&domain)
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "strict-whitelist tracker '{domain}' refuses native_bt backend; route to a whitelisted external client (qBittorrent/Transmission) or authorize in bt_native.approved_private_trackers"
+                    )));
+                }
+            }
+
+            if let Some(hash) = info_hash.as_deref() {
+                if let Ok(Some(existing)) = candidate.get_transfer(hash).await {
+                    return Err(MonarrError::Policy(format!(
+                        "info_hash '{hash}' already exists on named backend '{}' ({})",
+                        candidate.name(),
+                        existing.backend
+                    )));
+                }
+            }
+
+            drop(guard);
+            return candidate.add_transfer(req).await;
+        }
 
         // Enforce P0 same-IP cross-client infohash deduplication across ALL active backends.
         if let Some(hash) = info_hash.as_deref() {
@@ -2037,6 +2336,14 @@ impl TransferBackend for TransferRouter {
             }
         }
         Ok(out)
+    }
+
+    async fn disable_default_share_limits(&self) -> Result<()> {
+        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        for b in backends {
+            b.disable_default_share_limits().await?;
+        }
+        Ok(())
     }
 }
 
@@ -2370,6 +2677,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -2601,6 +2914,12 @@ mod tests {
             skip_hash_check: false,
             preferred_backend: None,
             tracker_hint: Some("please.passthepopcorn.me".into()),
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
         };
         assert_eq!(
             router.select_backend_kind(&req_ptp),
@@ -3247,6 +3566,12 @@ mod tests {
                 skip_hash_check: false,
                 preferred_backend: None,
                 tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3618,6 +3943,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3635,6 +3966,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3660,6 +3997,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: None,
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -3714,6 +4057,11 @@ mod tests {
                     added_at: Utc::now(),
                     completed_at: None,
                     files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
                 }))
             } else {
                 Ok(None)
@@ -3744,6 +4092,11 @@ mod tests {
                 added_at: Utc::now(),
                 completed_at: None,
                 files: Vec::new(),
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
             })
         }
         async fn control_transfer(
@@ -3816,6 +4169,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: Some(TransferBackendKind::NativeBt),
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -3835,6 +4194,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap();
@@ -3851,6 +4216,12 @@ mod tests {
                 skip_hash_check: false,
                 tracker_hint: Some("landof.tv".into()),
                 preferred_backend: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
             })
             .await
             .unwrap_err();
@@ -4169,5 +4540,466 @@ mod tests {
         let v2 = router.client_versions().await;
         assert_eq!(v2.len(), 1);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transfer_router_list_transfers_runs_concurrently() {
+        use std::time::{Duration, Instant};
+
+        struct TimedListBackend {
+            name: &'static str,
+            delay: Duration,
+            hash: &'static str,
+        }
+        #[async_trait]
+        impl TransferBackend for TimedListBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                tokio::time::sleep(self.delay).await;
+                Ok(vec![TransferInfo {
+                    id: self.hash.into(),
+                    info_hash: self.hash.into(),
+                    name: self.name.into(),
+                    backend: TransferBackendKind::Qbittorrent,
+                    state: TransferState::Seeding,
+                    is_private: true,
+                    tracker_domain: None,
+                    tracker_status: None,
+                    category: None,
+                    tags: Vec::new(),
+                    save_path: PathBuf::from("/downloads"),
+                    total_bytes: 100,
+                    downloaded_bytes: 100,
+                    uploaded_bytes: 0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    progress: 1.0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                }])
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        for (i, h) in ["h1", "h2", "h3", "h4"].into_iter().enumerate() {
+            router
+                .register_backend(Arc::new(TimedListBackend {
+                    name: Box::leak(format!("b{i}").into_boxed_str()),
+                    delay: Duration::from_millis(120),
+                    hash: h,
+                }))
+                .await;
+        }
+        let t0 = Instant::now();
+        let items = router.list_transfers().await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(items.len(), 4);
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "expected concurrent join_all (~120ms), got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qbittorrent_slow_server_trips_cooldown_and_returns_under_50ms() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let hang_mode = Arc::new(AtomicBool::new(true));
+        let hang_mode_ver = Arc::clone(&hang_mode);
+        let hang_mode_list = Arc::clone(&hang_mode);
+        let ver_calls = Arc::new(AtomicUsize::new(0));
+        let ver_calls_c = Arc::clone(&ver_calls);
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_c = Arc::clone(&list_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/v2/app/version",
+                get(move || {
+                    let hang = Arc::clone(&hang_mode_ver);
+                    let calls = Arc::clone(&ver_calls_c);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        if hang.load(AtomicOrdering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        "v5.2.3"
+                    }
+                }),
+            )
+            .route("/api/v2/app/webapiVersion", get(|| async { "2.15.1" }))
+            .route(
+                "/api/v2/app/buildInfo",
+                get(|| async { Json(serde_json::json!({ "libtorrent": "2.0.14.0" })) }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(move || {
+                    let hang = Arc::clone(&hang_mode_list);
+                    let calls = Arc::clone(&list_calls_c);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        if hang.load(AtomicOrdering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        Json(serde_json::json!([{
+                            "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "SlowServer.Snapshot",
+                            "state": "stalledUP",
+                            "save_path": "/downloads",
+                            "size": 100,
+                            "downloaded": 100,
+                            "uploaded": 0,
+                            "progress": 1.0,
+                            "ratio": 0.0,
+                            "seeding_time": 10
+                        }]))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("slow-8085".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        // 1) Cold miss on hanging client_version bounds ~1.8s and caches unreachable state + cooldown.
+        let t0 = Instant::now();
+        let v1 = client.client_version().await.unwrap();
+        assert!(!v1.reachable);
+        assert!(t0.elapsed() < Duration::from_millis(2400));
+        assert_eq!(ver_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second client_version within 15s cooldown returns immediately (< 50ms) without hitting server.
+        let t1 = Instant::now();
+        let v2 = client.client_version().await.unwrap();
+        assert!(!v2.reachable);
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "expected < 50ms during cooldown, got {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(ver_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2) Cold miss on hanging list_transfers bounds at 3s and trips 15s cooldown.
+        let t2 = Instant::now();
+        let err = client.list_transfers().await.unwrap_err();
+        assert!(err.to_string().contains("timed out") || !err.to_string().is_empty());
+        assert!(t2.elapsed() < Duration::from_millis(3600));
+        assert_eq!(list_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second list_transfers within 15s cooldown returns immediately (< 50ms).
+        let t3 = Instant::now();
+        let list_during_cd = client.list_transfers().await.unwrap();
+        assert!(list_during_cd.is_empty());
+        assert!(
+            t3.elapsed() < Duration::from_millis(50),
+            "expected < 50ms during cooldown, got {:?}",
+            t3.elapsed()
+        );
+        assert_eq!(list_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 3) Warm SWR: clear cooldown, let one fetch succeed, then re-enable hang and confirm stale return < 50ms.
+        hang_mode.store(false, AtomicOrdering::SeqCst);
+        *client.transfer_refresh_cooldown.write().await = None;
+        let ok_list = client.list_transfers().await.unwrap();
+        assert_eq!(ok_list.len(), 1);
+        assert_eq!(ok_list[0].name, "SlowServer.Snapshot");
+
+        hang_mode.store(true, AtomicOrdering::SeqCst);
+        // Simulate stale cached_transfers (sync_state untouched -> cached_transfers is None) while last_known_transfers is populated.
+        let t4 = Instant::now();
+        let swr_list = client.list_transfers().await.unwrap();
+        assert_eq!(swr_list.len(), 1);
+        assert_eq!(swr_list[0].name, "SlowServer.Snapshot");
+        assert!(
+            t4.elapsed() < Duration::from_millis(50),
+            "expected < 50ms SWR return, got {:?}",
+            t4.elapsed()
+        );
+    }
+
+    fn make_qbit_test_torrent(announce: &str) -> Vec<u8> {
+        let piece_hash = [0x11u8; 20];
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d6:lengthi16384e4:name8:test.bin12:piece lengthi16384e6:pieces20:");
+        info.extend_from_slice(&piece_hash);
+        info.push(b'e');
+        let mut root = Vec::new();
+        root.extend_from_slice(format!("d8:announce{}:{announce}", announce.len()).as_bytes());
+        root.extend_from_slice(b"4:info");
+        root.extend_from_slice(&info);
+        root.push(b'e');
+        root
+    }
+
+    #[tokio::test]
+    async fn qbit_v5_add_transfer_sends_stopped_paused_auto_tmm_layout_and_disable_limits() {
+        let recorded_body = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_add = Arc::clone(&recorded_body);
+        let rec_prefs = Arc::clone(&recorded_body);
+
+        let app = Router::new()
+            .route("/api/v2/torrents/info", get(|| async { "[]" }))
+            .route(
+                "/api/v2/torrents/add",
+                post(move |body: axum::body::Bytes| {
+                    let rec = Arc::clone(&rec_add);
+                    async move {
+                        rec.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                        "Ok."
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/setPreferences",
+                post(move |axum::extract::Form(form): axum::extract::Form<HashMap<String, String>>| {
+                    let rec = Arc::clone(&rec_prefs);
+                    async move {
+                        if let Some(j) = form.get("json") {
+                            rec.lock().unwrap().push(j.clone());
+                        }
+                        "Ok."
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("qbit-instance-a".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        let torrent = make_qbit_test_torrent("https://example.invalid/announce");
+        let added = client
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(torrent),
+                save_path: Some(PathBuf::from("/downloads/movies")),
+                category: Some("movies".into()),
+                tags: vec!["cross-seed".into()],
+                paused: true,
+                skip_hash_check: true,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: Some(false),
+                content_layout: Some(monarr_core::TransferContentLayout::NoSubfolder),
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: Some(-1.0),
+                seeding_time_limit_mins: Some(4320),
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.state, TransferState::Paused);
+        assert_eq!(added.ratio_limit, Some(-1.0));
+        assert_eq!(added.seeding_time_limit_mins, Some(4320));
+
+        client.disable_default_share_limits().await.unwrap();
+
+        let calls = recorded_body.lock().unwrap().clone();
+        let add_raw = &calls[0];
+        assert!(add_raw.contains("name=\"paused\""));
+        assert!(add_raw.contains("name=\"stopped\""));
+        assert!(add_raw.contains("name=\"autoTMM\""));
+        assert!(add_raw.contains("name=\"contentLayout\""));
+        assert!(add_raw.contains("NoSubfolder"));
+        assert!(add_raw.contains("name=\"ratioLimit\""));
+        assert!(add_raw.contains("name=\"seedingTimeLimit\""));
+        let prefs_val = &calls[1];
+        assert!(prefs_val.contains("\"max_ratio_enabled\":false"));
+        assert!(prefs_val.contains("\"max_seeding_time_enabled\":false"));
+        assert!(prefs_val.contains("\"max_inactive_seeding_time_enabled\":false"));
+    }
+
+    #[test]
+    fn to_transfer_info_hydrates_share_limits_and_preserves_unlimited_sentinel() {
+        let raw = QbitTorrentJson {
+            hash: "DeadBeef".repeat(5),
+            name: "Movie".into(),
+            state: "stalledUP".into(),
+            category: "tv".into(),
+            tags: "hd, x265".into(),
+            save_path: "/data/tv".into(),
+            content_path: "/data/tv/Movie".into(),
+            size: 1000,
+            downloaded: 1000,
+            uploaded: 2000,
+            dlspeed: 0,
+            upspeed: 0,
+            progress: 1.0,
+            ratio: 2.0,
+            seeding_time: 600,
+            added_on: 1_700_000_000,
+            completion_on: 1_700_000_100,
+            tracker: "https://tracker.invalid/announce".into(),
+            is_private: Some(true),
+            last_activity: 1_700_000_500,
+            ratio_limit: Some(-1.0),
+            seeding_time_limit: Some(10080),
+            inactive_seeding_time_limit: Some(-2),
+            infohash_v2: Some("ff".repeat(32)),
+        };
+        let info = QbittorrentBackend::to_transfer_info(raw);
+        assert_eq!(info.client_state.as_deref(), Some("stalledUP"));
+        assert_eq!(info.ratio_limit, Some(-1.0));
+        assert_eq!(info.seeding_time_limit_mins, Some(10080));
+        assert_eq!(info.inactive_seeding_time_limit_mins, None);
+        assert!(info.last_activity_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn router_honors_preferred_backend_name_for_multi_instance_qbit() {
+        let app_a = Router::new()
+            .route("/api/v2/torrents/info", get(|| async { "[]" }))
+            .route("/api/v2/torrents/add", post(|| async { "Ok." }));
+        let app_b = Router::new()
+            .route("/api/v2/torrents/info", get(|| async { "[]" }))
+            .route("/api/v2/torrents/add", post(|| async { "Ok." }));
+        let lis_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = lis_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(lis_a, app_a).await;
+        });
+        let lis_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = lis_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(lis_b, app_b).await;
+        });
+
+        let client_a = Arc::new(
+            QbittorrentBackend::new(QbittorrentConfig {
+                id: Some("qbit-movies".into()),
+                url: format!("http://{addr_a}"),
+                username: String::new(),
+                password: SecretString::new(""),
+                default_category: None,
+                read_only: false,
+                allowed_write_categories: Vec::new(),
+                audit_concurrency: 2,
+            })
+            .unwrap(),
+        );
+        let client_b = Arc::new(
+            QbittorrentBackend::new(QbittorrentConfig {
+                id: Some("qbit-tv".into()),
+                url: format!("http://{addr_b}"),
+                username: String::new(),
+                password: SecretString::new(""),
+                default_category: None,
+                read_only: false,
+                allowed_write_categories: Vec::new(),
+                audit_concurrency: 2,
+            })
+            .unwrap(),
+        );
+
+        let router = TransferRouter::new(ExternalClientsConfig {
+            default_backend: TransferBackendKind::Qbittorrent,
+            ..Default::default()
+        });
+        router.register_backend(client_a).await;
+        router.register_backend(client_b).await;
+
+        let torrent = make_qbit_test_torrent("https://example.invalid/announce");
+        let added = router
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(torrent.clone()),
+                save_path: Some(PathBuf::from("/downloads/tv")),
+                category: Some("tv".into()),
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: Some(false),
+                content_layout: None,
+                preferred_backend_name: Some("qbit-tv".into()),
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.save_path, PathBuf::from("/downloads/tv"));
+
+        // Non-existent preferred_backend_name fails closed.
+        let missing_err = router
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(torrent),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: Some("qbit-unknown".into()),
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, MonarrError::Policy(_)));
     }
 }

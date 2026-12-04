@@ -56,9 +56,14 @@ wizarr = []
 dispatcharr = []
 
 [dependencies]
+ab_glyph.workspace = true
+argon2.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+encoding_rs.workspace = true
+hex.workspace = true
+image.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
@@ -69,8 +74,10 @@ quick-xml.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

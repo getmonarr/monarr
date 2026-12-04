@@ -305,7 +305,46 @@ pub enum ImportMode {
     HardlinkOrCopy,
     Copy,
     Move,
+    Reflink,
+    Symlink,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossSeedLinkType {
+    /// Hardlink only; fails closed on EXDEV / cross-filesystem boundaries (ZERO silent copies).
+    #[default]
+    HardlinkStrict,
+    /// Copy-on-Write reflink (Btrfs/XFS/APFS); fails closed if FS does not support reflink.
+    Reflink,
+    /// Symbolic link (Unix); allowed across mounts when explicitly selected by operator.
+    Symlink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossSeedMatchMode {
+    /// Every file in candidate must match exact size + SHA-1/v2 pieces.
+    Strict,
+    /// Allow filename differences when size + SHA-1/v2 pieces match; ignore minor sidecars <= max_size_diff_bytes.
+    #[default]
+    Flexible,
+    /// Allow missing non-video sidecars within max_size_diff_bytes (gated by BTN <10% rule & paused inject).
+    Partial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeasonPackMigrationMode {
+    /// Compute & surface plan in UI/API only; never touch episode transfers.
+    #[default]
+    PlanOnly,
+    /// Tag superseded episodes with `season-pack-superseded` so Guardian prunes only after H&R clears.
+    TagForGuardian,
+}
+
+/// Hard ceiling (8 MiB) for `.torrent`/`.nzb` payload downloads across all indexers & cross-seed.
+pub const DEFAULT_MAX_TORRENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,12 +382,41 @@ impl fmt::Display for TransferBackendKind {
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Queued,
+    FetchingMetadata,
     Checking,
     Downloading,
     Seeding,
     Paused,
     Completed,
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferContentLayout {
+    #[default]
+    Original,
+    Subfolder,
+    NoSubfolder,
+}
+
+impl TransferContentLayout {
+    pub fn as_qbit_str(&self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Subfolder => "Subfolder",
+            Self::NoSubfolder => "NoSubfolder",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "original" => Some(Self::Original),
+            "subfolder" => Some(Self::Subfolder),
+            "nosubfolder" | "no_subfolder" | "no-subfolder" => Some(Self::NoSubfolder),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -389,6 +457,16 @@ pub struct TransferInfo {
     pub added_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub files: Vec<TransferFile>,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub inactive_seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub client_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +486,18 @@ pub struct AddTransferRequest {
     pub skip_hash_check: bool,
     pub preferred_backend: Option<TransferBackendKind>,
     pub tracker_hint: Option<String>,
+    #[serde(default)]
+    pub auto_tmm: Option<bool>,
+    #[serde(default)]
+    pub content_layout: Option<TransferContentLayout>,
+    #[serde(default)]
+    pub preferred_backend_name: Option<String>,
+    #[serde(default)]
+    pub initial_file_priorities: Option<BTreeMap<usize, TransferFilePriority>>,
+    #[serde(default)]
+    pub ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub seeding_time_limit_mins: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +521,14 @@ pub struct SearchQuery {
     pub categories: Vec<u32>,
     pub indexer_ids: Vec<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub year: Option<u16>,
+    #[serde(default)]
+    pub air_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub absolute_episode: Option<u32>,
+    #[serde(default)]
+    pub season_pack: Option<bool>,
 }
 
 impl Default for SearchQuery {
@@ -446,8 +544,25 @@ impl Default for SearchQuery {
             categories: Vec::new(),
             indexer_ids: Vec::new(),
             limit: Some(50),
+            year: None,
+            air_date: None,
+            absolute_episode: None,
+            season_pack: None,
         }
     }
+}
+
+/// Standardized `ReleaseCandidate.extra` key constants shared across indexers, scoring, and UI.
+pub mod candidate_extra {
+    pub const EDITION: &str = "edition";
+    pub const INTERNAL: &str = "internal";
+    pub const FREELEECH: &str = "freeleech";
+    pub const GOLDEN_POPCORN: &str = "golden_popcorn";
+    pub const SCENE: &str = "scene";
+    pub const CHECKED: &str = "checked";
+    pub const TRUMPABLE: &str = "trumpable";
+    pub const RELEASE_GROUP: &str = "release_group";
+    pub const SOURCE_TAG: &str = "source_tag";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +787,18 @@ pub struct TransferDetailView {
     pub first_last_piece_prio: bool,
     pub super_seeding: bool,
     pub auto_tmm: bool,
+    #[serde(default)]
+    pub inactive_seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub inactive_seeding_secs: u64,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub queue_position: Option<u32>,
+    #[serde(default)]
+    pub content_path: Option<PathBuf>,
+    #[serde(default)]
+    pub info_hash_v2: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -965,4 +1092,68 @@ pub struct GlobeCumulativeResponse {
     pub flows: Vec<GlobeCityRank>,
     pub top_sources: Vec<GlobeCityRank>,
     pub top_destinations: Vec<GlobeCityRank>,
+}
+
+/// Safe filesystem capacity report produced by `StorageEngine::disk_space` without `unsafe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSpaceInfo {
+    pub path: PathBuf,
+    pub label: String,
+    pub free_space_bytes: u64,
+    pub total_space_bytes: u64,
+    pub accessible: bool,
+}
+
+/// Canonical `postprocess_jobs.job_kind` variants across Bazarr, Kometa, ytdl-sub, Tdarr, and Checkrr.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostProcessJobKind {
+    SubtitleFetch,
+    SubtitleSync,
+    SubtitleUpgradeSweep,
+    KometaCollectionSync,
+    KometaOverlayRender,
+    FeedArtworkFetch,
+    FeedMediainfoProbe,
+    FeedNfoWrite,
+    RssEnclosureDownload,
+    Transcode,
+    IntegrityCheck,
+    Custom(String),
+}
+
+impl PostProcessJobKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SubtitleFetch => "subtitle_fetch",
+            Self::SubtitleSync => "subtitle_sync",
+            Self::SubtitleUpgradeSweep => "subtitle_upgrade_sweep",
+            Self::KometaCollectionSync => "kometa_collection_sync",
+            Self::KometaOverlayRender => "kometa_overlay_render",
+            Self::FeedArtworkFetch => "feed_artwork_fetch",
+            Self::FeedMediainfoProbe => "feed_mediainfo_probe",
+            Self::FeedNfoWrite => "feed_nfo_write",
+            Self::RssEnclosureDownload => "rss_enclosure_download",
+            Self::Transcode => "transcode",
+            Self::IntegrityCheck => "integrity_check",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subtitle_fetch" => Self::SubtitleFetch,
+            "subtitle_sync" => Self::SubtitleSync,
+            "subtitle_upgrade_sweep" => Self::SubtitleUpgradeSweep,
+            "kometa_collection_sync" => Self::KometaCollectionSync,
+            "kometa_overlay_render" => Self::KometaOverlayRender,
+            "feed_artwork_fetch" => Self::FeedArtworkFetch,
+            "feed_mediainfo_probe" => Self::FeedMediainfoProbe,
+            "feed_nfo_write" => Self::FeedNfoWrite,
+            "rss_enclosure_download" => Self::RssEnclosureDownload,
+            "transcode" => Self::Transcode,
+            "integrity_check" => Self::IntegrityCheck,
+            other => Self::Custom(other.to_string()),
+        }
+    }
 }

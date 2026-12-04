@@ -3,6 +3,8 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod geoip;
+pub mod irc_locator;
+pub mod mediainfo;
 pub mod passkey;
 pub mod secret;
 pub mod traits;
@@ -11,13 +13,23 @@ pub mod vault;
 
 pub use arr::*;
 pub use config::{
-    DomainAutomationConfig, GlobeConfig, MonarrConfig, MutationPolicy, PlexConfig, PlexPathMapping,
+    CleanuperrConfig, CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig,
+    EncryptionMode, FeedsDomainConfig, GlobeConfig, GuardianConfig, IndexersProxyConfig,
+    MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig, PlexPathMapping,
+    PolicySyncModuleConfig, PostProcessWorkerConfig, RequestsModuleConfig, RetentionModuleConfig,
+    SubtitleProviderConfig, SubtitlesModuleConfig,
 };
 pub use error::{MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{
     country_centroid, country_centroid_any, is_non_public_ip, GeoLocation, GeoPrecision,
     GeoResolver, GeoResolverInfo, MmdbMetadata, MmdbReader,
+};
+pub use irc_locator::{
+    AnnounceDownloadResolver, IrcAnnounceLocator, IrcDownloadLocator, ResolvedTorrentBytes,
+};
+pub use mediainfo::{
+    mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack,
 };
 pub use passkey::{
     canonical_passkey_slot, encode_torrent_bytes_base64, extract_announce_urls_from_torrent,
@@ -28,7 +40,7 @@ pub use passkey::{
 pub use secret::{redact_embedded_urls, redact_url_secrets, SecretString};
 pub use traits::{
     ArrCatalogDomain, IndexerClient, LifecycleCoordinator, Module, PolicySyncProvider,
-    PostImportProcessor, TransferBackend,
+    PostImportProcessor, ResolvedDownloadSpec, TransferBackend,
 };
 pub use types::*;
 pub use vault::{

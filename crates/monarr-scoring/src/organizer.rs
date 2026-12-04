@@ -1,7 +1,8 @@
 use crate::quality::QualityModel;
+use monarr_core::mediainfo::MediaInfoSummary;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -193,6 +194,204 @@ impl SonarrNamingConfig {
                 .to_string(),
         })
     }
+
+    /// Normalize either canonical `snake_case` `SonarrNamingConfig` JSON or ARR v3 `camelCase` JSON.
+    pub fn from_canonical_or_arr_json(val: &Value) -> Result<Self, String> {
+        if !val.is_object() {
+            return Err("Sonarr naming config JSON must be an object".into());
+        }
+        if let Ok(mut cfg) = serde_json::from_value::<Self>(val.clone()) {
+            let def = Self::default();
+            if cfg.standard_episode_format.trim().is_empty() {
+                cfg.standard_episode_format = def.standard_episode_format;
+            }
+            if cfg.daily_episode_format.trim().is_empty() {
+                cfg.daily_episode_format = def.daily_episode_format;
+            }
+            if cfg.anime_episode_format.trim().is_empty() {
+                cfg.anime_episode_format = def.anime_episode_format;
+            }
+            if cfg.series_folder_format.trim().is_empty() {
+                cfg.series_folder_format = def.series_folder_format;
+            }
+            if cfg.season_folder_format.trim().is_empty() {
+                cfg.season_folder_format = def.season_folder_format;
+            }
+            if cfg.specials_folder_format.trim().is_empty() {
+                cfg.specials_folder_format = def.specials_folder_format;
+            }
+            return Ok(cfg);
+        }
+        Self::from_arr_v3_json(val).ok_or_else(|| "invalid Sonarr naming config payload".into())
+    }
+
+    /// Apply TRaSH `docs/json/sonarr/naming/sonarr-naming.json` presets onto this naming config.
+    pub fn apply_trash_naming(
+        &mut self,
+        trash_naming: &Value,
+        preset: &TrashSonarrNamingPreset,
+    ) -> Result<(), String> {
+        let obj = trash_naming
+            .as_object()
+            .ok_or_else(|| "TRaSH Sonarr naming JSON must be an object".to_string())?;
+        if let Some(ref series_key) = preset.series {
+            if let Some(v) = obj
+                .get("series")
+                .and_then(|s| s.get(series_key))
+                .and_then(Value::as_str)
+            {
+                self.series_folder_format = v.to_string();
+            }
+        }
+        if let Some(ref season_key) = preset.season {
+            if let Some(v) = obj
+                .get("season")
+                .and_then(|s| s.get(season_key))
+                .and_then(Value::as_str)
+            {
+                self.season_folder_format = v.to_string();
+            }
+        }
+        if let Some(rename) = preset.rename {
+            self.rename_episodes = rename;
+        }
+        if let Some(eps) = obj.get("episodes").and_then(Value::as_object) {
+            if let Some(ref std_key) = preset.standard {
+                if let Some(v) = eps
+                    .get("standard")
+                    .and_then(|s| s.get(std_key))
+                    .and_then(Value::as_str)
+                {
+                    self.standard_episode_format = v.to_string();
+                }
+            }
+            if let Some(ref daily_key) = preset.daily {
+                if let Some(v) = eps
+                    .get("daily")
+                    .and_then(|s| s.get(daily_key))
+                    .and_then(Value::as_str)
+                {
+                    self.daily_episode_format = v.to_string();
+                }
+            }
+            if let Some(ref anime_key) = preset.anime {
+                if let Some(v) = eps
+                    .get("anime")
+                    .and_then(|s| s.get(anime_key))
+                    .and_then(Value::as_str)
+                {
+                    self.anime_episode_format = v.to_string();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Render concrete sample paths for UI preview.
+    pub fn preview_sample(&self) -> Value {
+        let std_ctx = SonarrRenameContext {
+            series_title: "Severance".into(),
+            series_year: Some(2022),
+            tvdb_id: Some(371980),
+            tmdb_id: Some(95396),
+            imdb_id: Some("tt11280740".into()),
+            season_number: 2,
+            episode_numbers: vec![4],
+            episode_title: "Woe's Hollow".into(),
+            quality: QualityModel {
+                quality: crate::quality::ArrQuality::Webdl1080p,
+                revision: crate::quality::Revision::default(),
+            },
+            release_group: Some("NTb".into()),
+            custom_formats: vec!["ATVP".into()],
+            original_filename: "Severance.S02E04.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb.mkv".into(),
+            ..Default::default()
+        };
+        let mi = MediaInfoTokens {
+            video_codec: "x264".into(),
+            video_bit_depth: "8".into(),
+            video_dynamic_range: String::new(),
+            video_dynamic_range_type: String::new(),
+            audio_codec: "EAC3".into(),
+            audio_channels: "5.1".into(),
+            audio_languages: "EN".into(),
+            subtitle_languages: "EN".into(),
+            full: "x264 EAC3 5.1 EN".into(),
+            simple: "x264 EAC3 5.1".into(),
+            video: "x264".into(),
+            audio: "EAC3 5.1".into(),
+        };
+        let daily_ctx = SonarrRenameContext {
+            series_title: "The Daily Show".into(),
+            series_year: Some(1996),
+            season_number: 29,
+            episode_numbers: vec![12],
+            episode_title: "Sample Guest".into(),
+            air_date: Some("2024-03-14".into()),
+            is_daily: true,
+            quality: QualityModel {
+                quality: crate::quality::ArrQuality::Webdl720p,
+                revision: crate::quality::Revision::default(),
+            },
+            release_group: Some("Kitsune".into()),
+            original_filename: "The.Daily.Show.2024.03.14.720p.WEB-DL-Kitsune.mkv".into(),
+            ..Default::default()
+        };
+        let anime_ctx = SonarrRenameContext {
+            series_title: "Frieren: Beyond Journey's End".into(),
+            series_year: Some(2023),
+            season_number: 1,
+            episode_numbers: vec![28],
+            absolute_numbers: vec![28],
+            episode_title: "It Would Be Embarrassing When We Met Again".into(),
+            is_anime: true,
+            quality: QualityModel {
+                quality: crate::quality::ArrQuality::Webdl1080p,
+                revision: crate::quality::Revision::default(),
+            },
+            release_group: Some("SubsPlease".into()),
+            original_filename: "[SubsPlease] Frieren - 28 (1080p).mkv".into(),
+            ..Default::default()
+        };
+        let standard_path = build_sonarr_episode_path_with_mediainfo(
+            Path::new(""),
+            self,
+            &std_ctx,
+            Some(&mi),
+            "mkv",
+        );
+        let daily_path = build_sonarr_episode_path_with_mediainfo(
+            Path::new(""),
+            self,
+            &daily_ctx,
+            Some(&mi),
+            "mkv",
+        );
+        let anime_path = build_sonarr_episode_path_with_mediainfo(
+            Path::new(""),
+            self,
+            &anime_ctx,
+            Some(&mi),
+            "mkv",
+        );
+        json!({
+            "standard": standard_path.to_string_lossy(),
+            "daily": daily_path.to_string_lossy(),
+            "anime": anime_path.to_string_lossy(),
+        })
+    }
+}
+
+/// Preset selectors for TRaSH `sonarr-naming.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrashSonarrNamingPreset {
+    pub series: Option<String>,
+    pub season: Option<String>,
+    pub rename: Option<bool>,
+    pub standard: Option<String>,
+    pub daily: Option<String>,
+    pub anime: Option<String>,
 }
 
 /// Radarr v5 `NamingConfig`.
@@ -257,6 +456,289 @@ impl RadarrNamingConfig {
                 .to_string(),
         })
     }
+
+    /// Normalize either canonical `snake_case` `RadarrNamingConfig` JSON or ARR v3 `camelCase` JSON.
+    pub fn from_canonical_or_arr_json(val: &Value) -> Result<Self, String> {
+        if !val.is_object() {
+            return Err("Radarr naming config JSON must be an object".into());
+        }
+        if let Ok(mut cfg) = serde_json::from_value::<Self>(val.clone()) {
+            let def = Self::default();
+            if cfg.movie_folder_format.trim().is_empty() {
+                cfg.movie_folder_format = def.movie_folder_format;
+            }
+            if cfg.standard_movie_format.trim().is_empty() {
+                cfg.standard_movie_format = def.standard_movie_format;
+            }
+            return Ok(cfg);
+        }
+        Self::from_arr_v3_json(val).ok_or_else(|| "invalid Radarr naming config payload".into())
+    }
+
+    /// Apply TRaSH `docs/json/radarr/naming/radarr-naming.json` presets onto this naming config.
+    pub fn apply_trash_naming(
+        &mut self,
+        trash_naming: &Value,
+        preset: &TrashRadarrNamingPreset,
+    ) -> Result<(), String> {
+        let obj = trash_naming
+            .as_object()
+            .ok_or_else(|| "TRaSH Radarr naming JSON must be an object".to_string())?;
+        if let Some(ref folder_key) = preset.folder {
+            if let Some(v) = obj
+                .get("folder")
+                .and_then(|f| f.get(folder_key))
+                .and_then(Value::as_str)
+            {
+                self.movie_folder_format = v.to_string();
+            }
+        }
+        if let Some(rename) = preset.rename {
+            self.rename_movies = rename;
+        }
+        if let Some(ref file_key) = preset.standard {
+            if let Some(v) = obj
+                .get("file")
+                .and_then(|f| f.get(file_key))
+                .and_then(Value::as_str)
+            {
+                self.standard_movie_format = v.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    /// Render concrete sample movie path for UI preview.
+    pub fn preview_sample(&self) -> Value {
+        let ctx = RadarrRenameContext {
+            movie_title: "Dune: Part Two".into(),
+            original_title: Some("Dune: Part Two".into()),
+            release_year: Some(2024),
+            imdb_id: Some("tt15239678".into()),
+            tmdb_id: Some(693134),
+            edition: Some("IMAX".into()),
+            certification: Some("PG-13".into()),
+            collection_title: Some("Dune Collection".into()),
+            quality: QualityModel {
+                quality: crate::quality::ArrQuality::Remux2160p,
+                revision: crate::quality::Revision::default(),
+            },
+            release_group: Some("FraMeSToR".into()),
+            custom_formats: vec!["DV HDR10".into(), "TrueHD ATMOS".into()],
+            original_filename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR.mkv"
+                .into(),
+        };
+        let mi = MediaInfoTokens {
+            video_codec: "HEVC".into(),
+            video_bit_depth: "10".into(),
+            video_dynamic_range: "HDR".into(),
+            video_dynamic_range_type: "DV HDR10".into(),
+            audio_codec: "TrueHD Atmos".into(),
+            audio_channels: "7.1".into(),
+            audio_languages: "EN".into(),
+            subtitle_languages: "EN+ES".into(),
+            full: "HEVC DV HDR10 TrueHD Atmos 7.1 EN".into(),
+            simple: "HEVC DV HDR10 TrueHD Atmos 7.1".into(),
+            video: "HEVC DV HDR10".into(),
+            audio: "TrueHD Atmos 7.1".into(),
+        };
+        let rendered = build_radarr_movie_path_with_mediainfo(
+            Path::new(""),
+            self,
+            &ctx,
+            Some(&mi),
+            "mkv",
+        );
+        json!({
+            "movie": rendered.to_string_lossy(),
+        })
+    }
+}
+
+/// Preset selectors for TRaSH `radarr-naming.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrashRadarrNamingPreset {
+    pub folder: Option<String>,
+    pub rename: Option<bool>,
+    pub standard: Option<String>,
+}
+
+/// Pre-formatted MediaInfo naming tokens derived from `MediaInfoSummary` for Sonarr/Radarr organizers.
+/// Note: `video_dynamic_range` and `video_dynamic_range_type` are empty for SDR content so optional
+/// wrappers like `{[MediaInfo VideoDynamicRange]}` collapse cleanly in filenames.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfoTokens {
+    pub video_codec: String,
+    pub video_bit_depth: String,
+    pub video_dynamic_range: String,
+    pub video_dynamic_range_type: String,
+    pub audio_codec: String,
+    pub audio_channels: String,
+    pub audio_languages: String,
+    pub subtitle_languages: String,
+    pub full: String,
+    pub simple: String,
+    pub video: String,
+    pub audio: String,
+}
+
+impl MediaInfoTokens {
+    pub fn from_summary(summary: &MediaInfoSummary) -> Self {
+        let video_codec = summary
+            .video_codec
+            .as_deref()
+            .map(normalize_video_codec_token)
+            .unwrap_or_default();
+        let video_bit_depth = summary
+            .video_bit_depth
+            .filter(|&d| d > 0)
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let video_dynamic_range = match summary.video_dynamic_range.as_deref().map(str::trim) {
+            Some(dr) if !dr.is_empty() && !dr.eq_ignore_ascii_case("sdr") => dr.to_uppercase(),
+            _ => String::new(),
+        };
+        let video_dynamic_range_type =
+            match summary.video_dynamic_range_type.as_deref().map(str::trim) {
+                Some(drt) if !drt.is_empty() && !drt.eq_ignore_ascii_case("sdr") => drt.to_string(),
+                _ => String::new(),
+            };
+        let audio_codec = normalize_audio_codec_token(
+            summary.audio_codec.as_deref().unwrap_or_default(),
+            summary.audio_atmos,
+            summary.audio_dts_x,
+        );
+        let audio_channels = summary
+            .audio_channels
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| summary.audio_channels_raw.map(format_channels_raw))
+            .unwrap_or_default();
+        let audio_languages = format_lang_list(&summary.audio_languages);
+        let subtitle_languages = format_lang_list(&summary.subtitle_languages);
+
+        let dr_part = if !video_dynamic_range_type.is_empty() {
+            &video_dynamic_range_type
+        } else {
+            &video_dynamic_range
+        };
+        let video = [video_codec.as_str(), dr_part.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let audio = [audio_codec.as_str(), audio_channels.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let simple = [video.as_str(), audio.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let full = [video.as_str(), audio.as_str(), audio_languages.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        Self {
+            video_codec,
+            video_bit_depth,
+            video_dynamic_range,
+            video_dynamic_range_type,
+            audio_codec,
+            audio_channels,
+            audio_languages,
+            subtitle_languages,
+            full,
+            simple,
+            video,
+            audio,
+        }
+    }
+
+    pub fn insert_into<'a>(&self, tokens: &mut HashMap<&'a str, String>) {
+        tokens.insert("MediaInfo VideoCodec", self.video_codec.clone());
+        tokens.insert("MediaInfo VideoBitDepth", self.video_bit_depth.clone());
+        tokens.insert("MediaInfo VideoDynamicRange", self.video_dynamic_range.clone());
+        tokens.insert(
+            "MediaInfo VideoDynamicRangeType",
+            self.video_dynamic_range_type.clone(),
+        );
+        tokens.insert("MediaInfo AudioCodec", self.audio_codec.clone());
+        tokens.insert("MediaInfo AudioChannels", self.audio_channels.clone());
+        tokens.insert("MediaInfo AudioLanguages", self.audio_languages.clone());
+        tokens.insert("MediaInfo SubtitleLanguages", self.subtitle_languages.clone());
+        tokens.insert("MediaInfo Full", self.full.clone());
+        tokens.insert("MediaInfo Simple", self.simple.clone());
+        tokens.insert("MediaInfo Video", self.video.clone());
+        tokens.insert("MediaInfo Audio", self.audio.clone());
+    }
+}
+
+fn normalize_video_codec_token(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "hevc" | "h265" | "h.265" => "HEVC".to_string(),
+        "x265" => "x265".to_string(),
+        "h264" | "h.264" | "avc" => "h264".to_string(),
+        "x264" => "x264".to_string(),
+        "av1" => "AV1".to_string(),
+        "vc1" | "vc-1" => "VC1".to_string(),
+        "mpeg2video" | "mpeg2" => "MPEG2".to_string(),
+        "vp9" => "VP9".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_audio_codec_token(raw: &str, atmos: bool, dts_x: bool) -> String {
+    let base = match raw.trim().to_ascii_lowercase().as_str() {
+        "" => return String::new(),
+        "truehd" | "mlp" => "TrueHD",
+        "eac3" | "e-ac-3" | "ddp" | "dd+" => "EAC3",
+        "ac3" | "ac-3" | "dd" => "AC3",
+        "dts" => "DTS",
+        "dts-hd ma" | "dtshd" | "dts_hd" => "DTS-HD MA",
+        "aac" => "AAC",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "pcm" | "lpcm" | "pcm_s16le" | "pcm_s24le" => "PCM",
+        "mp3" => "MP3",
+        other => return other.to_string(),
+    };
+    if dts_x && base.starts_with("DTS") {
+        "DTS-X".to_string()
+    } else if atmos && matches!(base, "TrueHD" | "EAC3") {
+        format!("{base} Atmos")
+    } else {
+        base.to_string()
+    }
+}
+
+fn format_channels_raw(ch: u32) -> String {
+    match ch {
+        1 => "1.0".to_string(),
+        2 => "2.0".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{n}.0"),
+    }
+}
+
+fn format_lang_list(langs: &[String]) -> String {
+    let mut cleaned = Vec::new();
+    for l in langs {
+        let up = l.trim().to_ascii_uppercase();
+        if !up.is_empty() && up != "UND" && !cleaned.contains(&up) {
+            cleaned.push(up);
+        }
+    }
+    cleaned.join("+")
 }
 
 /// Parameters required to render a Sonarr path via `FileNameBuilder`.
@@ -498,16 +980,38 @@ fn render_template(template: &str, tokens: &HashMap<&str, String>) -> String {
 }
 
 fn split_affixes(raw: &str) -> (&str, &str, &str) {
-    if raw.starts_with('[') && raw.ends_with(']') && raw.len() >= 2 {
-        return ("[", &raw[1..raw.len() - 1], "]");
+    let mut s = raw;
+    let mut prefix_len = 0usize;
+    if let Some(first) = s.chars().next() {
+        if matches!(first, '[' | '(' | '-' | ' ') {
+            prefix_len = first.len_utf8();
+            s = &s[prefix_len..];
+        }
     }
-    if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
-        return ("(", &raw[1..raw.len() - 1], ")");
+    let prefix = &raw[..prefix_len];
+    if prefix == "[" {
+        if let Some(close_idx) = s.find(']') {
+            let key = s[..close_idx].trim();
+            let suffix = &raw[prefix_len + close_idx..];
+            return (prefix, key, suffix);
+        }
     }
-    if let Some(rest) = raw.strip_prefix('-') {
-        return ("-", rest.trim_start(), "");
+    if prefix == "(" {
+        if let Some(close_idx) = s.find(')') {
+            let key = s[..close_idx].trim();
+            let suffix = &raw[prefix_len + close_idx..];
+            return (prefix, key, suffix);
+        }
     }
-    ("", raw.trim(), "")
+    if let Some(last) = s.chars().next_back() {
+        if matches!(last, ']' | ')') {
+            let suffix_len = last.len_utf8();
+            let key = s[..s.len() - suffix_len].trim();
+            let suffix = &raw[raw.len() - suffix_len..];
+            return (prefix, key, suffix);
+        }
+    }
+    (prefix, s.trim(), "")
 }
 
 fn lookup_token_case_insensitive<'a>(
@@ -531,6 +1035,17 @@ pub fn build_sonarr_episode_path(
     library_root: &Path,
     cfg: &SonarrNamingConfig,
     ctx: &SonarrRenameContext,
+    ext: &str,
+) -> PathBuf {
+    build_sonarr_episode_path_with_mediainfo(library_root, cfg, ctx, None, ext)
+}
+
+/// Build full target library path for a Sonarr episode file with optional `MediaInfoTokens`.
+pub fn build_sonarr_episode_path_with_mediainfo(
+    library_root: &Path,
+    cfg: &SonarrNamingConfig,
+    ctx: &SonarrRenameContext,
+    mediainfo: Option<&MediaInfoTokens>,
     ext: &str,
 ) -> PathBuf {
     let mut tokens: HashMap<&str, String> = HashMap::new();
@@ -611,6 +1126,9 @@ pub fn build_sonarr_episode_path(
     );
     tokens.insert("Custom Formats", ctx.custom_formats.join(" "));
     tokens.insert("Original Filename", ctx.original_filename.clone());
+    if let Some(mi) = mediainfo {
+        mi.insert_into(&mut tokens);
+    }
 
     let series_folder = clean_filename_segment(
         &render_template(&cfg.series_folder_format, &tokens),
@@ -704,6 +1222,17 @@ pub fn build_radarr_movie_path(
     ctx: &RadarrRenameContext,
     ext: &str,
 ) -> PathBuf {
+    build_radarr_movie_path_with_mediainfo(library_root, cfg, ctx, None, ext)
+}
+
+/// Build full target library path for a Radarr movie file with optional `MediaInfoTokens`.
+pub fn build_radarr_movie_path_with_mediainfo(
+    library_root: &Path,
+    cfg: &RadarrNamingConfig,
+    ctx: &RadarrRenameContext,
+    mediainfo: Option<&MediaInfoTokens>,
+    ext: &str,
+) -> PathBuf {
     let mut tokens: HashMap<&str, String> = HashMap::new();
     let movie_clean = clean_alpha(&ctx.movie_title);
     let year_s = ctx.release_year.map(|y| y.to_string()).unwrap_or_default();
@@ -765,6 +1294,9 @@ pub fn build_radarr_movie_path(
     );
     tokens.insert("Custom Formats", ctx.custom_formats.join(" "));
     tokens.insert("Original Filename", ctx.original_filename.clone());
+    if let Some(mi) = mediainfo {
+        mi.insert_into(&mut tokens);
+    }
 
     let folder = clean_filename_segment(
         &render_template(&cfg.movie_folder_format, &tokens),
@@ -921,5 +1453,133 @@ mod tests {
             "",
         );
         assert!(long_seg.len() <= 240);
+    }
+
+    #[test]
+    fn mediainfo_tokens_and_trash_naming_render_cleanly() {
+        let mut radarr_cfg = RadarrNamingConfig::default();
+        let trash_radarr = json!({
+            "folder": {
+                "plex-tmdb": "{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}}"
+            },
+            "file": {
+                "plex-tmdb": "{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}} {[Custom Formats]}{[Quality Full]}{[MediaInfo VideoDynamicRange]}{[MediaInfo VideoCodec]}{[MediaInfo AudioCodec}{ MediaInfo AudioChannels]}{[MediaInfo SubtitleLanguages]}{-Release Group}"
+            }
+        });
+        radarr_cfg
+            .apply_trash_naming(
+                &trash_radarr,
+                &TrashRadarrNamingPreset {
+                    folder: Some("plex-tmdb".into()),
+                    rename: Some(true),
+                    standard: Some("plex-tmdb".into()),
+                },
+            )
+            .unwrap();
+
+        let summary = MediaInfoSummary {
+            video_codec: Some("hevc".into()),
+            video_bit_depth: Some(10),
+            video_dynamic_range: Some("HDR".into()),
+            video_dynamic_range_type: Some("DV HDR10".into()),
+            audio_codec: Some("truehd".into()),
+            audio_channels: Some("7.1".into()),
+            audio_atmos: true,
+            audio_languages: vec!["eng".into()],
+            subtitle_languages: vec!["eng".into(), "spa".into()],
+            ..Default::default()
+        };
+        let mi = MediaInfoTokens::from_summary(&summary);
+        assert_eq!(mi.video_codec, "HEVC");
+        assert_eq!(mi.audio_codec, "TrueHD Atmos");
+        assert_eq!(mi.audio_channels, "7.1");
+        assert_eq!(mi.video_dynamic_range, "HDR");
+        assert_eq!(mi.subtitle_languages, "ENG+SPA");
+
+        let cfs = vec![
+            crate::custom_formats::CustomFormat {
+                id: "cf:1".into(),
+                name: "DV".into(),
+                include_when_renaming: true,
+                specifications: vec![],
+                default_score: None,
+            },
+            crate::custom_formats::CustomFormat {
+                id: "cf:2".into(),
+                name: "HiddenCF".into(),
+                include_when_renaming: false,
+                specifications: vec![],
+                default_score: None,
+            },
+        ];
+        let rename_cfs = crate::custom_formats::custom_format_names_for_renaming(&cfs);
+        assert_eq!(rename_cfs, vec!["DV".to_string()]);
+
+        let rendered = build_radarr_movie_path_with_mediainfo(
+            Path::new("/movies"),
+            &radarr_cfg,
+            &RadarrRenameContext {
+                movie_title: "Dune: Part Two".into(),
+                release_year: Some(2024),
+                tmdb_id: Some(693134),
+                quality: QualityModel {
+                    quality: ArrQuality::Remux2160p,
+                    revision: Revision::default(),
+                },
+                release_group: Some("FraMeSToR".into()),
+                custom_formats: rename_cfs,
+                ..Default::default()
+            },
+            Some(&mi),
+            "mkv",
+        );
+        let s = rendered.to_string_lossy();
+        assert!(s.contains("[DV]"));
+        assert!(!s.contains("HiddenCF"));
+        assert!(s.contains("[HDR]"));
+        assert!(s.contains("[HEVC]"));
+        assert!(s.contains("[TrueHD Atmos 7.1]"));
+        assert!(s.contains("[ENG+SPA]"));
+        assert!(s.ends_with("-FraMeSToR.mkv"));
+
+        // SDR collapses optional {[MediaInfo VideoDynamicRange]} cleanly
+        let sdr_mi = MediaInfoTokens::from_summary(&MediaInfoSummary {
+            video_codec: Some("h264".into()),
+            video_dynamic_range: Some("SDR".into()),
+            audio_codec: Some("eac3".into()),
+            audio_channels: Some("5.1".into()),
+            ..Default::default()
+        });
+        assert_eq!(sdr_mi.video_dynamic_range, "");
+        let sdr_rendered = build_radarr_movie_path_with_mediainfo(
+            Path::new("/movies"),
+            &radarr_cfg,
+            &RadarrRenameContext {
+                movie_title: "Arrival".into(),
+                release_year: Some(2016),
+                tmdb_id: Some(329865),
+                quality: QualityModel {
+                    quality: ArrQuality::Webdl1080p,
+                    revision: Revision::default(),
+                },
+                ..Default::default()
+            },
+            Some(&sdr_mi),
+            "mkv",
+        );
+        assert!(!sdr_rendered.to_string_lossy().contains("SDR"));
+        assert!(!sdr_rendered.to_string_lossy().contains("[]"));
+
+        let camel_sonarr = SonarrNamingConfig::from_canonical_or_arr_json(&json!({
+            "renameEpisodes": true,
+            "colonReplacementFormat": "smart",
+            "seriesFolderFormat": "{Series Title}",
+            "seasonFolderFormat": "Season {season:00}"
+        }))
+        .unwrap();
+        assert!(camel_sonarr.preview_sample()["standard"]
+            .as_str()
+            .unwrap()
+            .contains("Severance"));
     }
 }

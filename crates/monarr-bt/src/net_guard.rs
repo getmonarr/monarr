@@ -388,6 +388,11 @@ pub fn build_tracker_http_client(cfg: &BtNativeConfig) -> Result<Client> {
                 )));
             }
         }
+    } else {
+        // Never silently inherit ambient HTTP_PROXY/HTTPS_PROXY when no explicit
+        // proxy_url is configured (prevents bypassing SecureTrackerResolver / SSRF checks
+        // and keeps loopback test trackers deterministic).
+        builder = builder.no_proxy();
     }
 
     builder

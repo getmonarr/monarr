@@ -13,15 +13,20 @@ async-trait.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
 futures.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
+monarr-kernel.workspace = true
+monarr-storage.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

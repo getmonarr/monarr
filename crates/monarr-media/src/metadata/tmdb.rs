@@ -1,13 +1,17 @@
 use crate::metadata::rate_limit::ProviderRateLimiter;
 use chrono::{DateTime, NaiveDate, Utc};
 use monarr_core::{MonarrError, Result, SecretString};
+use monarr_kernel::memory::LruCache;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
 pub const TMDB_IMAGE_POSTER_BASE: &str = "https://image.tmdb.org/t/p/w342";
 pub const TMDB_IMAGE_FANART_BASE: &str = "https://image.tmdb.org/t/p/w1280";
+pub const TMDB_CACHE_CAP: usize = 128;
+const TMDB_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataLookupCandidate {
@@ -53,6 +57,78 @@ pub struct TmdbSeasonPoster {
     pub poster_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbProductionCompany {
+    pub id: Option<u64>,
+    pub name: String,
+    pub origin_country: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbGenre {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbMediaSummary {
+    pub id: u64,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u16>,
+    pub release_date: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub fanart_url: Option<String>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<u64>,
+    pub popularity: Option<f64>,
+    pub genre_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbPagedResults {
+    pub page: u32,
+    pub total_pages: u32,
+    pub total_results: u64,
+    pub results: Vec<TmdbMediaSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbEpisodeSummary {
+    pub id: Option<u64>,
+    pub episode_number: i32,
+    pub season_number: i32,
+    pub name: String,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub runtime: Option<u32>,
+    pub still_url: Option<String>,
+    pub vote_average: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbSeasonDetail {
+    pub tmdb_id: u64,
+    pub season_number: i32,
+    pub name: String,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub poster_url: Option<String>,
+    pub episodes: Vec<TmdbEpisodeSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbListDetail {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub item_count: u64,
+    pub page: u32,
+    pub total_pages: u32,
+    pub items: Vec<TmdbMediaSummary>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TmdbMovieDetail {
     pub tmdb_id: u64,
@@ -76,6 +152,9 @@ pub struct TmdbMovieDetail {
     pub fanart_url: Option<String>,
     pub poster_candidates: Vec<ArtworkCandidateInfo>,
     pub fanart_candidates: Vec<ArtworkCandidateInfo>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<u64>,
+    pub production_companies: Vec<TmdbProductionCompany>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,6 +175,9 @@ pub struct TmdbTvDetail {
     pub seasons: Vec<TmdbSeasonPoster>,
     pub poster_candidates: Vec<ArtworkCandidateInfo>,
     pub fanart_candidates: Vec<ArtworkCandidateInfo>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<u64>,
+    pub production_companies: Vec<TmdbProductionCompany>,
 }
 
 #[derive(Clone)]
@@ -104,6 +186,7 @@ pub struct TmdbClient {
     base_url: String,
     api_key: SecretString,
     limiter: Arc<ProviderRateLimiter>,
+    cache: Arc<Mutex<LruCache<String, (Instant, Value)>>>,
 }
 
 impl TmdbClient {
@@ -124,6 +207,7 @@ impl TmdbClient {
             base_url: base,
             api_key,
             limiter,
+            cache: Arc::new(Mutex::new(LruCache::new(TMDB_CACHE_CAP))),
         }
     }
 
@@ -133,8 +217,26 @@ impl TmdbClient {
     }
 
     async fn get_json(&self, path: &str, extra_query: &[(&str, &str)]) -> Result<Value> {
-        self.limiter.acquire().await;
         let path_clean = path.trim_start_matches('/');
+        let cache_key = if extra_query.is_empty() {
+            path_clean.to_string()
+        } else {
+            let qs: Vec<String> = extra_query
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            format!("{path_clean}?{}", qs.join("&"))
+        };
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((inserted_at, cached_val)) = guard.get(&cache_key) {
+                if inserted_at.elapsed() < TMDB_CACHE_TTL {
+                    return Ok(cached_val.clone());
+                }
+            }
+        }
+
+        self.limiter.acquire().await;
         let mut url = url::Url::parse(&format!("{}/{path_clean}", self.base_url))
             .map_err(|e| MonarrError::Config(format!("invalid TMDB URL: {e}")))?;
         {
@@ -146,7 +248,7 @@ impl TmdbClient {
                 pairs.append_pair(k, v);
             }
         }
-        let mut req = self.http.get(url);
+        let mut req = self.http.get(url).timeout(std::time::Duration::from_secs(5));
         if self.is_bearer_token() {
             req = req.bearer_auth(self.api_key.expose_secret().trim());
         }
@@ -178,9 +280,15 @@ impl TmdbClient {
                 resp.status()
             )));
         }
-        resp.json::<Value>()
+        let val = resp
+            .json::<Value>()
             .await
-            .map_err(|e| MonarrError::Parse(format!("TMDB JSON decode error on '{path}': {e}")))
+            .map_err(|e| MonarrError::Parse(format!("TMDB JSON decode error on '{path}': {e}")))?;
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(cache_key, (Instant::now(), val.clone()));
+        }
+        Ok(val)
     }
 
     pub async fn verify_key(&self) -> Result<String> {
@@ -465,6 +573,9 @@ impl TmdbClient {
             .map(|p| format!("{TMDB_IMAGE_FANART_BASE}{p}"));
 
         let (poster_candidates, fanart_candidates) = parse_image_candidates(&det);
+        let vote_average = det.get("vote_average").and_then(Value::as_f64);
+        let vote_count = det.get("vote_count").and_then(Value::as_u64);
+        let production_companies = parse_production_companies(&det);
 
         Ok(TmdbMovieDetail {
             tmdb_id,
@@ -488,6 +599,9 @@ impl TmdbClient {
             fanart_url,
             poster_candidates,
             fanart_candidates,
+            vote_average,
+            vote_count,
+            production_companies,
         })
     }
 
@@ -595,6 +709,9 @@ impl TmdbClient {
             .collect();
 
         let (poster_candidates, fanart_candidates) = parse_image_candidates(&det);
+        let vote_average = det.get("vote_average").and_then(Value::as_f64);
+        let vote_count = det.get("vote_count").and_then(Value::as_u64);
+        let production_companies = parse_production_companies(&det);
 
         Ok(TmdbTvDetail {
             tmdb_id,
@@ -613,6 +730,9 @@ impl TmdbClient {
             seasons,
             poster_candidates,
             fanart_candidates,
+            vote_average,
+            vote_count,
+            production_companies,
         })
     }
 
@@ -630,6 +750,351 @@ impl TmdbClient {
             .get_json(&path, &[("include_image_language", "en,null")])
             .await?;
         Ok(parse_image_candidates_from_images(&val))
+    }
+
+    pub async fn trending(
+        &self,
+        media_type: &str,
+        time_window: &str,
+        page: u32,
+    ) -> Result<TmdbPagedResults> {
+        let mt = match media_type.trim().to_ascii_lowercase().as_str() {
+            "movie" => "movie",
+            "tv" => "tv",
+            _ => "all",
+        };
+        let win = if time_window.trim().eq_ignore_ascii_case("week") {
+            "week"
+        } else {
+            "day"
+        };
+        let page_s = page.max(1).to_string();
+        let val = self
+            .get_json(&format!("trending/{mt}/{win}"), &[("page", page_s.as_str())])
+            .await?;
+        Ok(parse_paged_results(&val, mt))
+    }
+
+    pub async fn popular(&self, media_type: &str, page: u32) -> Result<TmdbPagedResults> {
+        let mt = if media_type.trim().eq_ignore_ascii_case("tv") {
+            "tv"
+        } else {
+            "movie"
+        };
+        let page_s = page.max(1).to_string();
+        let val = self
+            .get_json(&format!("{mt}/popular"), &[("page", page_s.as_str())])
+            .await?;
+        Ok(parse_paged_results(&val, mt))
+    }
+
+    pub async fn top_rated(&self, media_type: &str, page: u32) -> Result<TmdbPagedResults> {
+        let mt = if media_type.trim().eq_ignore_ascii_case("tv") {
+            "tv"
+        } else {
+            "movie"
+        };
+        let page_s = page.max(1).to_string();
+        let val = self
+            .get_json(&format!("{mt}/top_rated"), &[("page", page_s.as_str())])
+            .await?;
+        Ok(parse_paged_results(&val, mt))
+    }
+
+    pub async fn upcoming_movies(&self, page: u32) -> Result<TmdbPagedResults> {
+        let page_s = page.max(1).to_string();
+        let val = self
+            .get_json("movie/upcoming", &[("page", page_s.as_str())])
+            .await?;
+        Ok(parse_paged_results(&val, "movie"))
+    }
+
+    pub async fn discover_movies(
+        &self,
+        query: &[(&str, &str)],
+        page: u32,
+    ) -> Result<TmdbPagedResults> {
+        let page_s = page.max(1).to_string();
+        let mut params = Vec::with_capacity(query.len() + 2);
+        params.push(("include_adult", "false"));
+        params.push(("page", page_s.as_str()));
+        for (k, v) in query {
+            if *k != "page" {
+                params.push((*k, *v));
+            }
+        }
+        let val = self.get_json("discover/movie", &params).await?;
+        Ok(parse_paged_results(&val, "movie"))
+    }
+
+    pub async fn discover_tv(&self, query: &[(&str, &str)], page: u32) -> Result<TmdbPagedResults> {
+        let page_s = page.max(1).to_string();
+        let mut params = Vec::with_capacity(query.len() + 2);
+        params.push(("include_adult", "false"));
+        params.push(("page", page_s.as_str()));
+        for (k, v) in query {
+            if *k != "page" {
+                params.push((*k, *v));
+            }
+        }
+        let val = self.get_json("discover/tv", &params).await?;
+        Ok(parse_paged_results(&val, "tv"))
+    }
+
+    pub async fn genres(&self, media_type: &str) -> Result<Vec<TmdbGenre>> {
+        let mt = if media_type.trim().eq_ignore_ascii_case("tv") {
+            "tv"
+        } else {
+            "movie"
+        };
+        let val = self.get_json(&format!("genre/{mt}/list"), &[]).await?;
+        Ok(val
+            .get("genres")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| {
+                Some(TmdbGenre {
+                    id: g.get("id").and_then(Value::as_u64)?,
+                    name: g.get("name").and_then(Value::as_str)?.trim().to_string(),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn tv_season_detail(
+        &self,
+        tmdb_id: u64,
+        season_number: i32,
+    ) -> Result<TmdbSeasonDetail> {
+        let val = self
+            .get_json(&format!("tv/{tmdb_id}/season/{season_number}"), &[])
+            .await?;
+        let episodes = val
+            .get("episodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|ep| {
+                let episode_number = ep.get("episode_number").and_then(Value::as_i64)? as i32;
+                let s_num = ep
+                    .get("season_number")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32)
+                    .unwrap_or(season_number);
+                Some(TmdbEpisodeSummary {
+                    id: ep.get("id").and_then(Value::as_u64),
+                    episode_number,
+                    season_number: s_num,
+                    name: ep
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    overview: ep
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    air_date: ep
+                        .get("air_date")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    runtime: ep
+                        .get("runtime")
+                        .and_then(Value::as_u64)
+                        .and_then(|r| u32::try_from(r).ok()),
+                    still_url: ep
+                        .get("still_path")
+                        .and_then(Value::as_str)
+                        .map(|p| format!("{TMDB_IMAGE_FANART_BASE}{p}")),
+                    vote_average: ep.get("vote_average").and_then(Value::as_f64),
+                })
+            })
+            .collect();
+        Ok(TmdbSeasonDetail {
+            tmdb_id,
+            season_number: val
+                .get("season_number")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .unwrap_or(season_number),
+            name: val
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            overview: val
+                .get("overview")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            air_date: val
+                .get("air_date")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            poster_url: val
+                .get("poster_path")
+                .and_then(Value::as_str)
+                .map(|p| format!("{TMDB_IMAGE_POSTER_BASE}{p}")),
+            episodes,
+        })
+    }
+
+    pub async fn list_items(&self, list_id: &str, page: u32) -> Result<TmdbListDetail> {
+        let page_s = page.max(1).to_string();
+        let val = self
+            .get_json(&format!("list/{}", list_id.trim()), &[("page", page_s.as_str())])
+            .await?;
+        let raw_items = val
+            .get("items")
+            .or_else(|| val.get("results"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let items = raw_items
+            .iter()
+            .filter_map(|row| parse_media_summary(row, "movie"))
+            .collect();
+        Ok(TmdbListDetail {
+            id: val
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| list_id.trim().to_string()),
+            name: val
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            description: val
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            item_count: val.get("item_count").and_then(Value::as_u64).unwrap_or(0),
+            page: val.get("page").and_then(Value::as_u64).unwrap_or(page as u64) as u32,
+            total_pages: val
+                .get("total_pages")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u32,
+            items,
+        })
+    }
+}
+
+fn parse_production_companies(val: &Value) -> Vec<TmdbProductionCompany> {
+    val.get("production_companies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let name = c.get("name").and_then(Value::as_str)?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            Some(TmdbProductionCompany {
+                id: c.get("id").and_then(Value::as_u64),
+                name,
+                origin_country: c
+                    .get("origin_country")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            })
+        })
+        .collect()
+}
+
+fn parse_media_summary(row: &Value, default_mt: &str) -> Option<TmdbMediaSummary> {
+    let id = row.get("id").and_then(Value::as_u64)?;
+    let mt = row
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or(default_mt)
+        .to_ascii_lowercase();
+    let title = row
+        .get("title")
+        .or_else(|| row.get("name"))
+        .or_else(|| row.get("original_title"))
+        .or_else(|| row.get("original_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let release_date = row
+        .get("release_date")
+        .or_else(|| row.get("first_air_date"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let year = release_date.as_deref().and_then(parse_year_prefix);
+    let poster_url = row
+        .get("poster_path")
+        .and_then(Value::as_str)
+        .map(|p| format!("{TMDB_IMAGE_POSTER_BASE}{p}"));
+    let fanart_url = row
+        .get("backdrop_path")
+        .and_then(Value::as_str)
+        .map(|p| format!("{TMDB_IMAGE_FANART_BASE}{p}"));
+    let genre_ids = row
+        .get("genre_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect();
+    Some(TmdbMediaSummary {
+        id,
+        media_type: mt,
+        title,
+        year,
+        release_date,
+        overview: row
+            .get("overview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        poster_url,
+        fanart_url,
+        vote_average: row.get("vote_average").and_then(Value::as_f64),
+        vote_count: row.get("vote_count").and_then(Value::as_u64),
+        popularity: row.get("popularity").and_then(Value::as_f64),
+        genre_ids,
+    })
+}
+
+fn parse_paged_results(val: &Value, default_mt: &str) -> TmdbPagedResults {
+    let results = val
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| parse_media_summary(row, default_mt))
+        .collect();
+    TmdbPagedResults {
+        page: val.get("page").and_then(Value::as_u64).unwrap_or(1) as u32,
+        total_pages: val.get("total_pages").and_then(Value::as_u64).unwrap_or(1) as u32,
+        total_results: val
+            .get("total_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        results,
     }
 }
 
@@ -794,4 +1259,115 @@ fn parse_image_candidates_from_images(
         parse_list("posters", "poster", TMDB_IMAGE_POSTER_BASE),
         parse_list("backdrops", "fanart", TMDB_IMAGE_FANART_BASE),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tmdb_seerr_kometa_endpoints_and_128_entry_cache_work() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new()
+            .route(
+                "/trending/all/day",
+                get(move || {
+                    let h = Arc::clone(&hits_c);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "page": 1,
+                            "total_pages": 2,
+                            "total_results": 20,
+                            "results": [{
+                                "id": 101,
+                                "media_type": "movie",
+                                "title": "Trending Film",
+                                "release_date": "2025-01-01",
+                                "vote_average": 8.4,
+                                "vote_count": 500,
+                                "genre_ids": [28]
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/genre/movie/list",
+                get(|| async { Json(json!({ "genres": [{ "id": 28, "name": "Action" }] })) }),
+            )
+            .route(
+                "/tv/55/season/2",
+                get(|| async {
+                    Json(json!({
+                        "season_number": 2,
+                        "name": "Season 2",
+                        "episodes": [{ "id": 901, "episode_number": 1, "season_number": 2, "name": "Ep 1" }]
+                    }))
+                }),
+            )
+            .route(
+                "/list/99",
+                get(|| async {
+                    Json(json!({
+                        "id": 99,
+                        "name": "Top List",
+                        "item_count": 1,
+                        "items": [{ "id": 202, "media_type": "tv", "name": "Listed Show", "first_air_date": "2024-05-01" }]
+                    }))
+                }),
+            )
+            .route(
+                "/movie/101",
+                get(|| async {
+                    Json(json!({
+                        "id": 101,
+                        "title": "Trending Film",
+                        "release_date": "2025-01-01",
+                        "vote_average": 8.4,
+                        "vote_count": 500,
+                        "production_companies": [{ "id": 1, "name": "A24", "origin_country": "US" }]
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TmdbClient::new(
+            reqwest::Client::new(),
+            Some(&format!("http://{addr}")),
+            SecretString::new("test-key"),
+            Arc::new(ProviderRateLimiter::new(100, Duration::from_secs(1))),
+        );
+
+        let tr = client.trending("all", "day", 1).await.unwrap();
+        assert_eq!(tr.results.len(), 1);
+        assert_eq!(tr.results[0].vote_average, Some(8.4));
+        // Second call hits bounded 128-entry cache without making another HTTP request.
+        let _ = client.trending("all", "day", 1).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let genres = client.genres("movie").await.unwrap();
+        assert_eq!(genres[0].name, "Action");
+
+        let season = client.tv_season_detail(55, 2).await.unwrap();
+        assert_eq!(season.episodes.len(), 1);
+        assert_eq!(season.episodes[0].name, "Ep 1");
+
+        let list = client.list_items("99", 1).await.unwrap();
+        assert_eq!(list.items[0].title, "Listed Show");
+
+        let det = client.movie_detail(101).await.unwrap();
+        assert_eq!(det.vote_average, Some(8.4));
+        assert_eq!(det.vote_count, Some(500));
+        assert_eq!(det.production_companies[0].name, "A24");
+    }
 }

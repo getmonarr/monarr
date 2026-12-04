@@ -444,13 +444,16 @@ pub fn spawn_lsd_loop(
                         let guard = entries.read().await;
                         guard
                             .values()
-                            .filter(|e| {
-                                !e.policy.is_private
-                                    && e.policy.lsd_enabled
-                                    && !e.metainfo.is_private
+                            .filter_map(|e| {
+                                let policy = e.policy();
+                                let meta = e.metainfo_arc();
+                                if !policy.is_private && policy.lsd_enabled && !meta.is_private {
+                                    Some((meta.info_hash_v1, false))
+                                } else {
+                                    None
+                                }
                             })
                             .take(MAX_LSD_INFOHASHES_PER_PACKET)
-                            .map(|e| (e.metainfo.info_hash_v1, false))
                             .collect()
                     };
                     if !targets.is_empty() {
@@ -474,9 +477,11 @@ pub fn spawn_lsd_loop(
                         for raw_hash in &ann.info_hashes {
                             let hex_hash = hex::encode(raw_hash);
                             if let Some(entry) = guard.get(&hex_hash) {
-                                if !entry.policy.is_private
-                                    && entry.policy.lsd_enabled
-                                    && !entry.metainfo.is_private
+                                let policy = entry.policy();
+                                let meta = entry.metainfo_arc();
+                                if !policy.is_private
+                                    && policy.lsd_enabled
+                                    && !meta.is_private
                                 {
                                     entry.merge_peer_candidates_with_priority(
                                         &[peer_addr],

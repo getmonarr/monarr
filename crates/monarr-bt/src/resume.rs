@@ -2,7 +2,9 @@ use crate::metainfo::TorrentMetainfo;
 use crate::policy::SwarmPolicy;
 use crate::storage_io::Bitfield;
 use chrono::{DateTime, Utc};
-use monarr_core::{MonarrError, Result, TransferState};
+use monarr_core::{
+    MonarrError, Result, TransferContentLayout, TransferFilePriority, TransferState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +31,33 @@ pub struct CompactTorrentState {
     #[serde(default)]
     pub completed_sent: bool,
     #[serde(default)]
-    pub file_priorities: Vec<u8>,
+    pub content_layout: TransferContentLayout,
+    #[serde(default)]
+    pub auto_tmm: bool,
+    #[serde(default)]
+    pub force_start: bool,
+    #[serde(default)]
+    pub sequential_download: bool,
+    #[serde(default)]
+    pub first_last_piece_prio: bool,
+    #[serde(default)]
+    pub super_seeding: bool,
+    #[serde(default)]
+    pub queue_position: u32,
+    #[serde(default)]
+    pub ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub inactive_seeding_time_limit_mins: Option<i64>,
+    #[serde(default)]
+    pub inactive_seeding_secs: u64,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub file_priorities: Vec<TransferFilePriority>,
+    #[serde(default)]
+    pub start_paused_after_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metainfo_fallback: Option<TorrentMetainfo>,
 }
@@ -206,9 +234,9 @@ pub fn load_all_states(resume_dir: &Path) -> Result<Vec<(TorrentMetainfo, Compac
             let is_done = pt.state == TransferState::Seeding
                 || (pt.metainfo.total_size > 0 && pt.downloaded_bytes >= pt.metainfo.total_size);
             let bf = if is_done {
-                Bitfield::full(pt.metainfo.piece_count())
+                Bitfield::full(pt.metainfo.total_piece_count())
             } else {
-                Bitfield::new(pt.metainfo.piece_count())
+                Bitfield::new(pt.metainfo.total_piece_count())
             };
             let st = CompactTorrentState {
                 info_hash: hash.clone(),
@@ -226,8 +254,21 @@ pub fn load_all_states(resume_dir: &Path) -> Result<Vec<(TorrentMetainfo, Compac
                 download_limit_bps: pt.download_limit_bps,
                 upload_limit_bps: pt.upload_limit_bps,
                 completed_sent: is_done,
-                metainfo_fallback: Some(pt.metainfo.clone()),
+                content_layout: TransferContentLayout::Original,
+                auto_tmm: false,
+                force_start: false,
+                sequential_download: false,
+                first_last_piece_prio: false,
+                super_seeding: false,
+                queue_position: 0,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                inactive_seeding_secs: 0,
+                last_activity_at: None,
                 file_priorities: Vec::new(),
+                start_paused_after_metadata: false,
+                metainfo_fallback: Some(pt.metainfo.clone()),
             };
             loaded.insert(hash, (pt.metainfo, st));
         }
@@ -277,8 +318,21 @@ mod tests {
             download_limit_bps: 0,
             upload_limit_bps: 0,
             completed_sent: false,
-            metainfo_fallback: Some(meta.clone()),
+            content_layout: TransferContentLayout::Original,
+            auto_tmm: false,
+            force_start: false,
+            sequential_download: false,
+            first_last_piece_prio: false,
+            super_seeding: false,
+            queue_position: 1,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            inactive_seeding_secs: 0,
+            last_activity_at: None,
             file_priorities: Vec::new(),
+            start_paused_after_metadata: false,
+            metainfo_fallback: Some(meta.clone()),
         };
         save_compact_state(dir.path(), &st).unwrap();
 
@@ -329,8 +383,21 @@ mod tests {
             download_limit_bps: 0,
             upload_limit_bps: 0,
             completed_sent: false,
-            metainfo_fallback: None,
+            content_layout: TransferContentLayout::Original,
+            auto_tmm: false,
+            force_start: false,
+            sequential_download: false,
+            first_last_piece_prio: false,
+            super_seeding: false,
+            queue_position: 0,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            inactive_seeding_secs: 0,
+            last_activity_at: None,
             file_priorities: Vec::new(),
+            start_paused_after_metadata: false,
+            metainfo_fallback: None,
         };
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -1,5 +1,20 @@
+pub mod admission;
 pub mod control;
+pub mod http;
+pub mod memory;
+
+pub use admission::{
+    AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
+};
 pub use control::ControlPlane;
+pub use http::{
+    redact_error, redact_url, retry_with_backoff, validate_http_url, HostRateLimiter,
+    HttpClientPool, SharedHttpPool,
+};
+pub use memory::{
+    BoundedRing, ContainerMemoryBudget, LruCache, MemoryBudget, MemoryPressureLevel,
+    MemoryPressureMonitor, DEFAULT_HARD_RSS_BYTES, DEFAULT_SOFT_RSS_BYTES, MIB,
+};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{

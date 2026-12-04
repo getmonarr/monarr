@@ -3,7 +3,10 @@ pub mod artwork;
 pub use artwork::ArtworkStore;
 
 use chrono::{DateTime, Utc};
-use monarr_core::{DeletePolicy, ImportMode, InodeRecord, InodeStats, MonarrError, Result};
+use monarr_core::{
+    CrossSeedLinkType, DeletePolicy, DiskSpaceInfo, ImportMode, InodeRecord, InodeStats,
+    MonarrError, Result,
+};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,6 +230,31 @@ impl StorageEngine {
                             moved = true;
                         }
                     },
+                    ImportMode::Reflink => {
+                        reflink_copy::reflink(&src_owned, &tmp_dest).map_err(|e| {
+                            MonarrError::Storage(format!(
+                                "reflink '{}' -> '{}' failed: {e}",
+                                src_owned.display(),
+                                dst_owned.display()
+                            ))
+                        })?;
+                        fs::rename(&tmp_dest, &dst_owned)?;
+                        copied = true;
+                    }
+                    ImportMode::Symlink => {
+                        #[cfg(unix)]
+                        {
+                            std::os::unix::fs::symlink(&src_owned, &tmp_dest)?;
+                            fs::rename(&tmp_dest, &dst_owned)?;
+                            hardlinked = false;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            return Err(MonarrError::Storage(
+                                "symlink import mode is only supported on unix".into(),
+                            ));
+                        }
+                    }
                 }
 
                 let identity = Self::inspect_file(&dst_owned)?;
@@ -564,6 +592,107 @@ impl StorageEngine {
         Self::inspect_file(path)
             .map(|id| id.ino != 0 && active_inodes.contains(&(id.dev, id.ino)))
             .unwrap_or(false)
+    }
+
+    /// Query real filesystem free & total space via safe `rustix::fs::statvfs` (zero `unsafe`).
+    pub fn disk_space(path: &Path) -> DiskSpaceInfo {
+        let probe_path = if path.exists() {
+            path.to_path_buf()
+        } else {
+            path.ancestors()
+                .find(|p| p.exists())
+                .unwrap_or(Path::new("/"))
+                .to_path_buf()
+        };
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_str().unwrap_or("/"))
+            .to_string();
+        #[cfg(unix)]
+        {
+            match rustix::fs::statvfs(&probe_path) {
+                Ok(v) => {
+                    let block_size = if v.f_frsize > 0 {
+                        v.f_frsize as u64
+                    } else {
+                        v.f_bsize as u64
+                    };
+                    let free_space_bytes = (v.f_bavail as u64).saturating_mul(block_size);
+                    let total_space_bytes = (v.f_blocks as u64).saturating_mul(block_size);
+                    DiskSpaceInfo {
+                        path: path.to_path_buf(),
+                        label,
+                        free_space_bytes,
+                        total_space_bytes,
+                        accessible: path.exists(),
+                    }
+                }
+                Err(_) => DiskSpaceInfo {
+                    path: path.to_path_buf(),
+                    label,
+                    free_space_bytes: 0,
+                    total_space_bytes: 0,
+                    accessible: false,
+                },
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            DiskSpaceInfo {
+                path: path.to_path_buf(),
+                label,
+                free_space_bytes: 0,
+                total_space_bytes: 0,
+                accessible: path.exists(),
+            }
+        }
+    }
+
+    /// Strictly link `source` -> `dest` using the requested `CrossSeedLinkType` (fail-closed, zero silent copy fallback).
+    pub fn link_file_strict(
+        source: &Path,
+        dest: &Path,
+        link_type: CrossSeedLinkType,
+    ) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match link_type {
+            CrossSeedLinkType::HardlinkStrict => fs::hard_link(source, dest).map_err(|e| {
+                MonarrError::Storage(format!(
+                    "strict hardlink '{}' -> '{}' failed: {e}",
+                    source.display(),
+                    dest.display()
+                ))
+            }),
+            CrossSeedLinkType::Reflink => reflink_copy::reflink(source, dest).map_err(|e| {
+                MonarrError::Storage(format!(
+                    "strict reflink '{}' -> '{}' failed: {e}",
+                    source.display(),
+                    dest.display()
+                ))
+            }),
+            CrossSeedLinkType::Symlink => {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(source, dest).map_err(|e| {
+                        MonarrError::Storage(format!(
+                            "strict symlink '{}' -> '{}' failed: {e}",
+                            source.display(),
+                            dest.display()
+                        ))
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(MonarrError::Storage(
+                        "symlink linking is only supported on unix".into(),
+                    ))
+                }
+            }
+        }
     }
 }
 

@@ -116,17 +116,19 @@ pub async fn run_webseed_worker(
     entry: Arc<TorrentRuntimeEntry>,
     cancel: CancellationToken,
 ) {
-    if !entry.policy.webseed_enabled
-        || entry.policy.is_private
-        || entry.metainfo.is_private
+    let init_policy = entry.policy();
+    let init_meta = entry.metainfo_arc();
+    if !init_policy.webseed_enabled
+        || init_policy.is_private
+        || init_meta.is_private
         || coord.is_strict_private_mode()
-        || entry.metainfo.url_list.is_empty()
+        || init_meta.url_list.is_empty()
     {
         return;
     }
 
     let mut urls: Vec<String> = Vec::new();
-    for raw in &entry.metainfo.url_list {
+    for raw in &init_meta.url_list {
         let trimmed = raw.trim();
         if net_guard::validate_tracker_url(trimmed, coord.cfg.ssrf_mitigation).is_ok() {
             urls.push(trimmed.to_string());
@@ -143,7 +145,8 @@ pub async fn run_webseed_worker(
     let skip_set: HashSet<u32> = HashSet::new();
 
     while !cancel.is_cancelled() {
-        if entry.policy.is_private || coord.is_strict_private_mode() {
+        let policy = entry.policy();
+        if policy.is_private || coord.is_strict_private_mode() {
             break;
         }
         if entry.current_state() != TransferState::Downloading {
@@ -164,7 +167,9 @@ pub async fn run_webseed_worker(
             }
         };
 
-        let Some(piece_len) = entry.piece_map.piece_size(piece_idx) else {
+        let piece_map = entry.piece_map_arc();
+        let meta = entry.metainfo_arc();
+        let Some(piece_len) = piece_map.piece_size(piece_idx) else {
             break;
         };
         let write_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
@@ -172,53 +177,30 @@ pub async fn run_webseed_worker(
 
         let fetch_res: Result<Vec<u8>> = async {
             let mut piece_buf = Vec::with_capacity(piece_len);
-            if entry.piece_map.is_v2_only {
-                let slices = entry.piece_map.map_piece_slices(piece_idx, 0, piece_len)?;
-                for slice in slices {
-                    let file_meta = entry
-                        .metainfo
-                        .files
-                        .iter()
-                        .zip(entry.piece_map.files.iter())
-                        .find(|(_, mf)| mf.path == slice.path)
-                        .map(|(meta_f, _)| meta_f);
-                    let rel_path = file_meta
-                        .map(|f| f.relative_path.as_path())
-                        .unwrap_or_else(|| Path::new(&entry.metainfo.name));
-                    let file_url = build_webseed_file_url(
-                        &base_url,
-                        &entry.metainfo.name,
-                        rel_path,
-                        entry.metainfo.is_single_file,
-                        coord.cfg.ssrf_mitigation,
-                    )?;
-                    let chunk = fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
-                    piece_buf.extend_from_slice(&chunk);
-                }
-            } else {
-                let global_offset = (piece_idx as u64) * entry.piece_map.piece_length;
-                let slices = entry.piece_map.map_range(global_offset, piece_len)?;
-                for slice in slices {
-                    let file_meta = entry
-                        .metainfo
-                        .files
-                        .iter()
-                        .zip(entry.piece_map.files.iter())
-                        .find(|(_, mf)| mf.path == slice.path)
-                        .map(|(meta_f, _)| meta_f);
-                    let rel_path = file_meta
-                        .map(|f| f.relative_path.as_path())
-                        .unwrap_or_else(|| Path::new(&entry.metainfo.name));
-                    let file_url = build_webseed_file_url(
-                        &base_url,
-                        &entry.metainfo.name,
-                        rel_path,
-                        entry.metainfo.is_single_file,
-                        coord.cfg.ssrf_mitigation,
-                    )?;
-                    let chunk = fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
-                    piece_buf.extend_from_slice(&chunk);
-                }
+            let slices = piece_map.map_piece_slice(piece_idx, 0, piece_len)?;
+            for slice in slices {
+                let file_meta = meta
+                    .files
+                    .get(slice.file_idx)
+                    .or_else(|| {
+                        meta.files
+                            .iter()
+                            .zip(piece_map.files.iter())
+                            .find(|(_, mf)| mf.path == slice.path)
+                            .map(|(meta_f, _)| meta_f)
+                    });
+                let rel_path = file_meta
+                    .map(|f| f.relative_path.as_path())
+                    .unwrap_or_else(|| Path::new(&meta.name));
+                let file_url = build_webseed_file_url(
+                    &base_url,
+                    &meta.name,
+                    rel_path,
+                    meta.is_single_file,
+                    coord.cfg.ssrf_mitigation,
+                )?;
+                let chunk = fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
+                piece_buf.extend_from_slice(&chunk);
             }
             Ok(piece_buf)
         }
@@ -237,8 +219,8 @@ pub async fn run_webseed_worker(
                 let write_res = coord
                     .disk
                     .write_verified_piece_guarded(
-                        entry.metainfo.info_hash_v1,
-                        Arc::clone(&entry.piece_map),
+                        meta.info_hash_v1,
+                        piece_map,
                         piece_idx,
                         data,
                         None,

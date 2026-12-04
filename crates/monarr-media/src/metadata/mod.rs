@@ -139,14 +139,14 @@ fn validate_path_within_roots(path: &Path, roots: &[PathBuf]) -> Result<()> {
 
 impl MediaManager {
     pub fn set_tmdb_api_key(&self, key: Option<SecretString>) {
-        let mut g = self.tmdb_api_key.write().expect("tmdb_api_key write");
+        let mut g = self.tmdb_api_key.write().unwrap_or_else(|e| e.into_inner());
         *g = key.filter(|k| !k.expose_secret().trim().is_empty());
     }
 
     pub fn has_tmdb_api_key(&self) -> bool {
         self.tmdb_api_key
             .read()
-            .expect("tmdb_api_key read")
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|k| !k.expose_secret().trim().is_empty())
     }
@@ -156,7 +156,7 @@ impl MediaManager {
         let key = self
             .tmdb_api_key
             .read()
-            .expect("tmdb_api_key read")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(|| cfg.tmdb_api_key.clone())?;
         if key.expose_secret().trim().is_empty() {
@@ -180,7 +180,7 @@ impl MediaManager {
     }
 
     pub fn set_artwork_store(&self, store: Arc<ArtworkStore>) {
-        let mut g = self.artwork_store.write().expect("artwork_store write");
+        let mut g = self.artwork_store.write().unwrap_or_else(|e| e.into_inner());
         *g = Some(store);
     }
 
@@ -188,7 +188,7 @@ impl MediaManager {
         if let Some(existing) = self
             .artwork_store
             .read()
-            .expect("artwork_store read")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
             return Ok(existing);
@@ -199,7 +199,7 @@ impl MediaManager {
             self.media_cfg().artwork_cache_max_mb,
             b"monarr-fallback-artwork-key",
         )?);
-        let mut g = self.artwork_store.write().expect("artwork_store write");
+        let mut g = self.artwork_store.write().unwrap_or_else(|e| e.into_inner());
         Ok(g.get_or_insert(fallback).clone())
     }
 
@@ -207,14 +207,14 @@ impl MediaManager {
         let mut g = self
             .stream_deferral_flag
             .write()
-            .expect("stream_deferral_flag write");
+            .unwrap_or_else(|e| e.into_inner());
         *g = Some(flag);
     }
 
     pub fn is_stream_deferred(&self) -> bool {
         self.stream_deferral_flag
             .read()
-            .expect("stream_deferral_flag read")
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
     }
@@ -1172,6 +1172,26 @@ impl MediaManager {
         max_items: usize,
         respect_stream_deferral: bool,
     ) -> Result<MetadataBatchReport> {
+        self.refresh_library_metadata_with_budget(
+            kind,
+            missing_only,
+            force,
+            max_items,
+            respect_stream_deferral,
+            None,
+        )
+        .await
+    }
+
+    pub async fn refresh_library_metadata_with_budget(
+        &self,
+        kind: Option<MediaKind>,
+        missing_only: bool,
+        force: bool,
+        max_items: usize,
+        respect_stream_deferral: bool,
+        wall_budget: Option<std::time::Duration>,
+    ) -> Result<MetadataBatchReport> {
         let start = Instant::now();
         if respect_stream_deferral && self.is_stream_deferred() {
             return Ok(MetadataBatchReport {
@@ -1257,7 +1277,26 @@ impl MediaManager {
             if respect_stream_deferral && self.is_stream_deferred() {
                 break;
             }
-            match self.refresh_item_metadata(&it.id, force).await {
+            if !results.is_empty() && wall_budget.is_some_and(|b| start.elapsed() >= b) {
+                break;
+            }
+            let item_res = if wall_budget.is_some() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    self.refresh_item_metadata(&it.id, force),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(MonarrError::Network(format!(
+                        "metadata refresh timed out for '{}'",
+                        it.title
+                    ))),
+                }
+            } else {
+                self.refresh_item_metadata(&it.id, force).await
+            };
+            match item_res {
                 Ok(rep) => {
                     if rep.updated || rep.poster_updated || rep.fanart_updated {
                         updated += 1;

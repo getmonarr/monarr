@@ -63,6 +63,8 @@ pub struct BtTelemetryCounters {
     pub events_periodic_sent: AtomicU64,
     pub bep27_private_guards_enforced: AtomicU64,
     pub bep10_private_drops: AtomicU64,
+    pub bep9_private_drops: AtomicU64,
+    pub utp_dht_crosstalk_blocked: AtomicU64,
     pub strict_whitelist_blocks: AtomicU64,
     pub infohash_collision_blocks: AtomicU64,
     pub dht_queries_sent: AtomicU64,
@@ -199,6 +201,8 @@ impl BtTelemetryCounters {
                 .bep27_private_guards_enforced
                 .load(Ordering::Relaxed),
             bep10_private_drops: self.bep10_private_drops.load(Ordering::Relaxed),
+            bep9_private_drops: self.bep9_private_drops.load(Ordering::Relaxed),
+            utp_dht_crosstalk_blocked: self.utp_dht_crosstalk_blocked.load(Ordering::Relaxed),
             strict_whitelist_blocks: self.strict_whitelist_blocks.load(Ordering::Relaxed),
             infohash_collision_blocks: self.infohash_collision_blocks.load(Ordering::Relaxed),
             dht_queries_sent: self.dht_queries_sent.load(Ordering::Relaxed),
@@ -277,6 +281,10 @@ pub struct BtGlobalCountersSnapshot {
     pub events_periodic_sent: u64,
     pub bep27_private_guards_enforced: u64,
     pub bep10_private_drops: u64,
+    #[serde(default)]
+    pub bep9_private_drops: u64,
+    #[serde(default)]
+    pub utp_dht_crosstalk_blocked: u64,
     pub strict_whitelist_blocks: u64,
     pub infohash_collision_blocks: u64,
     #[serde(default)]
@@ -363,8 +371,18 @@ pub struct BtComplianceAuditReport {
     pub min_interval_respected: bool,
     pub persistent_session_key_verified: bool,
     pub file_permissions_0600: bool,
+    #[serde(default = "default_true_bool")]
+    pub zero_utp_dht_crosstalk_when_strict: bool,
+    #[serde(default = "default_true_bool")]
+    pub partfile_permissions_0600: bool,
+    #[serde(default = "default_true_bool")]
+    pub zero_bep9_on_private: bool,
     pub overall_compliant: bool,
     pub violations: Vec<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,7 +460,7 @@ pub struct BtEngineTelemetry {
     pub torrents: Vec<BtTorrentTelemetry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressureLevel {
     #[default]
@@ -764,6 +782,17 @@ impl ResumePermissionsCache {
     /// Return cached resume-directory permission status, refreshing off the async executor
     /// via `spawn_blocking` on cold start or once the TTL has elapsed (stale-while-revalidate).
     pub async fn check(&self, resume_dir: PathBuf) -> bool {
+        self.check_with(resume_dir, check_resume_file_permissions)
+            .await
+    }
+
+    /// Return cached permission status computed by `check_fn`, refreshing off the async
+    /// executor via `spawn_blocking` on cold start or once the TTL has elapsed
+    /// (stale-while-revalidate).
+    pub async fn check_with<F>(&self, resume_dir: PathBuf, check_fn: F) -> bool
+    where
+        F: FnOnce(&Path) -> bool + Send + 'static,
+    {
         let now = Instant::now();
         enum Action {
             Return(bool),
@@ -794,11 +823,9 @@ impl ResumePermissionsCache {
         match action {
             Action::Return(ok) => ok,
             Action::ColdStart => {
-                let ok = tokio::task::spawn_blocking(move || {
-                    check_resume_file_permissions(&resume_dir)
-                })
-                .await
-                .unwrap_or(true);
+                let ok = tokio::task::spawn_blocking(move || check_fn(&resume_dir))
+                    .await
+                    .unwrap_or(true);
                 if let Ok(mut st) = self.state.lock() {
                     st.last_ok = ok;
                     st.checked_at = Some(Instant::now());
@@ -809,7 +836,7 @@ impl ResumePermissionsCache {
             Action::StaleRefresh(stale_ok) => {
                 let state = Arc::clone(&self.state);
                 tokio::task::spawn_blocking(move || {
-                    let ok = check_resume_file_permissions(&resume_dir);
+                    let ok = check_fn(&resume_dir);
                     if let Ok(mut st) = state.lock() {
                         st.last_ok = ok;
                         st.checked_at = Some(Instant::now());

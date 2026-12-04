@@ -82,7 +82,7 @@ impl UnpackEngine {
                 .map_err(|e| MonarrError::Internal(e.to_string()))?;
         }
 
-        fs::create_dir_all(&dest)?;
+        tokio::fs::create_dir_all(&dest).await?;
         let (bin, args): (&str, Vec<String>) = match ext.as_str() {
             "rar" => (
                 &self.cfg.unrar_bin,
@@ -121,8 +121,9 @@ impl UnpackEngine {
         }
 
         let mut extracted_files = Vec::new();
-        for entry in fs::read_dir(&dest)?.flatten() {
-            if entry.path().is_file() {
+        let mut entries = tokio::fs::read_dir(&dest).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_type().await.is_ok_and(|t| t.is_file()) {
                 extracted_files.push(entry.path());
             }
         }

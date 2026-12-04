@@ -1,14 +1,18 @@
 use chrono::{DateTime, TimeZone, Utc};
 use monarr_core::{MonarrError, Result, SecretString};
-use monarr_storage::artwork::MAX_ARTWORK_BYTES;
+use monarr_storage::artwork::{validate_image_magic, MAX_ARTWORK_BYTES};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use url::Url;
+
+pub const PLEX_COLLECTION_PAGE_SIZE: usize = 200;
+pub const PLEX_COLLECTION_BATCH_SIZE: usize = 50;
+pub const OVERLAY_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexIdentity {
@@ -87,6 +91,76 @@ pub struct PlexHistoryItem {
     pub thumb_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlexCollectionInfo {
+    pub rating_key: String,
+    pub title: String,
+    pub section_key: String,
+    pub smart: bool,
+    pub child_count: u64,
+    pub summary: Option<String>,
+    pub title_sort: Option<String>,
+    pub collection_mode: Option<i32>,
+    pub collection_sort: Option<i32>,
+    pub thumb_path: Option<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlexPlaylistInfo {
+    pub rating_key: String,
+    pub title: String,
+    pub playlist_type: String,
+    pub smart: bool,
+    pub leaf_count: u64,
+    pub summary: Option<String>,
+    pub thumb_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlexPosterInfo {
+    pub key: String,
+    pub rating_key: String,
+    pub selected: bool,
+    pub thumb: Option<String>,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlexMetadataUpdate {
+    pub title: Option<String>,
+    pub sort_title: Option<String>,
+    pub original_title: Option<String>,
+    pub summary: Option<String>,
+    pub tagline: Option<String>,
+    pub content_rating: Option<String>,
+    pub rating: Option<f64>,
+    pub audience_rating: Option<f64>,
+    pub studio: Option<String>,
+    pub genres: Option<Vec<String>>,
+    pub labels: Option<Vec<String>>,
+    pub lock_fields: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexMetadataDetail {
+    pub rating_key: String,
+    pub title: String,
+    pub sort_title: Option<String>,
+    pub original_title: Option<String>,
+    pub summary: Option<String>,
+    pub tagline: Option<String>,
+    pub content_rating: Option<String>,
+    pub rating: Option<f64>,
+    pub audience_rating: Option<f64>,
+    pub studio: Option<String>,
+    pub thumb_path: Option<String>,
+    pub art_path: Option<String>,
+    pub labels: Vec<String>,
+    pub genres: Vec<String>,
+    pub collections: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct PlexClient {
     base_url: String,
@@ -102,7 +176,13 @@ impl PlexClient {
         if trimmed.is_empty() {
             return Err(MonarrError::Config("plex.url is empty".into()));
         }
-        Url::parse(&trimmed).map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
+        let parsed = Url::parse(&trimmed)
+            .map_err(|e| MonarrError::Config(format!("invalid plex.url: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(MonarrError::Config(
+                "plex.url must use http:// or https:// with a valid host".into(),
+            ));
+        }
 
         let http = Client::builder()
             .user_agent("Monarr/0.1.0")
@@ -143,15 +223,25 @@ impl PlexClient {
             .header("X-Plex-Token", self.token.expose_secret())
     }
 
-    async fn send_checked(&self, path: &str, extra_headers: &[(&str, String)]) -> Result<Response> {
+    async fn send_method(
+        &self,
+        method: Method,
+        path: &str,
+        extra_headers: &[(&str, String)],
+        body: Option<(Vec<u8>, &str)>,
+    ) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.apply_plex_headers(self.http.get(&url));
+        let mut req = self.apply_plex_headers(self.http.request(method.clone(), &url));
         for (k, v) in extra_headers {
             req = req.header(*k, v);
         }
+        if let Some((bytes, content_type)) = body {
+            req = req.header("Content-Type", content_type).body(bytes);
+        }
         let resp = req.send().await.map_err(|e| {
             MonarrError::Network(format!(
-                "plex GET '{}' failed: {e}",
+                "plex {} '{}' failed: {e}",
+                method,
                 self.safe_endpoint_for_log(path)
             ))
         })?;
@@ -164,12 +254,17 @@ impl PlexClient {
         }
         if !status.is_success() {
             return Err(MonarrError::Network(format!(
-                "plex GET '{}' HTTP {}",
+                "plex {} '{}' HTTP {}",
+                method,
                 self.safe_endpoint_for_log(path),
                 status.as_u16()
             )));
         }
         Ok(resp)
+    }
+
+    async fn send_checked(&self, path: &str, extra_headers: &[(&str, String)]) -> Result<Response> {
+        self.send_method(Method::GET, path, extra_headers, None).await
     }
 
     pub async fn identity(&self) -> Result<PlexIdentity> {
@@ -426,6 +521,622 @@ impl PlexClient {
             bytes.extend_from_slice(&chunk);
         }
         Ok((bytes, content_type))
+    }
+
+    /// Fetch a transcoded poster strictly bounded to `OVERLAY_SOURCE_MAX_BYTES` (4 MiB)
+    /// and validated by image magic bytes for safe in-memory overlay compositing.
+    pub async fn fetch_overlay_source_poster(
+        &self,
+        thumb_path: &str,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        let (bytes, _reported_ct) = self
+            .fetch_transcoded_artwork(thumb_path, max_w, max_h)
+            .await?;
+        if bytes.len() > OVERLAY_SOURCE_MAX_BYTES {
+            return Err(MonarrError::Parse(format!(
+                "plex overlay source poster ({} bytes) exceeds 4 MiB cap",
+                bytes.len()
+            )));
+        }
+        let ct = validate_image_magic(&bytes)
+            .ok_or_else(|| MonarrError::Parse("plex overlay source poster failed magic byte check".into()))?;
+        Ok((bytes, ct.to_string()))
+    }
+
+    /// Paginated list of Plex collections in `section_key` (`X-Plex-Container-Size: 200`).
+    pub async fn list_collections(&self, section_key: &str) -> Result<Vec<PlexCollectionInfo>> {
+        let enc_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let path = format!("/library/sections/{enc_sec}/collections");
+            let resp = self
+                .send_checked(
+                    &path,
+                    &[
+                        ("X-Plex-Container-Start", start.to_string()),
+                        ("X-Plex-Container-Size", PLEX_COLLECTION_PAGE_SIZE.to_string()),
+                    ],
+                )
+                .await?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| MonarrError::Parse(format!("invalid plex collections JSON: {e}")))?;
+            let mc = val.get("MediaContainer").unwrap_or(&val);
+            let total_size = mc
+                .get("totalSize")
+                .or_else(|| mc.get("size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let meta = mc
+                .get("Metadata")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if meta.is_empty() {
+                break;
+            }
+            let page_len = meta.len();
+            for m in &meta {
+                if let Some(info) = parse_collection_info(m, section_key) {
+                    out.push(info);
+                }
+            }
+            start += page_len;
+            if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated list of member item `ratingKey`s inside a Plex collection.
+    pub async fn collection_items(&self, collection_rating_key: &str) -> Result<Vec<String>> {
+        let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let path = format!("/library/collections/{enc_col}/children");
+            let resp = self
+                .send_checked(
+                    &path,
+                    &[
+                        ("X-Plex-Container-Start", start.to_string()),
+                        ("X-Plex-Container-Size", PLEX_COLLECTION_PAGE_SIZE.to_string()),
+                    ],
+                )
+                .await?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| MonarrError::Parse(format!("invalid plex collection items JSON: {e}")))?;
+            let mc = val.get("MediaContainer").unwrap_or(&val);
+            let total_size = mc
+                .get("totalSize")
+                .or_else(|| mc.get("size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let meta = mc
+                .get("Metadata")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if meta.is_empty() {
+                break;
+            }
+            let page_len = meta.len();
+            for m in &meta {
+                if let Some(rk) = json_rating_key(m) {
+                    if !out.contains(&rk) {
+                        out.push(rk);
+                    }
+                }
+            }
+            start += page_len;
+            if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Non-destructively create a Plex collection with `initial_rating_keys` (chunked <= 50/call).
+    pub async fn create_collection(
+        &self,
+        machine_id: &str,
+        section_key: &str,
+        plex_type: u8,
+        title: &str,
+        initial_rating_keys: &[String],
+    ) -> Result<PlexCollectionInfo> {
+        let enc_title = utf8_percent_encode(title, NON_ALPHANUMERIC).to_string();
+        let enc_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
+        let mut chunks = initial_rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
+        let first_batch = chunks.next().unwrap_or(&[]);
+        let mut path = format!(
+            "/library/collections?type={plex_type}&title={enc_title}&smart=0&sectionId={enc_sec}"
+        );
+        if !first_batch.is_empty() {
+            let uri = build_plex_metadata_uri(machine_id, first_batch);
+            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            path.push_str(&format!("&uri={enc_uri}"));
+        }
+        let resp = self
+            .send_method(Method::POST, &path, &[], None)
+            .await?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid create_collection JSON: {e}")))?;
+        let mut info = val
+            .pointer("/MediaContainer/Metadata/0")
+            .and_then(|m| parse_collection_info(m, section_key))
+            .ok_or_else(|| MonarrError::Parse("create_collection response missing Metadata[0]".into()))?;
+        for batch in chunks {
+            self.add_items_to_collection(machine_id, &info.rating_key, batch)
+                .await?;
+        }
+        info.child_count = initial_rating_keys.len() as u64;
+        Ok(info)
+    }
+
+    /// Non-destructively add items to an existing Plex collection in chunks of <= 50 keys.
+    pub async fn add_items_to_collection(
+        &self,
+        machine_id: &str,
+        collection_rating_key: &str,
+        rating_keys: &[String],
+    ) -> Result<usize> {
+        if rating_keys.is_empty() {
+            return Ok(0);
+        }
+        let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
+        let mut added = 0usize;
+        for batch in rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE) {
+            let uri = build_plex_metadata_uri(machine_id, batch);
+            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            let path = format!("/library/collections/{enc_col}/items?uri={enc_uri}");
+            self.send_method(Method::PUT, &path, &[], None).await?;
+            added += batch.len();
+        }
+        Ok(added)
+    }
+
+    /// Remove a single item from a Plex collection without touching other collections on that item.
+    pub async fn remove_item_from_collection(
+        &self,
+        collection_rating_key: &str,
+        item_rating_key: &str,
+    ) -> Result<()> {
+        let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
+        let enc_item = utf8_percent_encode(item_rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/collections/{enc_col}/items/{enc_item}");
+        self.send_method(Method::DELETE, &path, &[], None).await?;
+        Ok(())
+    }
+
+    /// Delete a Kometa-managed Plex collection (e.g. when `delete_if_empty` triggers).
+    pub async fn delete_collection(&self, collection_rating_key: &str) -> Result<()> {
+        let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/collections/{enc_col}");
+        self.send_method(Method::DELETE, &path, &[], None).await?;
+        Ok(())
+    }
+
+    /// Update collection presentation metadata (`summary`, `sort_title`, `collectionMode`, `collectionSort`).
+    pub async fn update_collection_metadata(
+        &self,
+        collection_rating_key: &str,
+        summary: Option<&str>,
+        sort_title: Option<&str>,
+        collection_mode: Option<i32>,
+        collection_sort: Option<i32>,
+    ) -> Result<()> {
+        let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
+        let mut meta_qs = Vec::new();
+        if let Some(s) = summary {
+            meta_qs.push(format!(
+                "summary={}&summary.locked=1",
+                utf8_percent_encode(s, NON_ALPHANUMERIC)
+            ));
+        }
+        if let Some(st) = sort_title {
+            meta_qs.push(format!(
+                "titleSort={}&titleSort.locked=1",
+                utf8_percent_encode(st, NON_ALPHANUMERIC)
+            ));
+        }
+        if !meta_qs.is_empty() {
+            let path = format!("/library/collections/{enc_col}?{}", meta_qs.join("&"));
+            self.send_method(Method::PUT, &path, &[], None).await?;
+        }
+        let mut pref_qs = Vec::new();
+        if let Some(mode) = collection_mode {
+            pref_qs.push(format!("collectionMode={mode}"));
+        }
+        if let Some(sort) = collection_sort {
+            pref_qs.push(format!("collectionSort={sort}"));
+        }
+        if !pref_qs.is_empty() {
+            let path = format!("/library/metadata/{enc_col}/prefs?{}", pref_qs.join("&"));
+            self.send_method(Method::PUT, &path, &[], None).await?;
+        }
+        Ok(())
+    }
+
+    /// Sync labels on a Plex collection (`type=18`).
+    pub async fn sync_collection_labels(
+        &self,
+        section_key: &str,
+        collection_rating_key: &str,
+        labels: &[String],
+    ) -> Result<()> {
+        self.sync_item_labels(section_key, 18, collection_rating_key, labels)
+            .await
+    }
+
+    /// List Plex playlists.
+    pub async fn list_playlists(&self) -> Result<Vec<PlexPlaylistInfo>> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let resp = self
+                .send_checked(
+                    "/playlists",
+                    &[
+                        ("X-Plex-Container-Start", start.to_string()),
+                        ("X-Plex-Container-Size", PLEX_COLLECTION_PAGE_SIZE.to_string()),
+                    ],
+                )
+                .await?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| MonarrError::Parse(format!("invalid plex playlists JSON: {e}")))?;
+            let mc = val.get("MediaContainer").unwrap_or(&val);
+            let total_size = mc
+                .get("totalSize")
+                .or_else(|| mc.get("size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let meta = mc
+                .get("Metadata")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if meta.is_empty() {
+                break;
+            }
+            let page_len = meta.len();
+            for m in &meta {
+                if let Some(info) = parse_playlist_info(m) {
+                    out.push(info);
+                }
+            }
+            start += page_len;
+            if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// List member `ratingKey`s in a Plex playlist.
+    pub async fn playlist_items(&self, playlist_rating_key: &str) -> Result<Vec<String>> {
+        let enc_pl = utf8_percent_encode(playlist_rating_key, NON_ALPHANUMERIC).to_string();
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let path = format!("/playlists/{enc_pl}/items");
+            let resp = self
+                .send_checked(
+                    &path,
+                    &[
+                        ("X-Plex-Container-Start", start.to_string()),
+                        ("X-Plex-Container-Size", PLEX_COLLECTION_PAGE_SIZE.to_string()),
+                    ],
+                )
+                .await?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| MonarrError::Parse(format!("invalid plex playlist items JSON: {e}")))?;
+            let mc = val.get("MediaContainer").unwrap_or(&val);
+            let total_size = mc
+                .get("totalSize")
+                .or_else(|| mc.get("size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let meta = mc
+                .get("Metadata")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if meta.is_empty() {
+                break;
+            }
+            let page_len = meta.len();
+            for m in &meta {
+                if let Some(rk) = json_rating_key(m) {
+                    if !out.contains(&rk) {
+                        out.push(rk);
+                    }
+                }
+            }
+            start += page_len;
+            if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Create a Plex playlist with chunked `initial_rating_keys` (<= 50/call).
+    pub async fn create_playlist(
+        &self,
+        machine_id: &str,
+        title: &str,
+        playlist_type: &str,
+        initial_rating_keys: &[String],
+    ) -> Result<PlexPlaylistInfo> {
+        let enc_title = utf8_percent_encode(title, NON_ALPHANUMERIC).to_string();
+        let enc_type = utf8_percent_encode(playlist_type, NON_ALPHANUMERIC).to_string();
+        let mut chunks = initial_rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
+        let first_batch = chunks.next().unwrap_or(&[]);
+        let mut path = format!("/playlists?type={enc_type}&title={enc_title}&smart=0");
+        if !first_batch.is_empty() {
+            let uri = build_plex_metadata_uri(machine_id, first_batch);
+            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            path.push_str(&format!("&uri={enc_uri}"));
+        }
+        let resp = self.send_method(Method::POST, &path, &[], None).await?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid create_playlist JSON: {e}")))?;
+        let mut info = val
+            .pointer("/MediaContainer/Metadata/0")
+            .and_then(parse_playlist_info)
+            .ok_or_else(|| MonarrError::Parse("create_playlist response missing Metadata[0]".into()))?;
+        for batch in chunks {
+            self.add_items_to_playlist(machine_id, &info.rating_key, batch)
+                .await?;
+        }
+        info.leaf_count = initial_rating_keys.len() as u64;
+        Ok(info)
+    }
+
+    pub async fn add_items_to_playlist(
+        &self,
+        machine_id: &str,
+        playlist_rating_key: &str,
+        rating_keys: &[String],
+    ) -> Result<usize> {
+        if rating_keys.is_empty() {
+            return Ok(0);
+        }
+        let enc_pl = utf8_percent_encode(playlist_rating_key, NON_ALPHANUMERIC).to_string();
+        let mut added = 0usize;
+        for batch in rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE) {
+            let uri = build_plex_metadata_uri(machine_id, batch);
+            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            let path = format!("/playlists/{enc_pl}/items?uri={enc_uri}");
+            self.send_method(Method::PUT, &path, &[], None).await?;
+            added += batch.len();
+        }
+        Ok(added)
+    }
+
+    pub async fn clear_playlist(&self, playlist_rating_key: &str) -> Result<()> {
+        let enc_pl = utf8_percent_encode(playlist_rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/playlists/{enc_pl}/items");
+        self.send_method(Method::DELETE, &path, &[], None).await?;
+        Ok(())
+    }
+
+    pub async fn delete_playlist(&self, playlist_rating_key: &str) -> Result<()> {
+        let enc_pl = utf8_percent_encode(playlist_rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/playlists/{enc_pl}");
+        self.send_method(Method::DELETE, &path, &[], None).await?;
+        Ok(())
+    }
+
+    /// Fetch detailed Plex metadata for a single item (`GET /library/metadata/{rating_key}`).
+    pub async fn get_metadata_detail(&self, rating_key: &str) -> Result<PlexMetadataDetail> {
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}");
+        let resp = self.send_checked(&path, &[]).await?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid metadata detail JSON: {e}")))?;
+        let m = val
+            .pointer("/MediaContainer/Metadata/0")
+            .ok_or_else(|| MonarrError::NotFound(format!("plex metadata '{rating_key}' not found")))?;
+        parse_metadata_detail(m).ok_or_else(|| {
+            MonarrError::Parse(format!("failed to parse metadata detail for '{rating_key}'"))
+        })
+    }
+
+    /// Apply declarative metadata overrides (or mass rating/genre/content-rating updates) to a Plex item.
+    pub async fn update_item_metadata(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        update: &PlexMetadataUpdate,
+    ) -> Result<()> {
+        let enc_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let mut qs = vec![format!("type={plex_type}"), format!("id={enc_rk}")];
+        let lock = if update.lock_fields { "1" } else { "0" };
+        if let Some(ref v) = update.title {
+            qs.push(format!("title.value={}&title.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref v) = update.sort_title {
+            qs.push(format!("titleSort.value={}&titleSort.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref v) = update.original_title {
+            qs.push(format!("originalTitle.value={}&originalTitle.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref v) = update.summary {
+            qs.push(format!("summary.value={}&summary.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref v) = update.tagline {
+            qs.push(format!("tagline.value={}&tagline.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref v) = update.content_rating {
+            qs.push(format!("contentRating.value={}&contentRating.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(v) = update.rating {
+            qs.push(format!("rating.value={v:.1}&rating.locked={lock}"));
+        }
+        if let Some(v) = update.audience_rating {
+            qs.push(format!("audienceRating.value={v:.1}&audienceRating.locked={lock}"));
+        }
+        if let Some(ref v) = update.studio {
+            qs.push(format!("studio.value={}&studio.locked={lock}", utf8_percent_encode(v, NON_ALPHANUMERIC)));
+        }
+        if let Some(ref genres) = update.genres {
+            if genres.is_empty() {
+                qs.push("genre[].tag.tag=".to_string());
+            } else {
+                for (i, g) in genres.iter().enumerate() {
+                    qs.push(format!("genre[{i}].tag.tag={}", utf8_percent_encode(g, NON_ALPHANUMERIC)));
+                }
+            }
+            qs.push(format!("genre.locked={lock}"));
+        }
+        if let Some(ref labels) = update.labels {
+            if labels.is_empty() {
+                qs.push("label[].tag.tag=".to_string());
+            } else {
+                for (i, l) in labels.iter().enumerate() {
+                    qs.push(format!("label[{i}].tag.tag={}", utf8_percent_encode(l, NON_ALPHANUMERIC)));
+                }
+            }
+            qs.push(format!("label.locked={lock}"));
+        }
+        if qs.len() <= 2 {
+            return Ok(());
+        }
+        let path = format!("/library/sections/{enc_sec}/all?{}", qs.join("&"));
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
+    }
+
+    /// Non-destructively add labels to an item by merging with `existing_labels`.
+    pub async fn add_item_labels(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        existing_labels: &[String],
+        add_labels: &[String],
+    ) -> Result<()> {
+        let mut merged = existing_labels.to_vec();
+        for lbl in add_labels {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() && !merged.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                merged.push(trimmed.to_string());
+            }
+        }
+        self.sync_item_labels(section_key, plex_type, rating_key, &merged)
+            .await
+    }
+
+    /// Sync exact label set on a Plex item (`label[i].tag.tag` + `label.locked=1`).
+    pub async fn sync_item_labels(
+        &self,
+        section_key: &str,
+        plex_type: u8,
+        rating_key: &str,
+        labels: &[String],
+    ) -> Result<()> {
+        let update = PlexMetadataUpdate {
+            labels: Some(labels.to_vec()),
+            lock_fields: true,
+            ..Default::default()
+        };
+        self.update_item_metadata(section_key, plex_type, rating_key, &update)
+            .await
+    }
+
+    /// Split merged duplicate media items in Plex (`PUT /library/metadata/{rk}/split`).
+    pub async fn split_duplicates(&self, rating_key: &str) -> Result<()> {
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}/split");
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
+    }
+
+    /// Upload a JPEG/PNG/WebP poster (`POST /library/metadata/{rk}/posters`) and read back
+    /// the resulting active `thumb` path for change-detection.
+    pub async fn upload_poster(
+        &self,
+        rating_key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Option<String>> {
+        if bytes.is_empty() || bytes.len() > MAX_ARTWORK_BYTES {
+            return Err(MonarrError::Parse(
+                "poster upload payload is empty or exceeds 10 MiB limit".into(),
+            ));
+        }
+        let detected_ct = validate_image_magic(&bytes)
+            .ok_or_else(|| MonarrError::Parse("poster upload payload failed image magic check".into()))?;
+        let eff_ct = if content_type.trim().is_empty() {
+            detected_ct
+        } else {
+            content_type.trim()
+        };
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let upload_path = format!("/library/metadata/{enc_rk}/posters");
+        self.send_method(Method::POST, &upload_path, &[], Some((bytes, eff_ct)))
+            .await?;
+
+        let thumb_query = format!("/library/metadata/{enc_rk}?includeFields=thumb");
+        match self.send_checked(&thumb_query, &[]).await {
+            Ok(resp) => {
+                let val: Value = resp.json().await.unwrap_or(Value::Null);
+                let thumb = val
+                    .pointer("/MediaContainer/Metadata/0/thumb")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                Ok(thumb)
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// List available posters for a Plex item (`GET /library/metadata/{rk}/posters`).
+    pub async fn list_posters(&self, rating_key: &str) -> Result<Vec<PlexPosterInfo>> {
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}/posters");
+        let resp = self.send_checked(&path, &[]).await?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("invalid plex posters JSON: {e}")))?;
+        let photos = val
+            .pointer("/MediaContainer/Photo")
+            .or_else(|| val.pointer("/MediaContainer/Metadata"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(photos.iter().filter_map(parse_poster_info).collect())
+    }
+
+    /// Select an existing poster key/URL for a Plex item (`PUT /library/metadata/{rk}/poster`).
+    pub async fn select_poster(&self, rating_key: &str, poster_url: &str) -> Result<()> {
+        let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
+        let enc_url = utf8_percent_encode(poster_url, NON_ALPHANUMERIC).to_string();
+        let path = format!("/library/metadata/{enc_rk}/poster?url={enc_url}");
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
     }
 
     pub async fn open_event_stream(&self) -> Result<Response> {
@@ -766,6 +1477,193 @@ fn parse_history_item(m: &Value) -> Option<PlexHistoryItem> {
             .get("thumb")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
+    })
+}
+
+fn json_rating_key(m: &Value) -> Option<String> {
+    m.get("ratingKey").and_then(|v| {
+        v.as_str()
+            .map(ToOwned::to_owned)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    })
+}
+
+fn build_plex_metadata_uri(machine_id: &str, rating_keys: &[String]) -> String {
+    let enc_mid = utf8_percent_encode(machine_id, NON_ALPHANUMERIC);
+    let keys_csv = rating_keys
+        .iter()
+        .map(|k| utf8_percent_encode(k, NON_ALPHANUMERIC).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("server://{enc_mid}/com.plexapp.plugins.library/library/metadata/{keys_csv}")
+}
+
+fn extract_tag_titles(m: &Value, key: &str) -> Vec<String> {
+    m.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("tag").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_collection_info(m: &Value, section_key: &str) -> Option<PlexCollectionInfo> {
+    let rating_key = json_rating_key(m)?;
+    let title = m.get("title").and_then(Value::as_str)?.to_string();
+    let smart = m
+        .get("smart")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+        .unwrap_or(false);
+    let child_count = m
+        .get("childCount")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    let collection_mode = m
+        .get("collectionMode")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|n| i32::try_from(n).ok());
+    let collection_sort = m
+        .get("collectionSort")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|n| i32::try_from(n).ok());
+    Some(PlexCollectionInfo {
+        rating_key,
+        title,
+        section_key: m
+            .get("librarySectionID")
+            .and_then(|v| {
+                v.as_str()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| section_key.to_string()),
+        smart,
+        child_count,
+        summary: m
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        title_sort: m
+            .get("titleSort")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        collection_mode,
+        collection_sort,
+        thumb_path: m
+            .get("thumb")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        labels: extract_tag_titles(m, "Label"),
+    })
+}
+
+fn parse_playlist_info(m: &Value) -> Option<PlexPlaylistInfo> {
+    let rating_key = json_rating_key(m)?;
+    let title = m.get("title").and_then(Value::as_str)?.to_string();
+    let playlist_type = m
+        .get("playlistType")
+        .and_then(Value::as_str)
+        .unwrap_or("video")
+        .to_string();
+    let smart = m
+        .get("smart")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+        .unwrap_or(false);
+    let leaf_count = m
+        .get("leafCount")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    Some(PlexPlaylistInfo {
+        rating_key,
+        title,
+        playlist_type,
+        smart,
+        leaf_count,
+        summary: m
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        thumb_path: m
+            .get("thumb")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn parse_poster_info(m: &Value) -> Option<PlexPosterInfo> {
+    let key = m.get("key").and_then(Value::as_str)?.to_string();
+    let rating_key = m
+        .get("ratingKey")
+        .and_then(Value::as_str)
+        .unwrap_or(&key)
+        .to_string();
+    let selected = m
+        .get("selected")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+        .unwrap_or(false);
+    Some(PlexPosterInfo {
+        key,
+        rating_key,
+        selected,
+        thumb: m
+            .get("thumb")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        provider: m
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn parse_metadata_detail(m: &Value) -> Option<PlexMetadataDetail> {
+    let rating_key = json_rating_key(m)?;
+    let title = m.get("title").and_then(Value::as_str)?.to_string();
+    Some(PlexMetadataDetail {
+        rating_key,
+        title,
+        sort_title: m
+            .get("titleSort")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        original_title: m
+            .get("originalTitle")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        summary: m
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        tagline: m
+            .get("tagline")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        content_rating: m
+            .get("contentRating")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        rating: m.get("rating").and_then(Value::as_f64),
+        audience_rating: m.get("audienceRating").and_then(Value::as_f64),
+        studio: m
+            .get("studio")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        thumb_path: m
+            .get("thumb")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        art_path: m
+            .get("art")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        labels: extract_tag_titles(m, "Label"),
+        genres: extract_tag_titles(m, "Genre"),
+        collections: extract_tag_titles(m, "Collection"),
     })
 }
 

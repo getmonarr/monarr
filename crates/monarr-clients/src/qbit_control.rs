@@ -55,6 +55,10 @@ struct QbitRawTorrentFlags {
     super_seeding: bool,
     #[serde(default)]
     auto_tmm: bool,
+    #[serde(default)]
+    last_activity: i64,
+    #[serde(default)]
+    time_active: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -234,7 +238,7 @@ impl QbittorrentBackend {
     ) -> Result<TransferDetailView> {
         self.ensure_auth().await?;
         let (raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
-        let mut info = Self::to_transfer_info(raw_info);
+        let mut info = Self::to_transfer_info(raw_info.clone());
 
         if let Ok(files_body) = self
             .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={info_hash}"))
@@ -251,10 +255,8 @@ impl QbittorrentBackend {
                         verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round()
                             as u64,
                         progress: f.progress,
-                        priority: f
-                            .priority
-                            .and_then(monarr_core::TransferFilePriority::from_u8)
-                            .unwrap_or_default(),
+                        priority: TransferFilePriority::from_u8(f.priority)
+                            .unwrap_or(TransferFilePriority::Normal),
                     })
                     .collect();
                 if !files.is_empty() {
@@ -330,16 +332,30 @@ impl QbittorrentBackend {
             info.seed_time_secs = props.seeding_time;
         }
 
-        let ratio_limit = if flags.ratio_limit >= 0.0 {
+        let ratio_limit = if flags.ratio_limit >= -1.0 {
             Some(flags.ratio_limit)
         } else {
             None
         };
-        let seeding_time_limit_mins = if flags.seeding_time_limit >= 0 {
+        let seeding_time_limit_mins = if flags.seeding_time_limit >= -1 {
             Some(flags.seeding_time_limit)
         } else {
             None
         };
+        let inactive_seeding_time_limit_mins = if flags.inactive_seeding_time_limit >= -1 {
+            Some(flags.inactive_seeding_time_limit)
+        } else {
+            None
+        };
+        let last_activity_at = (flags.last_activity > 0)
+            .then(|| chrono::DateTime::from_timestamp(flags.last_activity, 0))
+            .flatten();
+        let content_path = if raw_info.content_path.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(&raw_info.content_path))
+        };
+        let info_hash_v2 = raw_info.infohash_v2.clone();
 
         Ok(TransferDetailView {
             info,
@@ -354,6 +370,12 @@ impl QbittorrentBackend {
             first_last_piece_prio: flags.f_l_piece_prio,
             super_seeding: flags.super_seeding,
             auto_tmm: flags.auto_tmm,
+            inactive_seeding_time_limit_mins,
+            inactive_seeding_secs: flags.time_active,
+            last_activity_at,
+            queue_position: None,
+            content_path,
+            info_hash_v2,
         })
     }
 
@@ -812,6 +834,121 @@ impl QbittorrentBackend {
         let mut guard = self.globe_peers_cache.lock().await;
         *guard = Some((std::time::Instant::now(), out.clone()));
         Ok(out)
+    }
+
+    pub async fn disable_default_share_limits_impl(&self) -> Result<()> {
+        if self.cfg().read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; mutation refused".into(),
+            ));
+        }
+        self.ensure_auth().await?;
+        let prefs = serde_json::json!({
+            "max_ratio_enabled": false,
+            "max_seeding_time_enabled": false,
+            "max_inactive_seeding_time_enabled": false,
+        })
+        .to_string();
+        self.post_form_with_retry_checked(
+            "/api/v2/app/setPreferences",
+            &[("json", prefs.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn create_category(&self, category: &str, save_path: &str) -> Result<()> {
+        self.ensure_auth().await?;
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/createCategory",
+            &[("category", category), ("savePath", save_path)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn edit_category(&self, category: &str, save_path: &str) -> Result<()> {
+        self.ensure_auth().await?;
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/editCategory",
+            &[("category", category), ("savePath", save_path)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn remove_categories(&self, categories: &[String]) -> Result<()> {
+        self.ensure_auth().await?;
+        let joined = categories.join("\n");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/removeCategories",
+            &[("categories", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn create_tags(&self, tags: &[String]) -> Result<()> {
+        self.ensure_auth().await?;
+        let joined = tags.join(",");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/createTags",
+            &[("tags", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn delete_tags(&self, tags: &[String]) -> Result<()> {
+        self.ensure_auth().await?;
+        let joined = tags.join(",");
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/deleteTags",
+            &[("tags", joined.as_str())],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn rename_file(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.ensure_hash_mutation_allowed(hash).await?;
+        self.ensure_auth().await?;
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/renameFile",
+            &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn rename_folder(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        self.ensure_hash_mutation_allowed(hash).await?;
+        self.ensure_auth().await?;
+        self.post_form_with_retry_checked(
+            "/api/v2/torrents/renameFolder",
+            &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn set_queue_priority(&self, hash: &str, op: &str) -> Result<()> {
+        self.ensure_hash_mutation_allowed(hash).await?;
+        self.ensure_auth().await?;
+        let path = match op {
+            "top" | "topPrio" => "/api/v2/torrents/topPrio",
+            "bottom" | "bottomPrio" => "/api/v2/torrents/bottomPrio",
+            "increase" | "increasePrio" => "/api/v2/torrents/increasePrio",
+            "decrease" | "decreasePrio" => "/api/v2/torrents/decreasePrio",
+            _ => {
+                return Err(MonarrError::Config(format!(
+                    "invalid qBittorrent queue priority op '{op}'"
+                )))
+            }
+        };
+        self.post_form_with_retry_checked(path, &[("hashes", hash)])
+            .await
+            .map(|_| ())
     }
 }
 
