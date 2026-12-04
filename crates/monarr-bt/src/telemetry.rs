@@ -408,13 +408,17 @@ pub struct BtEngineTelemetry {
     pub torrents: Vec<BtTorrentTelemetry>,
 }
 
+#[cfg(target_os = "linux")]
+fn read_linux_proc_statm_rss() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(rss_pages.saturating_mul(4096))
+}
+
 pub fn read_process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            let rss_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-            return Some(rss_pages.saturating_mul(4096));
-        }
+    if let Some(rss) = read_linux_proc_statm_rss() {
+        return Some(rss);
     }
     let pid = std::process::id().to_string();
     let out = std::process::Command::new("ps")
@@ -429,6 +433,19 @@ pub fn read_process_rss_bytes() -> Option<u64> {
         .parse::<u64>()
         .ok()?;
     Some(kb.saturating_mul(1024))
+}
+
+/// Async RSS lookup that preserves the Linux `/proc/self/statm` fast path and runs
+/// the blocking `ps` subprocess on `tokio::task::spawn_blocking` on non-Linux hosts.
+pub async fn read_process_rss_bytes_async() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if let Some(rss) = read_linux_proc_statm_rss() {
+        return Some(rss);
+    }
+    tokio::task::spawn_blocking(read_process_rss_bytes)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub fn check_resume_file_permissions(resume_dir: &Path) -> bool {

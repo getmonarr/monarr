@@ -5,7 +5,58 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+fn has_windows_drive_prefix(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+pub(crate) fn validate_path_component(seg: &str, field: &str) -> Result<()> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('\0')
+        || seg.contains('/')
+        || seg.contains('\\')
+        || has_windows_drive_prefix(seg)
+    {
+        return Err(MonarrError::Policy(format!(
+            "unsafe path segment '{seg}' in torrent {field}"
+        )));
+    }
+    let mut comps = Path::new(seg).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(MonarrError::Policy(format!(
+            "unsafe path segment '{seg}' in torrent {field}"
+        ))),
+    }
+}
+
+fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_str()?;
+                if validate_path_component(s, "relative_path").is_err() {
+                    return None;
+                }
+                clean.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetainfoFile {
@@ -58,6 +109,7 @@ impl TorrentMetainfo {
             .and_then(BencodeValue::as_str)
             .ok_or_else(|| MonarrError::Parse("torrent info missing UTF-8 'name'".into()))?
             .to_string();
+        validate_path_component(&name, "name")?;
         let piece_length = info
             .dict_get("piece length")
             .and_then(BencodeValue::as_int)
@@ -97,16 +149,15 @@ impl TorrentMetainfo {
                     .dict_get("path")
                     .and_then(BencodeValue::as_list)
                     .ok_or_else(|| MonarrError::Parse("missing file path list".into()))?;
+                if path_parts.is_empty() {
+                    return Err(MonarrError::Parse("empty file path list".into()));
+                }
                 let mut rel = PathBuf::new();
                 for part in path_parts {
                     let seg = part
                         .as_str()
                         .ok_or_else(|| MonarrError::Parse("non-utf8 path segment".into()))?;
-                    if seg == ".." || seg == "/" || seg.contains('\0') {
-                        return Err(MonarrError::Policy(format!(
-                            "unsafe path traversal segment '{seg}' in torrent metainfo"
-                        )));
-                    }
+                    validate_path_component(seg, "file path")?;
                     rel.push(seg);
                 }
                 out.push(MetainfoFile {
@@ -212,16 +263,31 @@ impl TorrentMetainfo {
 
     /// Resolve file paths relative to `save_root` (accounting for single-file vs multi-file root dir).
     pub fn resolved_file_paths(&self, save_root: &Path) -> Vec<(PathBuf, u64)> {
+        if validate_path_component(&self.name, "name").is_err() {
+            return Vec::new();
+        }
         if self.is_single_file {
+            if self.files.is_empty() {
+                return vec![(save_root.join(&self.name), self.total_size)];
+            }
             self.files
                 .iter()
-                .map(|f| (save_root.join(&f.relative_path), f.length))
+                .filter_map(|f| {
+                    let safe_rel = sanitize_relative_path(&f.relative_path)?;
+                    if safe_rel.components().count() != 1 {
+                        return None;
+                    }
+                    Some((save_root.join(safe_rel), f.length))
+                })
                 .collect()
         } else {
             let base = save_root.join(&self.name);
             self.files
                 .iter()
-                .map(|f| (base.join(&f.relative_path), f.length))
+                .filter_map(|f| {
+                    let safe_rel = sanitize_relative_path(&f.relative_path)?;
+                    Some((base.join(safe_rel), f.length))
+                })
                 .collect()
         }
     }
@@ -290,5 +356,178 @@ impl TorrentMetainfo {
             }
         }
         Ok((verified, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn encode_single_file_torrent(name: &[u8]) -> Vec<u8> {
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.to_vec()));
+        info.insert(b"length".to_vec(), BencodeValue::Int(1024));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        BencodeValue::Dict(root).encode()
+    }
+
+    fn encode_multi_file_torrent(name: &[u8], path_parts: Vec<&[u8]>) -> Vec<u8> {
+        let mut file_entry = BTreeMap::new();
+        file_entry.insert(b"length".to_vec(), BencodeValue::Int(1024));
+        file_entry.insert(
+            b"path".to_vec(),
+            BencodeValue::List(
+                path_parts
+                    .into_iter()
+                    .map(|p| BencodeValue::Bytes(p.to_vec()))
+                    .collect(),
+            ),
+        );
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.to_vec()));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(file_entry)]),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        BencodeValue::Dict(root).encode()
+    }
+
+    #[test]
+    fn from_bytes_rejects_path_traversal_and_unsafe_components() {
+        for bad_name in [
+            b"../evil".as_slice(),
+            b"/etc/passwd",
+            b"..",
+            b".",
+            b"",
+            b"a/b",
+            b"a\\evil",
+            b"C:evil",
+            b"bad\0name",
+        ] {
+            let raw = encode_single_file_torrent(bad_name);
+            assert!(
+                TorrentMetainfo::from_bytes(&raw).is_err(),
+                "expected rejection for single-file name {:?}",
+                String::from_utf8_lossy(bad_name)
+            );
+        }
+
+        for bad_parts in [
+            vec![b"a/../../evil".as_slice()],
+            vec![b"a".as_slice(), b"..".as_slice(), b"evil".as_slice()],
+            vec![b"a\\evil".as_slice()],
+            vec![b"C:evil".as_slice()],
+            vec![b"C:".as_slice()],
+            vec![b"/etc".as_slice(), b"passwd".as_slice()],
+            vec![b".".as_slice()],
+            vec![b"".as_slice()],
+            vec![b"bad\0seg".as_slice()],
+            vec![],
+        ] {
+            let raw = encode_multi_file_torrent(b"Valid.Release", bad_parts.clone());
+            assert!(
+                TorrentMetainfo::from_bytes(&raw).is_err(),
+                "expected rejection for multi-file path {:?}",
+                bad_parts
+            );
+        }
+
+        let bad_dir_multi = encode_multi_file_torrent(b"../evil", vec![b"file.mkv"]);
+        assert!(TorrentMetainfo::from_bytes(&bad_dir_multi).is_err());
+    }
+
+    #[test]
+    fn resolved_file_paths_sanitizes_single_and_multi_file_layouts() {
+        let save_root = Path::new("/data/downloads");
+        let base_meta = TorrentMetainfo {
+            info_hash_v1: [0u8; 20],
+            info_hash_v1_hex: "00".repeat(20),
+            info_hash_v2_hex: None,
+            name: "Safe.Release".to_string(),
+            piece_length: 16384,
+            pieces_v1: vec![],
+            files: vec![],
+            total_size: 2048,
+            is_single_file: true,
+            is_private: true,
+            announce: None,
+            announce_list: vec![],
+            source: None,
+            comment: None,
+            created_by: None,
+        };
+
+        // Single-file with empty files vec falls back to save_root.join(safe_name).
+        assert_eq!(
+            base_meta.resolved_file_paths(save_root),
+            vec![(save_root.join("Safe.Release"), 2048)]
+        );
+
+        // Multi-file valid nested relative path resolves to save_root/name/rel.
+        let mut multi_valid = base_meta.clone();
+        multi_valid.is_single_file = false;
+        multi_valid.files = vec![MetainfoFile {
+            relative_path: PathBuf::from("Season 01").join("ep01.mkv"),
+            length: 2048,
+        }];
+        assert_eq!(
+            multi_valid.resolved_file_paths(save_root),
+            vec![(
+                save_root
+                    .join("Safe.Release")
+                    .join("Season 01")
+                    .join("ep01.mkv"),
+                2048
+            )]
+        );
+
+        // Malicious directly-constructed structs must never escape save_root.
+        for bad_name in ["../evil", "/etc/passwd", "a\\b", "C:evil", ".", "..", ""] {
+            let mut m = base_meta.clone();
+            m.name = bad_name.to_string();
+            assert!(
+                m.resolved_file_paths(save_root).is_empty(),
+                "expected empty resolved paths for unsafe single-file name '{bad_name}'"
+            );
+            m.is_single_file = false;
+            m.files = vec![MetainfoFile {
+                relative_path: PathBuf::from("ok.mkv"),
+                length: 100,
+            }];
+            assert!(
+                m.resolved_file_paths(save_root).is_empty(),
+                "expected empty resolved paths for unsafe multi-file name '{bad_name}'"
+            );
+        }
+
+        for bad_rel in [
+            "a/../../evil",
+            "/etc/passwd",
+            "a\\..\\evil",
+            "C:evil",
+            "..",
+            ".",
+            "",
+        ] {
+            let mut m = base_meta.clone();
+            m.is_single_file = false;
+            m.files = vec![MetainfoFile {
+                relative_path: PathBuf::from(bad_rel),
+                length: 100,
+            }];
+            assert!(
+                m.resolved_file_paths(save_root).is_empty(),
+                "expected empty resolved paths for unsafe relative path '{bad_rel}'"
+            );
+        }
     }
 }

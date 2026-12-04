@@ -14,6 +14,7 @@ use monarr_storage::StorageEngine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -73,6 +74,54 @@ pub struct BtnHashScanReport {
     pub hits: Vec<BtnHashLookupHit>,
 }
 
+const MAX_TORRENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_synthetic_irc_announce_url(url: &str) -> bool {
+    let trimmed = url.trim_start();
+    trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("irc://")
+}
+
+fn extract_irc_tracker_domain(url: &str) -> String {
+    let trimmed = url.trim_start();
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("irc://") {
+        if let Some(host) = trimmed[6..].split('/').next().map(str::trim) {
+            if !host.is_empty() {
+                return host.to_ascii_lowercase();
+            }
+        }
+    }
+    "unknown-tracker".to_string()
+}
+
+async fn read_torrent_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(MonarrError::Parse(format!(
+                "candidate torrent exceeds {max_bytes} bytes limit"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(format!("crossseed read body: {e}")))?
+    {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Parse(format!(
+                "candidate torrent exceeds {max_bytes} bytes limit"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
     domain.is_some_and(|d| {
         let dl = d.trim().to_ascii_lowercase();
@@ -105,6 +154,7 @@ impl CrossSeedEngine {
         let http = Client::builder()
             .user_agent("Monarr/0.1.0")
             .timeout(Duration::from_secs(15))
+            .no_proxy()
             .build()
             .unwrap_or_default();
         Self {
@@ -279,14 +329,29 @@ impl CrossSeedEngine {
         self.lookup_btn_hashes(&hashes).await
     }
 
-    /// Fetch candidate `.torrent` bytes from an announce URL (capped at 10 MiB) and
+    /// Fetch candidate `.torrent` bytes from an announce URL (capped at 8 MiB) and
     /// run in-process inode/piece matching and hardlink injection.
     pub async fn handle_announce_url(
         &self,
         download_url: &str,
         dry_run: bool,
     ) -> Result<CrossSeedMatchReport> {
-        const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
+        if is_synthetic_irc_announce_url(download_url) {
+            return Ok(CrossSeedMatchReport {
+                candidate_info_hash: String::new(),
+                candidate_name: String::new(),
+                tracker_domain: extract_irc_tracker_domain(download_url),
+                matched_files: 0,
+                total_files: 0,
+                partial_match: false,
+                missing_bytes: 0,
+                piece_verified: false,
+                injected: false,
+                link_root: None,
+                reason: "skipping synthetic irc:// announce URL (requires HTTP/HTTPS .torrent download URL)"
+                    .into(),
+            });
+        }
         let safe_url = redact_url_secrets(download_url);
         let resp = self.http.get(download_url).send().await.map_err(|e| {
             MonarrError::Network(format!(
@@ -300,15 +365,7 @@ impl CrossSeedEngine {
                 resp.status()
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MonarrError::Network(format!("crossseed read body: {e}")))?;
-        if bytes.len() > MAX_TORRENT_BYTES {
-            return Err(MonarrError::Parse(format!(
-                "candidate torrent exceeds {MAX_TORRENT_BYTES} bytes limit"
-            )));
-        }
+        let bytes = read_torrent_body_capped(resp, MAX_TORRENT_BYTES).await?;
         self.try_match_and_inject(&bytes, dry_run).await
     }
 
@@ -369,14 +426,31 @@ impl CrossSeedEngine {
             });
         }
 
+        let mut unique_sizes: Vec<u64> = Vec::new();
+        let mut seen_sizes: HashSet<u64> = HashSet::new();
+        for mf in &meta.files {
+            if seen_sizes.insert(mf.length) {
+                unique_sizes.push(mf.length);
+            }
+        }
+        let mut candidates_by_size: HashMap<u64, Vec<InodeRecord>> =
+            HashMap::with_capacity(unique_sizes.len());
+        for size in unique_sizes {
+            let candidates = self.db.find_inodes_by_size(size).await?;
+            candidates_by_size.insert(size, candidates);
+        }
+
         let mut matched_paths: Vec<Option<PathBuf>> = Vec::with_capacity(total_files);
         let mut matched_count: usize = 0;
         let mut missing_bytes: u64 = 0;
         let mut source_hash_opt: Option<String> = None;
 
         for mf in &meta.files {
-            let candidates = self.db.find_inodes_by_size(mf.length).await?;
-            let chosen = pick_best_inode_match(&mf.relative_path, &candidates);
+            let candidates = candidates_by_size
+                .get(&mf.length)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let chosen = pick_best_inode_match(&mf.relative_path, candidates);
             match chosen {
                 Some(rec) => {
                     if source_hash_opt.is_none() {
@@ -457,7 +531,14 @@ impl CrossSeedEngine {
         let piece_verified = if self.cfg.verify_pieces_before_inject && !meta.pieces_v1.is_empty() {
             if !is_partial {
                 let concrete: Vec<PathBuf> = matched_paths.iter().flatten().cloned().collect();
-                let (ok_pieces, total_pieces) = meta.verify_pieces_against_paths(&concrete)?;
+                let meta_c = meta.clone();
+                let (ok_pieces, total_pieces) = tokio::task::spawn_blocking(move || {
+                    meta_c.verify_pieces_against_paths(&concrete)
+                })
+                .await
+                .map_err(|e| {
+                    MonarrError::Internal(format!("piece verification task failed: {e}"))
+                })??;
                 if ok_pieces != total_pieces {
                     return Ok(CrossSeedMatchReport {
                         candidate_info_hash: meta.info_hash_v1_hex,
@@ -477,7 +558,15 @@ impl CrossSeedEngine {
                 }
                 true
             } else {
-                let (ok_pieces, checked_pieces) = verify_partial_pieces(&meta, &matched_paths)?;
+                let meta_c = meta.clone();
+                let matched_c = matched_paths.clone();
+                let (ok_pieces, checked_pieces) = tokio::task::spawn_blocking(move || {
+                    verify_partial_pieces(&meta_c, &matched_c)
+                })
+                .await
+                .map_err(|e| {
+                    MonarrError::Internal(format!("partial piece verification task failed: {e}"))
+                })??;
                 if checked_pieces == 0 || ok_pieces != checked_pieces {
                     return Ok(CrossSeedMatchReport {
                         candidate_info_hash: meta.info_hash_v1_hex,
@@ -680,8 +769,12 @@ fn verify_partial_pieces(
         }
 
         let mut hasher = Sha1::new();
+        let mut incomplete_span = false;
         for (f_start, f_end, path_opt) in overlapping {
-            let path = path_opt.expect("checked non-none above");
+            let Some(path) = path_opt else {
+                incomplete_span = true;
+                break;
+            };
             let o_start = p_start.max(*f_start);
             let o_end = p_end.min(*f_end);
             let mut f = File::open(path)?;
@@ -693,6 +786,9 @@ fn verify_partial_pieces(
                 hasher.update(&buf[..to_read]);
                 remaining -= to_read;
             }
+        }
+        if incomplete_span {
+            continue;
         }
 
         checked += 1;
@@ -757,6 +853,10 @@ impl Module for CrossSeedEngine {
                         }
                         Ok(MonarrEvent::ReleaseAnnounced { download_url, title, .. }) => {
                             if self.cfg.enabled_on_announce {
+                                if is_synthetic_irc_announce_url(&download_url) {
+                                    debug!(title = %title, url = %redact_url_secrets(&download_url), "skipping synthetic irc:// announce URL in cross-seed");
+                                    continue;
+                                }
                                 debug!(title = %title, url = %redact_url_secrets(&download_url), "evaluating announced release for cross-seed");
                                 if let Err(e) = self.handle_announce_url(&download_url, false).await {
                                     warn!(title = %title, error = %redact_url_secrets(&e.to_string()), "announce-triggered cross-seed failed");
@@ -1560,5 +1660,217 @@ mod tests {
         assert!(!report_json.contains("leak_a"));
         assert!(!report_json.contains("leak_b"));
         assert!(!report_json.contains("DownloadURL"));
+    }
+
+    #[tokio::test]
+    async fn handle_announce_url_and_run_skip_synthetic_irc_urls_cleanly() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let xseed = CrossSeedEngine::new(
+            CrossSeedConfig {
+                enabled_on_announce: true,
+                link_dir: dir.path().join("xseed"),
+                ..Default::default()
+            },
+            db,
+            storage,
+            router,
+            events.clone(),
+        );
+
+        let rep = xseed
+            .handle_announce_url("irc://btn/torrent/445566", false)
+            .await
+            .unwrap();
+        assert!(!rep.injected);
+        assert_eq!(rep.tracker_domain, "btn");
+        assert!(rep.reason.contains("irc://"));
+
+        let cancel = CancellationToken::new();
+        let xseed_run = xseed.clone();
+        let cancel_run = cancel.clone();
+        let handle = tokio::spawn(async move { xseed_run.run(cancel_run).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        events.publish(MonarrEvent::ReleaseAnnounced {
+            source: "racer:irc".into(),
+            tracker: "ptp".into(),
+            title: "Some.Movie.2024.1080p".into(),
+            download_url: "IRC://ptp/announce".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: false,
+            at: Utc::now(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_announce_url_enforces_streaming_torrent_size_cap() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let xseed = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                ..Default::default()
+            },
+            db,
+            storage,
+            router,
+            events,
+        );
+
+        let app = Router::new().route(
+            "/oversized.torrent",
+            get(|| async { vec![b'd'; MAX_TORRENT_BYTES + 1] }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunked_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await;
+                let chunk_len = 1024 * 1024;
+                let chunk = vec![b'e'; chunk_len];
+                let header = format!("{chunk_len:x}\r\n");
+                for _ in 0..9 {
+                    if sock.write_all(header.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let err1 = xseed
+            .handle_announce_url(&format!("http://{addr}/oversized.torrent"), false)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains(&MAX_TORRENT_BYTES.to_string()));
+
+        let err2 = xseed
+            .handle_announce_url(
+                &format!("http://{chunked_addr}/chunked-oversized.torrent"),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains(&MAX_TORRENT_BYTES.to_string()));
+    }
+
+    #[tokio::test]
+    async fn deduplicated_size_matching_and_spawn_blocking_piece_verification_handles_same_size_files(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let orig_dir = dir.path().join("downloads/tracker-a");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        let p1 = vec![0x11u8; 16_384];
+        let p2 = vec![0x22u8; 16_384];
+        let p3 = vec![0x33u8; 16_384];
+        std::fs::write(orig_dir.join("ep01.mkv"), &p1).unwrap();
+        std::fs::write(orig_dir.join("ep02.mkv"), &p2).unwrap();
+        std::fs::write(orig_dir.join("ep03.mkv"), &p3).unwrap();
+        storage.scan_root(&orig_dir, true).await.unwrap();
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&p1);
+        combined.extend_from_slice(&p2);
+        combined.extend_from_slice(&p3);
+        let mut pieces = Vec::new();
+        for chunk in combined.chunks(16_384) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+
+        let files = ["ep01.mkv", "ep02.mkv", "ep03.mkv"]
+            .into_iter()
+            .map(|name| {
+                BencodeValue::Dict(BTreeMap::from([
+                    (b"length".to_vec(), BencodeValue::Int(16_384)),
+                    (
+                        b"path".to_vec(),
+                        BencodeValue::List(vec![BencodeValue::Bytes(name.as_bytes().to_vec())]),
+                    ),
+                ]))
+            })
+            .collect();
+
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"Show.S01".to_vec()));
+        info.insert(b"files".to_vec(), BencodeValue::List(files));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"http://127.0.0.1:9/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let candidate_bytes = BencodeValue::Dict(root).encode();
+
+        let bt = NativeBtEngine::new(
+            BtNativeConfig {
+                download_dir: dir.path().join("bt-dl"),
+                resume_dir: dir.path().join("bt-resume"),
+                announce_timeout_secs: 1,
+                ..Default::default()
+            },
+            db.clone(),
+            storage.clone(),
+            events.clone(),
+        )
+        .unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(Arc::new(bt)).await;
+
+        let xseed = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("cross-seeds"),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                ..Default::default()
+            },
+            db,
+            storage,
+            router.clone(),
+            events,
+        );
+
+        let report = xseed
+            .try_match_and_inject(&candidate_bytes, false)
+            .await
+            .unwrap();
+        assert!(report.piece_verified);
+        assert!(report.injected);
+        assert_eq!(report.matched_files, 3);
+        assert_eq!(report.total_files, 3);
     }
 }
