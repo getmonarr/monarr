@@ -1338,6 +1338,7 @@ name = "monarr-arr"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "argon2",
  "async-trait",
  "base64 0.22.1",
  "chrono",

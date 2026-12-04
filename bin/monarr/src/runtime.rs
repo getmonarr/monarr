@@ -1044,8 +1044,16 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "retention")]
-        let maintainerr =
-            RetentionEngine::new(cfg.arr.retention.clone(), db.clone(), events.clone());
+        let maintainerr = {
+            let eng = RetentionEngine::new(cfg.arr.retention.clone(), db.clone(), events.clone());
+            #[cfg(feature = "guardian")]
+            let eng = eng.with_safety_checker(Arc::new(RuntimeRetentionSafetyChecker {
+                guardian: guardian.clone(),
+                db: db.clone(),
+                transfers: transfers.clone(),
+            }));
+            eng
+        };
         #[cfg(feature = "retention")]
         registry
             .register(
@@ -1239,6 +1247,9 @@ impl MonarrRuntime {
                     Arc::new(monarr_mediaserver::PodnapisiProvider::new(
                         http_pool.clone(),
                     )),
+                    Arc::new(monarr_mediaserver::providers::GestdownProvider::new(
+                        http_pool.clone(),
+                    )),
                 ];
                 let sync_eng = monarr_mediaserver::SubtitleSyncEngine::new(
                     admission.clone(),
@@ -1254,7 +1265,10 @@ impl MonarrRuntime {
                     &cfg.arr.feeds.ffmpeg_bin,
                 );
                 worker.register_handler(Arc::new(sub_handler));
+                bazarr.set_wakeup_notify(worker.wakeup_handle());
             }
+            #[cfg(feature = "collections")]
+            kometa.set_wakeup_notify(worker.wakeup_handle());
             #[cfg(all(feature = "collections", feature = "plex"))]
             {
                 let kh = KometaPostProcessHandler {
@@ -5069,7 +5083,7 @@ impl ControlPlane for MonarrRuntime {
                     return serde_json::to_value(rep)
                         .map_err(|e| MonarrError::Internal(e.to_string()));
                 }
-                "decline_with_reason" => {
+                "decline_with_reason" | "decline_request" => {
                     self.ensure_mutations_allowed("decline_request").await?;
                     let id = req
                         .get("request_id")
@@ -10960,6 +10974,9 @@ impl ControlPlane for MonarrRuntime {
             Arc::new(monarr_mediaserver::PodnapisiProvider::new(
                 self.http_pool.clone(),
             )),
+            Arc::new(monarr_mediaserver::providers::GestdownProvider::new(
+                self.http_pool.clone(),
+            )),
         ];
         let hash_res = monarr_mediaserver::compute_opensubtitles_moviehash(&mf.path).ok();
         let mut all_candidates = Vec::new();
@@ -13597,6 +13614,45 @@ impl monarr_arr::postops::kometa::sync::PlexCollectionTransport for RuntimePlexC
     }
 }
 
+#[cfg(all(feature = "retention", feature = "guardian"))]
+struct RuntimeRetentionSafetyChecker {
+    guardian: GuardianEngine,
+    db: Database,
+    transfers: TransferRouter,
+}
+
+#[cfg(all(feature = "retention", feature = "guardian"))]
+#[async_trait]
+impl monarr_arr::ops::maintainerr::RetentionSafetyChecker for RuntimeRetentionSafetyChecker {
+    async fn is_hnr_protected(&self, catalog_item_id: &str) -> Result<bool> {
+        let bindings = self
+            .db
+            .list_transfer_bindings_for_item(catalog_item_id)
+            .await?;
+        if bindings.is_empty() {
+            return Ok(false);
+        }
+        let Ok(transfers) = self.transfers.list_transfers().await else {
+            return Ok(bindings.iter().any(|b| b.hnr_protected));
+        };
+        let now = chrono::Utc::now();
+        for b in &bindings {
+            if b.hnr_protected {
+                return Ok(true);
+            }
+            if let Some(tr) = transfers
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&b.info_hash))
+            {
+                if !self.guardian.is_hnr_satisfied(tr, now) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(all(feature = "mediaserver", feature = "collections", feature = "plex"))]
 struct KometaPostProcessHandler {
     kometa: CollectionsEngine,
@@ -14953,6 +15009,9 @@ impl MonarrRuntime {
                     .with_api_key(subdl_key),
             ),
             "podnapisi" => Arc::new(monarr_mediaserver::PodnapisiProvider::new(
+                self.http_pool.clone(),
+            )),
+            "gestdown" => Arc::new(monarr_mediaserver::providers::GestdownProvider::new(
                 self.http_pool.clone(),
             )),
             other => {
