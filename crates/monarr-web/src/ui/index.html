@@ -69,7 +69,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <button id="scale-reset-btn" class="header-icon-btn" type="button" onclick="resetUiScale()" title="Reset UI scale to 100%"><span id="ui-scale-label">100%</span></button>
 <button id="scale-inc-btn" class="header-icon-btn" type="button" onclick="stepUiScale(1)" title="Increase UI scale">A+</button>
 </div>
-<button id="theme-toggle-btn" class="header-icon-btn" type="button" onclick="toggleTheme()" title="Switch Sonarr Dark / Light mode">
+<button id="theme-toggle-btn" class="header-icon-btn" type="button" onclick="toggleTheme()" title="Switch Dark / Light theme">
 <span id="theme-toggle-label">Light</span>
 </button>
 <button id="refresh-btn" class="header-icon-btn" type="button" onclick="refreshActiveTab(true)">Refresh</button>
@@ -280,8 +280,8 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
 </div>
 <div class="tb-group">
-<input id="tv-search" type="text" placeholder="Filter series..." oninput="onTvFilterChange()" style="width:190px;" />
-<select id="tv-monitored-filter" onchange="onTvFilterChange()">
+<input id="tv-search" type="text" placeholder="Filter series..." aria-label="Filter TV series" oninput="onTvFilterChange()" style="width:190px;" />
+<select id="tv-monitored-filter" aria-label="Filter TV series by monitoring status" onchange="onTvFilterChange()">
 <option value="">All Monitoring</option>
 <option value="true">Monitored Only</option>
 <option value="false">Unmonitored Only</option>
@@ -314,8 +314,8 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 </div>
 <div class="tb-group">
-<input id="movies-search" type="text" placeholder="Filter movies or collections..." oninput="onMoviesFilterChange()" style="width:205px;" />
-<select id="movies-status-filter" onchange="onMoviesFilterChange()">
+<input id="movies-search" type="text" placeholder="Filter movies or collections..." aria-label="Filter movies or collections" oninput="onMoviesFilterChange()" style="width:205px;" />
+<select id="movies-status-filter" aria-label="Filter movies by status" onchange="onMoviesFilterChange()">
 <option value="">All Statuses</option>
 <option value="on_disk">On Disk</option>
 <option value="missing_released">Released &amp; Missing</option>
@@ -622,8 +622,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="arr-page-body">
 <div class="card">
 <div class="flex" style="margin-bottom:12px;" id="wanted-filter-bar">
-<input id="wanted-search" type="text" placeholder="Filter by series, title, or profile..." oninput="onWantedFilterChange()" style="flex:1;min-width:210px;max-width:360px;" />
-<select id="wanted-kind" onchange="onWantedFilterChange()">
+<input id="wanted-search" type="text" placeholder="Filter by series, title, or profile..." aria-label="Filter wanted items" oninput="onWantedFilterChange()" style="flex:1;min-width:210px;max-width:360px;" />
+<select id="wanted-kind" aria-label="Filter wanted items by media kind" onchange="onWantedFilterChange()">
 <option value="">All Kinds</option>
 <option value="tv">TV Episodes</option>
 <option value="movie">Movies</option>
@@ -645,8 +645,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="tb-btn" type="button" onclick="showTab('globe')"><span data-ico="globe"></span><span>Swarm Globe</span></button>
 </div>
 <div class="tb-group">
-<input id="transfer-search" type="text" placeholder="Filter name, hash, category, tracker..." oninput="onTransferFilterChange()" style="width:230px;" />
-<select id="transfer-state-filter" onchange="onTransferFilterChange()">
+<input id="transfer-search" type="text" placeholder="Filter name, hash, category, tracker..." aria-label="Filter transfers" oninput="onTransferFilterChange()" style="width:230px;" />
+<select id="transfer-state-filter" aria-label="Filter transfers by state" onchange="onTransferFilterChange()">
 <option value="">All States</option>
 <option value="downloading">Downloading</option>
 <option value="seeding">Seeding</option>
@@ -658,7 +658,6 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="arr-page-body">
 <div class="row">
 <span class="small muted" id="transfers-summary">Unified qBittorrent / Transmission / Native BT torrent &amp; usenet queue · Click any row to inspect &amp; control</span>
-<button class="btn sm" type="button" onclick="toggleBtPanel()">Native BT Telemetry &amp; Dials</button>
 </div>
 <div id="bt-panel" class="card hidden">
 <div class="card-head">
@@ -822,9 +821,9 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div id="globe-home-presets" class="flex" style="gap:4px;flex-wrap:wrap;"></div>
 <div class="flex" style="gap:6px;flex-wrap:wrap;">
-<input id="globe-home-label" type="text" placeholder="Label" style="flex:1;min-width:110px;" />
-<input id="globe-home-lat" type="number" step="0.01" placeholder="Lat" style="width:76px;" />
-<input id="globe-home-lon" type="number" step="0.01" placeholder="Lon" style="width:76px;" />
+<input id="globe-home-label" type="text" placeholder="Label" aria-label="Home location label" style="flex:1;min-width:110px;" />
+<input id="globe-home-lat" type="number" step="0.01" placeholder="Lat" aria-label="Home latitude" style="width:76px;" />
+<input id="globe-home-lon" type="number" step="0.01" placeholder="Lon" aria-label="Home longitude" style="width:76px;" />
 <button class="btn sm primary" type="button" data-gaction="saveHome">Save</button>
 </div>
 </div>
@@ -950,8 +949,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 <div class="flex" style="margin-bottom:12px;">
-<input id="lab-title" type="text" style="flex:1;min-width:260px;" placeholder="Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR" onkeydown="if(event.key==='Enter')runScorerLab()" />
-<select id="lab-profile">
+<input id="lab-title" type="text" style="flex:1;min-width:260px;" placeholder="Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR" aria-label="Release title to evaluate" onkeydown="if(event.key==='Enter')runScorerLab()" />
+<select id="lab-profile" aria-label="Scoring quality profile">
 <option value="default">default</option>
 <option value="uhd-remux">uhd-remux</option>
 <option value="hd-web">hd-web</option>
@@ -973,7 +972,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="tb-btn" type="button" onclick="loadGuardian()"><span data-ico="refresh"></span><span>Re-Audit</span></button>
 </div>
 <div class="tb-group">
-<input id="guard-search" type="text" placeholder="Filter torrent or tracker..." oninput="renderGuardianTable()" style="width:210px;" />
+<input id="guard-search" type="text" placeholder="Filter torrent or tracker..." aria-label="Filter guardian entries" oninput="renderGuardianTable()" style="width:210px;" />
 </div>
 </div>
 <div class="arr-page-body">
@@ -1045,10 +1044,10 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="btn sm" type="button" onclick="loadOpsTab()">Refresh</button>
 </div>
 <div class="flex" style="margin-bottom:10px;">
-<select id="req-kind"><option value="movie">Movie</option><option value="tv">TV</option></select>
-<input id="req-title" type="text" placeholder="Title..." style="flex:1;min-width:140px;" />
-<input id="req-user" type="text" placeholder="User" value="admin" style="width:100px;" />
-<button class="btn primary sm" type="button" onclick="submitMediaRequest()">Submit</button>
+<select id="req-kind" aria-label="Request media kind"><option value="movie">Movie</option><option value="tv">TV</option></select>
+<input id="req-title" type="text" placeholder="Title..." aria-label="Request title" style="flex:1;min-width:140px;" onkeydown="if(event.key==='Enter')submitMediaRequest()" />
+<input id="req-user" type="text" placeholder="User" aria-label="Requested by user" value="admin" style="width:100px;" onkeydown="if(event.key==='Enter')submitMediaRequest()" />
+<button id="req-submit-btn" class="btn primary sm" type="button" onclick="submitMediaRequest(this)">Submit</button>
 </div>
 <div id="requests-list" class="view-stack" style="gap:6px;"></div>
 </div>
@@ -1075,7 +1074,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="seg-btn" id="rules-kind-movie" type="button" onclick="setRulesKind('movie')">Movies</button>
 </div>
 <div class="tb-sep"></div>
-<button class="tb-btn" type="button" onclick="saveNamingConfig()"><span data-ico="save"></span><span>Save Naming</span></button>
+<button class="tb-btn" type="button" onclick="saveNamingConfig(this)"><span data-ico="save"></span><span>Save Naming</span></button>
 <button class="tb-btn" type="button" onclick="loadRulesTab()"><span data-ico="refresh"></span><span>Refresh</span></button>
 </div>
 <div class="tb-group">
@@ -1100,7 +1099,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="row" style="margin-bottom:8px;flex-wrap:wrap;">
 <strong>Custom Formats</strong>
 <div class="flex" style="gap:6px;align-items:center;">
-<input id="cf-filter" type="text" placeholder="Filter CF..." oninput="renderRulesCfList()" style="width:140px;padding:4px 8px;" />
+<input id="cf-filter" type="text" placeholder="Filter CF..." aria-label="Filter custom formats" oninput="renderRulesCfList()" style="width:140px;padding:4px 8px;" />
 <button class="btn sm primary" type="button" onclick="openCustomFormatModal()">+ Add Custom Format</button>
 </div>
 </div>
@@ -1115,9 +1114,9 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="subbox">
 <div class="row" style="margin-bottom:8px;">
 <strong>Organizer Naming Configuration</strong>
-<button class="btn primary sm" type="button" onclick="saveNamingConfig()">Save Naming</button>
+<button class="btn primary sm" type="button" onclick="saveNamingConfig(this)">Save Naming</button>
 </div>
-<textarea id="naming-editor" rows="10" class="mono" style="width:100%;font-size:12px;"></textarea>
+<textarea id="naming-editor" rows="10" class="mono" aria-label="Organizer naming configuration JSON" style="width:100%;font-size:12px;"></textarea>
 </div>
 </div>
 <div class="subbox" id="rules-qdefs-card" style="margin-top:14px;">
@@ -1141,7 +1140,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="tb-btn" id="arr-port-btn" type="button" onclick="portLocalArr()"><span data-ico="download"></span><span>Port *arr (RO)</span></button>
 </div>
 <div class="tb-group">
-<input id="mod-search" type="text" placeholder="Filter module or *arr..." oninput="renderModulesGrid()" style="width:220px;" />
+<input id="mod-search" type="text" placeholder="Filter module or *arr..." aria-label="Filter modules" oninput="renderModulesGrid()" style="width:220px;" />
 </div>
 </div>
 <div class="arr-page-body">
@@ -1180,6 +1179,21 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div class="arr-page-body">
 <div id="config-view-banner" class="hint-box hidden" style="margin-top:0;"></div>
+<div id="config-vault-link-card" class="card hidden" style="margin-bottom:16px;">
+<div class="row" style="flex-wrap:wrap;gap:10px;">
+<div style="min-width:0;flex:1;">
+<div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
+<h2 style="margin:0;font-size:14.5px;">Secrets &amp; Credentials Vault (AES-256-GCM)</h2>
+<span id="config-vault-count-pill" class="pill info">Write-Only</span>
+</div>
+<div class="small muted" style="margin-top:3px;">Manage encrypted API keys, tracker passkeys, Plex/qBit tokens, and the Zero-Exposure Passkey Extractor in the dedicated Secrets Vault view.</div>
+</div>
+<div class="flex" style="gap:8px;flex-wrap:wrap;flex-shrink:0;">
+<button class="btn sm" type="button" onclick="openSecretsVault(true)">Passkey Extractor</button>
+<button class="btn sm primary" type="button" onclick="openSecretsVault(false)">Open Secrets Vault &rarr;</button>
+</div>
+</div>
+</div>
 <div id="vault-card" class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
@@ -1197,24 +1211,31 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div class="view-stack" style="gap:8px;">
 <div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
-<input id="passkey-tracker-filter" type="text" placeholder="Optional tracker filter (e.g. landof.tv)" style="flex:1;min-width:180px;" />
+<input id="passkey-tracker-filter" type="text" placeholder="Optional tracker filter (e.g. landof.tv)" aria-label="Optional tracker filter" style="flex:1;min-width:180px;" />
 <label class="small flex" style="gap:4px;align-items:center;"><input id="passkey-overwrite" type="checkbox" /><span>Overwrite existing</span></label>
 <button id="passkey-harvest-btn" class="btn sm primary" type="button" onclick="extractPasskeyFromTransfers()">Harvest from Active Transfers</button>
 </div>
 <div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
-<input id="passkey-torrent-file" type="file" accept=".torrent" style="flex:1;min-width:200px;" />
+<input id="passkey-torrent-file" type="file" accept=".torrent" aria-label="Select torrent file for passkey extraction" style="flex:1;min-width:200px;" />
 <button id="passkey-torrent-btn" class="btn sm" type="button" onclick="extractPasskeyFromTorrentFile()">Extract &amp; Seal .torrent</button>
 </div>
 <div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap;">
-<input id="passkey-announce-url" type="password" autocomplete="new-password" placeholder="Paste tracker announce URL (masked, wiped immediately)" style="flex:2;min-width:220px;" />
-<input id="passkey-key-override" type="text" placeholder="Auto-detect slot (e.g. btn.passkey)" style="flex:1;min-width:160px;" />
+<input id="passkey-announce-url" type="password" autocomplete="new-password" placeholder="Paste tracker announce URL (masked, wiped immediately)" aria-label="Tracker announce URL" style="flex:2;min-width:220px;" />
+<input id="passkey-key-override" type="text" placeholder="Auto-detect slot (e.g. btn.passkey)" aria-label="Vault secret slot override" style="flex:1;min-width:160px;" />
 <button id="passkey-url-btn" class="btn sm" type="button" onclick="extractPasskeyFromUrl()">Extract &amp; Seal URL</button>
 </div>
 </div>
 <div id="passkey-extract-result" class="small" style="margin-top:8px;"></div>
 </div>
 </div>
-<div class="card" style="margin-bottom:16px;">
+<div id="vault-extra-toggle-bar" class="subbox row hidden" style="margin-bottom:16px;flex-wrap:wrap;gap:8px;">
+<span class="small muted">Runtime *arr Compat, BTN Intel Feed, Cross-Seed Scanner &amp; Active TOML JSON live in Config &amp; MCP.</span>
+<div class="flex" style="gap:8px;flex-wrap:wrap;">
+<button id="vault-extra-toggle-btn" class="btn sm" type="button" onclick="toggleVaultExtraCards()">Show Config &amp; BTN Cards</button>
+<button class="btn sm" type="button" onclick="showTab('config')">Open Config &amp; MCP &rarr;</button>
+</div>
+</div>
+<div id="btn-account-card" class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
 <h2>BTN Account &amp; H&amp;R Live Sync</h2>
@@ -1227,7 +1248,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div id="btn-account-summary" class="small muted">Loading BTN account state...</div>
 </div>
-<div class="card" style="margin-bottom:16px;">
+<div id="btn-intel-card" class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
 <h2>BTN Intel Feed (News, TV News, Blog, Unread Inbox &amp; Stats)</h2>
@@ -1237,7 +1258,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div id="btn-intel-body" class="small muted">Click &quot;Load / Refresh Intel&quot; to fetch BTN announcements, TV news, blog, unread notice headers, and class stats within the 150/hr quota.</div>
 </div>
-<div class="card" style="margin-bottom:16px;">
+<div id="btn-xseed-card" class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
 <h2>Pre-2023 BTN Infohash Cross-Seed Scanner</h2>
@@ -1246,8 +1267,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button id="btn-xseed-scan-btn" class="btn sm primary" type="button" onclick="scanBtnCrossSeedHashes()">Scan Transfers</button>
 </div>
 <div class="flex" style="gap:8px;flex-wrap:wrap;margin:8px 0;">
-<input id="btn-xseed-tracker" type="text" placeholder="Optional tracker filter (e.g. passthepopcorn.me)" style="flex:1;min-width:180px;" />
-<input id="btn-xseed-hashes" type="text" placeholder="Optional 40-char SHA-1 hashes (comma/space separated)" style="flex:2;min-width:220px;" />
+<input id="btn-xseed-tracker" type="text" placeholder="Optional tracker filter (e.g. passthepopcorn.me)" aria-label="Optional tracker filter for cross-seed scan" style="flex:1;min-width:180px;" />
+<input id="btn-xseed-hashes" type="text" placeholder="Optional 40-char SHA-1 hashes (comma/space separated)" aria-label="Optional 40-character SHA-1 infohashes" style="flex:2;min-width:220px;" />
 </div>
 <div id="btn-xseed-results" class="small muted">Queries up to 25 hashes per RPC call and flags Safe Candidates, Already Snatched, and Same-Client Collisions.</div>
 </div>
@@ -1261,7 +1282,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div id="arr-compat-config-body" class="view-stack" style="gap:10px;"></div>
 </div>
-<div class="card">
+<div id="config-raw-card" class="card">
 <div class="card-head"><h2>Active Configuration (Secrets Redacted)</h2></div>
 <pre id="config-out" class="code-out"></pre>
 </div>

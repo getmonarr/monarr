@@ -1292,6 +1292,8 @@
       this._hasActivePulses = false;
       this._lastThemeLight = null;
       this._lastTermBucket = -1;
+      this._wsReconnectTimer = null;
+      this._wsRetryMs = 1500;
     }
 
     _markDirty() {
@@ -1993,7 +1995,7 @@
           const more = document.createElement('button');
           more.type = 'button';
           more.className = 'globe-search-item';
-          more.style.color = '#38bdf8';
+          more.style.color = 'var(--info-fg)';
           more.textContent = `Search worldwide for "${q}"...`;
           more.onclick = () => this.searchHomeLocation(true);
           nodes.push(more);
@@ -2231,6 +2233,9 @@
 
       const ws = new WebSocket(url);
       this.ws = ws;
+      ws.onopen = () => {
+        if (this.ws === ws) this._wsRetryMs = 1500;
+      };
       ws.onmessage = (ev) => {
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
@@ -2276,10 +2281,17 @@
       };
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null;
+        if (this._wsReconnectTimer) {
+          clearTimeout(this._wsReconnectTimer);
+          this._wsReconnectTimer = null;
+        }
         if (this.running && this.mode === 'live') {
-          setTimeout(() => {
+          const delay = this._wsRetryMs || 1500;
+          this._wsRetryMs = Math.min(Math.round(delay * 1.8), 15000);
+          this._wsReconnectTimer = setTimeout(() => {
+            this._wsReconnectTimer = null;
             if (this.running && this.mode === 'live' && !this.ws) this._connectWs();
-          }, 2500);
+          }, delay);
         }
       };
     }
@@ -2308,6 +2320,10 @@
     }
 
     _disconnectWs() {
+      if (this._wsReconnectTimer) {
+        clearTimeout(this._wsReconnectTimer);
+        this._wsReconnectTimer = null;
+      }
       if (this._liveUiTimer) {
         clearTimeout(this._liveUiTimer);
         this._liveUiTimer = 0;
@@ -3152,12 +3168,15 @@
 
     _renderLeaderboard() {
       const card = document.getElementById('globe-leaderboard');
+      const stage = document.getElementById('globe-stage');
       if (!card) return;
       if (this.mode !== 'cumulative' || !this.cumulative || (this.cumulative.flows || []).length === 0) {
         card.classList.add('hidden');
+        if (stage) stage.classList.remove('has-leaderboard');
         return;
       }
       card.classList.remove('hidden');
+      if (stage) stage.classList.add('has-leaderboard');
       const srcEl = document.getElementById('globe-top-sources');
       const dstEl = document.getElementById('globe-top-dests');
       const mkList = (rows, isSrc) => {
@@ -3171,7 +3190,7 @@
           lbl.textContent = this.privacyMask ? (r.country_code || 'Region') : r.area_label;
           const val = document.createElement('span');
           val.className = 'mono small';
-          val.style.color = isSrc ? 'var(--accent)' : 'var(--warn)';
+          val.style.color = isSrc ? 'var(--info-fg)' : 'var(--warn-fg)';
           val.textContent = fmtBytes(isSrc ? r.bytes_in : r.bytes_out);
           btn.append(lbl, val);
           btn.onclick = () => {
@@ -3409,6 +3428,12 @@
       this._syncBackendPills();
       this._syncOrbitBtn();
       this._renderCallouts();
+      const stageEl = document.getElementById('globe-stage');
+      if (stageEl) {
+        stageEl.classList.toggle('table-open', Boolean(this.tableOpen));
+        const lbEl = document.getElementById('globe-leaderboard');
+        stageEl.classList.toggle('has-leaderboard', Boolean(lbEl && !lbEl.classList.contains('hidden')));
+      }
 
       document.querySelectorAll('[data-gmode]').forEach((b) => {
         const act = b.dataset.gmode === this.mode;

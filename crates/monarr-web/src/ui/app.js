@@ -170,10 +170,12 @@
   navExpanded: { activity: false, wanted: false, settings: false, system: true },
   unlocked: false,
   mutationsLocked: false,
+  vaultShowExtra: false,
   ws: null,
+  wsReconnectTimer: null,
   wsRetryMs: 1500,
   events: [],
-  overview: { modules: [], activeErrors: [], autoRemediate: true, incidents: [], autoTriageEnabled: true, incidentPollTimer: null, incidentWsDebounce: null, filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting', expandedGroupIds: new Set(), renderTimer: null, renderRaf: 0 },
+  overview: { modules: [], activeErrors: [], autoRemediate: true, incidents: [], autoTriageEnabled: true, incidentPollTimer: null, incidentWsDebounce: null, filter: 'all', paused: false, pending: [], hydrated: false, wsState: 'connecting', expandedGroupIds: new Set(), renderTimer: null, renderRaf: 0, pendingFocusRender: false },
   tv: {
    q: '',
    monitored: '',
@@ -304,7 +306,7 @@
      node.addEventListener(k.slice(2).toLowerCase(), v);
     } else if (k === 'style' && typeof v === 'string') {
      node.style.cssText = v;
-    } else if (k === 'disabled' || k === 'checked' || k === 'open') {
+    } else if (k === 'disabled' || k === 'checked' || k === 'open' || k === 'selected') {
      node[k] = Boolean(v);
     } else {
      node.setAttribute(k, String(v));
@@ -474,6 +476,11 @@
   const nagH = (nag && !nag.classList.contains('hidden')) ? Math.max(0, Math.round(nag.getBoundingClientRect().height || 0)) : 0;
   root.style.setProperty('--topbar-h', `${topH}px`);
   root.style.setProperty('--nag-h', `${nagH}px`);
+  const ytTb = document.querySelector('#tab-youtube .arr-toolbar');
+  if (ytTb && !document.getElementById('tab-youtube')?.classList.contains('hidden')) {
+   const ytTbH = Math.max(44, Math.round(ytTb.getBoundingClientRect().height || 58));
+   root.style.setProperty('--yt-toolbar-h', `${ytTbH}px`);
+  }
   const globeSec = document.getElementById('tab-globe');
   if (globeSec && !globeSec.classList.contains('hidden')) {
    const top = Math.max(topH + nagH, Math.round(globeSec.getBoundingClientRect().top + window.scrollY));
@@ -512,6 +519,65 @@
    fn(e);
   });
   return node;
+ }
+ function renderInlineRetryError(container, msg, onRetry, asTableCols = 0) {
+  if (!container) return;
+  const box = el('div', { class: 'alert-err view-stack', style: 'gap:8px;align-items:flex-start;' },
+   el('div', { text: msg || 'Failed to load data.' }),
+   typeof onRetry === 'function' ? el('button', { type: 'button', class: 'btn sm', text: 'Retry', onclick: () => onRetry() }) : null
+  );
+  if (asTableCols > 0) {
+   container.replaceChildren(el('tr', {}, el('td', { colspan: String(asTableCols) }, box)));
+  } else {
+   container.replaceChildren(box);
+  }
+ }
+ function makeInlineConfirmDelete({ label = 'Delete', confirmLabel = 'Confirm Delete', busyLabel = 'Deleting...', title = '', className = 'btn sm', dangerClass = 'btn sm danger', disabled = false, ariaLabel = '', onConfirm }) {
+  const wrap = el('span', { class: 'flex', style: 'gap:4px;align-items:center;' });
+  const showInitial = () => {
+   const trigger = el('button', {
+    type: 'button',
+    class: className,
+    disabled,
+    title: title || undefined,
+    'aria-label': ariaLabel || undefined,
+    text: label,
+    onclick: (ev) => {
+     ev.stopPropagation();
+     showArmed();
+    },
+   });
+   wrap.replaceChildren(trigger);
+  };
+  const showArmed = () => {
+   const confirmBtn = el('button', {
+    type: 'button',
+    class: dangerClass,
+    disabled,
+    text: confirmLabel,
+    onclick: async (ev) => {
+     ev.stopPropagation();
+     await withBusyButton(confirmBtn, busyLabel, async () => {
+      try {
+       await onConfirm(confirmBtn);
+      } catch (_) {}
+     });
+    },
+   });
+   const cancelBtn = el('button', {
+    type: 'button',
+    class: 'btn sm',
+    text: 'Cancel',
+    onclick: (ev) => {
+     ev.stopPropagation();
+     showInitial();
+    },
+   });
+   wrap.replaceChildren(confirmBtn, cancelBtn);
+   cancelBtn.focus();
+  };
+  showInitial();
+  return wrap;
  }
  function fmtDate(iso) {
   if (!iso) return '-';
@@ -635,7 +701,8 @@
   return Array.from(container.querySelectorAll('button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
    .filter(n => n.offsetParent !== null || n.getClientRects().length > 0);
  }
- function pushModal(id, closeFn) {
+  function pushModal(id, closeFn) {
+  if (id !== 'modules-popover') window.closeModulesPopover?.();
   const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const idx = modalStack.findIndex(m => m.id === id);
   let preservedPrev = prevFocus;
@@ -875,6 +942,10 @@
  }
  function showGate(errMsg) {
   state.unlocked = false;
+  if (state.wsReconnectTimer) {
+   clearTimeout(state.wsReconnectTimer);
+   state.wsReconnectTimer = null;
+  }
   closeAllModals();
   document.getElementById('app-shell').classList.add('hidden');
   const gate = document.getElementById('auth-gate');
@@ -924,6 +995,10 @@
  }
  window.lockSession = () => {
   setStoredToken('', false);
+  if (state.wsReconnectTimer) {
+   clearTimeout(state.wsReconnectTimer);
+   state.wsReconnectTimer = null;
+  }
   if (state.ws) {
    try { state.ws.close(); } catch (_) {}
    state.ws = null;
@@ -1254,6 +1329,10 @@
   }, 250);
  }
  function connectWs() {
+  if (state.wsReconnectTimer) {
+   clearTimeout(state.wsReconnectTimer);
+   state.wsReconnectTimer = null;
+  }
   if (state.ws || !state.unlocked) return;
   state.overview.wsState = 'connecting';
   updateWsStatusUi();
@@ -1313,8 +1392,15 @@
     state.ws = null;
     state.overview.wsState = 'reconnecting';
     updateWsStatusUi();
+    if (state.wsReconnectTimer) {
+     clearTimeout(state.wsReconnectTimer);
+     state.wsReconnectTimer = null;
+    }
     if (state.unlocked) {
-     setTimeout(connectWs, state.wsRetryMs);
+     state.wsReconnectTimer = setTimeout(() => {
+      state.wsReconnectTimer = null;
+      connectWs();
+     }, state.wsRetryMs);
      state.wsRetryMs = Math.min(state.wsRetryMs * 1.8, 15000);
     }
    };
@@ -1512,7 +1598,6 @@
   document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
   const mainContent = document.querySelector('main.content');
   if (mainContent) {
-   mainContent.classList.remove('cal-wide');
    mainContent.classList.remove('globe-wide');
   }
   const target = document.getElementById('tab-wanted');
@@ -1579,12 +1664,14 @@
    syncGlobeExitLabel();
   }
   state.systemSub = resolvedSystemSub;
+  if (resolvedSystemSub === 'vault' && prevTab !== 'config') {
+   state.vaultShowExtra = false;
+  }
   state.activeTab = tab;
   window.toggleMobileSidebar(false);
   document.querySelectorAll('main.content > section').forEach(s => s.classList.add('hidden'));
   const mainContent = document.querySelector('main.content');
   if (mainContent) {
-   mainContent.classList.toggle('cal-wide', tab === 'calendar');
    mainContent.classList.toggle('globe-wide', tab === 'globe');
   }
   const target = document.getElementById('tab-' + tab);
@@ -1630,7 +1717,7 @@
   if (t === 'rules') loadRulesTab();
   if (t === 'plex') loadPlexTab();
   if (t === 'modules') loadModulesTab();
-  if (t === 'config') loadConfig();
+  if (t === 'config' && !opts.skipConfigLoad) loadConfig();
  };
  // ---- OVERVIEW ----
  async function loadOverview(opts = {}) {
@@ -1720,7 +1807,10 @@
    if (opts.syncBadges) {
     refreshBadges({ skipShared: true, tv, mv, tr, wm, wc, cal });
    }
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   renderInlineRetryError(kpiBox, `Failed to load overview: ${err?.message || 'request failed'}`, () => loadOverview(opts));
+  }
  }
  function renderCutoverReadiness(data) {
   const modePill = document.getElementById('cutover-mode-pill');
@@ -1815,7 +1905,7 @@
    ),
    el('div', { class: 'cutover-summary-tile' },
     el('div', { class: 'cutover-summary-top' },
-     el('span', { class: 'cutover-summary-label', text: 'RSS Memory' }),
+     el('span', { class: 'cutover-summary-label', text: 'Process Memory (RAM)' }),
      el('span', { class: 'cutover-summary-rss mono', text: rssLabel })
     ),
     el('div', { class: 'cutover-rss-track', role: 'progressbar', 'aria-valuenow': String(Math.round(rssPct)), 'aria-valuemin': '0', 'aria-valuemax': '100' },
@@ -1919,21 +2009,25 @@
       class: 'btn sm primary',
       type: 'button',
       text: 'Re-run AGY Plan & Fix',
-      onclick: async () => {
-       await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/remediate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-       toast('Dispatched autonomous AGY first-principles planning & fix!', 'info');
-       await loadActiveErrorStack();
-      },
+      onclick: async (ev) => withBusyButton(ev.currentTarget, 'Dispatching...', async () => {
+       try {
+        await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/remediate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        toast('Dispatched autonomous AGY first-principles planning & fix!', 'info');
+        await loadActiveErrorStack();
+       } catch (_) {}
+      }),
      }),
      el('button', {
       class: 'btn sm',
       type: 'button',
       text: 'Dismiss',
-      onclick: async () => {
-       await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/dismiss`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-       window.closeHelpAssistant();
-       await loadActiveErrorStack();
-      },
+      onclick: async (ev) => withBusyButton(ev.currentTarget, 'Dismissing...', async () => {
+       try {
+        await apiJson(`/api/v1/web/errors/${encodeURIComponent(errItem.fingerprint)}/dismiss`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        window.closeHelpAssistant();
+        await loadActiveErrorStack();
+       } catch (_) {}
+      }),
      })
     ),
     errItem.root_cause ? el('div', { class: 'small', style: 'white-space:pre-wrap;line-height:1.4;' }, el('strong', { text: 'Root Cause:\n' }), errItem.root_cause) : null,
@@ -2264,8 +2358,8 @@
        onclick: () => openPrMergeModal(inc),
       }, 'Review & Merge PR') : null,
       diffDetails ? diffDetails.diffBtn : null,
-      !isBusy ? el('button', { type: 'button', class: 'btn sm', text: 'Retry', onclick: () => retryAssistantIncident(inc.id) }) : null,
-      el('button', { type: 'button', class: 'btn sm', text: 'Dismiss', onclick: () => dismissAssistantIncident(inc.id) })
+      !isBusy ? el('button', { type: 'button', class: 'btn sm', text: 'Retry', onclick: (ev) => retryAssistantIncident(inc.id, ev.currentTarget) }) : null,
+      el('button', { type: 'button', class: 'btn sm', text: 'Dismiss', onclick: (ev) => dismissAssistantIncident(inc.id, ev.currentTarget) })
      )
     ),
     bodyNodes.length > 0 ? el('div', { class: 'incident-body' }, ...bodyNodes) : null,
@@ -2347,26 +2441,30 @@
    refreshAssistantIncidents();
   } catch (_) {}
  }
- async function dismissAssistantIncident(id) {
-  try {
-   await apiJson('/api/v1/assistant/incidents/dismiss', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ incident_id: id }),
-   });
-   refreshAssistantIncidents();
-  } catch (_) {}
+ async function dismissAssistantIncident(id, btnEl = null) {
+  await withBusyButton(btnEl, 'Dismissing...', async () => {
+   try {
+    await apiJson('/api/v1/assistant/incidents/dismiss', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ incident_id: id }),
+    });
+    refreshAssistantIncidents();
+   } catch (_) {}
+  });
  }
- async function retryAssistantIncident(id) {
-  try {
-   await apiJson('/api/v1/assistant/incidents/retry', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ incident_id: id }),
-   });
-   toast('Re-queued AGY investigation', 'info');
-   refreshAssistantIncidents();
-  } catch (_) {}
+ async function retryAssistantIncident(id, btnEl = null) {
+  await withBusyButton(btnEl, 'Retrying...', async () => {
+   try {
+    await apiJson('/api/v1/assistant/incidents/retry', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ incident_id: id }),
+    });
+    toast('Re-queued AGY investigation', 'info');
+    refreshAssistantIncidents();
+   } catch (_) {}
+  });
  }
  function formatEvent(d) {
   if (!d || typeof d !== 'object') {
@@ -2787,6 +2885,22 @@
   renderOverviewEventsToolbar();
   const box = document.getElementById('overview-events');
   if (!box) return;
+  if (!box.dataset.focusHooked) {
+   box.dataset.focusHooked = '1';
+   box.addEventListener('focusout', () => {
+    setTimeout(() => {
+     if (state.overview.pendingFocusRender && !box.contains(document.activeElement)) {
+      state.overview.pendingFocusRender = false;
+      renderOverviewEvents();
+     }
+    }, 40);
+   });
+  }
+  if (box.contains(document.activeElement) && box.children.length > 0) {
+   state.overview.pendingFocusRender = true;
+   return;
+  }
+  state.overview.pendingFocusRender = false;
   const prevScroll = box.scrollTop;
   const filtered = state.events
    .map(ev => ({ ev, meta: ev.meta || (ev.meta = formatEvent(ev.data)) }))
@@ -3173,7 +3287,10 @@
     state.tv.offset = off;
     loadTv();
    });
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   renderInlineRetryError(box, `Failed to load TV series: ${err?.message || 'request failed'}`, () => loadTv());
+  }
  }
  function renderTvCard(item) {
   const m = item.metadata_json || {};
@@ -3307,7 +3424,10 @@
      state.movies.offset = off;
      loadMovies();
     });
-   } catch (_) {}
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(box, `Failed to load collections: ${err?.message || 'request failed'}`, () => loadMovies());
+   }
    return;
   }
   if (state.movies.sub === 'exclusions') {
@@ -3329,24 +3449,28 @@
      el('button', {
       type: 'button',
       class: 'btn sm primary',
-      onclick: async () => {
+      onclick: async (ev) => {
        const tmdb = Number(tmdbIn.value);
        if (!Number.isInteger(tmdb) || tmdb <= 0) {
         toast('Valid numeric TMDb ID required', 'warn');
         return;
        }
-       await apiJson('/api/v1/movies/exclusions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         tmdb_id: tmdb,
-         title: titleIn.value.trim() || `TMDb #${tmdb}`,
-         year: yearIn.value ? Number(yearIn.value) : null,
-        }),
+       await withBusyButton(ev.currentTarget, 'Adding...', async () => {
+        try {
+         await apiJson('/api/v1/movies/exclusions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+           tmdb_id: tmdb,
+           title: titleIn.value.trim() || `TMDb #${tmdb}`,
+           year: yearIn.value ? Number(yearIn.value) : null,
+          }),
+         });
+         state.movies.exclusions = null;
+         toast(`Added exclusion for TMDb #${tmdb}`, 'ok');
+         loadMovies();
+        } catch (_) {}
        });
-       state.movies.exclusions = null;
-       toast(`Added exclusion for TMDb #${tmdb}`, 'ok');
-       loadMovies();
       },
      }, '+ Add Exclusion')
     );
@@ -3363,16 +3487,17 @@
         el('td', { text: x.title || '-' }),
         el('td', { class: 'mono', text: x.year ?? '-' }),
         el('td', {},
-         el('button', {
-          type: 'button',
-          class: 'btn sm',
-          onclick: async () => {
+         makeInlineConfirmDelete({
+          label: 'Remove',
+          confirmLabel: 'Confirm Delete',
+          busyLabel: 'Removing...',
+          onConfirm: async () => {
            await apiJson(`/api/v1/movies/exclusions/${encodeURIComponent(x.id)}`, { method: 'DELETE' });
            state.movies.exclusions = null;
            toast(`Removed exclusion ${x.title || x.tmdb_id}`, 'ok');
            loadMovies();
           },
-         }, 'Remove')
+         })
         )
        )))
       )
@@ -3382,7 +3507,10 @@
      state.movies.offset = off;
      loadMovies();
     });
-   } catch (_) {}
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(box, `Failed to load exclusions: ${err?.message || 'request failed'}`, () => loadMovies());
+   }
    return;
   }
   try {
@@ -3441,7 +3569,10 @@
     state.movies.offset = off;
     loadMovies();
    });
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   renderInlineRetryError(box, `Failed to load movies: ${err?.message || 'request failed'}`, () => loadMovies());
+  }
  }
  function renderMovieCard(item) {
   const m = item.metadata_json || {};
@@ -3681,7 +3812,11 @@
     })
    ));
    renderDrawerBody();
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   document.getElementById('drawer-title').textContent = 'Failed to load';
+   renderInlineRetryError(document.getElementById('drawer-body'), `Failed to load details: ${err?.message || 'request failed'}`, () => loadDrawerData());
+  }
  }
  async function renderDrawerBody() {
   const body = document.getElementById('drawer-body');
@@ -3716,7 +3851,10 @@
        )
       ))
     );
-   } catch (_) {}
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(body, `Failed to load provenance: ${err?.message || 'request failed'}`, () => renderDrawerBody());
+   }
    return;
   }
   if (sub === 'provenance') {
@@ -3782,7 +3920,10 @@
        ))
      )
     );
-   } catch (_) {}
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(body, `Failed to load provenance: ${err?.message || 'request failed'}`, () => renderDrawerBody());
+   }
    return;
   }
   if (kind === 'tv') {
@@ -3835,13 +3976,15 @@
        type: 'button',
        class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
        onclick: (ev) => withBusyButton(ev.currentTarget, 'Applying...', async () => {
-        await apiJson(`/api/v1/tv/${encodeURIComponent(itemId)}/monitor`, {
-         method: 'POST',
-         headers: { 'Content-Type': 'application/json' },
-         body: JSON.stringify({ monitor_type: presetSel.value }),
-        });
-        toast('Updated monitoring preset: ' + presetSel.value, 'ok');
-        loadDrawerData();
+        try {
+         await apiJson(`/api/v1/tv/${encodeURIComponent(itemId)}/monitor`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ monitor_type: presetSel.value }),
+         });
+         toast('Updated monitoring preset: ' + presetSel.value, 'ok');
+         loadDrawerData();
+        } catch (_) {}
        }),
       }, 'Apply Monitor')
      )
@@ -3903,18 +4046,21 @@
          return el('tr', {},
           el('td', { class: 'mono', text: 'E' + String(ep.secondary_index ?? 0).padStart(2, '0') }),
           el('td', { text: ep.title || '-' }),
-          el('td', { class: 'mono small', text: ep.air_or_release_at ? `${fmtDate(ep.air_or_release_at)} (${fmtRelative(ep.air_or_release_at)})` : 'TBA' }),
+          el('td', { class: 'mono small nowrap', text: ep.air_or_release_at ? `${fmtDate(ep.air_or_release_at)} (${fmtRelative(ep.air_or_release_at)})` : 'TBA' }),
           el('td', {}, epPill),
           el('td', {}, el('button', {
+           type: 'button',
            class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-           onclick: async () => {
-            await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/nodes/${encodeURIComponent(ep.id)}`, {
-             method: 'PATCH',
-             headers: { 'Content-Type': 'application/json' },
-             body: JSON.stringify({ monitored: !ep.monitored }),
-            });
-            loadDrawerData();
-           },
+           onclick: (ev) => withBusyButton(ev.currentTarget, 'Saving...', async () => {
+            try {
+             await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/nodes/${encodeURIComponent(ep.id)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ monitored: !ep.monitored }),
+             });
+             loadDrawerData();
+            } catch (_) {}
+           }),
           }, svgIcon(ep.monitored ? 'bookmarkOn' : 'bookmarkOff', 12), ep.monitored ? 'Yes' : 'No')),
           el('td', {}, searchBtn)
          );
@@ -3952,17 +4098,21 @@
   const curProfId = String(item.quality_profile_id || item.quality_profile || 'default').trim();
   const curProfLabel = String(item.quality_profile || curProfId).trim();
   const curProfNorm = curProfLabel.toLowerCase();
-  if (curProfId && !seenProfIds.has(curProfId) && (!curProfNorm || !seenProfNames.has(curProfNorm))) {
-   profOpts.unshift({ id: curProfId, label: curProfLabel });
+  const curIdNorm = curProfId.toLowerCase();
+  let matchedOpt = profOpts.find(p => p.id === curProfId || p.id.toLowerCase() === curIdNorm)
+   || profOpts.find(p => curProfNorm && (p.label.trim().toLowerCase() === curProfNorm || p.id.toLowerCase() === curProfNorm));
+  if (!matchedOpt && curProfId) {
+   matchedOpt = { id: curProfId, label: curProfLabel };
+   profOpts.unshift(matchedOpt);
   }
-  const hasIdMatch = profOpts.some(p => p.id === curProfId);
-  const profSel = el('select', { disabled: state.mutationsLocked, style: 'min-width:170px;' },
+  const chosenId = matchedOpt ? matchedOpt.id : (profOpts[0]?.id || 'default');
+  const profSel = el('select', { disabled: state.mutationsLocked, 'aria-label': 'Movie quality profile', style: 'min-width:170px;' },
    ...profOpts.map(p => el('option', {
     value: p.id,
-    selected: hasIdMatch ? p.id === curProfId : (Boolean(curProfNorm) && p.label.trim().toLowerCase() === curProfNorm),
     text: p.label,
    }))
   );
+  profSel.value = chosenId;
   const stages = [
    { key: 'announced', label: 'Announced', date: null, reached: true },
    { key: 'in_cinemas', label: 'In Cinemas', date: mm.in_cinemas, reached: Boolean(mm.in_cinemas && new Date(mm.in_cinemas) <= new Date()) },
@@ -4014,17 +4164,19 @@
      disabled: state.mutationsLocked,
      title: state.mutationsLocked ? 'Disabled in Shadow Read-Only mode' : 'Save movie monitoring & quality profile',
      onclick: (ev) => withBusyButton(ev.currentTarget, 'Saving...', async () => {
-      await apiJson(`/api/v1/movies/${encodeURIComponent(itemId)}`, {
-       method: 'PATCH',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({
-        monitored: monDraft,
-        quality_profile_id: profSel.value,
-       }),
-      });
-      toast('Updated movie settings', 'ok');
-      await loadDrawerData();
-      if (state.activeTab === 'movies') loadMovies();
+      try {
+       await apiJson(`/api/v1/movies/${encodeURIComponent(itemId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+         monitored: monDraft,
+         quality_profile_id: profSel.value,
+        }),
+       });
+       toast('Updated movie settings', 'ok');
+       await loadDrawerData();
+       if (state.activeTab === 'movies') loadMovies();
+      } catch (_) {}
      }),
     }, 'Save Movie Settings')
    ),
@@ -4032,7 +4184,7 @@
     el('div', { class: 'avail-step' + (st.reached ? ' reached' : '') },
      el('span', { class: 'step-dot' }),
      el('strong', { class: 'small', text: st.label }),
-     el('span', { class: 'mono small muted', text: fmtDate(st.date) })
+     el('span', { class: 'mono small muted nowrap', text: fmtDate(st.date) })
     )
    )),
    el('div', { class: 'subbox view-stack', style: 'gap:6px;' },
@@ -4055,7 +4207,11 @@
    });
    toast(`${dryRun ? 'Dry-run' : 'Applied'}: ${(res.renamed || []).length} renamed, ${(res.skipped || []).length} skipped`, 'ok');
    renderDrawerBody();
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   document.getElementById('drawer-title').textContent = 'Failed to load';
+   renderInlineRetryError(document.getElementById('drawer-body'), `Failed to load details: ${err?.message || 'request failed'}`, () => loadDrawerData());
+  }
  }
  // ---- CALENDAR (HUMAN-FACTORS MULTI-VIEW WORKSPACE) ----
  function parseDateKey(ymd) {
@@ -4770,11 +4926,14 @@
    },
   ];
   box.replaceChildren(...cards.map(k =>
-   el('div', { class: 'kpi-card', onclick: k.run },
-    makeHelpBtn(k.id, k.label, `${k.val} — ${k.sub}`, k.tone === 'bad' ? 'bad' : ''),
-    el('div', { class: 'kpi-label', text: k.label }),
-    el('div', { class: 'kpi-val', text: k.val }),
-    el('div', { class: 'kpi-sub', text: k.sub })
+   makeKeyboardActivatable(
+    el('div', { class: 'kpi-card', onclick: k.run },
+     makeHelpBtn(k.id, k.label, `${k.val} — ${k.sub}`, k.tone === 'bad' ? 'bad' : ''),
+     el('div', { class: 'kpi-label', text: k.label }),
+     el('div', { class: 'kpi-val', text: k.val }),
+     el('div', { class: 'kpi-sub', text: k.sub })
+    ),
+    k.run
    )
   ));
  }
@@ -5254,14 +5413,16 @@
   });
  }
  function openYoutubeConfirmModal({ title, message, detail, confirmLabel, danger = true, onConfirm }) {
-  document.getElementById('add-modal-title').textContent = title;
+  openAddModalCard(title, false);
   const confirmBtn = el('button', {
    class: 'btn ' + (danger ? 'danger' : 'primary'),
    type: 'button',
    onclick: async () => {
     await withBusyButton(confirmBtn, 'Applying...', async () => {
-     await onConfirm();
-     window.closeAddModal();
+     try {
+      await onConfirm();
+      window.closeAddModal();
+     } catch (_) {}
     });
    },
   }, confirmLabel);
@@ -5275,7 +5436,6 @@
     )
    )
   );
-  document.getElementById('add-modal').classList.remove('hidden');
  }
  function confirmDeleteYoutubeChannel(ch) {
   openYoutubeConfirmModal({
@@ -5308,7 +5468,7 @@
   });
  }
  function openBackfillModal(ch) {
-  document.getElementById('add-modal-title').textContent = `Backfill History — ${ch.title || ch.channel_id}`;
+  openAddModalCard(`Backfill History — ${ch.title || ch.channel_id}`, false);
   const countSel = el('select', {},
    el('option', { value: '5', text: 'Last 5 uploads' }),
    el('option', { value: '10', selected: true, text: 'Last 10 uploads' }),
@@ -5335,13 +5495,13 @@
     )
    )
   );
-  document.getElementById('add-modal').classList.remove('hidden');
  }
  async function openYoutubeChannelDrawer(channelId, initialTab = 'videos') {
   const ch = (state.youtube.channels || []).find(c => c.channel_id === channelId);
   if (!ch) return;
   state.drawer = { kind: 'youtube_channel', itemId: channelId, sub: initialTab === 'rules' ? 'rules' : 'videos', data: ch };
   document.getElementById('detail-drawer').classList.remove('hidden');
+  pushModal('detail-drawer', window.closeDrawer);
   document.getElementById('drawer-title').textContent = ch.title || ch.channel_id;
   document.getElementById('drawer-subtitle').textContent = [ch.handle, ch.channel_id, ch.source === 'oauth_subscription' ? 'OAuth Subscription' : 'Manual Channel'].filter(Boolean).join(' · ');
   const locked = Boolean(state.mutationsLocked);
@@ -5373,7 +5533,12 @@
    if (state.drawer && state.drawer.kind === 'youtube_channel' && state.drawer.sub === 'videos') {
     renderYoutubeDrawerVideosBody();
    }
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   if (state.drawer && state.drawer.kind === 'youtube_channel' && state.drawer.sub === 'videos') {
+    renderInlineRetryError(document.getElementById('drawer-body'), `Failed to load channel videos: ${err?.message || 'request failed'}`, () => loadYoutubeDrawerVideos(channelId));
+   }
+  }
  }
  async function renderYoutubeDrawerBody() {
   const ch = (state.youtube.channels || []).find(c => c.channel_id === state.drawer.itemId) || state.drawer.data;
@@ -5513,13 +5678,15 @@
      patch.download_after = null;
     }
     await withBusyButton(saveBtn, 'Saving...', async () => {
-     await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-     });
-     toast('Channel rules saved', 'ok');
-     await loadYoutube();
+     try {
+      await apiJson(`/api/v1/youtube/channels/${encodeURIComponent(ch.channel_id)}`, {
+       method: 'PATCH',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify(patch),
+      });
+      toast('Channel rules saved', 'ok');
+      await loadYoutube();
+     } catch (_) {}
     });
    },
   }, 'Save Rules');
@@ -5679,10 +5846,7 @@
  window.copyYoutubeDeviceCode = async () => {
   const code = state.youtube.deviceCode || '';
   if (!code) return;
-  try {
-   await navigator.clipboard.writeText(code);
-   toast('Device code copied', 'ok');
-  } catch (_) {}
+  await copyWalkthroughText(code, 'device code');
  };
  window.startYoutubeWebAuth = async () => {
   await withBusyButton('yt-web-auth-btn', 'Opening...', async () => {
@@ -5886,7 +6050,7 @@
      + `&end=${encodeURIComponent(fetchEnd + 'T23:59:59Z')}`
      + `&include_unmonitored=${cal.includeUnmonitored ? 'true' : 'false'}`
      + `&horizon_overlay=${encodeURIComponent(cal.horizonMode)}`;
-    const d = await apiJson(url, { abortKey: 'view:transfers' });
+    const d = await apiJson(url, { abortKey: 'view:calendar' });
     cal.items = d.items || [];
     cal.horizonStats = d.horizon_stats || null;
     cal.loadedRange = {
@@ -5906,7 +6070,9 @@
      radarBadge.textContent = String(openConf);
      radarBadge.classList.toggle('hidden', openConf <= 0);
     }
-   } catch (_) {
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(stage, `Failed to load calendar: ${err?.message || 'request failed'}`, () => loadCalendar(true));
     return;
    }
   }
@@ -6020,7 +6186,7 @@
     type: 'button',
     onclick: (ev) => {
      ev.stopPropagation();
-     window.trackHorizonTitle(raw.title_id);
+     window.trackHorizonTitle(raw.title_id, ev.currentTarget);
     },
    }, '+ Track'));
    if (raw.imdb_id && /^tt\d+$/.test(raw.imdb_id)) {
@@ -6038,7 +6204,7 @@
     type: 'button',
     onclick: (ev) => {
      ev.stopPropagation();
-     window.hideHorizonTitle(raw.title_id);
+     window.hideHorizonTitle(raw.title_id, ev.currentTarget);
     },
    }, 'Hide'));
   }
@@ -6281,7 +6447,7 @@
          type: 'button',
          onclick: (ev) => {
           ev.stopPropagation();
-          window.trackHorizonTitle(raw.title_id);
+          window.trackHorizonTitle(raw.title_id, ev.currentTarget);
          },
         }, '+ Track');
        }
@@ -6562,27 +6728,31 @@
    await loadHorizonDrawer();
   }
  }
- window.trackHorizonTitle = async (titleId) => {
-  try {
-   await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/track`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}',
-   });
-   toast('Added title to Monarr tracking', 'ok');
-   await refreshHorizonSurface();
-  } catch (_) {}
+ window.trackHorizonTitle = async (titleId, btnEl = null) => {
+  await withBusyButton(btnEl, 'Tracking...', async () => {
+   try {
+    await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/track`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: '{}',
+    });
+    toast('Added title to Monarr tracking', 'ok');
+    await refreshHorizonSurface();
+   } catch (_) {}
+  });
  };
- window.hideHorizonTitle = async (titleId) => {
-  try {
-   await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/state`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ curation_state: 'ignored' }),
-   });
-   toast('Hidden from Horizon radar', 'ok');
-   await refreshHorizonSurface();
-  } catch (_) {}
+ window.hideHorizonTitle = async (titleId, btnEl = null) => {
+  await withBusyButton(btnEl, 'Hiding...', async () => {
+   try {
+    await apiJson(`/api/v1/horizon/titles/${encodeURIComponent(titleId)}/state`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ curation_state: 'ignored' }),
+    });
+    toast('Hidden from Horizon radar', 'ok');
+    await refreshHorizonSurface();
+   } catch (_) {}
+  });
  };
  function fmtCountdown(isoUtc, hasExact) {
   if (!isoUtc) return '-';
@@ -6704,12 +6874,20 @@
   }
   const cleanOverview = cleanMarkupText(card.overview || '');
   const synEl = cleanOverview
-   ? el('div', {
-     class: 'horizon-syn',
-     text: cleanOverview,
-     title: 'Click to expand synopsis',
-     onclick: (ev) => ev.currentTarget.classList.toggle('expanded'),
-    })
+   ? (() => {
+     const node = el('div', {
+      class: 'horizon-syn',
+      text: cleanOverview,
+      title: 'Click to expand synopsis',
+      'aria-expanded': 'false',
+     });
+     const toggleSyn = () => {
+      const exp = node.classList.toggle('expanded');
+      node.setAttribute('aria-expanded', exp ? 'true' : 'false');
+     };
+     node.addEventListener('click', toggleSyn);
+     return makeKeyboardActivatable(node, toggleSyn);
+    })()
    : el('div', { class: 'small muted', text: 'No synopsis available yet.' });
   const leftAction = card.in_library && card.catalog_item_id
    ? el('button', {
@@ -6722,7 +6900,7 @@
      class: 'btn sm primary',
      type: 'button',
      text: '+ Track in Monarr',
-     onclick: () => trackHorizonTitle(card.title_id),
+     onclick: (ev) => trackHorizonTitle(card.title_id, ev.currentTarget),
     });
   const rightAction = el('div', { class: 'flex', style: 'gap:6px;' });
   if (card.imdb_id && /^tt\d+$/.test(card.imdb_id)) {
@@ -6738,7 +6916,7 @@
    class: 'btn sm',
    type: 'button',
    text: 'Hide',
-   onclick: () => hideHorizonTitle(card.title_id),
+   onclick: (ev) => hideHorizonTitle(card.title_id, ev.currentTarget),
   }));
   return el('article', { class: 'horizon-card' },
    backdropEl,
@@ -6855,7 +7033,7 @@
         class: 'btn sm',
         type: 'button',
         text: 'Dismiss',
-        onclick: () => resolveHorizonConflict(c.id, { decision: 'dismiss', reasoning: 'Dismissed in UI' }),
+        onclick: (ev) => resolveHorizonConflict(c.id, { decision: 'dismiss', reasoning: 'Dismissed in UI' }, ev.currentTarget),
        })
       ),
       ...(c.observations || []).map(obs =>
@@ -6869,11 +7047,11 @@
          class: 'btn sm primary',
          type: 'button',
          text: 'Pick This Source',
-         onclick: () => resolveHorizonConflict(c.id, {
+         onclick: (ev) => resolveHorizonConflict(c.id, {
           decision: 'pick_observation',
           chosen_observation_id: obs.id,
           reasoning: 'Selected in UI',
-         }),
+         }, ev.currentTarget),
         })
        )
       ),
@@ -6888,12 +7066,12 @@
          class: 'btn sm primary',
          type: 'button',
          text: 'Merge Into This',
-         onclick: () => resolveHorizonConflict(c.id, {
+         onclick: (ev) => resolveHorizonConflict(c.id, {
           decision: 'merge_entities',
           source_title_id: c.title_id,
           target_title_id: cand.id,
           reasoning: 'Merged in UI',
-         }),
+         }, ev.currentTarget),
         }) : pill('New Candidate', 'warn')
        )
       )
@@ -6939,7 +7117,10 @@
      )
     );
    }
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   renderInlineRetryError(body, `Failed to load Horizon radar: ${err?.message || 'request failed'}`, () => loadHorizonDrawer());
+  }
  }
  window.syncHorizonNow = async () => {
   toast('Running Horizon multi-source sync...', 'info');
@@ -6960,16 +7141,18 @@
    await refreshHorizonSurface();
   } catch (_) {}
  };
- window.resolveHorizonConflict = async (id, body) => {
-  try {
-   await apiJson(`/api/v1/horizon/conflicts/${encodeURIComponent(id)}/resolve`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-   });
-   toast('Conflict resolved', 'ok');
-   await refreshHorizonSurface();
-  } catch (_) {}
+ window.resolveHorizonConflict = async (id, body, btnEl = null) => {
+  await withBusyButton(btnEl, 'Applying...', async () => {
+   try {
+    await apiJson(`/api/v1/horizon/conflicts/${encodeURIComponent(id)}/resolve`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(body),
+    });
+    toast('Conflict resolved', 'ok');
+    await refreshHorizonSurface();
+   } catch (_) {}
+  });
  };
  // ---- WANTED & ACTIVITY ----
  window.setWantedSub = (sub) => {
@@ -7098,7 +7281,7 @@
             : null
           )
          ),
-         el('td', { class: 'mono small soft', text: subDateNote }),
+         el('td', { class: 'mono small soft nowrap', text: subDateNote }),
          el('td', {}, el('button', {
           class: 'btn sm',
           onclick: () => openItemDrawer(it.kind, it.catalog_item_id),
@@ -7126,10 +7309,10 @@
             it.current_quality
              ? pill(it.current_quality, 'warn')
              : pill('Cutoff unmet (No file)', 'muted'),
-            airVal !== '-' ? el('span', { class: 'mono small muted', text: airVal }) : null
+            airVal !== '-' ? el('span', { class: 'mono small muted nowrap', text: airVal }) : null
            )
           )
-         : el('td', { class: 'mono small muted', text: relAge });
+         : el('td', { class: 'mono small muted nowrap', text: relAge });
         return el('tr', {},
          el('td', {}, pill(it.kind || '-', it.kind === 'tv' ? 'info' : 'violet')),
          el('td', {}, el('a', {
@@ -7187,7 +7370,7 @@
        el('td', { class: 'small', text: h.indexer_id || '-' }),
        el('td', {}, pill(h.outcome || '-', 'info')),
        el('td', { class: 'mono', text: h.score ?? 0 }),
-       el('td', { class: 'mono small muted', text: fmtDate(h.created_at) })
+       el('td', { class: 'mono small muted nowrap', text: fmtDate(h.created_at) })
       )))
      )));
     return;
@@ -7204,17 +7387,26 @@
       el('td', { class: 'small', text: b.source_title || '-' }),
       el('td', { text: b.protocol || '-' }),
       el('td', { class: 'small muted', text: b.message || '-' }),
-      el('td', { class: 'mono small', text: fmtDate(b.created_at) }),
-      el('td', {}, el('button', {
-       class: 'btn sm',
-       onclick: async () => {
-        await apiJson(`/api/v1/activity/blocklist/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
-        loadWanted();
-       },
-      }, 'Remove'))
+      el('td', { class: 'mono small nowrap', text: fmtDate(b.created_at) }),
+      el('td', {},
+       makeInlineConfirmDelete({
+        label: 'Remove',
+        confirmLabel: 'Confirm Delete',
+        busyLabel: 'Removing...',
+        onConfirm: async () => {
+         await apiJson(`/api/v1/activity/blocklist/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
+         toast(`Removed ${b.source_title || 'blocklist entry'}`, 'ok');
+         loadWanted();
+        },
+       })
+      )
      )))
     )));
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   if (summaryEl) summaryEl.textContent = 'Failed to load';
+   renderInlineRetryError(box, `Failed to load ${sub}: ${err?.message || 'request failed'}`, () => loadWanted());
+  }
  }
  // ---- TRANSFERS ----
  window.onTransferFilterChange = () => debounce('transfers', () => {
@@ -7326,13 +7518,15 @@
          return;
         }
         await withBusyButton(ev.currentTarget, 'Patching...', async () => {
-         await apiJson('/api/v1/transfers/bt-dials', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ patch, canary_ttl_secs: 120, reason: 'UI manual tune' }),
-         });
-         toast(`Applied canary dial patch (${Object.keys(patch).length} dial(s))`, 'ok');
-         loadBtPanel();
+         try {
+          await apiJson('/api/v1/transfers/bt-dials', {
+           method: 'PATCH',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ patch, canary_ttl_secs: 120, reason: 'UI manual tune' }),
+          });
+          toast(`Applied canary dial patch (${Object.keys(patch).length} dial(s))`, 'ok');
+          loadBtPanel();
+         } catch (_) {}
         });
        },
       }),
@@ -7342,9 +7536,11 @@
        disabled: state.mutationsLocked || !canary,
        text: 'Commit Canary',
        onclick: async (ev) => withBusyButton(ev.currentTarget, 'Committing...', async () => {
-        await apiJson('/api/v1/transfers/bt-dials/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        toast('Committed Native BT canary dials', 'ok');
-        loadBtPanel();
+        try {
+         await apiJson('/api/v1/transfers/bt-dials/commit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+         toast('Committed Native BT canary dials', 'ok');
+         loadBtPanel();
+        } catch (_) {}
        }),
       }),
       el('button', {
@@ -7353,9 +7549,11 @@
        disabled: state.mutationsLocked || !canary,
        text: 'Rollback Canary',
        onclick: async (ev) => withBusyButton(ev.currentTarget, 'Rolling back...', async () => {
-        await apiJson('/api/v1/transfers/bt-dials/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        toast('Rolled back Native BT canary dials', 'warn');
-        loadBtPanel();
+        try {
+         await apiJson('/api/v1/transfers/bt-dials/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+         toast('Rolled back Native BT canary dials', 'warn');
+         loadBtPanel();
+        } catch (_) {}
        }),
       })
      )
@@ -7379,7 +7577,7 @@
      pill(`Torrents: ${fmtCount(tel.active_torrents)} (${fmtCount(tel.downloading_torrents)} DL / ${fmtCount(tel.seeding_torrents)} Seed)`, 'info'),
      pill(`Peers: ${fmtCount(tel.connected_peers_total)}`, 'ok'),
      pill(`Banned IPs: ${fmtCount(tel.banned_ips_count)}`, (tel.banned_ips_count || 0) > 0 ? 'warn' : 'muted'),
-     tel.process_rss_bytes ? pill(`RSS: ${fmtBytes(tel.process_rss_bytes)}`, 'muted') : null
+     tel.process_rss_bytes ? pill(`RAM: ${fmtBytes(tel.process_rss_bytes)}`, 'muted') : null
     ),
     el('button', {
      type: 'button',
@@ -7387,13 +7585,15 @@
      disabled: strictOn && state.mutationsLocked,
      text: strictOn ? 'Disable Strict Private Mode' : 'Enable Strict Private Mode',
      onclick: async (ev) => withBusyButton(ev.currentTarget, 'Updating...', async () => {
-      await apiJson('/api/v1/transfers/bt-strict-mode', {
-       method: 'POST',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ enabled: !strictOn }),
-      });
-      toast(`Strict Private Mode ${!strictOn ? 'enabled' : 'disabled'}`, 'ok');
-      loadBtPanel();
+      try {
+       await apiJson('/api/v1/transfers/bt-strict-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !strictOn }),
+       });
+       toast(`Strict Private Mode ${!strictOn ? 'enabled' : 'disabled'}`, 'ok');
+       loadBtPanel();
+      } catch (_) {}
      }),
     })
    ),
@@ -7457,21 +7657,23 @@
   const locked = Boolean(state.mutationsLocked);
   const runCtrl = async (action, deletePolicy = undefined, btn = null) => {
    await withBusyButton(btn, action + '...', async () => {
-    const payload = { action };
-    if (deletePolicy) payload.delete_policy = deletePolicy;
-    await apiJson(`/api/v1/transfers/${encodeURIComponent(hash)}/control`, {
-     method: 'POST',
-     headers: { 'Content-Type': 'application/json' },
-     body: JSON.stringify(payload),
-    });
-    toast(`Transfer ${action} succeeded`, 'ok');
-    if (action === 'remove') {
-     window.closeDrawer();
-     loadTransfers();
-    } else {
-     await window.openTransferInspector(hash);
-     loadTransfers();
-    }
+    try {
+     const payload = { action };
+     if (deletePolicy) payload.delete_policy = deletePolicy;
+     await apiJson(`/api/v1/transfers/${encodeURIComponent(hash)}/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+     });
+     toast(`Transfer ${action} succeeded`, 'ok');
+     if (action === 'remove') {
+      window.closeDrawer();
+      loadTransfers();
+     } else {
+      await window.openTransferInspector(hash);
+      loadTransfers();
+     }
+    } catch (_) {}
    });
   };
   if (sub === 'trackers') {
@@ -7595,7 +7797,7 @@
    ),
    el('div', { class: 'subbox view-stack', style: 'gap:10px;' },
     el('strong', { class: 'small', text: 'Transfer Controls' }),
-    locked ? el('div', { class: 'hint-box', style: 'margin-top:0;', text: 'Runtime mutations are locked by Shadow Read-Only policy (`runtime_mutations_locked`). Pause, Resume, Recheck, Delete, and file priority changes require unlocking mutations in monarr.toml.' }) : null,
+    locked ? el('div', { class: 'hint-box', style: 'margin-top:0;', text: 'Runtime mutations are locked by Shadow Read-Only policy (runtime_mutations_locked). Pause, Resume, Recheck, Delete, and file priority changes require unlocking mutations in monarr.toml.' }) : null,
     el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;align-items:center;' },
      el('button', { type: 'button', class: 'btn sm' + (locked ? ' btn-locked' : ''), disabled: locked, text: 'Pause', onclick: (ev) => runCtrl('pause', undefined, ev.currentTarget) }),
      el('button', { type: 'button', class: 'btn sm primary' + (locked ? ' btn-locked' : ''), disabled: locked, text: 'Resume', onclick: (ev) => runCtrl('resume', undefined, ev.currentTarget) }),
@@ -7641,9 +7843,22 @@
      const pct = Math.round((t.progress || 0) * 100);
      const seedHrs = ((t.seed_time_secs || 0) / 3600).toFixed(1) + 'h';
      const stTone = t.state === 'seeding' ? 'ok' : (t.state === 'downloading' ? 'info' : (t.state === 'error' ? 'bad' : 'muted'));
-     return makeKeyboardActivatable(el('tr', {
+     let downX = 0;
+     let downY = 0;
+     let scrolled = false;
+     const trEl = makeKeyboardActivatable(el('tr', {
       class: 'clickable',
-      onclick: () => t.info_hash && window.openTransferInspector(t.info_hash),
+      onpointerdown: (ev) => {
+       downX = ev.clientX;
+       downY = ev.clientY;
+       scrolled = false;
+      },
+      onclick: (ev) => {
+       if (ev.detail > 0 && scrolled) return;
+       if (ev.detail > 0 && Math.hypot(ev.clientX - downX, ev.clientY - downY) > 8) return;
+       if (window.getSelection && String(window.getSelection()).length > 0) return;
+       if (t.info_hash) window.openTransferInspector(t.info_hash);
+      },
      },
       el('td', { class: 'name-col' },
        el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
@@ -7671,6 +7886,10 @@
        ...(t.tags || []).slice(0, 3).map(tag => pill(tag, 'muted'))
       )
      ), () => t.info_hash && window.openTransferInspector(t.info_hash));
+     trEl.addEventListener('pointermove', (ev) => {
+      if (ev.buttons > 0 && Math.hypot(ev.clientX - downX, ev.clientY - downY) > 8) scrolled = true;
+     }, { passive: true });
+     return trEl;
     }));
    }
    renderPager(document.getElementById('transfers-pager'), state.transfers.offset, state.transfers.limit, state.transfers.total, (off) => {
@@ -7720,7 +7939,7 @@
    const d = await apiJson('/api/v1/indexers');
    const list = d.indexers || [];
    onbState.indexersList = list;
-   document.getElementById('idx-summary').textContent = `${list.length} configured indexers`;
+   document.getElementById('idx-summary').textContent = `${list.length} configured ${list.length === 1 ? 'indexer' : 'indexers'}`;
    renderLegacyIndexerBanner(list);
    const grid = document.getElementById('indexers-cards');
    grid.replaceChildren(...list.map(ix => {
@@ -7745,15 +7964,18 @@
         class: 'btn sm',
         type: 'button',
         onclick: (ev) => withBusyButton(ev.currentTarget, 'Testing...', async () => {
-         const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
-         toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
+         try {
+          const rep = await apiJson(`/api/v1/indexers/${encodeURIComponent(ix.id)}/test`, { method: 'POST' });
+          toast(`${ix.name}: ${rep.ok ? 'OK' : (rep.error || 'Failed')}`, rep.ok ? 'ok' : 'bad');
+         } catch (_) {}
         }),
        }, 'Test'),
-       isNative ? el('button', {
-        class: 'btn sm',
-        type: 'button',
-        onclick: (ev) => window.deleteNativeIndexer(ix.id, ev.currentTarget),
-       }, 'Delete') : null
+       isNative ? makeInlineConfirmDelete({
+        label: 'Delete',
+        confirmLabel: 'Confirm Delete',
+        busyLabel: 'Removing...',
+        onConfirm: (btn) => window.deleteNativeIndexer(ix.id, btn),
+       }) : null
       )
      )
     );
@@ -8394,27 +8616,31 @@
      el('button', {
       type: 'button',
       class: 'btn sm primary',
-      onclick: async () => {
+      onclick: async (ev) => {
        const name = nameIn.value.trim();
-       if (!name) { toast('Filter name required', 'warn'); return; }
+       if (!name) { toast('Filter name required', 'warn'); nameIn.focus(); return; }
        const categories = catsIn.value.split(',').map(s => s.trim()).filter(Boolean);
-       await apiJson('/api/v1/racer/filters', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         name,
-         enabled: true,
-         tracker: trackerIn.value.trim() || null,
-         title_regex: titleReIn.value.trim() || null,
-         categories,
-         freeleech_only: flCb.checked,
-         fasttorrent_only: ftCb.checked,
-         delay_secs: Math.max(0, Number(delayIn.value) || 0),
-        }),
+       await withBusyButton(ev.currentTarget, 'Saving...', async () => {
+        try {
+         await apiJson('/api/v1/racer/filters', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+           name,
+           enabled: true,
+           tracker: trackerIn.value.trim() || null,
+           title_regex: titleReIn.value.trim() || null,
+           categories,
+           freeleech_only: flCb.checked,
+           fasttorrent_only: ftCb.checked,
+           delay_secs: Math.max(0, Number(delayIn.value) || 0),
+          }),
+         });
+         window.closeAddModal();
+         toast(`Saved IRC filter "${name}"`, 'ok');
+         loadIrcMonitor();
+        } catch (_) {}
        });
-       window.closeAddModal();
-       toast(`Saved IRC filter "${name}"`, 'ok');
-       loadIrcMonitor();
       },
      }, 'Save Filter')
     )
@@ -8445,15 +8671,16 @@
         ),
         el('div', { class: 'flex', style: 'gap:6px;' },
          pill(row.enabled ? 'Enabled' : 'Disabled', row.enabled ? 'ok' : 'muted'),
-         el('button', {
-          type: 'button',
-          class: 'btn sm',
-          onclick: async () => {
+         makeInlineConfirmDelete({
+          label: 'Delete',
+          confirmLabel: 'Confirm Delete',
+          busyLabel: 'Deleting...',
+          onConfirm: async () => {
            await apiJson(`/api/v1/racer/filters/${encodeURIComponent(row.id)}`, { method: 'DELETE' });
            toast(`Deleted filter "${row.name}"`, 'ok');
            loadIrcMonitor();
           },
-         }, 'Delete')
+         })
         )
        );
       }))
@@ -8507,20 +8734,37 @@
   return out;
  }
  window.runAutoAction = async (path, body, title, btnEl = null) => {
+  const out = document.getElementById('auto-out');
   await withBusyButton(btnEl, 'Running...', async () => {
+   if (out) {
+    out.replaceChildren(el('div', { class: 'subbox small muted', text: `Running ${title}...` }));
+   }
    try {
     const res = await apiJson(path, {
      method: 'POST',
      headers: { 'Content-Type': 'application/json' },
      body: JSON.stringify(body),
     });
-    document.getElementById('auto-out').replaceChildren(
-     el('div', { class: 'subbox' },
-      el('div', { class: 'row', style: 'margin-bottom:6px;' }, el('strong', { text: title }), pill('Dry-Run OK', 'ok')),
-      el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(summarizeAutoPreview(res), null, 2) })
-     )
-    );
-   } catch (_) {}
+    if (out) {
+     out.replaceChildren(
+      el('div', { class: 'subbox' },
+       el('div', { class: 'row', style: 'margin-bottom:6px;' }, el('strong', { text: title }), pill('Dry-Run OK', 'ok')),
+       el('pre', { class: 'code-out', style: 'max-height:240px;', text: JSON.stringify(summarizeAutoPreview(res), null, 2) })
+      )
+     );
+     out.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+     out.classList.remove('section-focus-ring');
+     void out.offsetWidth;
+     out.classList.add('section-focus-ring');
+     setTimeout(() => out.classList.remove('section-focus-ring'), 1400);
+    }
+    toast(`${title} finished`, 'ok');
+   } catch (err) {
+    if (out) {
+     out.replaceChildren(el('div', { class: 'alert-err', text: `${title} failed: ${err?.message || 'request failed'}` }));
+     out.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+   }
   });
  };
  async function loadPolicyBundles() {
@@ -8618,29 +8862,35 @@
        r.status === 'pending' ? el('button', {
         type: 'button',
         class: 'btn sm ok',
-        onclick: async () => {
-         await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}/approve`, { method: 'POST' });
-         toast(`Approved request: ${r.title}`, 'ok');
-         loadOpsTab();
-        },
+        onclick: (ev) => withBusyButton(ev.currentTarget, 'Approving...', async () => {
+         try {
+          await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}/approve`, { method: 'POST' });
+          toast(`Approved request: ${r.title}`, 'ok');
+          loadOpsTab();
+         } catch (_) {}
+        }),
        }, 'Approve') : null,
        r.status === 'pending' ? el('button', {
         type: 'button',
         class: 'btn sm',
-        onclick: async () => {
-         await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}/decline`, { method: 'POST' });
-         toast(`Declined request: ${r.title}`, 'warn');
-         loadOpsTab();
-        },
+        onclick: (ev) => withBusyButton(ev.currentTarget, 'Declining...', async () => {
+         try {
+          await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}/decline`, { method: 'POST' });
+          toast(`Declined request: ${r.title}`, 'warn');
+          loadOpsTab();
+         } catch (_) {}
+        }),
        }, 'Decline') : null,
        (r.status === 'pending' || r.status === 'declined') ? el('button', {
         type: 'button',
         class: 'btn sm',
-        onclick: async () => {
-         await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-         toast(`Cancelled request: ${r.title}`, 'ok');
-         loadOpsTab();
-        },
+        onclick: (ev) => withBusyButton(ev.currentTarget, 'Cancelling...', async () => {
+         try {
+          await apiJson(`/api/v1/requests/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
+          toast(`Cancelled request: ${r.title}`, 'ok');
+          loadOpsTab();
+         } catch (_) {}
+        }),
        }, 'Cancel') : null
       )
      );
@@ -8670,16 +8920,17 @@
           ),
           el('div', { class: 'small muted mono', text: `>${rule.min_unwatched_days ?? 180}d unwatched · grace ${rule.grace_days ?? 7}d · HnR lock: ${rule.respect_hnr_lock !== false} · hardlinks: ${rule.respect_hardlinks !== false}` })
          ),
-         el('button', {
-          type: 'button',
-          class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
+         makeInlineConfirmDelete({
+          label: 'Delete',
+          confirmLabel: 'Confirm Delete',
+          busyLabel: 'Deleting...',
+          className: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
           disabled: state.mutationsLocked,
-          text: 'Delete',
-          onclick: async (ev) => withBusyButton(ev.currentTarget, 'Deleting...', async () => {
+          onConfirm: async () => {
            await apiJson(`/api/v1/retention/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
            toast(`Deleted retention rule "${rule.name || rule.id}"`, 'ok');
            loadOpsTab();
-          }),
+          },
          })
         ))
        )
@@ -8734,23 +8985,25 @@
       const name = nameIn.value.trim();
       if (!name) { toast('Rule name is required', 'warn'); return; }
       await withBusyButton(ev.currentTarget, 'Saving...', async () => {
-       await apiJson('/api/v1/retention/rules', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         name,
-         media_kind: kindSel.value,
-         min_unwatched_days: Math.max(1, Number(daysIn.value) || 180),
-         grace_days: Math.max(0, Number(graceIn.value) || 7),
-         respect_hnr_lock: hnrCb.checked,
-         respect_hardlinks: hlCb.checked,
-         dry_run: dryCb.checked,
-         enabled: enCb.checked,
-        }),
-       });
-       window.closeAddModal();
-       toast(`Saved retention rule "${name}"`, 'ok');
-       loadOpsTab();
+       try {
+        await apiJson('/api/v1/retention/rules', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({
+          name,
+          media_kind: kindSel.value,
+          min_unwatched_days: Math.max(1, Number(daysIn.value) || 180),
+          grace_days: Math.max(0, Number(graceIn.value) || 7),
+          respect_hnr_lock: hnrCb.checked,
+          respect_hardlinks: hlCb.checked,
+          dry_run: dryCb.checked,
+          enabled: enCb.checked,
+         }),
+        });
+        window.closeAddModal();
+        toast(`Saved retention rule "${name}"`, 'ok');
+        loadOpsTab();
+       } catch (_) {}
       });
      },
     })
@@ -8776,23 +9029,30 @@
    } catch (_) {}
   });
  };
- window.submitMediaRequest = async () => {
-  const title = document.getElementById('req-title').value.trim();
-  if (!title) return;
-  try {
-   await apiJson('/api/v1/requests', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-     kind: document.getElementById('req-kind').value,
-     title,
-     requested_by: document.getElementById('req-user').value.trim() || 'admin',
-    }),
-   });
-   document.getElementById('req-title').value = '';
-   toast('Request submitted', 'ok');
-   loadOpsTab();
-  } catch (_) {}
+ window.submitMediaRequest = async (btnEl = null) => {
+  const titleEl = document.getElementById('req-title');
+  const title = (titleEl?.value || '').trim();
+  if (!title) {
+   toast('Enter a media title to request', 'warn');
+   if (titleEl) titleEl.focus();
+   return;
+  }
+  await withBusyButton(btnEl || 'req-submit-btn', 'Submitting...', async () => {
+   try {
+    await apiJson('/api/v1/requests', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({
+      kind: document.getElementById('req-kind').value,
+      title,
+      requested_by: document.getElementById('req-user').value.trim() || 'admin',
+     }),
+    });
+    if (titleEl) titleEl.value = '';
+    toast('Request submitted', 'ok');
+    loadOpsTab();
+   } catch (_) {}
+  });
  };
  window.runRetentionDry = async () => {
   try {
@@ -8906,20 +9166,22 @@
        upgradeAllowed: upgCb.checked,
       });
       await withBusyButton(ev.currentTarget, 'Saving...', async () => {
-       await apiJson('/api/v1/profiles/quality', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         id: existing?.id || undefined,
-         kind: k,
-         name,
-         source_app: existing?.source_app || 'monarr',
-         profile_json: nextJson,
-        }),
-       });
-       window.closeAddModal();
-       toast(`Saved quality profile "${name}"`, 'ok');
-       loadRulesTab();
+       try {
+        await apiJson('/api/v1/profiles/quality', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({
+          id: existing?.id || undefined,
+          kind: k,
+          name,
+          source_app: existing?.source_app || 'monarr',
+          profile_json: nextJson,
+         }),
+        });
+        window.closeAddModal();
+        toast(`Saved quality profile "${name}"`, 'ok');
+        loadRulesTab();
+       } catch (_) {}
       });
      },
     })
@@ -8958,20 +9220,22 @@
       try { parsedSpecs = JSON.parse(specsTa.value); }
       catch (err) { toast('Invalid Specifications JSON: ' + err.message, 'bad'); return; }
       await withBusyButton(ev.currentTarget, 'Saving...', async () => {
-       await apiJson('/api/v1/profiles/custom-formats', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         id: existing?.id || undefined,
-         kind: k,
-         name,
-         include_when_renaming: renCb.checked,
-         specs_json: parsedSpecs,
-        }),
-       });
-       window.closeAddModal();
-       toast(`Saved custom format "${name}"`, 'ok');
-       loadRulesTab();
+       try {
+        await apiJson('/api/v1/profiles/custom-formats', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({
+          id: existing?.id || undefined,
+          kind: k,
+          name,
+          include_when_renaming: renCb.checked,
+          specs_json: parsedSpecs,
+         }),
+        });
+        window.closeAddModal();
+        toast(`Saved custom format "${name}"`, 'ok');
+        loadRulesTab();
+       } catch (_) {}
       });
      },
     })
@@ -9034,7 +9298,7 @@
   const countEl = document.getElementById('qdefs-count');
   const box = document.getElementById('rules-qdefs-body');
   if (!box) return;
-  if (countEl) countEl.textContent = `${qdefs.length} definitions`;
+  if (countEl) countEl.textContent = `${qdefs.length} ${qdefs.length === 1 ? 'definition' : 'definitions'}`;
   if (qdefs.length === 0) {
    box.replaceChildren(el('div', { class: 'small muted', text: 'No quality definitions available.' }));
    return;
@@ -9057,10 +9321,11 @@
     el('th', { text: 'Save' })
    )),
    el('tbody', {}, ...qdefs.map(row => {
-    const titleIn = el('input', { type: 'text', value: row.title || row.quality?.name || '', style: 'width:150px;padding:3px 6px;' });
-    const minIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.minSize ?? 0), style: 'width:76px;padding:3px 6px;' });
-    const prefIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.preferredSize ?? 95), style: 'width:76px;padding:3px 6px;' });
-    const maxIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.maxSize ?? 0), style: 'width:76px;padding:3px 6px;' });
+    const qName = row.quality?.name || row.title || 'Quality';
+    const titleIn = el('input', { type: 'text', value: row.title || row.quality?.name || '', 'aria-label': `${qName} display title`, style: 'width:150px;padding:3px 6px;' });
+    const minIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.minSize ?? 0), 'aria-label': `${qName} minimum MB/min`, style: 'width:76px;padding:3px 6px;' });
+    const prefIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.preferredSize ?? 95), 'aria-label': `${qName} preferred MB/min`, style: 'width:76px;padding:3px 6px;' });
+    const maxIn = el('input', { type: 'number', step: '0.1', min: '0', value: fmtFloat(row.maxSize ?? 0), 'aria-label': `${qName} maximum MB/min`, style: 'width:76px;padding:3px 6px;' });
     const estEl = el('span', { class: 'mono small muted' });
     const refreshEst = () => {
      estEl.textContent = `${fmtEst(minIn.value, '0 B')} – ${fmtEst(maxIn.value, '∞')}`;
@@ -9080,20 +9345,24 @@
        toast('Invalid size bounds: require 0 <= Min <= Preferred <= Max (or Max=0)', 'warn');
        return;
       }
-      await apiJson('/api/v1/profiles/quality-definitions', {
-       method: 'PUT',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({
-        kind: k,
-        id: row.id,
-        quality: row.quality,
-        title: titleIn.value.trim() || row.quality?.name || 'Quality',
-        minSize,
-        preferredSize,
-        maxSize,
-       }),
+      await withBusyButton(saveBtn, 'Saving...', async () => {
+       try {
+        await apiJson('/api/v1/profiles/quality-definitions', {
+         method: 'PUT',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({
+          kind: k,
+          id: row.id,
+          quality: row.quality,
+          title: titleIn.value.trim() || row.quality?.name || 'Quality',
+          minSize,
+          preferredSize,
+          maxSize,
+         }),
+        });
+        toast(`Saved ${row.quality?.name || row.title} definition`, 'ok');
+       } catch (_) {}
       });
-      toast(`Saved ${row.quality?.name || row.title} definition`, 'ok');
      },
     }, 'Save');
     return el('tr', {},
@@ -9112,29 +9381,32 @@
  window.renderRulesCfList = () => {
   const q = (document.getElementById('cf-filter')?.value || '').trim().toLowerCase();
   const list = state.rules.cfs.filter(c => !q || (c.name || '').toLowerCase().includes(q));
-  document.getElementById('rules-cf-cards').replaceChildren(...list.map(c =>
-   el('div', { class: 'row', style: 'padding:6px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--border);' },
+  document.getElementById('rules-cf-cards').replaceChildren(...list.map(c => {
+   const specCount = Array.isArray(c.specs_json) ? c.specs_json.length : 0;
+   return el('div', { class: 'row', style: 'padding:6px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--border);' },
     el('span', { class: 'small', text: c.name }),
     el('div', { class: 'flex', style: 'gap:6px;' },
      c.include_when_renaming ? pill('Rename', 'info') : null,
-     pill(`${Array.isArray(c.specs_json) ? c.specs_json.length : 0} specs`, 'muted'),
+     pill(`${specCount} ${specCount === 1 ? 'spec' : 'specs'}`, 'muted'),
      el('button', { type: 'button', class: 'btn sm', text: 'Edit', onclick: () => window.openCustomFormatModal(c) })
     )
-   )
-  ));
+   );
+  }));
  };
- window.saveNamingConfig = async () => {
+ window.saveNamingConfig = async (btnEl = null) => {
   let parsed;
   try { parsed = JSON.parse(document.getElementById('naming-editor').value); }
   catch (e) { toast('Invalid JSON: ' + e.message, 'bad'); return; }
-  try {
-   await apiJson('/api/v1/naming/' + state.rules.kind, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(parsed),
-   });
-   toast('Saved Organizer naming config', 'ok');
-  } catch (_) {}
+  await withBusyButton(btnEl, 'Saving...', async () => {
+   try {
+    await apiJson('/api/v1/naming/' + state.rules.kind, {
+     method: 'PUT',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(parsed),
+    });
+    toast('Saved Organizer naming config', 'ok');
+   } catch (_) {}
+  });
  };
  // ---- MODULES & ARR PORT ----
  async function loadModulesTab() {
@@ -9179,15 +9451,20 @@
      el('div', { class: 'row' },
       el('span', { class: 'mono small muted', text: m.id }),
       el('button', {
+       type: 'button',
        class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
-       onclick: async () => {
-        await apiJson(`/api/v1/modules/${encodeURIComponent(m.id)}/toggle`, {
-         method: 'POST',
-         headers: { 'Content-Type': 'application/json' },
-         body: JSON.stringify({ enabled: !m.enabled }),
-        });
-        loadModulesTab();
-       },
+       disabled: state.mutationsLocked,
+       title: state.mutationsLocked ? 'Disabled in Shadow Read-Only mode' : '',
+       onclick: (ev) => withBusyButton(ev.currentTarget, 'Updating...', async () => {
+        try {
+         await apiJson(`/api/v1/modules/${encodeURIComponent(m.id)}/toggle`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !m.enabled }),
+         });
+         loadModulesTab();
+        } catch (_) {}
+       }),
       }, m.enabled ? 'Disable' : 'Enable')
      )
     )))
@@ -9611,23 +9888,23 @@
    const idxId = parts[1] || 'custom';
    const slotType = parts.slice(2).join('.') || 'credential';
    return {
-    where: `Native Indexer \`${idxId}\` (${slotType})`,
+    where: `Native Indexer ${idxId} (${slotType})`,
     steps: [
-     `Open your tracker or Usenet indexer account settings for \`${idxId}\` and generate/copy the \`${slotType}\` credential.`,
-     'Paste the credential below to seal it in SQLite AES-256-GCM without touching `monarr.toml`.',
+     `Open your tracker or Usenet indexer account settings for ${idxId} and generate/copy the ${slotType} credential.`,
+     'Paste the credential below to seal it in SQLite AES-256-GCM without touching monarr.toml.',
     ],
     formatHelp: 'Non-empty credential (do not include surrounding quotes or URLs unless configuring a custom URL).',
-    wires: `Hot-reloads native indexer \`${idxId}\` cleanly in Indexer Hub with zero daemon restart.`,
+    wires: `Hot-reloads native indexer ${idxId} cleanly in Indexer Hub with zero daemon restart.`,
    };
   }
   return {
    where: (entry && entry.setup_hint) || 'Provider or Service Account Settings',
    steps: [
-    `Obtain the credential required for \`${key}\` from the target service.`,
+    `Obtain the credential required for ${key} from the target service.`,
     'Paste below to encrypt it at rest with AES-256-GCM.',
    ],
    formatHelp: 'Non-empty credential string without masked placeholder asterisks.',
-   wires: `Referenced via \`\${secret:${key}}\` or direct Monarr runtime lookup.`,
+   wires: `Referenced via \${secret:${key}} or direct Monarr runtime lookup.`,
   };
  }
 
@@ -9635,7 +9912,7 @@
   const s = String(raw || '').trim();
   if (!s) return null;
   if (/^\*{3,}|redacted|\[redacted\]$/i.test(s)) {
-   return { ok: false, tone: 'bad', label: 'Looks like a masked placeholder (`***` / REDACTED) — paste the real secret' };
+   return { ok: false, tone: 'bad', label: 'Looks like a masked placeholder (*** / REDACTED) — paste the real secret' };
   }
   if (key === 'media.tmdb_api_key') {
    if (/^https?:\/\//i.test(s)) {
@@ -9659,7 +9936,7 @@
   }
   if (key === 'plex.token') {
    if (/https?:\/\/|x-plex-token=/i.test(s)) {
-    return { ok: false, tone: 'warn', label: 'Paste ONLY the token string after `X-Plex-Token=`, not the full URL' };
+    return { ok: false, tone: 'warn', label: 'Paste ONLY the token string after X-Plex-Token=, not the full URL' };
    }
    return s.length >= 12
     ? { ok: true, tone: 'ok', label: `Plex token format OK (${s.length} chars)` }
@@ -10000,7 +10277,7 @@
    const cls = classifySecretCredential(activeVaultKey, valEl.value);
    if (!cls) {
     fmtEl.className = 'small muted';
-    fmtEl.textContent = guide.formatHelp || '';
+    fmtEl.textContent = stripInlineCodeTicks(guide.formatHelp || '');
    } else {
     fmtEl.className = `pill ${cls.tone}`;
     fmtEl.textContent = cls.label;
@@ -10077,7 +10354,7 @@
   if (!key) return;
   const out = document.getElementById('vault-modal-result');
   if (out) {
-   out.replaceChildren(el('div', { class: 'vault-card-test-result info', text: `Testing stored \`${key}\` live...` }));
+   out.replaceChildren(el('div', { class: 'vault-card-test-result info', text: `Testing stored ${key} live...` }));
   }
   await withBusyButton(btnEl || 'vault-test-stored-btn', 'Testing...', async () => {
    try {
@@ -10188,99 +10465,108 @@
      renderVaultSecretsFromCache();
      if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
     } else {
-     const missingReq = bundle.fields.filter(f => f.required && !vaultEntryByKey.get(f.key)?.configured);
-     if (missingReq.length) {
-      if (out) {
-       out.replaceChildren(el('div', {
-        class: 'vault-card-test-result info',
-        text: `Saved (${savedHints.join(', ')}). Still needed: ${missingReq.map(f => f.shortLabel).join(', ')}.`,
-       }));
+      const missingReq = bundle.fields.filter(f => f.required && !vaultEntryByKey.get(f.key)?.configured);
+      if (missingReq.length) {
+       if (out) {
+        out.replaceChildren(el('div', {
+         class: 'vault-card-test-result info',
+         text: `Saved (${savedHints.join(', ')}). Still needed: ${missingReq.map(f => f.shortLabel).join(', ')}.`,
+        }));
+       }
+       toast(`Saved ${savedHints.join(', ')} — enter ${missingReq.map(f => f.shortLabel).join(', ')} to complete`, 'ok');
+      } else {
+       toast(`Stored ${bundle.title} credentials (${savedHints.join(', ')})`, 'ok');
+       window.closeVaultModal();
       }
-      toast(`Saved ${savedHints.join(', ')} — enter ${missingReq.map(f => f.shortLabel).join(', ')} to complete`, 'ok');
-     } else {
-      toast(`Stored ${bundle.title} credentials (${savedHints.join(', ')})`, 'ok');
-      window.closeVaultModal();
+     }
+    } catch (err) {
+     if (out) {
+      out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Save failed: ${err?.message || 'request failed'}` }));
      }
     }
-   } catch (_) {}
-   return;
-  }
-
-  if (!activeVaultKey) return;
-  const savedKey = activeVaultKey;
-  const valEl = document.getElementById('vault-modal-value');
-  const raw = valEl.value.trim();
-  const label = document.getElementById('vault-modal-label').value.trim();
-  if (!raw) {
-   const prev = vaultEntryByKey.get(savedKey);
-   if (verify && prev && (prev.configured || savedKey === 'qbit.password')) {
-    await window.testStoredVaultSecret();
     return;
    }
-   toast('Enter a secret value first', 'warn');
-   return;
-  }
-  valEl.value = '';
-  if (typeof valEl.oninput === 'function') valEl.oninput();
-  try {
-   const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(savedKey)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ value: raw, label: label || null, verify: !!verify }),
-   });
-   const prev = vaultEntryByKey.get(savedKey) || { key: savedKey, label: label || savedKey };
-   vaultEntryByKey.set(savedKey, { ...prev, configured: true, hint: res.hint || prev.hint });
-   await refreshVaultViews();
-   const out = document.getElementById('vault-modal-result');
-   const guide = getSecretWalkthrough(savedKey, prev);
-   const companionKey = guide.pairedWith;
-   const companion = companionKey ? vaultEntryByKey.get(companionKey) : null;
-   const needsCompanion = Boolean(companionKey && (!companion || !companion.configured));
 
-   if (res.verify_result && !res.verify_result.ok) {
-    const errMsg = res.verify_result.error || 'unknown error';
-    vaultTestResults.set(savedKey, { pending: false, ok: false, text: errMsg });
-    if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Saved (${res.hint}). Verify failed: ${errMsg}` }));
-    toast('Secret saved; live verify failed (see note)', 'warn');
-    renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
-    renderVaultSecretsFromCache();
-    if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
-   } else if (needsCompanion) {
-    const companionObj = companion || {
-     key: companionKey,
-     label: companionKey,
-     configured: false,
-     verifies_live: companionKey.endsWith('api_key') || companionKey.endsWith('passkey'),
-    };
-    if (out) {
-     out.replaceChildren(
-      el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
-       pill(`Saved (${res.hint})`, 'ok'),
-       el('span', { class: 'small', text: `Paired key \`${companionKey}\` is not set yet.` }),
-       el('button', {
-        class: 'btn sm primary',
-        type: 'button',
-        text: `Next: Configure ${companionKey} ->`,
-        onclick: () => window.openVaultModal(companionObj),
-       })
-      )
-     );
+   if (!activeVaultKey) return;
+   const savedKey = activeVaultKey;
+   const valEl = document.getElementById('vault-modal-value');
+   const raw = valEl.value.trim();
+   const label = document.getElementById('vault-modal-label').value.trim();
+   if (!raw) {
+    const prev = vaultEntryByKey.get(savedKey);
+    if (verify && prev && (prev.configured || savedKey === 'qbit.password')) {
+     await window.testStoredVaultSecret();
+     return;
     }
-    toast(`Stored ${savedKey} — continue with ${companionKey}`, 'ok');
-    renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
-   } else if (res.verify_result && res.verify_result.ok) {
-    const okMsg = res.verify_result.message || 'Verified live';
-    vaultTestResults.set(savedKey, { pending: false, ok: true, text: okMsg });
-    if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result ok', text: `Saved (${res.hint}) & verified: ${okMsg}` }));
-    toast('Secret saved and verified live', 'ok');
-    window.closeVaultModal();
-    renderVaultSecretsFromCache();
-    if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
-   } else {
-    toast(`Stored encrypted secret (${res.hint})`, 'ok');
-    window.closeVaultModal();
+    toast('Enter a secret value first', 'warn');
+    return;
    }
-  } catch (_) {}
+   try {
+    const res = await apiJson(`/api/v1/secrets/${encodeURIComponent(savedKey)}`, {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ value: raw, label: label || null, verify: !!verify }),
+    });
+    valEl.value = '';
+    if (typeof valEl.oninput === 'function') valEl.oninput();
+    const prev = vaultEntryByKey.get(savedKey) || { key: savedKey, label: label || savedKey };
+    vaultEntryByKey.set(savedKey, { ...prev, configured: true, hint: res.hint || prev.hint });
+    await refreshVaultViews();
+    const out = document.getElementById('vault-modal-result');
+    const guide = getSecretWalkthrough(savedKey, prev);
+    const companionKey = guide.pairedWith;
+    const companion = companionKey ? vaultEntryByKey.get(companionKey) : null;
+    const needsCompanion = Boolean(companionKey && (!companion || !companion.configured));
+
+    if (res.verify_result && !res.verify_result.ok) {
+     const errMsg = res.verify_result.error || 'unknown error';
+     vaultTestResults.set(savedKey, { pending: false, ok: false, text: errMsg });
+     if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Saved (${res.hint}). Verify failed: ${errMsg}` }));
+     toast('Secret saved; live verify failed (see note)', 'warn');
+     renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
+     renderVaultSecretsFromCache();
+     if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
+    } else if (needsCompanion) {
+     const companionObj = companion || {
+      key: companionKey,
+      label: companionKey,
+      configured: false,
+      verifies_live: companionKey.endsWith('api_key') || companionKey.endsWith('passkey'),
+     };
+     if (out) {
+      out.replaceChildren(
+       el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
+        pill(`Saved (${res.hint})`, 'ok'),
+        el('span', { class: 'small', text: `Paired key ${companionKey} is not set yet.` }),
+        el('button', {
+         class: 'btn sm primary',
+         type: 'button',
+         text: `Next: Configure ${companionKey} ->`,
+         onclick: () => window.openVaultModal(companionObj),
+        })
+       )
+      );
+     }
+     toast(`Stored ${savedKey} — continue with ${companionKey}`, 'ok');
+     renderVaultModalWalkthrough(vaultEntryByKey.get(savedKey));
+    } else if (res.verify_result && res.verify_result.ok) {
+     const okMsg = res.verify_result.message || 'Verified live';
+     vaultTestResults.set(savedKey, { pending: false, ok: true, text: okMsg });
+     if (out) out.replaceChildren(el('div', { class: 'vault-card-test-result ok', text: `Saved (${res.hint}) & verified: ${okMsg}` }));
+     toast('Secret saved and verified live', 'ok');
+     window.closeVaultModal();
+     renderVaultSecretsFromCache();
+     if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) renderOnboardingWizard();
+    } else {
+     toast(`Stored encrypted secret (${res.hint})`, 'ok');
+     window.closeVaultModal();
+    }
+   } catch (err) {
+    const out = document.getElementById('vault-modal-result');
+    if (out) {
+     out.replaceChildren(el('div', { class: 'vault-card-test-result bad', text: `Save failed: ${err?.message || 'request failed'}` }));
+    }
+   }
   });
  };
 
@@ -10354,7 +10640,7 @@
          class: 'btn sm primary',
          type: 'button',
          text: 'Connect & Seal Token',
-         onclick: async () => {
+         onclick: async (ev) => withBusyButton(ev.currentTarget, 'Connecting...', async () => {
           const url = sel ? sel.value : '';
           try {
            const q = new URLSearchParams({ apply: 'true', server_url: url || '' });
@@ -10374,7 +10660,7 @@
           } catch (e) {
            toast(`Plex connect failed: ${(e && e.message) || 'error'}`, 'warn');
           }
-         },
+         }),
         }),
         el('button', {
          class: 'btn sm',
@@ -10447,11 +10733,13 @@
    await refreshVaultViews();
   } catch (_) {}
  };
- window.openSecretsVault = (scrollToPasskey = false) => {
+ window.openSecretsVault = async (scrollToPasskey = false) => {
   if (!document.getElementById('onboarding-modal')?.classList.contains('hidden')) {
    window.closeOnboardingWizard();
   }
-  window.showTab('config', { systemSub: 'vault', hash: '#vault' });
+  state.vaultShowExtra = false;
+  window.showTab('config', { systemSub: 'vault', hash: '#vault', skipConfigLoad: true });
+  await loadConfig();
   setTimeout(() => {
    const target = scrollToPasskey
     ? (document.getElementById('passkey-tracker-filter') || document.getElementById('vault-card'))
@@ -10459,7 +10747,7 @@
    if (target && typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
    }
-  }, 60);
+  }, 40);
  };
  function bytesToBase64(bytes) {
   const chunk = 8192;
@@ -10805,12 +11093,14 @@
         ? pill(`Set ${entry.hint || ''}`.trim(), 'ok')
         : pill(field.required ? 'Required' : 'Optional', field.required ? 'warn' : 'muted'),
        entry.configured
-        ? el('button', {
-           class: 'vault-pair-clear',
-           type: 'button',
+        ? makeInlineConfirmDelete({
+           label: '×',
+           confirmLabel: 'Confirm Delete',
+           busyLabel: '...',
+           className: 'vault-pair-clear',
            title: `Delete ${entry.key}`,
-           text: '×',
-           onclick: () => window.deleteVaultSecret(entry.key),
+           ariaLabel: `Delete ${entry.key}`,
+           onConfirm: () => window.deleteVaultSecret(entry.key),
           })
         : null
       )
@@ -10839,7 +11129,7 @@
      class: 'btn sm primary',
      type: 'button',
      text: 'Sign in with Plex',
-     onclick: () => window.startVaultPlexPinOAuth(true),
+     onclick: (ev) => withBusyButton(ev.currentTarget, 'Starting...', () => window.startVaultPlexPinOAuth(true)),
     }),
     el('button', {
      class: 'btn sm',
@@ -10892,11 +11182,11 @@
 
   if (card.kind === 'single' && card.entry.configured) {
    actions.push(
-    el('button', {
-     class: 'btn sm',
-     type: 'button',
-     text: 'Delete',
-     onclick: () => window.deleteVaultSecret(card.entry.key),
+    makeInlineConfirmDelete({
+     label: 'Delete',
+     confirmLabel: 'Confirm Delete',
+     busyLabel: 'Deleting...',
+     onConfirm: () => window.deleteVaultSecret(card.entry.key),
     })
    );
   }
@@ -11137,46 +11427,80 @@
    } catch (_) {}
   });
  };
- async function loadConfig() {
-  document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
+ function syncConfigVaultVisibility() {
   const isVault = state.systemSub === 'vault';
+  const showExtra = !isVault || Boolean(state.vaultShowExtra);
   const banner = document.getElementById('config-view-banner');
   const vaultCard = document.getElementById('vault-card');
+  const vaultLinkCard = document.getElementById('config-vault-link-card');
+  const extraToggleBar = document.getElementById('vault-extra-toggle-bar');
+  const extraToggleBtn = document.getElementById('vault-extra-toggle-btn');
   const compatCard = document.getElementById('arr-compat-config-card');
+  const extraIds = ['btn-account-card', 'btn-intel-card', 'btn-xseed-card', 'arr-compat-config-card', 'config-raw-card'];
   if (banner) {
    banner.classList.remove('hidden');
    banner.textContent = isVault
     ? 'Secrets Vault (AES-256-GCM): Seal API keys, passkeys, and tokens write-only below.'
-    : 'Config & MCP: Manage *arr v3 compatibility, domain automation, and inspect redacted runtime configuration.';
+    : 'Config & MCP: Manage *arr v3 compatibility, BTN Intel/Cross-Seed, and inspect redacted runtime configuration.';
   }
-  if (vaultCard) vaultCard.classList.toggle('section-focus-ring', isVault);
+  if (vaultCard) {
+   vaultCard.classList.toggle('hidden', !isVault);
+   vaultCard.classList.toggle('section-focus-ring', isVault);
+  }
+  if (vaultLinkCard) vaultLinkCard.classList.toggle('hidden', isVault);
+  if (extraToggleBar) extraToggleBar.classList.toggle('hidden', !isVault);
+  if (extraToggleBtn) {
+   extraToggleBtn.textContent = state.vaultShowExtra ? 'Hide Config & BTN Cards' : 'Show Config & BTN Cards';
+  }
+  for (const cid of extraIds) {
+   const node = document.getElementById(cid);
+   if (node) node.classList.toggle('hidden', !showExtra);
+  }
   if (compatCard) compatCard.classList.toggle('section-focus-ring', !isVault);
-  const [cfgRes, secRes, btnRes, plexRes] = await Promise.allSettled([
-   apiJson('/api/v1/config'),
-   apiJson('/api/v1/secrets'),
-   apiJson('/api/v1/guardian/btn-account'),
-   state.plex.status ? Promise.resolve(state.plex.status) : apiGetDeduped('/api/v1/plex/status'),
-  ]);
-  if (plexRes.status === 'fulfilled' && plexRes.value) {
-   state.plex.status = plexRes.value;
-  }
-  if (cfgRes.status === 'fulfilled') {
-   document.getElementById('config-out').textContent = JSON.stringify(
-    cfgRes.value,
-    (k, v) => (typeof v === 'number' && !Number.isInteger(v) ? Number(v.toFixed(4)) : v),
-    2
-   );
-   renderArrCompatConfig(cfgRes.value, secRes.status === 'fulfilled' ? secRes.value : []);
-  }
-  if (secRes.status === 'fulfilled') renderVaultSecrets(secRes.value);
-  if (btnRes.status === 'fulfilled') renderBtnAccount(btnRes.value, false);
+ }
+ window.toggleVaultExtraCards = () => {
+  state.vaultShowExtra = !state.vaultShowExtra;
+  syncConfigVaultVisibility();
+ };
+ let loadConfigInflight = null;
+ async function loadConfig() {
+  if (loadConfigInflight) return loadConfigInflight;
+  loadConfigInflight = (async () => {
+   document.getElementById('mcp-url-label').textContent = location.origin + '/mcp';
+   syncConfigVaultVisibility();
+   const [cfgRes, secRes, btnRes, plexRes] = await Promise.allSettled([
+    apiJson('/api/v1/config'),
+    apiJson('/api/v1/secrets'),
+    apiJson('/api/v1/guardian/btn-account'),
+    state.plex.status ? Promise.resolve(state.plex.status) : apiGetDeduped('/api/v1/plex/status'),
+   ]);
+   if (plexRes.status === 'fulfilled' && plexRes.value) {
+    state.plex.status = plexRes.value;
+   }
+   if (cfgRes.status === 'fulfilled') {
+    document.getElementById('config-out').textContent = JSON.stringify(
+     cfgRes.value,
+     (k, v) => (typeof v === 'number' && !Number.isInteger(v) ? Number(v.toFixed(4)) : v),
+     2
+    );
+    renderArrCompatConfig(cfgRes.value, secRes.status === 'fulfilled' ? secRes.value : []);
+   }
+   if (secRes.status === 'fulfilled') {
+    renderVaultSecrets(secRes.value);
+    const pillEl = document.getElementById('config-vault-count-pill');
+    const secRows = (secRes.value && secRes.value.secrets) || [];
+    const cfgCnt = secRows.filter(s => s.configured).length;
+    if (pillEl) pillEl.textContent = `${cfgCnt}/${secRows.length} Sealed`;
+   }
+   if (btnRes.status === 'fulfilled') renderBtnAccount(btnRes.value, false);
+  })().finally(() => {
+   loadConfigInflight = null;
+  });
+  return loadConfigInflight;
  }
  window.loadConfig = loadConfig;
  window.copyMcpEndpoint = async () => {
-  try {
-   await navigator.clipboard.writeText(location.origin + '/mcp');
-   toast('Copied MCP URL', 'ok');
-  } catch (_) {}
+  await copyWalkthroughText(location.origin + '/mcp', 'MCP URL');
  };
  // ---- INTERACTIVE SEARCH MODAL ----
  window.openInteractiveSearch = async (itemId, opts = {}) => {
@@ -11204,7 +11528,11 @@
     ...Object.entries(d.errors || {}).map(([k, v]) => pill(`${k}: ${v}`, 'bad'))
    );
    renderInteractiveSearchRows();
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   document.getElementById('isearch-title').textContent = 'Interactive Search — Failed';
+   renderInlineRetryError(document.getElementById('isearch-body'), `Search failed: ${err?.message || 'request failed'}`, () => window.openInteractiveSearch(itemId, opts), 7);
+  }
  };
  function renderInteractiveSearchRows() {
   const resList = state.isearch.report?.results || [];
@@ -11239,9 +11567,12 @@
     el('td', { class: 'mono small soft', text: `${c.indexer_name || c.indexer_id || '-'} · ${fmtBytes(c.size_bytes)} · S:${c.seeders ?? '-'}` }),
     el('td', { class: 'small muted', text: (res.rejections || []).map(x => x.message || x.reason).join('; ') || '-' }),
     el('td', {}, el('button', {
+     type: 'button',
      class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
      onclick: async (ev) => {
-      ev.target.disabled = true;
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Grabbing...';
       try {
        await apiJson(`/api/v1/library/${encodeURIComponent(state.isearch.itemId)}/grab`, {
         method: 'POST',
@@ -11249,8 +11580,11 @@
         body: JSON.stringify({ candidate: c }),
        });
        toast('Grabbed release', 'ok');
-       ev.target.textContent = 'Grabbed';
-      } catch (_) { ev.target.disabled = false; }
+       btn.textContent = 'Grabbed';
+      } catch (_) {
+       btn.disabled = false;
+       btn.textContent = 'Grab';
+      }
      },
     }, 'Grab'))
    );
@@ -11367,27 +11701,26 @@
        toast('Select at least one matched item to import', 'warn');
        return;
       }
-      importBtn.disabled = true;
-      try {
-       const res = await apiJson('/api/v1/manual-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         items: chosen.map(s => ({
-          path: s.path,
-          catalog_item_id: s.catalogItemId,
-          node_ids: s.nodeIds,
-          release_title: s.releaseTitle,
-         })),
-        }),
-       });
-       const okCount = Array.isArray(res.imported) ? res.imported.length : chosen.length;
-       toast(`Imported ${okCount} file(s)`, 'ok');
-       window.closeAddModal();
-       window.refreshActiveTab(true);
-      } finally {
-       importBtn.disabled = false;
-      }
+      await withBusyButton(importBtn, 'Importing...', async () => {
+       try {
+        const res = await apiJson('/api/v1/manual-import', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({
+          items: chosen.map(s => ({
+           path: s.path,
+           catalog_item_id: s.catalogItemId,
+           node_ids: s.nodeIds,
+           release_title: s.releaseTitle,
+          })),
+         }),
+        });
+        const okCount = Array.isArray(res.imported) ? res.imported.length : chosen.length;
+        toast(`Imported ${okCount} file(s)`, 'ok');
+        window.closeAddModal();
+        window.refreshActiveTab(true);
+       } catch (_) {}
+      });
      },
     }, 'Import Selected');
     const tableWrap = el('div', { class: 'table-wrap', style: 'max-height:360px;overflow-y:auto;' },
@@ -11449,28 +11782,41 @@
   setTimeout(() => folderIn.focus(), 20);
  };
  window.openAddMagnetModal = () => {
-  document.getElementById('add-modal-title').textContent = 'Add Magnet Transfer';
-  const mag = el('input', { type: 'text', placeholder: 'magnet:?xt=urn:btih:...', style: 'width:100%;' });
-  const cat = el('input', { type: 'text', placeholder: 'Category (e.g. movies, tv)', style: 'width:100%;' });
-  document.getElementById('add-modal-body').replaceChildren(
-   mag, cat,
-   el('div', { class: 'row', style: 'justify-content:flex-end;' },
-    el('button', {
-     class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
-     onclick: async () => {
+  openAddModalCard('Add Magnet Transfer', false);
+  const mag = el('input', { type: 'text', placeholder: 'magnet:?xt=urn:btih:...', 'aria-label': 'Magnet URI or infohash', style: 'width:100%;' });
+  const cat = el('input', { type: 'text', placeholder: 'Category (e.g. movies, tv)', 'aria-label': 'Transfer category', style: 'width:100%;' });
+  const submitBtn = el('button', {
+   type: 'button',
+   class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+   onclick: async () => {
+    const magnetVal = mag.value.trim();
+    if (!magnetVal) {
+     toast('Enter a magnet URI or infohash first', 'warn');
+     mag.focus();
+     return;
+    }
+    await withBusyButton(submitBtn, 'Submitting...', async () => {
+     try {
       await apiJson('/api/v1/transfers', {
        method: 'POST',
        headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ magnet: mag.value.trim(), category: cat.value.trim() || null }),
+       body: JSON.stringify({ magnet: magnetVal, category: cat.value.trim() || null }),
       });
       window.closeAddModal();
       toast('Added transfer', 'ok');
       loadTransfers();
-     },
-    }, 'Submit Transfer')
-   )
+     } catch (_) {}
+    });
+   },
+  }, 'Submit Transfer');
+  const onEnter = (ev) => { if (ev.key === 'Enter') submitBtn.click(); };
+  mag.addEventListener('keydown', onEnter);
+  cat.addEventListener('keydown', onEnter);
+  document.getElementById('add-modal-body').replaceChildren(
+   mag, cat,
+   el('div', { class: 'row', style: 'justify-content:flex-end;' }, submitBtn)
   );
-  document.getElementById('add-modal').classList.remove('hidden');
+  setTimeout(() => mag.focus(), 20);
  };
  async function loadMetadataCoverageBadge(kind) {
   const elId = kind === 'movie' ? 'movies-meta-coverage' : 'tv-meta-coverage';
@@ -11519,7 +11865,7 @@
   } catch (_) {}
  };
  window.openArtworkPickerModal = async (itemId, title) => {
-  document.getElementById('add-modal-title').textContent = `Artwork Picker · ${title || itemId}`;
+  openAddModalCard(`Artwork Picker · ${title || itemId}`, true);
   const body = document.getElementById('add-modal-body');
   let activeKind = 'poster';
   const tabsWrap = el('div', { class: 'flex', style: 'gap:8px;justify-content:space-between;flex-wrap:wrap;' });
@@ -11528,22 +11874,23 @@
   const resetBtn = el('button', {
    class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''),
    type: 'button',
-   onclick: async () => {
-    await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
-     method: 'POST',
-     headers: { 'Content-Type': 'application/json' },
-     body: JSON.stringify({ kind: activeKind, unpin: true }),
-    });
-    toast(`Reverted ${activeKind} to automatic selection`, 'ok');
-    renderPicker();
-    loadDrawerData();
-    window.refreshActiveTab();
-   },
+   onclick: (ev) => withBusyButton(ev.currentTarget, 'Resetting...', async () => {
+    try {
+     await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: activeKind, unpin: true }),
+     });
+     toast(`Reverted ${activeKind} to automatic selection`, 'ok');
+     renderPicker();
+     loadDrawerData();
+     window.refreshActiveTab();
+    } catch (_) {}
+   }),
   }, 'Reset to Auto');
   tabsWrap.replaceChildren(el('div', { class: 'flex', style: 'gap:6px;' }, btnPoster, btnFanart), resetBtn);
   const grid = el('div', { class: 'artwork-picker-grid' }, el('div', { class: 'small muted', text: 'Loading candidates...' }));
   body.replaceChildren(tabsWrap, grid);
-  document.getElementById('add-modal').classList.remove('hidden');
 
   async function renderPicker() {
    btnPoster.className = activeKind === 'poster' ? 'btn sm primary' : 'btn sm';
@@ -11568,17 +11915,19 @@
       el('button', {
        class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
        type: 'button',
-       onclick: async () => {
-        await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
-         method: 'POST',
-         headers: { 'Content-Type': 'application/json' },
-         body: JSON.stringify({ kind: activeKind, source: c.source, source_ref: c.source_ref }),
-        });
-        toast(`Pinned ${activeKind} from ${c.source}`, 'ok');
-        renderPicker();
-        loadDrawerData();
-        window.refreshActiveTab();
-       },
+       onclick: (ev) => withBusyButton(ev.currentTarget, 'Pinning...', async () => {
+        try {
+         await apiJson(`/api/v1/library/${encodeURIComponent(itemId)}/artwork/pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: activeKind, source: c.source, source_ref: c.source_ref }),
+         });
+         toast(`Pinned ${activeKind} from ${c.source}`, 'ok');
+         renderPicker();
+         loadDrawerData();
+         window.refreshActiveTab();
+        } catch (_) {}
+       }),
       }, c.pinned ? 'Pinned' : 'Pin Artwork')
      );
     }));
@@ -11606,31 +11955,36 @@
    const addBtn = el('button', {
     class: 'btn primary' + (state.mutationsLocked ? ' btn-locked' : ''),
     type: 'button',
-    onclick: async () => {
-     await apiJson('/api/v1/library', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-       kind,
-       title: c.title,
-       year: c.year ?? null,
-       tmdb_id: c.tmdb_id ?? null,
-       tvdb_id: c.tvdb_id ?? null,
-       tvmaze_id: c.tvmaze_id ?? null,
-       imdb_id: c.imdb_id ?? null,
-       poster_url: c.poster_url ?? null,
-       fanart_url: c.fanart_url ?? null,
-       overview: c.overview ?? null,
-       quality_profile: profileInp.value.trim() || 'default',
-       monitored: monitoredChk.checked,
-      }),
-     });
-     window.closeAddModal();
-     toast(`Added ${c.title} & hydrated metadata`, 'ok');
-     if (kind === 'tv') loadTv(); else loadMovies();
-    },
+    onclick: (ev) => withBusyButton(ev.currentTarget, 'Adding...', async () => {
+     try {
+      await apiJson('/api/v1/library', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+        kind,
+        title: c.title,
+        year: c.year ?? null,
+        tmdb_id: c.tmdb_id ?? null,
+        tvdb_id: c.tvdb_id ?? null,
+        tvmaze_id: c.tvmaze_id ?? null,
+        imdb_id: c.imdb_id ?? null,
+        poster_url: c.poster_url ?? null,
+        fanart_url: c.fanart_url ?? null,
+        overview: c.overview ?? null,
+        quality_profile: profileInp.value.trim() || 'default',
+        monitored: monitoredChk.checked,
+       }),
+      });
+      window.closeAddModal();
+      toast(`Added ${c.title} & hydrated metadata`, 'ok');
+      if (kind === 'tv') loadTv(); else loadMovies();
+     } catch (_) {}
+    }),
    }, c.in_library ? 'Already in Library' : 'Add & Hydrate');
    if (c.in_library) addBtn.disabled = true;
+   profileInp.onkeydown = (ev) => {
+    if (ev.key === 'Enter' && !addBtn.disabled) addBtn.click();
+   };
    confirmPanel.replaceChildren(
     el('div', { class: 'row' },
      el('strong', { text: formatTitleWithYear(c.title, c.year) }),
@@ -11699,36 +12053,59 @@
    clearTimeout(searchTimer);
    searchTimer = setTimeout(() => runLookup(qInput.value), 250);
   });
+  qInput.addEventListener('keydown', (ev) => {
+   if (ev.key !== 'Enter') return;
+   ev.preventDefault();
+   clearTimeout(searchTimer);
+   if (qInput.value.trim().length < 2) {
+    toast('Enter at least 2 characters to search', 'warn');
+    return;
+   }
+   runLookup(qInput.value);
+  });
 
-  const mTitle = el('input', { type: 'text', placeholder: 'Title...', style: 'width:100%;' });
-  const mYr = el('input', { type: 'text', placeholder: 'Year (optional)', style: 'width:100%;' });
-  const mExt = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', style: 'width:100%;' });
+  const mTitle = el('input', { type: 'text', placeholder: 'Title...', 'aria-label': 'Manual entry title', style: 'width:100%;' });
+  const mYr = el('input', { type: 'text', placeholder: 'Year (optional)', 'aria-label': 'Manual entry year', style: 'width:100%;' });
+  const mExt = el('input', { type: 'text', placeholder: 'IMDb / TVDb / TMDb ID (optional)', 'aria-label': 'Manual entry external ID', style: 'width:100%;' });
+  const manualAddBtn = el('button', {
+   class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
+   type: 'button',
+   onclick: async () => {
+    const titleVal = mTitle.value.trim();
+    if (!titleVal) {
+     toast('Enter a title first', 'warn');
+     mTitle.focus();
+     return;
+    }
+    await withBusyButton(manualAddBtn, 'Adding...', async () => {
+     try {
+      await apiJson('/api/v1/library', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+        kind,
+        title: titleVal,
+        year: mYr.value ? Number(mYr.value) : null,
+        external_id: mExt.value.trim() || null,
+        monitored: true,
+       }),
+      });
+      window.closeAddModal();
+      toast('Added to library', 'ok');
+      if (kind === 'tv') loadTv(); else loadMovies();
+     } catch (_) {}
+    });
+   },
+  }, 'Add Manually');
+  const onManualEnter = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); manualAddBtn.click(); } };
+  mTitle.addEventListener('keydown', onManualEnter);
+  mYr.addEventListener('keydown', onManualEnter);
+  mExt.addEventListener('keydown', onManualEnter);
   const manualDetails = el('details', { style: 'margin-top:8px;' },
    el('summary', { class: 'small muted', text: 'Manual Entry (offline / direct ID)' }),
    el('div', { class: 'view-stack', style: 'gap:6px;margin-top:6px;' },
     mTitle, mYr, mExt,
-    el('div', { class: 'row', style: 'justify-content:flex-end;' },
-     el('button', {
-      class: 'btn sm primary' + (state.mutationsLocked ? ' btn-locked' : ''),
-      type: 'button',
-      onclick: async () => {
-       await apiJson('/api/v1/library', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-         kind,
-         title: mTitle.value.trim(),
-         year: mYr.value ? Number(mYr.value) : null,
-         external_id: mExt.value.trim() || null,
-         monitored: true,
-        }),
-       });
-       window.closeAddModal();
-       toast('Added to library', 'ok');
-       if (kind === 'tv') loadTv(); else loadMovies();
-      },
-     }, 'Add Manually')
-    )
+    el('div', { class: 'row', style: 'justify-content:flex-end;' }, manualAddBtn)
    )
   );
 
@@ -12284,11 +12661,7 @@
  }
 
  function copyTextWithToast(text, label) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-   navigator.clipboard.writeText(text).then(() => toast(`Copied ${label || 'text'}`, 'ok')).catch(() => {});
-  } else {
-   toast('Copy not available in this browser context', 'warn');
-  }
+  return copyWalkthroughText(text, label || 'text');
  }
 
  async function fetchOnboardingStatus(force = false) {
@@ -12455,7 +12828,7 @@
   try {
    if (navigator.clipboard && navigator.clipboard.writeText) {
     await navigator.clipboard.writeText(text);
-    toast(`Copied ${label}`, 'ok');
+    toast(`Copied ${label || 'text'}`, 'ok');
     return;
    }
   } catch (_) {}
@@ -12467,12 +12840,14 @@
    ta.style.opacity = '0';
    document.body.appendChild(ta);
    ta.select();
-   document.execCommand('copy');
+   const ok = document.execCommand('copy');
    ta.remove();
-   toast(`Copied ${label}`, 'ok');
-  } catch (_) {
-   toast(`Copy ${label}: ${text}`, 'info');
-  }
+   if (ok) {
+    toast(`Copied ${label || 'text'}`, 'ok');
+    return;
+   }
+  } catch (_) {}
+  toast(`Copy ${label || 'text'}: ${text}`, 'info');
  }
 
  function scrollOnbBodyTop() {
@@ -14084,7 +14459,7 @@
           class: 'btn sm primary',
           type: 'button',
           text: 'Detect Models',
-          onclick: async () => {
+          onclick: (ev) => withBusyButton(ev.currentTarget, 'Detecting...', async () => {
            try {
             onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
              method: 'POST',
@@ -14100,7 +14475,7 @@
             onbState.inlineNotice = { kind: 'err', text: e.message };
            }
            renderOnboardingWizard();
-          },
+          }),
          })
         ),
         el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
@@ -14174,7 +14549,7 @@
        type: 'button',
        disabled: !sel.installed,
        text: authSess.status === 'awaiting_code' ? 'Restart Google Sign-In' : 'Start Google Sign-In',
-       onclick: async () => {
+       onclick: (ev) => withBusyButton(ev.currentTarget, 'Starting...', async () => {
         try {
          const res = await apiJson('/api/v1/assistant/auth/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
          if (!onbState.aiCfg) onbState.aiCfg = {};
@@ -14191,17 +14566,17 @@
          onbState.inlineNotice = { kind: 'err', text: e.message };
         }
         renderOnboardingWizard();
-       },
+       }),
       }),
       el('button', {
        class: 'btn sm',
        type: 'button',
        text: 'Refresh Auth State',
-       onclick: async () => {
+       onclick: (ev) => withBusyButton(ev.currentTarget, 'Refreshing...', async () => {
         await fetchAssistantConfig(false);
         await fetchOnboardingStatus().catch(() => {});
         renderOnboardingWizard();
-       },
+       }),
       })
      ),
      (authSess.auth_url && !sel.authenticated) ? el('div', { class: 'onb-auth-box' },
@@ -14263,31 +14638,44 @@
      style: 'flex:1;min-width:220px;',
      oninput: (e) => { onbState.aiApiKeyDraft = e.target.value; },
     });
+    const saveAiKeyBtn = el('button', {
+     class: 'btn sm primary',
+     type: 'button',
+     text: `Save ${sel.key_label || 'API Key'}`,
+     onclick: async () => {
+      const keyVal = (onbState.aiApiKeyDraft || '').trim();
+      if (!keyVal) {
+       onbState.inlineNotice = { kind: 'err', text: `Paste your ${sel.key_label || 'API key'} first.` };
+       toast(`Enter your ${sel.key_label || 'API key'} first`, 'warn');
+       renderOnboardingWizard();
+       return;
+      }
+      await withBusyButton(saveAiKeyBtn, 'Saving...', async () => {
+       try {
+        const payload = { backend: selId, [fieldName]: keyVal };
+        onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify(payload),
+        });
+        onbState.aiApiKeyDraft = '';
+        onbState.inlineNotice = { kind: 'ok', text: `${sel.key_label} saved cleanly.` };
+        await fetchOnboardingStatus().catch(() => {});
+       } catch (e) {
+        onbState.inlineNotice = { kind: 'err', text: e.message };
+       }
+       renderOnboardingWizard();
+      });
+     },
+    });
+    keyInp.addEventListener('keydown', (ev) => {
+     if (ev.key === 'Enter') { ev.preventDefault(); saveAiKeyBtn.click(); }
+    });
     authBody = el('div', { class: 'view-stack', style: 'gap:8px;' },
      el('div', { class: 'small muted', text: `Stored securely in /home/agent/.monarr-assistant/secrets.json (chmod 600) — never echoed back to the browser.` }),
      el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
       keyInp,
-      el('button', {
-       class: 'btn sm primary',
-       type: 'button',
-       text: `Save ${sel.key_label || 'API Key'}`,
-       onclick: async () => {
-        try {
-         const payload = { backend: selId, [fieldName]: onbState.aiApiKeyDraft };
-         onbState.aiCfg = await apiJson('/api/v1/assistant/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-         });
-         onbState.aiApiKeyDraft = '';
-         onbState.inlineNotice = { kind: 'ok', text: `${sel.key_label} saved cleanly.` };
-         await fetchOnboardingStatus().catch(() => {});
-        } catch (e) {
-         onbState.inlineNotice = { kind: 'err', text: e.message };
-        }
-        renderOnboardingWizard();
-       },
-      })
+      saveAiKeyBtn
      )
     );
    } else {
@@ -14915,7 +15303,12 @@
    if (defChk) defChk.checked = plexCfg.defer_maintenance_during_streams ?? st.defer_maintenance_during_streams ?? true;
    renderPlexMappingsEditor(plexCfg.path_mappings || []);
    renderPlexTabFromState();
-  } catch (_) {}
+  } catch (err) {
+   if (isAbortError(err)) return;
+   const hp = document.getElementById('plex-health-pill');
+   if (hp) { hp.className = 'pill bad'; hp.textContent = 'Load Failed'; }
+   renderInlineRetryError(document.getElementById('plex-drift-table'), `Failed to load Plex status: ${err?.message || 'request failed'}`, () => loadPlexTab());
+  }
  }
 
  function renderPlexTabFromState() {
@@ -14978,29 +15371,53 @@
   const box = document.getElementById('plex-mappings-list');
   if (!box) return;
   const rows = (mappings && mappings.length) ? mappings : [];
+  if (rows.length === 0) {
+   box.replaceChildren(el('div', { class: 'small muted plex-map-empty', text: 'No container path mappings configured — add one if Monarr and Plex mount media at different paths (e.g. /data/tv → /share/Media/TV).' }));
+   return;
+  }
   box.replaceChildren(...rows.map(m => makePlexMappingRow(m.monarr_prefix || '', m.plex_prefix || '')));
  }
 
  function makePlexMappingRow(monarrPrefix, plexPrefix) {
   const row = el('div', { class: 'flex plex-map-row', style: 'gap:6px;align-items:center;' },
-   el('input', { class: 'plex-map-src mono', type: 'text', placeholder: '/data/tv', value: monarrPrefix, style: 'flex:1;' }),
+   el('input', { class: 'plex-map-src mono', type: 'text', placeholder: '/data/tv', 'aria-label': 'Monarr path prefix', value: monarrPrefix, style: 'flex:1;' }),
    el('span', { class: 'muted', text: '→' }),
-   el('input', { class: 'plex-map-dst mono', type: 'text', placeholder: '/share/Media/TV', value: plexPrefix, style: 'flex:1;' }),
-   el('button', { class: 'btn sm', type: 'button', onclick: () => row.remove(), text: '×' })
+   el('input', { class: 'plex-map-dst mono', type: 'text', placeholder: '/share/Media/TV', 'aria-label': 'Plex path prefix', value: plexPrefix, style: 'flex:1;' }),
+   el('button', {
+    class: 'btn sm',
+    type: 'button',
+    'aria-label': 'Remove path mapping',
+    title: 'Remove path mapping',
+    onclick: () => {
+     const parent = row.parentElement;
+     row.remove();
+     if (parent && parent.querySelectorAll('.plex-map-row').length === 0) {
+      renderPlexMappingsEditor([]);
+     }
+    },
+    text: '×',
+   })
   );
   return row;
  }
 
- function collectPlexMappingsFromDom() {
-  return Array.from(document.querySelectorAll('#plex-mappings-list .plex-map-row')).map(r => ({
+ function collectPlexMappingsFromDom(warnOnPartial = false) {
+  const allRows = Array.from(document.querySelectorAll('#plex-mappings-list .plex-map-row')).map(r => ({
    monarr_prefix: r.querySelector('.plex-map-src')?.value?.trim() || '',
    plex_prefix: r.querySelector('.plex-map-dst')?.value?.trim() || '',
-  })).filter(m => m.monarr_prefix && m.plex_prefix);
+  }));
+  const partialCount = allRows.filter(m => (m.monarr_prefix && !m.plex_prefix) || (!m.monarr_prefix && m.plex_prefix)).length;
+  if (warnOnPartial && partialCount > 0) {
+   toast(`Ignored ${partialCount} incomplete path mapping row(s) — fill both Monarr and Plex paths`, 'warn');
+  }
+  return allRows.filter(m => m.monarr_prefix && m.plex_prefix);
  }
 
  window.addPlexPathMappingRow = () => {
   const box = document.getElementById('plex-mappings-list');
-  if (box) box.appendChild(makePlexMappingRow('', ''));
+  if (!box) return;
+  box.querySelectorAll('.plex-map-empty').forEach(n => n.remove());
+  box.appendChild(makePlexMappingRow('', ''));
  };
 
  function updatePlexOAuthUi() {
@@ -15252,7 +15669,7 @@
     const body = {
      url: document.getElementById('plex-cfg-url')?.value?.trim() || undefined,
      token: (rawTok && rawTok !== '[REDACTED]') ? rawTok : undefined,
-     path_mappings: collectPlexMappingsFromDom(),
+     path_mappings: collectPlexMappingsFromDom(true),
     };
     const res = await apiJson('/api/v1/plex/test', {
      method: 'POST',
@@ -15284,10 +15701,12 @@
  };
 
  window.savePlexSettings = async (btnEl = null) => {
+  const prev = document.getElementById('plex-test-preview');
   await withBusyButton(btnEl, 'Saving...', async () => {
    try {
     const url = document.getElementById('plex-cfg-url')?.value?.trim();
     const tok = document.getElementById('plex-cfg-token')?.value?.trim();
+    const pathMappings = collectPlexMappingsFromDom(true);
     if (tok && tok !== '[REDACTED]') {
      await apiJson('/api/v1/secrets/plex.token', {
       method: 'POST',
@@ -15305,21 +15724,27 @@
        url: url || null,
        artwork_mode: document.getElementById('plex-cfg-artwork-mode')?.value || 'fallback',
        defer_maintenance_during_streams: Boolean(document.getElementById('plex-cfg-defer-maint')?.checked),
-       path_mappings: collectPlexMappingsFromDom(),
+       path_mappings: pathMappings,
       },
      }),
     });
+    if (prev) prev.replaceChildren();
     toast('Plex settings saved', 'ok');
     await loadPlexTab();
-   } catch (_) {}
+   } catch (err) {
+    if (isAbortError(err)) return;
+    renderInlineRetryError(prev, `Failed to save Plex settings: ${err?.message || 'request failed'}`, () => window.savePlexSettings(btnEl));
+   }
   });
  };
 
  window.syncPlexIndexNow = async () => {
   await withBusyButton('plex-sync-btn', 'Syncing...', async () => {
-   const rep = await apiJson('/api/v1/plex/sync', { method: 'POST' });
-   toast(`Synced ${rep.items_synced || 0} Plex items (${rep.matched_exact_guid || 0} exact matches)`, 'ok');
-   await loadPlexTab();
+   try {
+    const rep = await apiJson('/api/v1/plex/sync', { method: 'POST' });
+    toast(`Synced ${rep.items_synced || 0} Plex items (${rep.matched_exact_guid || 0} exact matches)`, 'ok');
+    await loadPlexTab();
+   } catch (_) {}
   });
  };
 
@@ -15347,22 +15772,24 @@
    return;
   }
   box.replaceChildren(
-   el('table', { class: 'data-table' },
-    el('thead', {}, el('tr', {},
-     el('th', { text: 'Title' }),
-     el('th', { text: 'Path / Detail' }),
-     el('th', { text: 'Action' })
-    )),
-    el('tbody', {}, ...rows.slice(0, 100).map(r => {
-     const scanPath = r.scan_path || r.file_path || '';
-     const rTitle = cleanTitleDisplay(r.title || '-');
-     const rShowYear = Boolean(r.year && !/\(\d{4}\)\s*$/.test(rTitle));
-     return el('tr', {},
-      el('td', {}, el('strong', { text: rTitle }), rShowYear ? el('span', { class: 'small muted', text: ` (${r.year})` }) : null),
-      el('td', { class: 'mono small trunc', text: r.reason || scanPath || '-' }),
-      el('td', {}, scanPath ? el('button', { type: 'button', class: 'btn sm', onclick: (ev) => withBusyButton(ev.currentTarget, 'Scanning...', () => scanPlexFolder(scanPath, r.section_key || null)), text: 'Scan Folder' }) : el('span', { class: 'muted', text: '-' }))
-     );
-    }))
+   el('div', { class: 'table-wrap' },
+    el('table', { class: 'data-table' },
+     el('thead', {}, el('tr', {},
+      el('th', { text: 'Title' }),
+      el('th', { text: 'Path / Detail' }),
+      el('th', { text: 'Action' })
+     )),
+     el('tbody', {}, ...rows.slice(0, 100).map(r => {
+      const scanPath = r.scan_path || r.file_path || '';
+      const rTitle = cleanTitleDisplay(r.title || '-');
+      const rShowYear = Boolean(r.year && !/\(\d{4}\)\s*$/.test(rTitle));
+      return el('tr', {},
+       el('td', {}, el('strong', { text: rTitle }), rShowYear ? el('span', { class: 'small muted', text: ` (${r.year})` }) : null),
+       el('td', { class: 'mono small trunc', text: r.reason || scanPath || '-' }),
+       el('td', {}, scanPath ? el('button', { type: 'button', class: 'btn sm', onclick: (ev) => withBusyButton(ev.currentTarget, 'Scanning...', () => scanPlexFolder(scanPath, r.section_key || null)), text: 'Scan Folder' }) : el('span', { class: 'muted', text: '-' }))
+      );
+     }))
+    )
    )
   );
  }
