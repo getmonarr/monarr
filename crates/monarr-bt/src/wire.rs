@@ -48,6 +48,10 @@ impl Handshake {
         (self.reserved[7] & 0x04) != 0
     }
 
+    pub fn supports_v2(&self) -> bool {
+        (self.reserved[7] & 0x10) != 0
+    }
+
     pub fn encode(&self) -> [u8; 68] {
         let mut buf = [0u8; 68];
         buf[0] = 19;
@@ -117,6 +121,28 @@ pub enum PeerMessage {
     Extended {
         ext_id: u8,
         payload: Vec<u8>,
+    },
+    HashRequest {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    Hashes {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<[u8; 32]>,
+    },
+    HashReject {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
     },
 }
 
@@ -221,6 +247,66 @@ impl PeerMessage {
                 writer.write_all(&[20, *ext_id]).await?;
                 writer.write_all(payload).await?;
             }
+            Self::HashRequest {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => {
+                let mut buf = [0u8; 53];
+                buf[0..4].copy_from_slice(&49u32.to_be_bytes());
+                buf[4] = 21;
+                buf[5..37].copy_from_slice(pieces_root);
+                buf[37..41].copy_from_slice(&base_layer.to_be_bytes());
+                buf[41..45].copy_from_slice(&index.to_be_bytes());
+                buf[45..49].copy_from_slice(&length.to_be_bytes());
+                buf[49..53].copy_from_slice(&proof_layers.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
+            Self::Hashes {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+                hashes,
+            } => {
+                let body_len = 48usize
+                    .checked_add(hashes.len().saturating_mul(32))
+                    .ok_or_else(|| MonarrError::Parse("Hashes message overflow".into()))?;
+                let msg_len = u32::try_from(1 + body_len)
+                    .map_err(|_| MonarrError::Parse("Hashes message length overflow".into()))?;
+                let mut hdr = [0u8; 53];
+                hdr[0..4].copy_from_slice(&msg_len.to_be_bytes());
+                hdr[4] = 22;
+                hdr[5..37].copy_from_slice(pieces_root);
+                hdr[37..41].copy_from_slice(&base_layer.to_be_bytes());
+                hdr[41..45].copy_from_slice(&index.to_be_bytes());
+                hdr[45..49].copy_from_slice(&length.to_be_bytes());
+                hdr[49..53].copy_from_slice(&proof_layers.to_be_bytes());
+                writer.write_all(&hdr).await?;
+                for h in hashes {
+                    writer.write_all(h).await?;
+                }
+            }
+            Self::HashReject {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => {
+                let mut buf = [0u8; 53];
+                buf[0..4].copy_from_slice(&49u32.to_be_bytes());
+                buf[4] = 23;
+                buf[5..37].copy_from_slice(pieces_root);
+                buf[37..41].copy_from_slice(&base_layer.to_be_bytes());
+                buf[41..45].copy_from_slice(&index.to_be_bytes());
+                buf[45..49].copy_from_slice(&length.to_be_bytes());
+                buf[49..53].copy_from_slice(&proof_layers.to_be_bytes());
+                writer.write_all(&buf).await?;
+            }
         }
         Ok(())
     }
@@ -308,6 +394,46 @@ impl PeerMessage {
                 ext_id: body[0],
                 payload: body[1..].to_vec(),
             }),
+            21 if body.len() == 48 => {
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&body[0..32]);
+                Ok(Self::HashRequest {
+                    pieces_root,
+                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
+                })
+            }
+            22 if body.len() >= 48 && (body.len() - 48) % 32 == 0 => {
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&body[0..32]);
+                let mut hashes = Vec::with_capacity((body.len() - 48) / 32);
+                for chunk in body[48..].chunks_exact(32) {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(chunk);
+                    hashes.push(h);
+                }
+                Ok(Self::Hashes {
+                    pieces_root,
+                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
+                    hashes,
+                })
+            }
+            23 if body.len() == 48 => {
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&body[0..32]);
+                Ok(Self::HashReject {
+                    pieces_root,
+                    base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
+                    index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
+                    length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
+                    proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
+                })
+            }
             other => Err(MonarrError::Parse(format!(
                 "unsupported/malformed peer message id {other}"
             ))),
@@ -473,5 +599,45 @@ mod tests {
                 block: Bytes::from(b2),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn bep52_hash_messages_roundtrip() {
+        let msgs = [
+            PeerMessage::HashRequest {
+                pieces_root: [0x11; 32],
+                base_layer: 1,
+                index: 0,
+                length: 2,
+                proof_layers: 1,
+            },
+            PeerMessage::Hashes {
+                pieces_root: [0x22; 32],
+                base_layer: 1,
+                index: 2,
+                length: 2,
+                proof_layers: 0,
+                hashes: vec![[0xAA; 32], [0xBB; 32]],
+            },
+            PeerMessage::HashReject {
+                pieces_root: [0x33; 32],
+                base_layer: 1,
+                index: 4,
+                length: 2,
+                proof_layers: 0,
+            },
+        ];
+        let mut buf = Vec::new();
+        for m in &msgs {
+            m.write_to(&mut buf).await.unwrap();
+        }
+        let mut cur = &buf[..];
+        let mut scratch = BytesMut::new();
+        for expected in &msgs {
+            let decoded = PeerMessage::read_from_buf(&mut cur, &mut scratch)
+                .await
+                .unwrap();
+            assert_eq!(&decoded, expected);
+        }
     }
 }

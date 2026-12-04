@@ -14,11 +14,11 @@ use crate::policy::SwarmPolicy;
 use crate::resume::{save_compact_state, CompactTorrentState};
 use crate::storage_io::{Bitfield, DiskIoEngine, PieceBufferPool, PieceMap};
 use crate::telemetry::BtTelemetryCounters;
-use crate::tracker::{announce, redact_error_urls, AnnounceEvent, AnnounceParams, TrackerSession};
+use crate::tracker::{redact_error_urls, AnnounceEvent, AnnounceParams, TrackerSession};
 use crate::wire::{decode_peer_client, Handshake, PeerMessage, BLOCK_SIZE};
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
+use monarr_core::config::{BtNativeConfig, MseMode, PrivateTrackerMode};
 use monarr_core::{
     EventBus, MonarrEvent, Result, TransferBackendKind, TransferPeerInfo, TransferState,
 };
@@ -27,13 +27,15 @@ use reqwest::Client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -303,6 +305,7 @@ pub(crate) struct PeerHandle {
     pub last_block_rx_ms: Arc<AtomicU64>,
     pub connected_at_ms: u64,
     pub is_inbound: bool,
+    pub is_utp: bool,
     pub connect_rtt_ms: Option<u32>,
     pub have_rx_count: Arc<AtomicU64>,
     pub pending_uploads: Arc<Mutex<HashMap<(u32, u32), CancellationToken>>>,
@@ -476,7 +479,7 @@ impl TorrentRuntimeEntry {
         let Ok(guard) = self.peers.lock() else {
             return Vec::new();
         };
-        let total = self.metainfo.pieces_v1.len().max(1);
+        let total = self.metainfo.piece_count().max(1);
         guard
             .values()
             .map(|p| {
@@ -691,6 +694,128 @@ impl Drop for GlobalPeerGuard {
     }
 }
 
+pub(crate) enum PeerTransport {
+    Tcp(crate::mse::PeerStream<TcpStream>),
+    Utp(crate::mse::PeerStream<crate::utp::UtpStream>),
+}
+
+pub(crate) enum PeerTransportRead {
+    Tcp(crate::mse::PeerReadHalf<tokio::net::tcp::OwnedReadHalf>),
+    Utp(crate::mse::PeerReadHalf<crate::utp::UtpReadHalf>),
+}
+
+pub(crate) enum PeerTransportWrite {
+    Tcp(crate::mse::PeerWriteHalf<tokio::net::tcp::OwnedWriteHalf>),
+    Utp(crate::mse::PeerWriteHalf<crate::utp::UtpWriteHalf>),
+}
+
+impl PeerTransport {
+    fn is_utp(&self) -> bool {
+        matches!(self, Self::Utp(_))
+    }
+
+    fn into_halves(self) -> (PeerTransportRead, PeerTransportWrite) {
+        match self {
+            Self::Tcp(s) => {
+                let (r, w) = s.into_halves();
+                (PeerTransportRead::Tcp(r), PeerTransportWrite::Tcp(w))
+            }
+            Self::Utp(s) => {
+                let (r, w) = s.into_halves();
+                (PeerTransportRead::Utp(r), PeerTransportWrite::Utp(w))
+            }
+        }
+    }
+}
+
+impl AsyncRead for PeerTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Utp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Utp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Utp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Utp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl AsyncRead for PeerTransportRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Utp(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerTransportWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Utp(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            Self::Utp(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Utp(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+struct UtpPeerGuard(Arc<AtomicUsize>);
+
+impl Drop for UtpPeerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct SwarmCoordinator {
     pub cfg: BtNativeConfig,
@@ -721,6 +846,9 @@ pub struct SwarmCoordinator {
     ipv6_disabled_until: Arc<Mutex<Option<Instant>>>,
     detached_stop_inflight: Arc<AtomicUsize>,
     detached_stop_notify: Arc<Notify>,
+    requires_mse_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    utp_socket: Arc<Mutex<Option<Arc<crate::utp::UtpSocket>>>>,
+    active_utp_peers: Arc<AtomicUsize>,
 }
 
 struct DetachedStopGuard {
@@ -785,6 +913,9 @@ impl SwarmCoordinator {
             ipv6_disabled_until: Arc::new(Mutex::new(None)),
             detached_stop_inflight: Arc::new(AtomicUsize::new(0)),
             detached_stop_notify: Arc::new(Notify::new()),
+            requires_mse_ips: Arc::new(Mutex::new(HashSet::new())),
+            utp_socket: Arc::new(Mutex::new(None)),
+            active_utp_peers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -818,7 +949,24 @@ impl SwarmCoordinator {
         }
     }
 
-    fn is_ipv6_disabled(&self) -> bool {
+    fn try_acquire_utp_slot(&self) -> Option<UtpPeerGuard> {
+        let cap = self.cfg.max_utp_peers;
+        if cap == 0 {
+            return None;
+        }
+        self.active_utp_peers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < cap {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .map(|_| UtpPeerGuard(Arc::clone(&self.active_utp_peers)))
+    }
+
+    pub fn is_ipv6_disabled(&self) -> bool {
         self.ipv6_disabled_until
             .lock()
             .ok()
@@ -950,6 +1098,12 @@ impl SwarmCoordinator {
                 }
             }
             let tok = CancellationToken::new();
+            let dht_opts = crate::dht::DhtOptions {
+                ssrf_mitigation: self.cfg.ssrf_mitigation,
+                enable_bep42: self.cfg.enable_bep42_dht,
+                bind_interface: self.cfg.bind_interface.clone(),
+                proxy_url: self.cfg.proxy_url.clone(),
+            };
             match crate::dht::spawn_dht_loop(
                 tok.clone(),
                 Arc::clone(&self.strict_private_mode),
@@ -960,6 +1114,7 @@ impl SwarmCoordinator {
                 self.cfg.dht_upload_rate_limit_bps,
                 Arc::clone(&self.dht_notify),
                 Arc::clone(&self.dials),
+                dht_opts,
             ) {
                 Ok(()) => {
                     *guard = Some(tok);
@@ -1039,15 +1194,38 @@ impl SwarmCoordinator {
     }
 
     pub async fn start_listener(&self, cancel: CancellationToken) -> Result<SocketAddr> {
-        let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
+        let listener = match crate::net_guard::bind_tcp_listener(
+            &self.cfg.listen_addr,
+            self.cfg.bind_interface.as_deref(),
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                if crate::net_guard::non_empty_opt(self.cfg.bind_interface.as_deref()).is_some() {
+                    self.telemetry
+                        .vpn_kill_switch_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        };
         let local = listener.local_addr()?;
         self.bound_port.store(local.port(), Ordering::Relaxed);
         self.listener_running.store(true, Ordering::Relaxed);
+        if self.cfg.enable_port_mapping {
+            crate::portmap::spawn_port_mapping_loop(
+                cancel.clone(),
+                local.port(),
+                self.cfg.enable_utp,
+                self.cfg.bind_interface.as_deref(),
+                self.cfg.proxy_url.as_deref(),
+            );
+        }
         let coord = self.clone();
+        let tcp_cancel = cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    _ = tcp_cancel.cancelled() => break,
                     res = listener.accept() => {
                         match res {
                             Ok((stream, addr)) => {
@@ -1066,10 +1244,89 @@ impl SwarmCoordinator {
             }
             coord.listener_running.store(false, Ordering::Relaxed);
         });
+
+        if self.cfg.enable_utp
+            && crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_none()
+        {
+            let utp_bind = SocketAddr::new(local.ip(), local.port());
+            let utp_res = crate::utp::UtpSocket::bind(
+                utp_bind,
+                self.cfg.bind_interface.as_deref(),
+                cancel.clone(),
+            )
+            .or_else(|_| {
+                crate::utp::UtpSocket::bind(
+                    SocketAddr::new(local.ip(), 0),
+                    self.cfg.bind_interface.as_deref(),
+                    cancel.clone(),
+                )
+            });
+            match utp_res {
+                Ok(utp_sock) => {
+                    if let Ok(mut slot) = self.utp_socket.lock() {
+                        *slot = Some(Arc::clone(&utp_sock));
+                    }
+                    let c = self.clone();
+                    let utp_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        while !utp_cancel.is_cancelled() {
+                            tokio::select! {
+                                _ = utp_cancel.cancelled() => break,
+                                accepted = utp_sock.accept() => {
+                                    match accepted {
+                                        Some((utp_stream, addr)) => {
+                                            let c2 = c.clone();
+                                            tokio::spawn(async move {
+                                                c2.handle_inbound_utp(utp_stream, addr).await;
+                                            });
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    debug!(error = %e, "failed to bind uTP UDP socket (TCP listener remains active)");
+                }
+            }
+        }
         Ok(local)
     }
 
-    async fn handle_inbound(&self, mut stream: TcpStream, addr: SocketAddr) {
+    async fn handle_inbound(&self, stream: TcpStream, addr: SocketAddr) {
+        let _ = stream.set_nodelay(true);
+        self.handle_inbound_generic(stream, addr, None, PeerTransport::Tcp)
+            .await;
+    }
+
+    async fn handle_inbound_utp(&self, stream: crate::utp::UtpStream, addr: SocketAddr) {
+        let Some(utp_guard) = self.try_acquire_utp_slot() else {
+            self.telemetry
+                .inbound_connections_rejected_cap
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        self.handle_inbound_generic(stream, addr, Some(utp_guard), PeerTransport::Utp)
+            .await;
+    }
+
+    async fn handle_inbound_generic<S, F>(
+        &self,
+        stream: S,
+        addr: SocketAddr,
+        utp_guard: Option<UtpPeerGuard>,
+        wrap_transport: F,
+    ) where
+        S: crate::mse::SplitIo,
+        F: FnOnce(crate::mse::PeerStream<S>) -> PeerTransport,
+    {
+        let is_utp = utp_guard.is_some();
+        if self.cfg.ssrf_mitigation && crate::net_guard::is_blocked_public_ip(addr.ip()) {
+            self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.is_ip_banned(addr.ip()) {
             self.telemetry
                 .inbound_connections_rejected_banned
@@ -1096,14 +1353,51 @@ impl SwarmCoordinator {
             );
             return;
         };
-        let Ok(Ok(remote_hs)) =
-            tokio::time::timeout(Duration::from_secs(5), Handshake::read_from(&mut stream)).await
+        let known_hashes: Vec<[u8; 20]> = {
+            let guard = self.entries.read().await;
+            guard.values().map(|e| e.metainfo.info_hash_v1).collect()
+        };
+        let Ok(Ok((peer_stream, matched_mse_hash))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::mse::mse_accept_or_plain(stream, &known_hashes, self.cfg.mse_mode),
+        )
+        .await
         else {
             self.telemetry
                 .handshake_failures
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if matched_mse_hash.is_some() {
+            self.telemetry
+                .mse_handshakes_succeeded
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if peer_stream.is_rc4() {
+            self.telemetry
+                .mse_rc4_sessions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let mut transport = wrap_transport(peer_stream);
+        let Ok(Ok(remote_hs)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            Handshake::read_from(&mut transport),
+        )
+        .await
+        else {
+            self.telemetry
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if let Some(expected_ih) = matched_mse_hash {
+            if remote_hs.info_hash != expected_ih {
+                self.telemetry
+                    .handshake_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         if remote_hs.peer_id == self.peer_id {
             return;
         }
@@ -1139,6 +1433,16 @@ impl SwarmCoordinator {
                 Some(&hash_hex),
                 "rejected inbound peer for paused or errored torrent",
             );
+            return;
+        }
+        // IP deduplication preferring TCP: drop inbound uTP if a TCP session already exists for this IP.
+        if is_utp
+            && entry
+                .peers
+                .lock()
+                .map(|g| g.values().any(|p| !p.is_utp && p.addr.ip() == addr.ip()))
+                .unwrap_or(false)
+        {
             return;
         }
         let swarm_cancel = match entry.swarm_cancel.lock() {
@@ -1182,7 +1486,7 @@ impl SwarmCoordinator {
             entry.policy.bep10_enabled && !self.strict_private_mode.load(Ordering::Relaxed);
         let hs =
             Handshake::new_with_caps(entry.metainfo.info_hash_v1, self.peer_id, allow_ext, true);
-        if tokio::time::timeout(Duration::from_secs(5), stream.write_all(&hs.encode()))
+        if tokio::time::timeout(Duration::from_secs(5), transport.write_all(&hs.encode()))
             .await
             .is_err()
         {
@@ -1191,14 +1495,19 @@ impl SwarmCoordinator {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let _ = stream.flush().await;
+        let _ = transport.flush().await;
         self.telemetry
             .inbound_connections_accepted
             .fetch_add(1, Ordering::Relaxed);
+        if is_utp {
+            self.telemetry
+                .utp_connections_accepted
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         self.run_peer_session(
             entry,
-            stream,
+            transport,
             addr,
             remote_hs,
             swarm_cancel,
@@ -1206,6 +1515,7 @@ impl SwarmCoordinator {
             None,
             global_guard,
             Some(ip_guard),
+            utp_guard,
         )
         .await;
     }
@@ -1337,10 +1647,27 @@ impl SwarmCoordinator {
             let ann_res = if let Some(tok) = cancel_tok {
                 tokio::select! {
                     _ = tok.cancelled() => return None,
-                    r = announce(&self.http, &params, timeout) => r,
+                    r = crate::tracker::announce_with_guard(
+                        &self.http,
+                        &params,
+                        timeout,
+                        self.cfg.ssrf_mitigation,
+                        self.cfg.bind_interface.as_deref(),
+                        self.cfg.proxy_url.as_deref(),
+                        &self.cfg.user_agent,
+                    ) => r,
                 }
             } else {
-                announce(&self.http, &params, timeout).await
+                crate::tracker::announce_with_guard(
+                    &self.http,
+                    &params,
+                    timeout,
+                    self.cfg.ssrf_mitigation,
+                    self.cfg.bind_interface.as_deref(),
+                    self.cfg.proxy_url.as_deref(),
+                    &self.cfg.user_agent,
+                )
+                .await
             };
             match ann_res {
                 Ok(resp) => {
@@ -1354,7 +1681,24 @@ impl SwarmCoordinator {
                             .map(|g| g.is_some())
                             .unwrap_or(false));
                     if !stale_stopped {
-                        entry.merge_peer_candidates_with_priority(&resp.peers, port, true);
+                        let safe_peers: Vec<SocketAddr> = resp
+                            .peers
+                            .iter()
+                            .copied()
+                            .filter(|&a| {
+                                match crate::net_guard::validate_peer_addr(
+                                    a,
+                                    self.cfg.ssrf_mitigation,
+                                ) {
+                                    Ok(()) => true,
+                                    Err(_) => {
+                                        self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                                        false
+                                    }
+                                }
+                            })
+                            .collect();
+                        entry.merge_peer_candidates_with_priority(&safe_peers, port, true);
                         if let Ok(mut tr) = entry.tracker.lock() {
                             tr.tier_index = idx;
                             tr.commit_announce_success(
@@ -1472,6 +1816,18 @@ impl SwarmCoordinator {
             t
         };
         self.dht_notify.notify_one();
+        if entry.policy.webseed_enabled
+            && !entry.policy.is_private
+            && !entry.metainfo.is_private
+            && !self.is_strict_private_mode()
+        {
+            let ws_coord = self.clone();
+            let ws_entry = Arc::clone(&entry);
+            let ws_tok = token.clone();
+            tokio::spawn(async move {
+                crate::webseed::run_webseed_worker(ws_coord, ws_entry, ws_tok).await;
+            });
+        }
 
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<()>();
         let coord = self.clone();
@@ -1965,6 +2321,10 @@ impl SwarmCoordinator {
                 let Some(addr) = q.pop_front() else {
                     break;
                 };
+                if crate::net_guard::validate_peer_addr(addr, self.cfg.ssrf_mitigation).is_err() {
+                    self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if (ipv6_disabled && addr.is_ipv6())
                     || self.is_ip_banned(addr.ip())
                     || connected_addrs.contains(&addr)
@@ -2049,6 +2409,10 @@ impl SwarmCoordinator {
         if swarm_cancel.is_cancelled() || self.is_ip_banned(addr.ip()) {
             return;
         }
+        if crate::net_guard::validate_peer_addr(addr, self.cfg.ssrf_mitigation).is_err() {
+            self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.telemetry
             .outbound_dials_attempted
             .fetch_add(1, Ordering::Relaxed);
@@ -2075,50 +2439,6 @@ impl SwarmCoordinator {
         } else {
             self.dials.steady_connect_timeout_ms.load(Ordering::Relaxed)
         });
-        let mut stream = match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await
-        {
-            Ok(Ok(s)) => {
-                // RFC-793 half-open SYN_SENT window ends as soon as TCP 3-way handshake finishes.
-                drop(half_open_permit);
-                let _ = s.set_nodelay(true);
-                s
-            }
-            Ok(Err(e)) => {
-                drop(half_open_permit);
-                if addr.is_ipv6()
-                    && (matches!(e.raw_os_error(), Some(101) | Some(99))
-                        || e.kind() == std::io::ErrorKind::AddrNotAvailable)
-                {
-                    self.mark_ipv6_unreachable();
-                }
-                let penalty = if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                    self.telemetry
-                        .dial_conn_refused
-                        .fetch_add(1, Ordering::Relaxed);
-                    3
-                } else {
-                    1
-                };
-                record_dial_failure(addr, penalty);
-                self.telemetry
-                    .outbound_dials_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Err(_) => {
-                drop(half_open_permit);
-                record_dial_failure(addr, 1);
-                self.telemetry
-                    .dial_connect_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
-                self.telemetry
-                    .outbound_dials_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        let connect_rtt_ms = Some(dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32);
-
         let hs_write_timeout = Duration::from_secs(if cold_start { 2 } else { 3 });
         let hs_read_timeout = Duration::from_millis(if cold_start {
             self.dials
@@ -2133,33 +2453,299 @@ impl SwarmCoordinator {
             entry.policy.bep10_enabled && !self.strict_private_mode.load(Ordering::Relaxed);
         let hs =
             Handshake::new_with_caps(entry.metainfo.info_hash_v1, self.peer_id, allow_ext, true);
-        if tokio::time::timeout(hs_write_timeout, stream.write_all(&hs.encode()))
-            .await
-            .is_err()
-        {
-            record_dial_failure(addr, 1);
-            self.telemetry
-                .handshake_timeouts
-                .fetch_add(1, Ordering::Relaxed);
-            self.telemetry
-                .handshake_failures
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let _ = stream.flush().await;
+        let hs_bytes = hs.encode();
 
-        let Ok(Ok(remote_hs)) =
-            tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream)).await
-        else {
-            record_dial_failure(addr, 1);
-            self.telemetry
-                .handshake_timeouts
-                .fetch_add(1, Ordering::Relaxed);
-            self.telemetry
-                .handshake_failures
-                .fetch_add(1, Ordering::Relaxed);
-            return;
+        let (transport, remote_hs, utp_guard) = match crate::net_guard::connect_tcp_stream(
+            addr,
+            &self.cfg,
+            connect_timeout,
+        )
+        .await
+        {
+            Ok(mut stream) => {
+                // RFC-793 half-open SYN_SENT window ends as soon as TCP 3-way handshake finishes.
+                drop(half_open_permit);
+                let _ = stream.set_nodelay(true);
+
+                let known_mse = self
+                    .requires_mse_ips
+                    .lock()
+                    .map(|g| g.contains(&addr.ip()))
+                    .unwrap_or(false);
+                let use_mse_directly = match self.cfg.mse_mode {
+                    MseMode::Disabled => false,
+                    MseMode::PreferHeaderOnly => known_mse,
+                    MseMode::PreferEncrypted | MseMode::RequireEncrypted => true,
+                };
+
+                let (transport, remote_hs) = if use_mse_directly {
+                    let Ok(Ok(ps)) = tokio::time::timeout(
+                        hs_write_timeout + hs_read_timeout,
+                        crate::mse::mse_initiate(
+                            stream,
+                            entry.metainfo.info_hash_v1,
+                            self.cfg.mse_mode,
+                            &hs_bytes,
+                        ),
+                    )
+                    .await
+                    else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    self.telemetry
+                        .mse_handshakes_succeeded
+                        .fetch_add(1, Ordering::Relaxed);
+                    if ps.is_rc4() {
+                        self.telemetry
+                            .mse_rc4_sessions
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut transport = PeerTransport::Tcp(ps);
+                    let Ok(Ok(rhs)) =
+                        tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut transport))
+                            .await
+                    else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    (transport, rhs)
+                } else {
+                    if tokio::time::timeout(hs_write_timeout, stream.write_all(&hs_bytes))
+                        .await
+                        .is_err()
+                    {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    let _ = stream.flush().await;
+
+                    match tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream))
+                        .await
+                    {
+                        Ok(Ok(rhs)) => (
+                            PeerTransport::Tcp(crate::mse::PeerStream::Plain(stream)),
+                            rhs,
+                        ),
+                        _ if self.cfg.mse_mode == MseMode::PreferHeaderOnly => {
+                            drop(stream);
+                            let Ok(retry_tcp) = crate::net_guard::connect_tcp_stream(
+                                addr,
+                                &self.cfg,
+                                connect_timeout,
+                            )
+                            .await
+                            else {
+                                record_dial_failure(addr, 1);
+                                self.telemetry
+                                    .handshake_timeouts
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.telemetry
+                                    .handshake_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return;
+                            };
+                            let _ = retry_tcp.set_nodelay(true);
+                            let Ok(Ok(ps)) = tokio::time::timeout(
+                                hs_write_timeout + hs_read_timeout,
+                                crate::mse::mse_initiate(
+                                    retry_tcp,
+                                    entry.metainfo.info_hash_v1,
+                                    self.cfg.mse_mode,
+                                    &hs_bytes,
+                                ),
+                            )
+                            .await
+                            else {
+                                record_dial_failure(addr, 1);
+                                self.telemetry
+                                    .handshake_timeouts
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.telemetry
+                                    .handshake_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return;
+                            };
+                            if let Ok(mut g) = self.requires_mse_ips.lock() {
+                                if g.len() < 4096 {
+                                    g.insert(addr.ip());
+                                }
+                            }
+                            self.telemetry
+                                .mse_handshakes_succeeded
+                                .fetch_add(1, Ordering::Relaxed);
+                            if ps.is_rc4() {
+                                self.telemetry
+                                    .mse_rc4_sessions
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let mut transport = PeerTransport::Tcp(ps);
+                            let Ok(Ok(rhs)) = tokio::time::timeout(
+                                hs_read_timeout,
+                                Handshake::read_from(&mut transport),
+                            )
+                            .await
+                            else {
+                                record_dial_failure(addr, 1);
+                                self.telemetry
+                                    .handshake_timeouts
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.telemetry
+                                    .handshake_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return;
+                            };
+                            (transport, rhs)
+                        }
+                        _ => {
+                            record_dial_failure(addr, 1);
+                            self.telemetry
+                                .handshake_timeouts
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.telemetry
+                                .handshake_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                };
+                (transport, remote_hs, None)
+            }
+            Err(e) => {
+                drop(half_open_permit);
+                let msg = e.to_string();
+                let is_kill_switch =
+                    msg.contains("kill-switch") || msg.contains("SOCKS5") || msg.contains("proxy");
+                if is_kill_switch {
+                    self.telemetry
+                        .vpn_kill_switch_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let has_tcp_same_ip = entry
+                    .peers
+                    .lock()
+                    .map(|g| g.values().any(|p| !p.is_utp && p.addr.ip() == addr.ip()))
+                    .unwrap_or(false);
+                let utp_sock_opt = if !is_kill_switch
+                    && self.cfg.enable_utp
+                    && crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_none()
+                    && !has_tcp_same_ip
+                {
+                    self.utp_socket.lock().ok().and_then(|g| g.clone())
+                } else {
+                    None
+                };
+
+                if let Some((utp_sock, utp_guard)) =
+                    utp_sock_opt.and_then(|s| self.try_acquire_utp_slot().map(|g| (s, g)))
+                {
+                    if let Ok(mut utp_stream) =
+                        utp_sock.connect(addr, connect_timeout.max(Duration::from_millis(1200))).await
+                    {
+                        self.telemetry
+                            .utp_dials_succeeded
+                            .fetch_add(1, Ordering::Relaxed);
+                        let mut transport = if matches!(
+                            self.cfg.mse_mode,
+                            MseMode::PreferEncrypted | MseMode::RequireEncrypted
+                        ) {
+                            let Ok(Ok(ps)) = tokio::time::timeout(
+                                hs_write_timeout + hs_read_timeout,
+                                crate::mse::mse_initiate(
+                                    utp_stream,
+                                    entry.metainfo.info_hash_v1,
+                                    self.cfg.mse_mode,
+                                    &hs_bytes,
+                                ),
+                            )
+                            .await
+                            else {
+                                record_dial_failure(addr, 1);
+                                self.telemetry
+                                    .handshake_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return;
+                            };
+                            PeerTransport::Utp(ps)
+                        } else {
+                            if tokio::time::timeout(
+                                hs_write_timeout,
+                                utp_stream.write_all(&hs_bytes),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                record_dial_failure(addr, 1);
+                                self.telemetry
+                                    .handshake_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            PeerTransport::Utp(crate::mse::PeerStream::Plain(utp_stream))
+                        };
+                        let Ok(Ok(rhs)) = tokio::time::timeout(
+                            hs_read_timeout,
+                            Handshake::read_from(&mut transport),
+                        )
+                        .await
+                        else {
+                            record_dial_failure(addr, 1);
+                            self.telemetry
+                                .handshake_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        };
+                        (transport, rhs, Some(utp_guard))
+                    } else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .outbound_dials_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                } else {
+                    if msg.contains("timeout") {
+                        self.telemetry
+                            .dial_connect_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else if msg.contains("Connection refused") || msg.contains("refused") {
+                        self.telemetry
+                            .dial_conn_refused
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if addr.is_ipv6()
+                        && (msg.contains("unreachable") || msg.contains("AddrNotAvailable"))
+                    {
+                        self.mark_ipv6_unreachable();
+                    }
+                    let penalty = if msg.contains("refused") { 3 } else { 1 };
+                    record_dial_failure(addr, penalty);
+                    self.telemetry
+                        .outbound_dials_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
         };
+        let connect_rtt_ms = Some(dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32);
         if remote_hs.info_hash != entry.metainfo.info_hash_v1 || remote_hs.peer_id == self.peer_id {
             record_dial_failure(addr, 1);
             self.telemetry
@@ -2183,7 +2769,7 @@ impl SwarmCoordinator {
 
         self.run_peer_session(
             entry,
-            stream,
+            transport,
             addr,
             remote_hs,
             swarm_cancel,
@@ -2191,6 +2777,7 @@ impl SwarmCoordinator {
             connect_rtt_ms,
             global_guard,
             None,
+            utp_guard,
         )
         .await;
     }
@@ -2258,7 +2845,7 @@ impl SwarmCoordinator {
     async fn run_peer_session(
         &self,
         entry: Arc<TorrentRuntimeEntry>,
-        stream: TcpStream,
+        stream: PeerTransport,
         addr: SocketAddr,
         remote_hs: Handshake,
         swarm_cancel: CancellationToken,
@@ -2266,8 +2853,9 @@ impl SwarmCoordinator {
         connect_rtt_ms: Option<u32>,
         _global_peer_guard: GlobalPeerGuard,
         _inbound_ip_guard: Option<InboundIpGuard>,
+        _utp_guard: Option<UtpPeerGuard>,
     ) {
-        let _ = stream.set_nodelay(true);
+        let is_utp = stream.is_utp();
         let peer_supports_fast = remote_hs.supports_fast();
         let peer_key = entry.next_peer_key.fetch_add(1, Ordering::Relaxed);
         let peer_cancel = swarm_cancel.child_token();
@@ -2279,7 +2867,7 @@ impl SwarmCoordinator {
             (1536, 512, 128 * 1024, 256 * 1024, 256 * 1024)
         };
         let (tx, mut rx) = mpsc::channel::<OutboundWireItem>(tx_cap);
-        let piece_count = entry.metainfo.pieces_v1.len();
+        let piece_count = entry.metainfo.piece_count();
 
         let initial_bf = entry
             .picker
@@ -2341,6 +2929,7 @@ impl SwarmCoordinator {
             last_block_rx_ms: peer_last_block_rx_ms,
             connected_at_ms: now_ms,
             is_inbound,
+            is_utp,
             connect_rtt_ms,
             have_rx_count: Arc::new(AtomicU64::new(0)),
             pending_uploads: Arc::new(Mutex::new(HashMap::new())),
@@ -2381,7 +2970,7 @@ impl SwarmCoordinator {
             }));
         }
 
-        let (read_half, write_half) = stream.into_split();
+        let (read_half, write_half) = stream.into_halves();
         let writer_cancel = peer_cancel.clone();
         let writer_entry = Arc::clone(&entry);
         let writer_telemetry = Arc::clone(&self.telemetry);
@@ -2688,12 +3277,55 @@ impl SwarmCoordinator {
         last_pex_rx: &mut Option<Instant>,
         defer_piece_pump: bool,
     ) -> bool {
-        let piece_count = entry.metainfo.pieces_v1.len();
+        let piece_count = entry.metainfo.piece_count();
         match msg {
             PeerMessage::KeepAlive
             | PeerMessage::Port(_)
             | PeerMessage::SuggestPiece(_)
-            | PeerMessage::AllowedFast(_) => {}
+            | PeerMessage::AllowedFast(_)
+            | PeerMessage::Hashes { .. }
+            | PeerMessage::HashReject { .. } => {}
+            PeerMessage::HashRequest {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => {
+                // Serve BEP-52 piece layer hashes if present; otherwise respond cleanly with HashReject.
+                let reply = if length > 0
+                    && length <= 512
+                    && entry
+                        .metainfo
+                        .piece_layers
+                        .get(&pieces_root)
+                        .is_some_and(|layer| {
+                            let start = index as usize;
+                            let end = start.saturating_add(length as usize);
+                            base_layer > 0 && end <= layer.len()
+                        }) {
+                    let hashes = entry.metainfo.piece_layers[&pieces_root]
+                        [index as usize..index as usize + length as usize]
+                        .to_vec();
+                    PeerMessage::Hashes {
+                        pieces_root,
+                        base_layer,
+                        index,
+                        length,
+                        proof_layers,
+                        hashes,
+                    }
+                } else {
+                    PeerMessage::HashReject {
+                        pieces_root,
+                        base_layer,
+                        index,
+                        length,
+                        proof_layers,
+                    }
+                };
+                let _ = tx.try_send(OutboundWireItem::control(reply));
+            }
             PeerMessage::Extended { ext_id, payload } => {
                 // Layer 1-3 BTN guard: strictly drop all BEP-10 frames when disabled or in strict mode.
                 if !entry.policy.bep10_enabled || self.strict_private_mode.load(Ordering::Relaxed) {
@@ -2792,8 +3424,23 @@ impl SwarmCoordinator {
                         self.telemetry
                             .pex_messages_rx
                             .fetch_add(1, Ordering::Relaxed);
+                        let safe_addrs: Vec<SocketAddr> = addrs
+                            .into_iter()
+                            .filter(|&a| {
+                                match crate::net_guard::validate_peer_addr(
+                                    a,
+                                    self.cfg.ssrf_mitigation,
+                                ) {
+                                    Ok(()) => true,
+                                    Err(_) => {
+                                        self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                                        false
+                                    }
+                                }
+                            })
+                            .collect();
                         let added = entry.merge_peer_candidates_with_priority(
-                            &addrs,
+                            &safe_addrs,
                             self.effective_listen_port(),
                             true,
                         );
@@ -3152,7 +3799,7 @@ impl SwarmCoordinator {
         true
     }
 
-    async fn finish_piece_write(
+    pub(crate) async fn finish_piece_write(
         &self,
         entry: &Arc<TorrentRuntimeEntry>,
         p_idx: u32,
@@ -3459,6 +4106,20 @@ impl SwarmCoordinator {
         entry.dial_notify.notify_one();
         self.refresh_active_downloading_swarms();
 
+        if self.cfg.fsync_on_complete {
+            if let Err(e) = self
+                .disk
+                .sync_torrent_files(Arc::clone(&entry.piece_map))
+                .await
+            {
+                warn!(
+                    info_hash = %entry.metainfo.info_hash_v1_hex,
+                    error = %e,
+                    "pre-completion sync_data failed"
+                );
+            }
+        }
+
         let _ = self
             .announce_event(entry, AnnounceEvent::Completed, true)
             .await;
@@ -3733,7 +4394,7 @@ mod tests {
     async fn stop_swarm_drains_picker_availability_to_zero() {
         let dir = tempfile::tempdir().unwrap();
         let entry = Arc::new(dummy_runtime_entry(dir.path()));
-        let piece_count = entry.metainfo.pieces_v1.len();
+        let piece_count = entry.metainfo.piece_count();
         let peer_bf = Bitfield::full(piece_count);
         {
             let mut pk = entry.picker.lock().unwrap();
@@ -3762,6 +4423,7 @@ mod tests {
                 last_block_rx_ms: Arc::new(AtomicU64::new(0)),
                 connected_at_ms: 0,
                 is_inbound: false,
+                is_utp: false,
                 connect_rtt_ms: None,
                 have_rx_count: Arc::new(AtomicU64::new(0)),
                 pending_uploads: Arc::new(Mutex::new(HashMap::new())),
@@ -3856,6 +4518,7 @@ mod tests {
                         last_block_rx_ms: Arc::new(AtomicU64::new(0)),
                         connected_at_ms: 0,
                         is_inbound: false,
+                        is_utp: false,
                         connect_rtt_ms: None,
                         have_rx_count: Arc::new(AtomicU64::new(0)),
                         pending_uploads: Arc::new(Mutex::new(HashMap::new())),

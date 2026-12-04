@@ -1,8 +1,10 @@
 use crate::bencode::{decode_with_raw_info, BencodeValue};
+use crate::merkle;
 use monarr_core::{MonarrError, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -62,6 +64,8 @@ fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
 pub struct MetainfoFile {
     pub relative_path: PathBuf,
     pub length: u64,
+    #[serde(default)]
+    pub pieces_root: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +76,16 @@ pub struct TorrentMetainfo {
     pub name: String,
     pub piece_length: u64,
     pub pieces_v1: Vec<[u8; 20]>,
+    #[serde(default)]
+    pub pieces_v2: Vec<[u8; 32]>,
+    #[serde(default = "default_meta_version")]
+    pub meta_version: u8,
+    #[serde(default)]
+    pub is_v2_only: bool,
+    #[serde(default)]
+    pub piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+    #[serde(default)]
+    pub url_list: Vec<String>,
     pub files: Vec<MetainfoFile>,
     pub total_size: u64,
     pub is_single_file: bool,
@@ -83,6 +97,55 @@ pub struct TorrentMetainfo {
     pub created_by: Option<String>,
 }
 
+fn default_meta_version() -> u8 {
+    1
+}
+
+fn parse_v2_file_tree(
+    node: &BencodeValue,
+    prefix: &Path,
+    out: &mut Vec<MetainfoFile>,
+) -> Result<()> {
+    let Some(dict) = node.as_dict() else {
+        return Err(MonarrError::Parse("BEP-52 file tree node is not a dict".into()));
+    };
+    if let Some(leaf) = dict.get(b"".as_slice()) {
+        let length = leaf
+            .dict_get("length")
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| MonarrError::Parse("BEP-52 file tree leaf missing valid 'length'".into()))?;
+        let pieces_root = if let Some(raw_root) = leaf.dict_get("pieces root").and_then(BencodeValue::as_bytes) {
+            if raw_root.len() != 32 {
+                return Err(MonarrError::Parse("BEP-52 'pieces root' must be 32 bytes".into()));
+            }
+            let mut r = [0u8; 32];
+            r.copy_from_slice(raw_root);
+            Some(r)
+        } else if length > 0 {
+            return Err(MonarrError::Parse("BEP-52 non-empty file missing 'pieces root'".into()));
+        } else {
+            None
+        };
+        if prefix.as_os_str().is_empty() {
+            return Err(MonarrError::Parse("BEP-52 file tree leaf has empty path".into()));
+        }
+        out.push(MetainfoFile {
+            relative_path: prefix.to_path_buf(),
+            length,
+            pieces_root,
+        });
+        return Ok(());
+    }
+    for (k, child) in dict {
+        let seg = std::str::from_utf8(k)
+            .map_err(|_| MonarrError::Parse("BEP-52 non-utf8 file tree segment".into()))?;
+        validate_path_component(seg, "file tree")?;
+        parse_v2_file_tree(child, &prefix.join(seg), out)?;
+    }
+    Ok(())
+}
+
 impl TorrentMetainfo {
     pub fn from_bytes(raw: &[u8]) -> Result<Self> {
         let (root, raw_info_opt) = decode_with_raw_info(raw)?;
@@ -92,32 +155,20 @@ impl TorrentMetainfo {
             .dict_get("info")
             .ok_or_else(|| MonarrError::Parse("torrent missing 'info' dictionary".into()))?;
 
-        let v1_digest = Sha1::digest(raw_info);
-        let mut info_hash_v1 = [0u8; 20];
-        info_hash_v1.copy_from_slice(&v1_digest);
-        let info_hash_v1_hex = hex::encode(info_hash_v1);
-
-        let meta_version = info.dict_get("meta version").and_then(BencodeValue::as_int);
-        let info_hash_v2_hex = if meta_version == Some(2) || info.dict_get("file tree").is_some() {
-            Some(hex::encode(Sha256::digest(raw_info)))
+        let meta_version_int = info.dict_get("meta version").and_then(BencodeValue::as_int);
+        let has_file_tree = info.dict_get("file tree").is_some();
+        let has_v1 = info.dict_get("pieces").is_some();
+        let meta_version: u8 = if meta_version_int == Some(2) || has_file_tree {
+            2
+        } else {
+            1
+        };
+        let v2_digest = Sha256::digest(raw_info);
+        let info_hash_v2_hex = if meta_version == 2 {
+            Some(hex::encode(v2_digest))
         } else {
             None
         };
-
-        let name = info
-            .dict_get("name")
-            .and_then(BencodeValue::as_str)
-            .ok_or_else(|| MonarrError::Parse("torrent info missing UTF-8 'name'".into()))?
-            .to_string();
-        validate_path_component(&name, "name")?;
-        let piece_length = info
-            .dict_get("piece length")
-            .and_then(BencodeValue::as_int)
-            .and_then(|v| u64::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| {
-                MonarrError::Parse("torrent info missing valid 'piece length'".into())
-            })?;
 
         let mut pieces_v1 = Vec::new();
         if let Some(raw_pieces) = info.dict_get("pieces").and_then(BencodeValue::as_bytes) {
@@ -133,7 +184,73 @@ impl TorrentMetainfo {
             }
         }
 
-        let (files, is_single_file) = if let Some(list) =
+        let is_v2_only = !has_v1 && has_file_tree;
+        let v1_digest = Sha1::digest(raw_info);
+        let mut info_hash_v1 = [0u8; 20];
+        if is_v2_only {
+            info_hash_v1.copy_from_slice(&v2_digest[..20]);
+        } else {
+            info_hash_v1.copy_from_slice(&v1_digest);
+        }
+        let info_hash_v1_hex = hex::encode(info_hash_v1);
+
+        let name = info
+            .dict_get("name")
+            .and_then(BencodeValue::as_str)
+            .ok_or_else(|| MonarrError::Parse("torrent info missing UTF-8 'name'".into()))?
+            .to_string();
+        validate_path_component(&name, "name")?;
+        let piece_length = info
+            .dict_get("piece length")
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                MonarrError::Parse("torrent info missing valid 'piece length'".into())
+            })?;
+        if is_v2_only && (piece_length < 16384 || !piece_length.is_power_of_two()) {
+            return Err(MonarrError::Parse(
+                "BEP-52 v2 'piece length' must be a power of 2 >= 16384".into(),
+            ));
+        }
+
+        let mut v2_tree_files = Vec::new();
+        if let Some(ft) = info.dict_get("file tree") {
+            parse_v2_file_tree(ft, Path::new(""), &mut v2_tree_files)?;
+        }
+
+        let mut piece_layers = BTreeMap::new();
+        if let Some(layers_dict) = root.dict_get("piece layers").and_then(BencodeValue::as_dict) {
+            for (raw_root_key, layer_val) in layers_dict {
+                if raw_root_key.len() != 32 {
+                    return Err(MonarrError::Parse("BEP-52 'piece layers' key must be 32 bytes".into()));
+                }
+                let raw_hashes = layer_val.as_bytes().ok_or_else(|| {
+                    MonarrError::Parse("BEP-52 'piece layers' value must be byte string".into())
+                })?;
+                if raw_hashes.len() % 32 != 0 {
+                    return Err(MonarrError::Parse(
+                        "BEP-52 'piece layers' entry length must be multiple of 32".into(),
+                    ));
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(raw_root_key);
+                let mut list = Vec::with_capacity(raw_hashes.len() / 32);
+                for chunk in raw_hashes.chunks_exact(32) {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(chunk);
+                    list.push(h);
+                }
+                if !merkle::verify_piece_layer_against_root(&list, piece_length, &key) {
+                    return Err(MonarrError::Parse(
+                        "BEP-52 'piece layers' Merkle root mismatch against 'pieces root'".into(),
+                    ));
+                }
+                piece_layers.insert(key, list);
+            }
+        }
+
+        let (mut files, is_single_file) = if let Some(list) =
             info.dict_get("files").and_then(BencodeValue::as_list)
         {
             let mut out = Vec::with_capacity(list.len());
@@ -163,23 +280,89 @@ impl TorrentMetainfo {
                 out.push(MetainfoFile {
                     relative_path: rel,
                     length,
+                    pieces_root: None,
                 });
             }
             (out, false)
-        } else {
-            let length = info
-                .dict_get("length")
-                .and_then(BencodeValue::as_int)
-                .and_then(|v| u64::try_from(v).ok())
-                .ok_or_else(|| MonarrError::Parse("single-file torrent missing 'length'".into()))?;
+        } else if let Some(length) = info
+            .dict_get("length")
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok())
+        {
             (
                 vec![MetainfoFile {
                     relative_path: PathBuf::from(&name),
                     length,
+                    pieces_root: None,
                 }],
                 true,
             )
+        } else if is_v2_only && !v2_tree_files.is_empty() {
+            let single = v2_tree_files.len() == 1
+                && v2_tree_files[0].relative_path == Path::new(&name);
+            (v2_tree_files.clone(), single)
+        } else {
+            return Err(MonarrError::Parse(
+                "torrent missing 'files', 'length', or BEP-52 'file tree'".into(),
+            ));
         };
+
+        // Attach BEP-52 pieces_root onto matching files in hybrid torrents and construct pieces_v2 for v2-only.
+        if !v2_tree_files.is_empty() {
+            for vf in &v2_tree_files {
+                if let Some(f) = files.iter_mut().find(|f| f.relative_path == vf.relative_path) {
+                    f.pieces_root = vf.pieces_root;
+                }
+            }
+        }
+        let mut pieces_v2 = Vec::new();
+        if is_v2_only {
+            for f in &files {
+                if f.length == 0 {
+                    continue;
+                }
+                let expected_pieces = f.length.div_ceil(piece_length) as usize;
+                let root = f.pieces_root.ok_or_else(|| {
+                    MonarrError::Parse("BEP-52 non-empty file missing 'pieces root'".into())
+                })?;
+                if expected_pieces == 1 {
+                    pieces_v2.push(root);
+                } else {
+                    let layer = piece_layers.get(&root).ok_or_else(|| {
+                        MonarrError::Parse("BEP-52 multi-piece file missing 'piece layers' entry".into())
+                    })?;
+                    if layer.len() != expected_pieces {
+                        return Err(MonarrError::Parse(
+                            "BEP-52 'piece layers' piece count mismatch".into(),
+                        ));
+                    }
+                    pieces_v2.extend_from_slice(layer);
+                }
+            }
+        }
+
+        let mut url_list = Vec::new();
+        if let Some(ul) = root.dict_get("url-list") {
+            match ul {
+                BencodeValue::Bytes(_) => {
+                    if let Some(s) = ul.as_str() {
+                        if !s.trim().is_empty() {
+                            url_list.push(s.trim().to_string());
+                        }
+                    }
+                }
+                BencodeValue::List(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            if !s.trim().is_empty() {
+                                url_list.push(s.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let total_size: u64 = files.iter().map(|f| f.length).sum();
         let is_private = info.dict_get("private").and_then(BencodeValue::as_int) == Some(1);
@@ -218,6 +401,11 @@ impl TorrentMetainfo {
             name,
             piece_length,
             pieces_v1,
+            pieces_v2,
+            meta_version,
+            is_v2_only,
+            piece_layers,
+            url_list,
             files,
             total_size,
             is_single_file,
@@ -234,6 +422,18 @@ impl TorrentMetainfo {
                 .and_then(BencodeValue::as_str)
                 .map(ToOwned::to_owned),
         })
+    }
+
+    pub fn piece_count(&self) -> usize {
+        if self.is_v2_only {
+            self.pieces_v2.len()
+        } else {
+            self.pieces_v1.len()
+        }
+    }
+
+    pub fn expected_v2_piece_hash(&self, index: usize) -> Option<[u8; 32]> {
+        self.pieces_v2.get(index).copied()
     }
 
     pub fn tracker_domain(&self) -> Option<String> {
@@ -455,6 +655,11 @@ mod tests {
             name: "Safe.Release".to_string(),
             piece_length: 16384,
             pieces_v1: vec![],
+            pieces_v2: vec![],
+            meta_version: 1,
+            is_v2_only: false,
+            piece_layers: BTreeMap::new(),
+            url_list: vec![],
             files: vec![],
             total_size: 2048,
             is_single_file: true,
@@ -478,6 +683,7 @@ mod tests {
         multi_valid.files = vec![MetainfoFile {
             relative_path: PathBuf::from("Season 01").join("ep01.mkv"),
             length: 2048,
+            pieces_root: None,
         }];
         assert_eq!(
             multi_valid.resolved_file_paths(save_root),
@@ -502,6 +708,7 @@ mod tests {
             m.files = vec![MetainfoFile {
                 relative_path: PathBuf::from("ok.mkv"),
                 length: 100,
+                pieces_root: None,
             }];
             assert!(
                 m.resolved_file_paths(save_root).is_empty(),
@@ -523,11 +730,79 @@ mod tests {
             m.files = vec![MetainfoFile {
                 relative_path: PathBuf::from(bad_rel),
                 length: 100,
+                pieces_root: None,
             }];
             assert!(
                 m.resolved_file_paths(save_root).is_empty(),
                 "expected empty resolved paths for unsafe relative path '{bad_rel}'"
             );
         }
+    }
+
+    #[test]
+    fn bep52_v2_and_hybrid_parsing_and_traversal_rejection() {
+        let piece_len = 32 * 1024u64;
+        let data = vec![0x5Au8; 40 * 1024]; // 2 pieces (32 KiB + 8 KiB)
+        let h0 = merkle::compute_piece_hash_v2(&data[..32 * 1024], piece_len);
+        let h1 = merkle::compute_piece_hash_v2(&data[32 * 1024..], piece_len);
+        let root_hash = merkle::hash_pair(&h0, &h1);
+
+        let mut leaf = BTreeMap::new();
+        leaf.insert(b"length".to_vec(), BencodeValue::Int(data.len() as i64));
+        leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(root_hash.to_vec()));
+        let mut fnode = BTreeMap::new();
+        fnode.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+        let mut ftree = BTreeMap::new();
+        ftree.insert(b"v2.iso".to_vec(), BencodeValue::Dict(fnode));
+
+        let mut info = BTreeMap::new();
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"v2.iso".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(ftree.clone()));
+
+        let mut layers = BTreeMap::new();
+        let mut concat_hashes = Vec::with_capacity(64);
+        concat_hashes.extend_from_slice(&h0);
+        concat_hashes.extend_from_slice(&h1);
+        layers.insert(root_hash.to_vec(), BencodeValue::Bytes(concat_hashes));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"url-list".to_vec(),
+            BencodeValue::Bytes(b"https://mirror.example.org/v2.iso".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info.clone()));
+        root.insert(b"piece layers".to_vec(), BencodeValue::Dict(layers.clone()));
+
+        let v2_meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        assert!(v2_meta.is_v2_only);
+        assert_eq!(v2_meta.meta_version, 2);
+        assert_eq!(v2_meta.piece_count(), 2);
+        assert_eq!(v2_meta.expected_v2_piece_hash(0), Some(h0));
+        assert_eq!(v2_meta.expected_v2_piece_hash(1), Some(h1));
+        assert_eq!(v2_meta.url_list, vec!["https://mirror.example.org/v2.iso"]);
+
+        // Hybrid retains canonical SHA-1 info_hash_v1 while attaching v2 piece_layers.
+        let mut v1_pieces = Vec::new();
+        v1_pieces.extend_from_slice(&Sha1::digest(&data[..32 * 1024]));
+        v1_pieces.extend_from_slice(&Sha1::digest(&data[32 * 1024..]));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(v1_pieces));
+        info.insert(b"length".to_vec(), BencodeValue::Int(data.len() as i64));
+        let mut hyb_root = BTreeMap::new();
+        hyb_root.insert(b"info".to_vec(), BencodeValue::Dict(info.clone()));
+        hyb_root.insert(b"piece layers".to_vec(), BencodeValue::Dict(layers));
+        let hyb_meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(hyb_root).encode()).unwrap();
+        assert!(!hyb_meta.is_v2_only);
+        assert!(hyb_meta.info_hash_v2_hex.is_some());
+        assert_eq!(hyb_meta.piece_count(), 2);
+
+        // Path traversal inside file tree must be rejected.
+        let mut bad_ftree = BTreeMap::new();
+        bad_ftree.insert(b"..".to_vec(), BencodeValue::Dict(ftree));
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(bad_ftree));
+        let mut bad_root = BTreeMap::new();
+        bad_root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(bad_root).encode()).is_err());
     }
 }

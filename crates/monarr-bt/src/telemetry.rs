@@ -94,6 +94,14 @@ pub struct BtTelemetryCounters {
     pub write_budget_wait_us_total: AtomicU64,
     pub eft_slow_peer_gated_hits: AtomicU64,
     pub eft_straggler_preemptions: AtomicU64,
+    pub ssrf_blocks: AtomicU64,
+    pub vpn_kill_switch_blocks: AtomicU64,
+    pub mse_handshakes_succeeded: AtomicU64,
+    pub mse_rc4_sessions: AtomicU64,
+    pub dht_bep42_rejected: AtomicU64,
+    pub utp_connections_accepted: AtomicU64,
+    pub utp_dials_succeeded: AtomicU64,
+    pub webseed_bytes_downloaded: AtomicU64,
 
     recent_security_events: Mutex<VecDeque<BtSecurityEvent>>,
     security_log_tx: Mutex<Option<tokio::sync::mpsc::Sender<BtSecurityEvent>>>,
@@ -220,6 +228,14 @@ impl BtTelemetryCounters {
             write_budget_wait_us_total: self.write_budget_wait_us_total.load(Ordering::Relaxed),
             eft_slow_peer_gated_hits: self.eft_slow_peer_gated_hits.load(Ordering::Relaxed),
             eft_straggler_preemptions: self.eft_straggler_preemptions.load(Ordering::Relaxed),
+            ssrf_blocks: self.ssrf_blocks.load(Ordering::Relaxed),
+            vpn_kill_switch_blocks: self.vpn_kill_switch_blocks.load(Ordering::Relaxed),
+            mse_handshakes_succeeded: self.mse_handshakes_succeeded.load(Ordering::Relaxed),
+            mse_rc4_sessions: self.mse_rc4_sessions.load(Ordering::Relaxed),
+            dht_bep42_rejected: self.dht_bep42_rejected.load(Ordering::Relaxed),
+            utp_connections_accepted: self.utp_connections_accepted.load(Ordering::Relaxed),
+            utp_dials_succeeded: self.utp_dials_succeeded.load(Ordering::Relaxed),
+            webseed_bytes_downloaded: self.webseed_bytes_downloaded.load(Ordering::Relaxed),
         }
     }
 }
@@ -317,6 +333,22 @@ pub struct BtGlobalCountersSnapshot {
     pub eft_slow_peer_gated_hits: u64,
     #[serde(default)]
     pub eft_straggler_preemptions: u64,
+    #[serde(default)]
+    pub ssrf_blocks: u64,
+    #[serde(default)]
+    pub vpn_kill_switch_blocks: u64,
+    #[serde(default)]
+    pub mse_handshakes_succeeded: u64,
+    #[serde(default)]
+    pub mse_rc4_sessions: u64,
+    #[serde(default)]
+    pub dht_bep42_rejected: u64,
+    #[serde(default)]
+    pub utp_connections_accepted: u64,
+    #[serde(default)]
+    pub utp_dials_succeeded: u64,
+    #[serde(default)]
+    pub webseed_bytes_downloaded: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

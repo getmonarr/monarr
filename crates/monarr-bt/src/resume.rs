@@ -204,9 +204,9 @@ pub fn load_all_states(resume_dir: &Path) -> Result<Vec<(TorrentMetainfo, Compac
             let is_done = pt.state == TransferState::Seeding
                 || (pt.metainfo.total_size > 0 && pt.downloaded_bytes >= pt.metainfo.total_size);
             let bf = if is_done {
-                Bitfield::full(pt.metainfo.pieces_v1.len())
+                Bitfield::full(pt.metainfo.piece_count())
             } else {
-                Bitfield::new(pt.metainfo.pieces_v1.len())
+                Bitfield::new(pt.metainfo.piece_count())
             };
             let st = CompactTorrentState {
                 info_hash: hash.clone(),

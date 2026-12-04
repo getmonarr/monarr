@@ -1133,6 +1133,14 @@ mod tests {
             write_budget_wait_us_total: 0,
             eft_slow_peer_gated_hits: 0,
             eft_straggler_preemptions: 0,
+            ssrf_blocks: 0,
+            vpn_kill_switch_blocks: 0,
+            mse_handshakes_succeeded: 0,
+            mse_rc4_sessions: 0,
+            dht_bep42_rejected: 0,
+            utp_connections_accepted: 0,
+            utp_dials_succeeded: 0,
+            webseed_bytes_downloaded: 0,
         };
         let _ = &mut counters;
         BtEngineTelemetry {

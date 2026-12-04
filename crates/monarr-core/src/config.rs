@@ -629,6 +629,16 @@ pub enum PrivateTrackerMode {
     PublicAllowed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MseMode {
+    Disabled,
+    #[default]
+    PreferHeaderOnly,
+    PreferEncrypted,
+    RequireEncrypted,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BtNativeConfig {
@@ -665,6 +675,39 @@ pub struct BtNativeConfig {
     /// Minimum interval in seconds between slow-peer turnover evictions.
     #[serde(default = "default_bt_peer_turnover_interval_secs")]
     pub peer_turnover_interval_secs: u64,
+    /// Block private/loopback/link-local/CGNAT IPs and ports <1024 on public tracker announces, redirects, DHT, PEX, and outbound dials.
+    #[serde(default = "default_true")]
+    pub ssrf_mitigation: bool,
+    /// Optional network interface name (`wg0`, `tun0`, `en0`) to bind all BitTorrent sockets (`SO_BINDTODEVICE`/`IP_BOUND_IF`). Fail-closed if missing.
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    /// Optional SOCKS5 proxy URL (`socks5://...` or `socks5h://...`) enforcing fail-closed TCP tunneling and blocking UDP trackers/DHT/uTP.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Issue `file.sync_data()` before marking downloads completed and announcing completion.
+    #[serde(default = "default_true")]
+    pub fsync_on_complete: bool,
+    /// Minimum free disk reserve (GiB) required beyond remaining torrent bytes before admitting a new transfer (`<= 0.0` disables).
+    #[serde(default = "default_bt_min_free_disk_gib")]
+    pub min_free_disk_gib: f64,
+    /// MSE/PE transport encryption policy.
+    #[serde(default)]
+    pub mse_mode: MseMode,
+    /// Enable BEP-42 IP-bound DHT node ID validation and /24 Sybil bucket cap.
+    #[serde(default = "default_true")]
+    pub enable_bep42_dht: bool,
+    /// Opt-in UPnP IGD / NAT-PMP port mapping for incoming peer reachability (auto-disabled when `bind_interface` or `proxy_url` is set).
+    #[serde(default)]
+    pub enable_port_mapping: bool,
+    /// Enable pure-Rust BEP-29 uTP over UDP (TCP-first outbound / uTP fallback, plus inbound uTP acceptance).
+    #[serde(default = "default_true")]
+    pub enable_utp: bool,
+    /// Maximum concurrent active uTP peers across all torrents.
+    #[serde(default = "default_bt_max_utp_peers")]
+    pub max_utp_peers: usize,
+    /// Opt-in BEP-19 HTTP WebSeeds for public non-strict torrents (strictly disabled on private/strict torrents).
+    #[serde(default)]
+    pub enable_webseeds_public: bool,
 }
 
 fn default_bt_telemetry_interval_secs() -> u64 {
@@ -673,6 +716,14 @@ fn default_bt_telemetry_interval_secs() -> u64 {
 
 fn default_bt_peer_turnover_interval_secs() -> u64 {
     5
+}
+
+fn default_bt_min_free_disk_gib() -> f64 {
+    1.0
+}
+
+fn default_bt_max_utp_peers() -> usize {
+    150
 }
 
 impl Default for BtNativeConfig {
@@ -697,6 +748,17 @@ impl Default for BtNativeConfig {
             max_half_open_connections: 0,
             dht_upload_rate_limit_bps: 0,
             peer_turnover_interval_secs: default_bt_peer_turnover_interval_secs(),
+            ssrf_mitigation: true,
+            bind_interface: None,
+            proxy_url: None,
+            fsync_on_complete: true,
+            min_free_disk_gib: default_bt_min_free_disk_gib(),
+            mse_mode: MseMode::PreferHeaderOnly,
+            enable_bep42_dht: true,
+            enable_port_mapping: false,
+            enable_utp: true,
+            max_utp_peers: default_bt_max_utp_peers(),
+            enable_webseeds_public: false,
         }
     }
 }

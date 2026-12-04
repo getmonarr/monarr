@@ -372,12 +372,25 @@ pub async fn announce(
     params: &AnnounceParams,
     timeout: Duration,
 ) -> Result<AnnounceResponse> {
+    announce_with_guard(http, params, timeout, true, None, None, "Monarr/0.1.0").await
+}
+
+pub async fn announce_with_guard(
+    http: &Client,
+    params: &AnnounceParams,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+) -> Result<AnnounceResponse> {
+    crate::net_guard::validate_tracker_url(&params.announce_url, ssrf_mitigation)?;
     if params.announce_url.starts_with("udp://") {
-        announce_udp(params, timeout).await
+        announce_udp(params, timeout, ssrf_mitigation, bind_interface, proxy_url).await
     } else if params.announce_url.starts_with("http://")
         || params.announce_url.starts_with("https://")
     {
-        announce_http(http, params, timeout).await
+        announce_http(http, params, timeout, ssrf_mitigation, bind_interface, proxy_url, user_agent).await
     } else {
         Err(MonarrError::Transfer {
             backend: "native_bt".into(),
@@ -432,6 +445,10 @@ async fn announce_http(
     http: &Client,
     params: &AnnounceParams,
     timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
 ) -> Result<AnnounceResponse> {
     let encoded_hash = percent_encode(&params.info_hash, RFC3986_UNRESERVED).to_string();
     let encoded_peer = percent_encode(&params.peer_id, RFC3986_UNRESERVED).to_string();
@@ -452,6 +469,31 @@ async fn announce_http(
     if let Some(ev) = params.event.as_str() {
         url.push_str("&event=");
         url.push_str(ev);
+    }
+
+    if let Some(proxy) = crate::net_guard::non_empty_opt(proxy_url) {
+        if crate::net_guard::is_socks5_proxy(proxy) {
+            let (status, raw) = crate::net_guard::http_get_via_socks5(
+                proxy,
+                &url,
+                user_agent,
+                timeout,
+                bind_interface,
+                ssrf_mitigation,
+                MAX_TRACKER_RESPONSE_BYTES,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!(
+                        "tracker HTTP {status} ({})",
+                        redact_url_secrets(&params.announce_url)
+                    ),
+                });
+            }
+            return parse_http_announce_response(&raw);
+        }
     }
 
     let resp = http
@@ -591,12 +633,20 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
 }
 
 /// BEP-15 UDP tracker announce (connect -> announce).
-async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<AnnounceResponse> {
-    let parsed = url::Url::parse(&params.announce_url).map_err(|e| MonarrError::Transfer {
-        backend: "native_bt".into(),
-        message: format!("invalid udp tracker url: {e}"),
-    })?;
-    let host = parsed.host_str().ok_or_else(|| MonarrError::Transfer {
+async fn announce_udp(
+    params: &AnnounceParams,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<AnnounceResponse> {
+    if crate::net_guard::non_empty_opt(proxy_url).is_some() {
+        return Err(MonarrError::Policy(
+            "UDP tracker announce blocked while proxy_url kill-switch is active".into(),
+        ));
+    }
+    let parsed = crate::net_guard::validate_tracker_url(&params.announce_url, ssrf_mitigation)?;
+    let _host = parsed.host_str().ok_or_else(|| MonarrError::Transfer {
         backend: "native_bt".into(),
         message: "udp tracker missing host".into(),
     })?;
@@ -612,16 +662,14 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
             });
         }
     };
-    if targets.is_empty() {
-        return Err(MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: format!("udp tracker '{host}' resolved to no addresses"),
-        });
-    }
+    let targets = crate::net_guard::validate_resolved_tracker_addrs(&targets, ssrf_mitigation)?;
     let mut connected: Option<(UdpSocket, SocketAddr)> = None;
     let mut last_err: Option<std::io::Error> = None;
     for target in targets {
-        match UdpSocket::bind(udp_bind_addr_for_target(target)).await {
+        let bind_addr: SocketAddr = udp_bind_addr_for_target(target)
+            .parse()
+            .expect("valid udp bind addr");
+        match crate::net_guard::bind_udp_socket(bind_addr, bind_interface) {
             Ok(s) => match s.connect(target).await {
                 Ok(()) => {
                     connected = Some((s, target));
@@ -629,7 +677,12 @@ async fn announce_udp(params: &AnnounceParams, timeout: Duration) -> Result<Anno
                 }
                 Err(e) => last_err = Some(e),
             },
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                if crate::net_guard::non_empty_opt(bind_interface).is_some() {
+                    return Err(e);
+                }
+                last_err = Some(std::io::Error::other(e.to_string()));
+            }
         }
     }
     let (sock, target_addr) = match connected {

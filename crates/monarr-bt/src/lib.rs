@@ -5,16 +5,22 @@ pub mod controller;
 pub mod dht;
 pub mod dials;
 pub mod lsd;
+pub mod merkle;
 pub mod metadata_exchange;
 pub mod metainfo;
+pub mod mse;
+pub mod net_guard;
 pub mod pex;
 pub mod piece_picker;
 pub mod policy;
+pub mod portmap;
 pub mod resume;
 pub mod storage_io;
 pub mod swarm;
 pub mod telemetry;
 pub mod tracker;
+pub mod utp;
+pub mod webseed;
 pub mod wire;
 
 use async_trait::async_trait;
@@ -33,7 +39,6 @@ use policy::{
     check_strict_whitelist_interlock, generate_honest_peer_id, validate_honest_user_agent,
     SwarmPolicy,
 };
-use reqwest::Client;
 use resume::{delete_compact_state, load_all_states, save_compact_state, save_torrent_bytes};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -81,11 +86,7 @@ impl NativeBtEngine {
     ) -> Result<Self> {
         validate_honest_user_agent(&cfg.user_agent)?;
         let peer_id = generate_honest_peer_id(&cfg.peer_id_prefix)?;
-        let http = Client::builder()
-            .user_agent(cfg.user_agent.clone())
-            .timeout(Duration::from_secs(cfg.announce_timeout_secs.max(3)))
-            .build()
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let http = net_guard::build_tracker_http_client(&cfg)?;
 
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = Arc::new(BtTelemetryCounters::default());
@@ -248,13 +249,13 @@ impl NativeBtEngine {
                     if st.state == TransferState::Seeding
                         || (meta.total_size > 0 && st.downloaded_bytes >= meta.total_size)
                     {
-                        Bitfield::full(meta.pieces_v1.len())
+                        Bitfield::full(meta.piece_count())
                     } else {
-                        Bitfield::new(meta.pieces_v1.len())
+                        Bitfield::new(meta.piece_count())
                     }
                 } else {
-                    Bitfield::from_hex(&st.verified_bitfield_hex, meta.pieces_v1.len())
-                        .unwrap_or_else(|_| Bitfield::new(meta.pieces_v1.len()))
+                    Bitfield::from_hex(&st.verified_bitfield_hex, meta.piece_count())
+                        .unwrap_or_else(|_| Bitfield::new(meta.piece_count()))
                 };
                 let hash = meta.info_hash_v1_hex.clone();
                 let entry = Arc::new(TorrentRuntimeEntry::new(
@@ -404,7 +405,7 @@ impl NativeBtEngine {
                 _ => {}
             }
             let total_bytes = entry.metainfo.total_size;
-            let total_pieces = entry.metainfo.pieces_v1.len();
+            let total_pieces = entry.metainfo.piece_count();
             let uploaded_bytes = entry.uploaded_bytes.load(Ordering::Relaxed);
 
             // Snapshot tracker BEFORE picker so tracker.session_downloaded never exceeds
@@ -792,6 +793,41 @@ impl NativeBtEngine {
             .await
             .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
+        let file_paths_for_space = meta.resolved_file_paths(&save_path);
+        let min_free_gib = self.cfg.min_free_disk_gib;
+        if min_free_gib.is_finite()
+            && min_free_gib > 0.0
+            && seed_stats.is_none()
+            && meta.total_size > 0
+        {
+            let reserve_bytes = (min_free_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+            let total_size = meta.total_size;
+            let save_path_c = save_path.clone();
+            let space_check = tokio::task::spawn_blocking(move || -> Result<()> {
+                let existing_bytes: u64 = file_paths_for_space
+                    .iter()
+                    .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let remaining_needed = total_size.saturating_sub(existing_bytes);
+                let required = remaining_needed.saturating_add(reserve_bytes);
+                let avail = storage_io::available_disk_bytes(&save_path_c)?;
+                if avail < required {
+                    return Err(MonarrError::Storage(format!(
+                        "insufficient free disk space on '{}': available {} MiB < required {} MiB (torrent remaining {} MiB + reserve {:.2} GiB)",
+                        save_path_c.display(),
+                        avail / (1024 * 1024),
+                        required / (1024 * 1024),
+                        remaining_needed / (1024 * 1024),
+                        min_free_gib
+                    )));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+            space_check?;
+        }
+
         let piece_map = Arc::new(PieceMap::from_metainfo(&meta, &save_path));
         let file_paths = meta.resolved_file_paths(&save_path);
         let paths_to_check: Vec<std::path::PathBuf> =
@@ -810,16 +846,16 @@ impl NativeBtEngine {
         }
 
         let bitfield = if !any_file_exists {
-            Bitfield::new(meta.pieces_v1.len())
+            Bitfield::new(meta.piece_count())
         } else if req.skip_hash_check && all_files_exist {
-            Bitfield::full(meta.pieces_v1.len())
-        } else if meta.pieces_v1.is_empty() {
+            Bitfield::full(meta.piece_count())
+        } else if meta.piece_count() == 0 {
             Bitfield::new(0)
         } else {
             self.disk.verify_bitfield(Arc::clone(&piece_map)).await?
         };
         let pre_verified =
-            meta.total_size > 0 && bitfield.is_complete() && !meta.pieces_v1.is_empty();
+            meta.total_size > 0 && bitfield.is_complete() && meta.piece_count() > 0;
         let verified_bytes = piece_map.verified_bytes(&bitfield);
 
         let state = if req.paused {
@@ -1599,6 +1635,11 @@ fn parse_magnet_stub(uri: &str) -> Result<TorrentMetainfo> {
         name: safe_name,
         piece_length: 262_144,
         pieces_v1: Vec::new(),
+        pieces_v2: Vec::new(),
+        meta_version: 1,
+        is_v2_only: false,
+        piece_layers: BTreeMap::new(),
+        url_list: Vec::new(),
         files: Vec::new(),
         total_size: 0,
         is_single_file: true,
@@ -1696,6 +1737,7 @@ mod tests {
         let cfg = BtNativeConfig {
             download_dir: dl_dir.clone(),
             resume_dir: dir.path().join("resume"),
+            ssrf_mitigation: false,
             ..Default::default()
         };
         let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
@@ -1832,6 +1874,7 @@ mod tests {
             download_dir: dl_dir.clone(),
             resume_dir: dir.path().join("resume"),
             shutdown_announce_timeout_secs: 4,
+            ssrf_mitigation: false,
             ..Default::default()
         };
         let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
@@ -1938,6 +1981,7 @@ mod tests {
         let cfg = BtNativeConfig {
             download_dir: dl_dir.clone(),
             resume_dir: dir.path().join("resume"),
+            ssrf_mitigation: false,
             ..Default::default()
         };
         let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();

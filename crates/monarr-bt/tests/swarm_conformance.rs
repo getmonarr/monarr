@@ -3,7 +3,7 @@ use axum::routing::get;
 use axum::Router;
 use monarr_bt::bencode::BencodeValue;
 use monarr_bt::metainfo::TorrentMetainfo;
-use monarr_bt::tracker::{announce, AnnounceEvent, AnnounceParams, TrackerSession};
+use monarr_bt::tracker::{AnnounceEvent, AnnounceParams, TrackerSession};
 use monarr_bt::wire::{Handshake, PeerMessage};
 use monarr_bt::NativeBtEngine;
 use monarr_core::config::BtNativeConfig;
@@ -216,6 +216,7 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
             listen_addr: "127.0.0.1:0".into(),
             download_dir: seeder_dl.clone(),
             resume_dir: dir.path().join("seeder_resume"),
+            ssrf_mitigation: false,
             ..Default::default()
         },
         seeder_db.clone(),
@@ -257,6 +258,7 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
             listen_addr: "127.0.0.1:0".into(),
             download_dir: leecher_dl.clone(),
             resume_dir: leecher_resume.clone(),
+            ssrf_mitigation: false,
             ..Default::default()
         },
         leecher_db.clone(),
@@ -408,6 +410,7 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
             listen_addr: "127.0.0.1:0".into(),
             download_dir: leecher_dl,
             resume_dir: leecher_resume,
+            ssrf_mitigation: false,
             ..Default::default()
         },
         reloaded_db.clone(),
@@ -506,6 +509,7 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: seeder_dl.clone(),
             resume_dir: dir.path().join("seeder_resume"),
+            ssrf_mitigation: false,
             ..Default::default()
         },
         seeder_db.clone(),
@@ -542,6 +546,7 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: leecher_dl.clone(),
             resume_dir: dir.path().join("leecher_resume"),
+            ssrf_mitigation: false,
             ..Default::default()
         },
         leecher_db.clone(),
@@ -632,6 +637,7 @@ async fn strict_whitelist_duplicate_redaction_and_resume_permissions() {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: dl_dir.clone(),
             resume_dir: resume_dir.clone(),
+            ssrf_mitigation: false,
             ..Default::default()
         },
         db.clone(),
@@ -807,7 +813,7 @@ async fn tracker_session_http_503_does_not_mutate_before_ack_and_retries_cleanly
     let planned = session
         .plan_announce(AnnounceEvent::Started, 4096, false, now, false)
         .expect("started announce should be planned");
-    let first = announce(
+    let first = monarr_bt::tracker::announce_with_guard(
         &http,
         &AnnounceParams {
             announce_url: announce_url.clone(),
@@ -822,6 +828,10 @@ async fn tracker_session_http_503_does_not_mutate_before_ack_and_retries_cleanly
             key: Some(planned.key.clone()),
         },
         Duration::from_secs(5),
+        false,
+        None,
+        None,
+        "Monarr/0.1.0",
     )
     .await;
     assert!(first.is_err(), "first announce should fail with HTTP 503");
@@ -845,7 +855,7 @@ async fn tracker_session_http_503_does_not_mutate_before_ack_and_retries_cleanly
     let planned2 = session
         .plan_announce(retry_event, 4096, false, retry_now, false)
         .expect("retry started announce should be planned");
-    let second = announce(
+    let second = monarr_bt::tracker::announce_with_guard(
         &http,
         &AnnounceParams {
             announce_url: announce_url.clone(),
@@ -860,6 +870,10 @@ async fn tracker_session_http_503_does_not_mutate_before_ack_and_retries_cleanly
             key: Some(planned2.key.clone()),
         },
         Duration::from_secs(5),
+        false,
+        None,
+        None,
+        "Monarr/0.1.0",
     )
     .await
     .expect("retry announce should succeed");
@@ -922,6 +936,7 @@ async fn slow_tracker_does_not_block_add_transfer_and_completes_started_in_backg
             download_dir: dl_dir.clone(),
             resume_dir: resume_dir.clone(),
             announce_timeout_secs: 5,
+            ssrf_mitigation: false,
             ..Default::default()
         },
         db.clone(),
@@ -1084,6 +1099,7 @@ async fn trickled_piece_frame_across_pump_tick_does_not_corrupt_framing() {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: dl_dir.clone(),
             resume_dir,
+            ssrf_mitigation: false,
             ..Default::default()
         },
         db.clone(),
@@ -1455,6 +1471,7 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
         enable_dht_public: false,
         enable_pex_public: true,
         private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+        ssrf_mitigation: false,
         ..Default::default()
     };
     let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
@@ -1595,6 +1612,7 @@ async fn high_latency_loopback_bdp_completes_cleanly() {
         enable_dht_public: false,
         enable_pex_public: true,
         private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+        ssrf_mitigation: false,
         ..Default::default()
     };
     let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
@@ -1630,4 +1648,234 @@ async fn high_latency_loopback_bdp_completes_cleanly() {
     assert!(snap.compliance_audit.overall_compliant);
     assert_eq!(std::fs::read(dl_dir.join("High.Rtt.bin")).unwrap(), payload);
     engine.flush_stopped_announces().await;
+}
+
+#[tokio::test]
+async fn ssrf_defaults_redirect_block_and_free_space_guard() {
+    assert!(BtNativeConfig::default().ssrf_mitigation);
+
+    // HTTP redirect targeting loopback 127.0.0.1 must be blocked when ssrf_mitigation=true.
+    let target_app = axum::Router::new().route(
+        "/secret",
+        axum::routing::get(|| async { "should-never-reach-loopback" }),
+    );
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+
+    let cfg_default = BtNativeConfig::default();
+    let http = monarr_bt::net_guard::build_tracker_http_client(&cfg_default).unwrap();
+    let redirect_app = axum::Router::new().route(
+        "/announce",
+        axum::routing::get(move || async move {
+            axum::response::Redirect::temporary(&format!("http://{target_addr}/secret"))
+        }),
+    );
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redirect_app).await;
+    });
+    assert!(http
+        .get(format!("http://{redir_addr}/announce"))
+        .send()
+        .await
+        .is_err());
+
+    // Free-space pre-flight guard rejects transfer if min_free_disk_gib exceeds available space.
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let cfg = BtNativeConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        download_dir: dl_dir.clone(),
+        resume_dir: dir.path().join("resume"),
+        min_free_disk_gib: 1_000_000_000.0,
+        ssrf_mitigation: false,
+        ..Default::default()
+    };
+    let engine = NativeBtEngine::new(cfg, db.clone(), StorageEngine::new(db), EventBus::default())
+        .unwrap();
+    let (raw, _) = build_multifile_private_torrent(
+        "https://tracker.invalid/announce",
+        "SpaceTest",
+        ("file.bin", b"0123456789abcdef"),
+        ("file2.bin", b"fedcba9876543210"),
+        16_384,
+    );
+    let err = engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(raw),
+            save_path: Some(dl_dir),
+            category: None,
+            tags: vec![],
+            paused: true,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("insufficient free disk space"),
+        "expected free-space error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn bep19_webseed_completes_public_torrent_and_refuses_private_torrent() {
+    use monarr_bt::bencode::BencodeValue;
+    use sha1::{Digest, Sha1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let payload: Vec<u8> = (0..48 * 1024usize).map(|i| (i % 199) as u8).collect();
+    let payload_srv = payload.clone();
+    let webseed_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&webseed_hits);
+
+    let app = axum::Router::new().route(
+        "/pub.bin",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let data = payload_srv.clone();
+            let hits = Arc::clone(&hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                if let Some(range_val) = headers.get(axum::http::header::RANGE) {
+                    let s = range_val.to_str().unwrap_or("");
+                    if let Some(spec) = s.strip_prefix("bytes=") {
+                        let parts: Vec<&str> = spec.split('-').collect();
+                        if parts.len() == 2 {
+                            let start: usize = parts[0].parse().unwrap_or(0);
+                            let end: usize = parts[1].parse().unwrap_or(data.len() - 1).min(data.len() - 1);
+                            let body = data[start..=end].to_vec();
+                            let cr = format!("bytes {start}-{end}/{}", data.len());
+                            return (
+                                axum::http::StatusCode::PARTIAL_CONTENT,
+                                [(axum::http::header::CONTENT_RANGE, cr)],
+                                body,
+                            );
+                        }
+                    }
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_RANGE, format!("bytes 0-{}/{}", data.len() - 1, data.len()))],
+                    data,
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let piece_len = 16_384i64;
+    let mut pieces = Vec::new();
+    for chunk in payload.chunks(piece_len as usize) {
+        pieces.extend_from_slice(&Sha1::digest(chunk));
+    }
+    let build_with_url_list = |private_flag: i64, name: &str| {
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.as_bytes().to_vec()));
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces.clone()));
+        info.insert(b"private".to_vec(), BencodeValue::Int(private_flag));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"url-list".to_vec(),
+            BencodeValue::Bytes(format!("http://{addr}/pub.bin").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        BencodeValue::Dict(root).encode()
+    };
+
+    // 1. Private torrent with url-list must NEVER enable or hit WebSeed.
+    let dir_priv = tempdir().unwrap();
+    let db_priv = Database::open_in_memory().unwrap();
+    let eng_priv = NativeBtEngine::new(
+        BtNativeConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            download_dir: dir_priv.path().join("dl"),
+            resume_dir: dir_priv.path().join("resume"),
+            enable_webseeds_public: true,
+            ssrf_mitigation: false,
+            ..Default::default()
+        },
+        db_priv.clone(),
+        StorageEngine::new(db_priv),
+        EventBus::default(),
+    )
+    .unwrap();
+    let priv_info = eng_priv
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(build_with_url_list(1, "priv.bin")),
+            save_path: None,
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap();
+    let priv_policy = eng_priv.swarm_policy(&priv_info.info_hash).await.unwrap();
+    assert!(!priv_policy.webseed_enabled);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(webseed_hits.load(Ordering::Relaxed), 0);
+
+    // 2. Public torrent with enable_webseeds_public=true completes via BEP-19 WebSeed.
+    let dir_pub = tempdir().unwrap();
+    let db_pub = Database::open_in_memory().unwrap();
+    let events_pub = EventBus::default();
+    let mut rx_pub = events_pub.subscribe();
+    let eng_pub = NativeBtEngine::new(
+        BtNativeConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            download_dir: dir_pub.path().join("dl"),
+            resume_dir: dir_pub.path().join("resume"),
+            enable_dht_public: false,
+            enable_webseeds_public: true,
+            private_tracker_mode: monarr_core::config::PrivateTrackerMode::PublicAllowed,
+            ssrf_mitigation: false,
+            ..Default::default()
+        },
+        db_pub.clone(),
+        StorageEngine::new(db_pub),
+        events_pub,
+    )
+    .unwrap();
+    let pub_info = eng_pub
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(build_with_url_list(0, "pub.bin")),
+            save_path: None,
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+        })
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(MonarrEvent::TransferCompleted { info_hash, .. }) = rx_pub.recv().await {
+                if info_hash == pub_info.info_hash {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(completed.is_ok(), "public torrent should complete via WebSeed");
+    assert_eq!(std::fs::read(dir_pub.path().join("dl/pub.bin")).unwrap(), payload);
+    let snap = eng_pub.telemetry_snapshot().await;
+    assert_eq!(snap.counters.webseed_bytes_downloaded, payload.len() as u64);
 }

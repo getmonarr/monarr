@@ -298,6 +298,17 @@ impl PiecePicker {
         &self.have
     }
 
+    /// Return the first missing piece index not already in-flight or in `skip`.
+    pub fn next_missing_unclaimed_piece(&self, skip: &HashSet<u32>) -> Option<u32> {
+        for idx in 0..self.piece_sizes.len() {
+            let p = idx as u32;
+            if !self.have.has(p) && !self.in_flight.contains_key(&p) && !skip.contains(&p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     pub fn piece_availability(&self) -> &[u32] {
         &self.availability
     }
@@ -1247,9 +1258,15 @@ mod tests {
             name: "dummy.bin".into(),
             piece_length,
             pieces_v1: vec![[0u8; 20]; piece_count],
+            pieces_v2: Vec::new(),
+            meta_version: 1,
+            is_v2_only: false,
+            piece_layers: std::collections::BTreeMap::new(),
+            url_list: Vec::new(),
             files: vec![MetainfoFile {
                 relative_path: PathBuf::from("dummy.bin"),
                 length: total_size,
+                pieces_root: None,
             }],
             total_size,
             is_single_file: true,

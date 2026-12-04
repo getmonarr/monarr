@@ -140,19 +140,29 @@ pub struct FileSlice {
 }
 
 #[derive(Debug, Clone)]
+pub struct V2PieceSlot {
+    pub hash: [u8; 32],
+    pub path: PathBuf,
+    pub file_offset: u64,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct PieceMap {
     pub files: Vec<MappedFile>,
     pub total_size: u64,
     pub piece_length: u64,
     pub piece_count: usize,
     pub pieces_v1: Vec<[u8; 20]>,
+    pub is_v2_only: bool,
+    pub v2_slots: Vec<V2PieceSlot>,
 }
 
 impl PieceMap {
     pub fn from_metainfo(meta: &TorrentMetainfo, save_path: &Path) -> Self {
         let mut cursor = 0u64;
-        let files = meta
-            .resolved_file_paths(save_path)
+        let resolved = meta.resolved_file_paths(save_path);
+        let files: Vec<MappedFile> = resolved
             .into_iter()
             .map(|(path, length)| {
                 let mf = MappedFile {
@@ -164,16 +174,45 @@ impl PieceMap {
                 mf
             })
             .collect();
+
+        let mut v2_slots = Vec::new();
+        if meta.is_v2_only {
+            let mut v2_idx = 0usize;
+            for f in &files {
+                if f.length == 0 {
+                    continue;
+                }
+                let mut f_off = 0u64;
+                while f_off < f.length {
+                    let take = (f.length - f_off).min(meta.piece_length.max(1)) as usize;
+                    let hash = meta.pieces_v2.get(v2_idx).copied().unwrap_or([0u8; 32]);
+                    v2_slots.push(V2PieceSlot {
+                        hash,
+                        path: f.path.clone(),
+                        file_offset: f_off,
+                        len: take,
+                    });
+                    f_off += take as u64;
+                    v2_idx += 1;
+                }
+            }
+        }
+
         Self {
             files,
             total_size: meta.total_size,
             piece_length: meta.piece_length.max(1),
-            piece_count: meta.pieces_v1.len(),
+            piece_count: meta.piece_count(),
             pieces_v1: meta.pieces_v1.clone(),
+            is_v2_only: meta.is_v2_only,
+            v2_slots,
         }
     }
 
     pub fn piece_size(&self, index: u32) -> Option<usize> {
+        if self.is_v2_only {
+            return self.v2_slots.get(index as usize).map(|s| s.len);
+        }
         let idx = index as usize;
         if idx >= self.piece_count || self.total_size == 0 {
             return None;
@@ -188,6 +227,35 @@ impl PieceMap {
 
     pub fn expected_hash(&self, index: u32) -> Option<&[u8; 20]> {
         self.pieces_v1.get(index as usize)
+    }
+
+    pub fn expected_v2_hash(&self, index: u32) -> Option<[u8; 32]> {
+        self.v2_slots.get(index as usize).map(|s| s.hash)
+    }
+
+    pub fn map_piece_slices(&self, piece: u32, begin: u32, len: usize) -> Result<Vec<FileSlice>> {
+        if self.is_v2_only {
+            let slot = self
+                .v2_slots
+                .get(piece as usize)
+                .ok_or_else(|| MonarrError::Storage(format!("invalid v2 piece index {piece}")))?;
+            let end = (begin as usize)
+                .checked_add(len)
+                .ok_or_else(|| MonarrError::Storage("v2 piece offset overflow".into()))?;
+            if end > slot.len {
+                return Err(MonarrError::Storage(format!(
+                    "v2 slice [{begin}, {end}) exceeds piece len {}",
+                    slot.len
+                )));
+            }
+            return Ok(vec![FileSlice {
+                path: slot.path.clone(),
+                file_offset: slot.file_offset + begin as u64,
+                len,
+            }]);
+        }
+        let global_offset = (piece as u64) * self.piece_length + (begin as u64);
+        self.map_range(global_offset, len)
     }
 
     pub fn verified_bytes(&self, bf: &Bitfield) -> u64 {
@@ -539,6 +607,51 @@ impl PieceBufferPool {
     }
 }
 
+pub fn available_disk_bytes(path: &Path) -> Result<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    if !probe.exists() {
+        return Err(MonarrError::Storage(format!(
+            "cannot stat free disk space: no existing ancestor for '{}'",
+            path.display()
+        )));
+    }
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(probe)
+        .output()
+        .map_err(|e| MonarrError::Storage(format!("df -Pk failed: {e}")))?;
+    if !out.status.success() {
+        return Err(MonarrError::Storage(format!(
+            "df -Pk exited {} for '{}'",
+            out.status,
+            probe.display()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let data_line = stdout
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .ok_or_else(|| MonarrError::Storage("unexpected empty df -Pk output".into()))?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    if cols.len() < 4 {
+        return Err(MonarrError::Storage(format!(
+            "unexpected df -Pk columns: {data_line}"
+        )));
+    }
+    let avail_kib: u64 = cols[3]
+        .parse()
+        .map_err(|e| MonarrError::Storage(format!("invalid df -Pk available column: {e}")))?;
+    Ok(avail_kib.saturating_mul(1024))
+}
+
 #[derive(Clone)]
 pub struct DiskIoEngine {
     cache: Arc<Mutex<BlockCache>>,
@@ -597,6 +710,26 @@ impl DiskIoEngine {
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("preallocate join error: {e}")))?
+    }
+
+    /// Issue `file.sync_data()` on every existing file in `map` to guarantee
+    /// durability on ext4/XFS before completion is announced or persisted.
+    pub async fn sync_torrent_files(&self, map: Arc<PieceMap>) -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for f in &map.files {
+                if !f.path.exists() {
+                    continue;
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&f.path)
+                    .or_else(|_| OpenOptions::new().read(true).open(&f.path))?;
+                file.sync_data()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("sync_torrent_files join error: {e}")))?
     }
 
     pub fn cache_stats(&self) -> DiskCacheStats {
@@ -659,8 +792,7 @@ impl DiskIoEngine {
             }
         }
 
-        let global_offset = (piece as u64) * map.piece_length + (begin as u64);
-        let slices = map.map_range(global_offset, len as usize)?;
+        let slices = map.map_piece_slices(piece, begin, len as usize)?;
         let cache = Arc::clone(&self.cache);
         let pool = Arc::clone(&self.pool);
 
@@ -769,9 +901,6 @@ impl DiskIoEngine {
         let expected_len = map
             .piece_size(piece)
             .ok_or_else(|| MonarrError::Storage(format!("invalid piece index {piece}")))?;
-        let expected_hash = *map
-            .expected_hash(piece)
-            .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
         if data.len() != expected_len {
             let actual_len = data.len();
             if let Some(bp) = buf_pool {
@@ -785,14 +914,30 @@ impl DiskIoEngine {
             });
         }
 
-        // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes SHA-1
+        // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes
         // verification and corrupt pieces release their buffer without consuming a disk worker slot.
-        let (data, hash_ok) = tokio::task::spawn_blocking(move || {
-            let ok = Sha1::digest(&data).as_slice() == expected_hash;
-            (data, ok)
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(format!("sha1 verify join error: {e}")))?;
+        let (data, hash_ok) = if map.is_v2_only {
+            let expected_v2 = map
+                .expected_v2_hash(piece)
+                .ok_or_else(|| MonarrError::Storage(format!("missing BEP-52 hash for piece {piece}")))?;
+            let plen = map.piece_length;
+            tokio::task::spawn_blocking(move || {
+                let ok = crate::merkle::compute_piece_hash_v2(&data, plen) == expected_v2;
+                (data, ok)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("sha256 merkle verify join error: {e}")))?
+        } else {
+            let expected_hash = *map
+                .expected_hash(piece)
+                .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
+            tokio::task::spawn_blocking(move || {
+                let ok = Sha1::digest(&data).as_slice() == expected_hash;
+                (data, ok)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("sha1 verify join error: {e}")))?
+        };
 
         if !hash_ok {
             if let Some(bp) = buf_pool {
@@ -845,8 +990,7 @@ impl DiskIoEngine {
                 return Ok(());
             }
             let res = (|| -> Result<()> {
-                let global_offset = (piece as u64) * map.piece_length;
-                let slices = map.map_range(global_offset, data.len())?;
+                let slices = map.map_piece_slices(piece, 0, data.len())?;
 
                 let mut pos = 0usize;
                 for slice in slices {
@@ -878,41 +1022,65 @@ impl DiskIoEngine {
                 let Some(piece_sz) = map.piece_size(piece_idx) else {
                     continue;
                 };
-                let Some(expected) = map.expected_hash(piece_idx) else {
-                    continue;
-                };
-                let global_offset = (idx as u64) * map.piece_length;
-                let Ok(slices) = map.map_range(global_offset, piece_sz) else {
+                let Ok(slices) = map.map_piece_slices(piece_idx, 0, piece_sz) else {
                     continue;
                 };
 
-                let mut hasher = Sha1::new();
-                let mut ok = true;
-                for slice in slices {
-                    let Ok(mut f) = File::open(&slice.path) else {
-                        ok = false;
-                        break;
+                if map.is_v2_only {
+                    let Some(expected_v2) = map.expected_v2_hash(piece_idx) else {
+                        continue;
                     };
-                    if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
-                        ok = false;
-                        break;
-                    }
-                    let mut rem = slice.len;
-                    while rem > 0 {
-                        let chunk = rem.min(buf.len());
-                        if f.read_exact(&mut buf[..chunk]).is_err() {
+                    let mut piece_data = vec![0u8; piece_sz];
+                    let mut pos = 0usize;
+                    let mut ok = true;
+                    for slice in slices {
+                        let Ok(mut f) = File::open(&slice.path) else {
+                            ok = false;
+                            break;
+                        };
+                        if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
+                            || f.read_exact(&mut piece_data[pos..pos + slice.len]).is_err()
+                        {
                             ok = false;
                             break;
                         }
-                        hasher.update(&buf[..chunk]);
-                        rem -= chunk;
+                        pos += slice.len;
                     }
-                    if !ok {
-                        break;
+                    if ok && crate::merkle::compute_piece_hash_v2(&piece_data, map.piece_length) == expected_v2 {
+                        bf.set(piece_idx);
                     }
-                }
-                if ok && hasher.finalize().as_slice() == expected {
-                    bf.set(piece_idx);
+                } else {
+                    let Some(expected) = map.expected_hash(piece_idx) else {
+                        continue;
+                    };
+                    let mut hasher = Sha1::new();
+                    let mut ok = true;
+                    for slice in slices {
+                        let Ok(mut f) = File::open(&slice.path) else {
+                            ok = false;
+                            break;
+                        };
+                        if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        let mut rem = slice.len;
+                        while rem > 0 {
+                            let chunk = rem.min(buf.len());
+                            if f.read_exact(&mut buf[..chunk]).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            hasher.update(&buf[..chunk]);
+                            rem -= chunk;
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok && hasher.finalize().as_slice() == expected {
+                        bf.set(piece_idx);
+                    }
                 }
             }
             Ok(bf)
@@ -1196,5 +1364,21 @@ mod tests {
         assert!(!dir.path().join("Test.Release/disc1.mkv").exists());
         assert!(!dir.path().join("Test.Release/extras/sub.srt").exists());
         assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn available_disk_bytes_and_sync_torrent_files_succeed() {
+        let dir = tempdir().unwrap();
+        let avail = available_disk_bytes(dir.path()).unwrap();
+        assert!(avail > 0);
+
+        let data: Vec<u8> = (0..64 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..32 * 1024], &data[32 * 1024..], 64 * 1024);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+        disk.write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, data)
+            .await
+            .unwrap();
+        disk.sync_torrent_files(map).await.unwrap();
     }
 }

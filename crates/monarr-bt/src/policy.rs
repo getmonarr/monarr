@@ -69,7 +69,7 @@ impl SwarmPolicy {
                 pex_enabled: cfg.enable_pex_public,
                 lsd_enabled: cfg.enable_lsd_public,
                 bep10_enabled: cfg.enable_pex_public,
-                webseed_enabled: false,
+                webseed_enabled: cfg.enable_webseeds_public && !meta.url_list.is_empty(),
                 allow_fallback_trackers: true,
             }
         }

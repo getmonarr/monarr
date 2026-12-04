@@ -2,10 +2,10 @@ use crate::bencode::{decode, BencodeValue};
 use crate::dials::BtTuningDials;
 use crate::swarm::TorrentRuntimeEntry;
 use crate::telemetry::BtTelemetryCounters;
-use monarr_core::{MonarrError, Result, TransferState};
+use monarr_core::{Result, TransferState};
 use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +25,113 @@ const MAX_ROUTING_NODES: usize = 512;
 const MAX_PENDING_TX: usize = 512;
 const MAX_QUERIES_PER_ROUND: usize = 200;
 const MAX_LOOKUP_CANDIDATES: usize = 128;
+
+#[derive(Debug, Clone, Default)]
+pub struct DhtOptions {
+    pub ssrf_mitigation: bool,
+    pub enable_bep42: bool,
+    pub bind_interface: Option<String>,
+    pub proxy_url: Option<String>,
+}
+
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Pure-safe-Rust Castagnoli CRC32C (polynomial `0x82F63B78` reflected).
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+/// Compute the BEP-42 CRC32C for an IP address and low-3-bit random selector `rand_byte`.
+pub fn bep42_crc(ip: IpAddr, rand_byte: u8) -> u32 {
+    let r = rand_byte & 0x07;
+    match crate::net_guard::canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let mask = [0x03u8, 0x0f, 0x3f, 0xff];
+            let mut masked = [
+                oct[0] & mask[0],
+                oct[1] & mask[1],
+                oct[2] & mask[2],
+                oct[3] & mask[3],
+            ];
+            masked[0] |= r << 5;
+            crc32c(&masked)
+        }
+        IpAddr::V6(v6) => {
+            let oct = v6.octets();
+            let mask = [0x01u8, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+            let mut masked = [0u8; 8];
+            for i in 0..8 {
+                masked[i] = oct[i] & mask[i];
+            }
+            masked[0] |= r << 5;
+            crc32c(&masked)
+        }
+    }
+}
+
+/// Verify a DHT node ID against BEP-42. Loopback/RFC1918/local IPs are exempt per spec.
+pub fn bep42_is_valid_node_id(ip: IpAddr, id: &[u8; 20]) -> bool {
+    if crate::net_guard::is_blocked_public_ip(ip) {
+        return true;
+    }
+    let crc = bep42_crc(ip, id[19]);
+    id[0] == ((crc >> 24) & 0xFF) as u8
+        && id[1] == ((crc >> 16) & 0xFF) as u8
+        && (id[2] & 0xF8) == (((crc >> 8) & 0xF8) as u8)
+}
+
+/// Generate a BEP-42 compliant 20-byte DHT node ID bound to `ip`.
+pub fn bep42_generate_node_id(ip: IpAddr) -> [u8; 20] {
+    let mut id = random_node_id();
+    let crc = bep42_crc(ip, id[19]);
+    id[0] = ((crc >> 24) & 0xFF) as u8;
+    id[1] = ((crc >> 16) & 0xFF) as u8;
+    id[2] = (((crc >> 8) & 0xF8) as u8) | (id[2] & 0x07);
+    id
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SubnetPrefix {
+    V4([u8; 3]),
+    V6([u8; 6]),
+}
+
+fn subnet_prefix(ip: IpAddr) -> SubnetPrefix {
+    match crate::net_guard::canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            SubnetPrefix::V4([o[0], o[1], o[2]])
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            SubnetPrefix::V6([o[0], o[1], o[2], o[3], o[4], o[5]])
+        }
+    }
+}
 
 struct DhtRateLimiter {
     rate_bps: f64,
@@ -181,6 +288,24 @@ pub struct KrpcParsedResponse {
     pub tx_id: Vec<u8>,
     pub nodes: Vec<CompactNode>,
     pub peers: Vec<SocketAddr>,
+    pub external_ip: Option<IpAddr>,
+}
+
+fn parse_krpc_external_ip(raw: &[u8]) -> Option<IpAddr> {
+    if raw.len() == 6 || raw.len() == 4 {
+        let ip = Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]);
+        if !ip.is_unspecified() {
+            return Some(IpAddr::V4(ip));
+        }
+    } else if raw.len() == 18 || raw.len() == 16 {
+        let mut oct = [0u8; 16];
+        oct.copy_from_slice(&raw[..16]);
+        let ip = Ipv6Addr::from(oct);
+        if !ip.is_unspecified() {
+            return Some(IpAddr::V6(ip));
+        }
+    }
+    None
 }
 
 pub fn parse_krpc_response(raw: &[u8]) -> Result<Option<KrpcParsedResponse>> {
@@ -194,6 +319,10 @@ pub fn parse_krpc_response(raw: &[u8]) -> Result<Option<KrpcParsedResponse>> {
         .and_then(BencodeValue::as_bytes)
         .unwrap_or(&[])
         .to_vec();
+    let external_ip = val
+        .dict_get("ip")
+        .and_then(BencodeValue::as_bytes)
+        .and_then(parse_krpc_external_ip);
     let Some(r) = val.dict_get("r") else {
         return Ok(None);
     };
@@ -211,6 +340,7 @@ pub fn parse_krpc_response(raw: &[u8]) -> Result<Option<KrpcParsedResponse>> {
         tx_id,
         nodes,
         peers,
+        external_ip,
     }))
 }
 
@@ -376,27 +506,30 @@ pub fn spawn_dht_loop(
     dht_upload_rate_limit_bps: u64,
     dht_notify: Arc<Notify>,
     dials: Arc<BtTuningDials>,
+    opts: DhtOptions,
 ) -> Result<()> {
-    if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() {
+    if strict_private_mode.load(Ordering::SeqCst)
+        || cancel.is_cancelled()
+        || crate::net_guard::non_empty_opt(opts.proxy_url.as_deref()).is_some()
+    {
         dht_socket_running.store(false, Ordering::SeqCst);
         return Ok(());
     }
-    let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")
-        .map_err(|e| MonarrError::Network(format!("failed to bind public DHT UDP socket: {e}")))?;
-    std_sock
-        .set_nonblocking(true)
-        .map_err(|e| MonarrError::Network(format!("failed to set DHT socket nonblocking: {e}")))?;
-    let sock = UdpSocket::from_std(std_sock).map_err(|e| {
-        MonarrError::Network(format!("failed to register DHT socket with tokio: {e}"))
-    })?;
+    let sock = crate::net_guard::bind_udp_socket(
+        "0.0.0.0:0".parse().expect("valid dht bind addr"),
+        opts.bind_interface.as_deref(),
+    )?;
     dht_socket_running.store(true, Ordering::SeqCst);
     let guard = DhtRunningGuard(Arc::clone(&dht_socket_running));
-    let node_id = random_node_id();
+    let mut node_id = random_node_id();
+    let mut bound_external_ip: Option<IpAddr> = None;
+    let mut ext_ip_votes: HashMap<SubnetPrefix, IpAddr> = HashMap::new();
 
     tokio::spawn(async move {
         let _guard = guard;
         let mut bootstrap_addrs: Vec<SocketAddr> = Vec::new();
         let mut routing: HashMap<SocketAddr, CompactNode> = HashMap::new();
+        let mut routing_prefixes: HashSet<SubnetPrefix> = HashSet::new();
         let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
         let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
         let mut tx_seq: u32 = 1;
@@ -435,6 +568,10 @@ pub fn spawn_dht_loop(
                             Ok(Some(Ok(addrs))) => {
                                 let now_dns = Instant::now();
                                 for addr in addrs {
+                                    if crate::net_guard::validate_peer_addr(addr, opts.ssrf_mitigation).is_err() {
+                                        telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
                                     if !bootstrap_addrs.contains(&addr) {
                                         bootstrap_addrs.push(addr);
                                         if bootstrap_sent < 5 {
@@ -541,30 +678,91 @@ pub fn spawn_dht_loop(
                     if strict_private_mode.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Ok((n, _from)) = recv {
+                    if let Ok((n, from)) = recv {
                         if let Ok(Some(resp)) = parse_krpc_response(&buf[..n]) {
+                            if opts.enable_bep42 {
+                                if let Some(reported_ip) = resp.external_ip {
+                                    if !crate::net_guard::is_blocked_public_ip(reported_ip) {
+                                        let voter = subnet_prefix(from.ip());
+                                        ext_ip_votes.insert(voter, reported_ip);
+                                        let count = ext_ip_votes
+                                            .values()
+                                            .filter(|&&v| v == reported_ip)
+                                            .count();
+                                        if count >= 3 && bound_external_ip != Some(reported_ip) {
+                                            node_id = bep42_generate_node_id(reported_ip);
+                                            bound_external_ip = Some(reported_ip);
+                                        }
+                                        if ext_ip_votes.len() > 128 {
+                                            ext_ip_votes.clear();
+                                        }
+                                    }
+                                }
+                            }
                             let pq = pending.remove(&resp.tx_id);
-                            if !resp.nodes.is_empty() {
-                                for node in &resp.nodes {
-                                    if routing.len() < MAX_ROUTING_NODES {
-                                        routing.entry(node.addr).or_insert(*node);
+                            let safe_nodes: Vec<CompactNode> = resp
+                                .nodes
+                                .into_iter()
+                                .filter(|node| {
+                                    if crate::net_guard::validate_peer_addr(
+                                        node.addr,
+                                        opts.ssrf_mitigation,
+                                    )
+                                    .is_err()
+                                    {
+                                        telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                                        return false;
+                                    }
+                                    if opts.enable_bep42
+                                        && !bep42_is_valid_node_id(node.addr.ip(), &node.id)
+                                    {
+                                        telemetry.dht_bep42_rejected.fetch_add(1, Ordering::Relaxed);
+                                        return false;
+                                    }
+                                    true
+                                })
+                                .collect();
+                            for node in &safe_nodes {
+                                if routing.len() < MAX_ROUTING_NODES {
+                                    let pfx = subnet_prefix(node.addr.ip());
+                                    if !routing_prefixes.contains(&pfx)
+                                        && routing.insert(node.addr, *node).is_none()
+                                    {
+                                        routing_prefixes.insert(pfx);
                                     }
                                 }
                             }
                             if let Some(PendingDhtQuery { info_hash: Some(ih), info_hash_hex: Some(hash), .. }) = pq {
                                 if !resp.peers.is_empty() {
+                                    let safe_peers: Vec<SocketAddr> = resp
+                                        .peers
+                                        .into_iter()
+                                        .filter(|&a| {
+                                            match crate::net_guard::validate_peer_addr(
+                                                a,
+                                                opts.ssrf_mitigation,
+                                            ) {
+                                                Ok(()) => true,
+                                                Err(_) => {
+                                                    telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                                                    false
+                                                }
+                                            }
+                                        })
+                                        .collect();
                                     let entry_opt = entries.read().await.get(&hash).cloned();
                                     if let Some(entry) = entry_opt {
                                         if entry.policy.dht_enabled
                                             && !entry.policy.is_private
                                             && !strict_private_mode.load(Ordering::SeqCst)
+                                            && !safe_peers.is_empty()
                                         {
                                             let interleave_k = dials
                                                 .dht_interleave_front_k
                                                 .load(Ordering::Relaxed)
                                                 as usize;
                                             let added = entry.merge_dht_candidates(
-                                                &resp.peers,
+                                                &safe_peers,
                                                 listen_port,
                                                 interleave_k,
                                             );
@@ -576,8 +774,8 @@ pub fn spawn_dht_loop(
                                 }
                                 if let Some(lookup) = lookups.get_mut(&ih) {
                                     if lookup.queries_sent < MAX_QUERIES_PER_ROUND {
-                                        if !resp.nodes.is_empty() {
-                                            for node in &resp.nodes {
+                                        if !safe_nodes.is_empty() {
+                                            for node in &safe_nodes {
                                                 if !lookup.queried.contains(&node.addr)
                                                     && !lookup.candidates.iter().any(|(_, a)| *a == node.addr)
                                                 {
@@ -810,5 +1008,56 @@ mod tests {
         // After 500 ms, 4000 B refills cleanly.
         let t1 = t0 + Duration::from_millis(500);
         assert!(lim.try_consume(100, t1));
+    }
+
+    #[test]
+    fn crc32c_and_bep42_node_id_generation_and_validation() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(124, 31, 75, 21));
+        let valid_v4 = bep42_generate_node_id(pub_v4);
+        assert!(bep42_is_valid_node_id(pub_v4, &valid_v4));
+        let mut forged = valid_v4;
+        forged[0] ^= 0xFF;
+        assert!(!bep42_is_valid_node_id(pub_v4, &forged));
+
+        let pub_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let valid_v6 = bep42_generate_node_id(pub_v6);
+        assert!(bep42_is_valid_node_id(pub_v6, &valid_v6));
+
+        // RFC1918/loopback IPs remain exempt per BEP-42.
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+        assert!(bep42_is_valid_node_id(lan, &[0xAAu8; 20]));
+
+        // Same /24 collides in subnet_prefix Sybil cap; distinct /24 does not.
+        assert_eq!(
+            subnet_prefix(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10))),
+            subnet_prefix(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 99)))
+        );
+        assert_ne!(
+            subnet_prefix(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10))),
+            subnet_prefix(IpAddr::V4(Ipv4Addr::new(93, 184, 217, 10)))
+        );
+    }
+
+    #[test]
+    fn krpc_response_parses_external_ip() {
+        let mut r = BTreeMap::new();
+        r.insert(b"id".to_vec(), BencodeValue::Bytes(vec![0x55; 20]));
+        let mut resp = BTreeMap::new();
+        resp.insert(b"t".to_vec(), BencodeValue::Bytes(b"ip1".to_vec()));
+        resp.insert(b"y".to_vec(), BencodeValue::Bytes(b"r".to_vec()));
+        resp.insert(
+            b"ip".to_vec(),
+            BencodeValue::Bytes(vec![93, 184, 216, 34, 0x1A, 0xE1]),
+        );
+        resp.insert(b"r".to_vec(), BencodeValue::Dict(r));
+        let parsed = parse_krpc_response(&BencodeValue::Dict(resp).encode())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed.external_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+        );
     }
 }
