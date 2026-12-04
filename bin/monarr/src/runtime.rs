@@ -8156,7 +8156,12 @@ impl ControlPlane for MonarrRuntime {
             .filter(|s| !s.is_empty())
         {
             let force = req.get("force").and_then(Value::as_bool).unwrap_or(true);
-            let rep = self.media.refresh_item_metadata(item_id, force).await?;
+            let rep = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.media.refresh_item_metadata(item_id, force),
+            )
+            .await
+            .map_err(|_| MonarrError::Network(format!("metadata refresh timed out for '{item_id}'")))??;
             self.artwork_enrichment_cache.invalidate();
             return serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()));
         }
@@ -8180,7 +8185,14 @@ impl ControlPlane for MonarrRuntime {
             .clamp(1, 250) as usize;
         let rep = self
             .media
-            .refresh_library_metadata(kind, missing_only, force, limit, false)
+            .refresh_library_metadata_with_budget(
+                kind,
+                missing_only,
+                force,
+                limit,
+                false,
+                Some(std::time::Duration::from_secs(4)),
+            )
             .await?;
         self.artwork_enrichment_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))

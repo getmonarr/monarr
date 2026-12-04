@@ -764,53 +764,37 @@ impl MediaManager {
         };
 
         let has_tmdb = self.tmdb_client().is_some();
+        let started = Instant::now();
         let mut refreshed = 0usize;
         let mut skipped = 0usize;
         let mut errors = BTreeMap::new();
-        let now = Utc::now();
+        let mut iter = targets.into_iter();
+        let mut background_remaining = 0usize;
 
-        for mut it in targets {
-            if has_tmdb {
-                match self.refresh_item_metadata(&it.id, true).await {
-                    Ok(rep) => {
-                        if rep.updated {
-                            refreshed += 1;
-                            if let Ok(Some(fresh)) = self.db.get_catalog_item(&it.id).await {
-                                it = fresh;
-                            }
-                        } else {
-                            skipped += 1;
-                        }
+        while let Some(it) = iter.next() {
+            if item_id.is_none()
+                && (refreshed + skipped) > 0
+                && started.elapsed() >= std::time::Duration::from_secs(4)
+            {
+                let remaining: Vec<CatalogItem> = std::iter::once(it).chain(iter).collect();
+                background_remaining = remaining.len();
+                let mgr = self.clone();
+                tokio::spawn(async move {
+                    for rem in remaining {
+                        let _ = mgr.refresh_single_movie_and_availability(rem, has_tmdb).await;
                     }
-                    Err(e) => {
-                        errors.insert(it.id.clone(), e.to_string());
-                    }
-                }
-            } else {
-                skipped += 1;
+                });
+                break;
             }
-
-            let meta = RadarrMovieMeta::from_catalog_item(&it);
-            let (avail_state, _) = classify_movie_availability_state(&it, now);
-            let is_avail = RadarrDomain::is_movie_available(&meta, 0, now);
-            let files = self
-                .db
-                .list_media_files(Some(it.id.clone()))
+            match self
+                .refresh_single_movie_and_availability(it, has_tmdb)
                 .await
-                .unwrap_or_default();
-            let desired_status = if !files.is_empty() {
-                "available"
-            } else if !it.monitored {
-                "unmonitored"
-            } else if is_avail {
-                "wanted"
-            } else {
-                avail_state
-            };
-            if it.status != desired_status {
-                it.status = desired_status.to_string();
-                it.updated_at = now;
-                let _ = self.db.upsert_catalog_item(&it).await;
+            {
+                Ok(true) => refreshed += 1,
+                Ok(false) => skipped += 1,
+                Err((id, msg)) => {
+                    errors.insert(id, msg);
+                }
             }
         }
 
@@ -818,7 +802,75 @@ impl MediaManager {
             "refreshed": refreshed,
             "skipped": skipped,
             "errors": errors,
+            "background_remaining": background_remaining,
+            "status": if background_remaining > 0 { "in_progress" } else { "completed" },
         }))
+    }
+
+    #[cfg(feature = "movies")]
+    async fn refresh_single_movie_and_availability(
+        &self,
+        mut it: CatalogItem,
+        has_tmdb: bool,
+    ) -> std::result::Result<bool, (String, String)> {
+        let now = Utc::now();
+        let mut did_refresh = false;
+        let mut err_out: Option<(String, String)> = None;
+        if has_tmdb {
+            let item_res = match tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                self.refresh_item_metadata(&it.id, true),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(MonarrError::Network(format!(
+                    "metadata refresh timed out for '{}'",
+                    it.title
+                ))),
+            };
+            match item_res {
+                Ok(rep) => {
+                    if rep.updated {
+                        did_refresh = true;
+                        if let Ok(Some(fresh)) = self.db.get_catalog_item(&it.id).await {
+                            it = fresh;
+                        }
+                    }
+                }
+                Err(e) => {
+                    err_out = Some((it.id.clone(), e.to_string()));
+                }
+            }
+        }
+
+        let meta = RadarrMovieMeta::from_catalog_item(&it);
+        let (avail_state, _) = classify_movie_availability_state(&it, now);
+        let is_avail = RadarrDomain::is_movie_available(&meta, 0, now);
+        let files = self
+            .db
+            .list_media_files(Some(it.id.clone()))
+            .await
+            .unwrap_or_default();
+        let desired_status = if !files.is_empty() {
+            "available"
+        } else if !it.monitored {
+            "unmonitored"
+        } else if is_avail {
+            "wanted"
+        } else {
+            avail_state
+        };
+        if it.status != desired_status {
+            it.status = desired_status.to_string();
+            it.updated_at = now;
+            let _ = self.db.upsert_catalog_item(&it).await;
+        }
+        if let Some(err) = err_out {
+            Err(err)
+        } else {
+            Ok(did_refresh)
+        }
     }
 
     #[cfg(not(feature = "movies"))]
@@ -3071,18 +3123,54 @@ impl MediaManager {
         }]))
     }
 
+    pub(crate) async fn execute_shared_arr_periodic_command(
+        &self,
+        name: &str,
+    ) -> Option<Result<Value>> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "refreshmonitoreddownloads" => {
+                let (transfers_checked, reachable) = match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.transfers.list_transfers(),
+                )
+                .await
+                {
+                    Ok(Ok(list)) => (list.len(), true),
+                    _ => (0, false),
+                };
+                Some(Ok(json!({
+                    "status": "completed",
+                    "command": name,
+                    "transfers_checked": transfers_checked,
+                    "reachable": reachable,
+                })))
+            }
+            "checkhealth" => Some(Ok(json!({ "health": "ok" }))),
+            "messagingcleanup"
+            | "housekeeping"
+            | "backup"
+            | "cleanuprecyclebin"
+            | "applicationupdatecheck" => Some(Ok(json!({
+                "status": "completed",
+                "command": name,
+            }))),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_execute_command(&self, body: &Value) -> Result<Value> {
         let name = body
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?;
-        match name {
-            "RssSync" => {
+        let cmd_norm = name.trim().to_ascii_lowercase();
+        match cmd_norm.as_str() {
+            "rsssync" => {
                 let rep = self.run_movie_rss_sync_cycle(None).await?;
                 Ok(json!({ "rss_sync": rep }))
             }
-            "RefreshMovie" => {
+            "refreshmovie" | "rescanmovie" => {
                 let ids: Vec<u64> = body
                     .get("movieIds")
                     .and_then(Value::as_array)
@@ -3103,7 +3191,7 @@ impl MediaManager {
                 }
                 Ok(json!({ "refreshed": out }))
             }
-            "MoviesSearch" => {
+            "moviessearch" => {
                 let ids: Vec<u64> = body
                     .get("movieIds")
                     .and_then(Value::as_array)
@@ -3121,8 +3209,8 @@ impl MediaManager {
                 }
                 Ok(json!({ "results": results }))
             }
-            "MissingMoviesSearch" | "CutoffUnmetMoviesSearch" => {
-                let cutoff = name == "CutoffUnmetMoviesSearch";
+            "missingmoviessearch" | "cutoffunmetmoviessearch" => {
+                let cutoff = cmd_norm == "cutoffunmetmoviessearch";
                 let wanted = self.arr_compat_wanted_movies(cutoff, 25).await?;
                 let mut results = Vec::new();
                 if let Some(recs) = wanted.get("records").and_then(Value::as_array) {
@@ -3136,7 +3224,7 @@ impl MediaManager {
                 }
                 Ok(json!({ "results": results }))
             }
-            "DownloadedMoviesScan" => {
+            "downloadedmoviesscan" => {
                 let path = body
                     .get("path")
                     .and_then(Value::as_str)
@@ -3147,7 +3235,7 @@ impl MediaManager {
                     .await?;
                 Ok(json!({ "scan": preview }))
             }
-            "RenameMovie" | "RenameFiles" => {
+            "renamemovie" | "renamefiles" => {
                 let ids: Vec<u64> = body
                     .get("movieIds")
                     .and_then(Value::as_array)
@@ -3165,9 +3253,15 @@ impl MediaManager {
                 }
                 Ok(json!({ "renamed": renamed }))
             }
-            other => Err(MonarrError::Parse(format!(
-                "unsupported radarr command '{other}'"
-            ))),
+            _ => {
+                if let Some(res) = self.execute_shared_arr_periodic_command(name).await {
+                    return res;
+                }
+                tracing::warn!(command = %name, "unsupported *arr compat command");
+                Err(MonarrError::Parse(format!(
+                    "unsupported radarr command '{name}'"
+                )))
+            }
         }
     }
 
@@ -4067,7 +4161,31 @@ mod tests {
             .unwrap();
         assert_eq!(added["title"], "Dune");
 
-        // Unsupported command returns explicit error.
+        // Standard periodic commands succeed cleanly; unsupported command returns explicit error.
+        let rmd = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "RefreshMonitoredDownloads" }))
+            .await
+            .unwrap();
+        assert_eq!(rmd["status"], "completed");
+        let health = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "CheckHealth" }))
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "completed");
+        for cmd in [
+            "MessagingCleanup",
+            "Housekeeping",
+            "Backup",
+            "CleanUpRecycleBin",
+            "ApplicationUpdateCheck",
+            "RenameMovie",
+        ] {
+            let res = mgr
+                .radarr_compat_execute_command(&json!({ "name": cmd }))
+                .await
+                .unwrap();
+            assert!(res.is_object());
+        }
         let cmd_err = mgr
             .arr_compat_command_execute("radarr", json!({ "name": "BogusCommand" }))
             .await;

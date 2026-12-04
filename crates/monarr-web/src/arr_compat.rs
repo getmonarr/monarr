@@ -471,8 +471,9 @@ pub(crate) async fn queue_status_for_domain(
     .into_response()
 }
 
-pub async fn health_list(
+pub(crate) async fn health_list(
     st: WebAppState,
+    cache: &WebReadCache,
     domain: ArrCompatDomain,
     headers: HeaderMap,
     q: ApiKeyQuery,
@@ -530,7 +531,7 @@ pub async fn health_list(
         }
     }
 
-    match st.control.status_json().await {
+    match cache.get_status_value(&st).await {
         Ok(status) => {
             if status
                 .get("runtime_mutations_locked")
@@ -938,8 +939,9 @@ fn parse_host_port_ssl(raw_url: &str, default_port: u16) -> (String, u16, bool, 
     ("127.0.0.1".to_string(), default_port, false, String::new())
 }
 
-pub async fn download_clients_list(
+pub(crate) async fn download_clients_list(
     st: WebAppState,
+    cache: &WebReadCache,
     domain: ArrCompatDomain,
     headers: HeaderMap,
     q: ApiKeyQuery,
@@ -948,7 +950,7 @@ pub async fn download_clients_list(
         return unauth_response();
     }
     let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
-    let status_val = st.control.status_json().await.unwrap_or(Value::Null);
+    let status_val = cache.get_status_value(&st).await.unwrap_or(Value::Null);
     let category_field = match domain {
         ArrCompatDomain::Sonarr => "tvCategory",
         ArrCompatDomain::Radarr => "movieCategory",
@@ -1333,7 +1335,7 @@ pub(crate) async fn queue_grab_by_id(
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid queue item id");
     }
-    if let Ok(status_val) = st.control.status_json().await {
+    if let Ok(status_val) = cache.get_status_value(&st).await {
         if status_val
             .get("runtime_mutations_locked")
             .and_then(Value::as_bool)

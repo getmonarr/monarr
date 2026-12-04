@@ -1172,6 +1172,26 @@ impl MediaManager {
         max_items: usize,
         respect_stream_deferral: bool,
     ) -> Result<MetadataBatchReport> {
+        self.refresh_library_metadata_with_budget(
+            kind,
+            missing_only,
+            force,
+            max_items,
+            respect_stream_deferral,
+            None,
+        )
+        .await
+    }
+
+    pub async fn refresh_library_metadata_with_budget(
+        &self,
+        kind: Option<MediaKind>,
+        missing_only: bool,
+        force: bool,
+        max_items: usize,
+        respect_stream_deferral: bool,
+        wall_budget: Option<std::time::Duration>,
+    ) -> Result<MetadataBatchReport> {
         let start = Instant::now();
         if respect_stream_deferral && self.is_stream_deferred() {
             return Ok(MetadataBatchReport {
@@ -1257,7 +1277,26 @@ impl MediaManager {
             if respect_stream_deferral && self.is_stream_deferred() {
                 break;
             }
-            match self.refresh_item_metadata(&it.id, force).await {
+            if !results.is_empty() && wall_budget.is_some_and(|b| start.elapsed() >= b) {
+                break;
+            }
+            let item_res = if wall_budget.is_some() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    self.refresh_item_metadata(&it.id, force),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(MonarrError::Network(format!(
+                        "metadata refresh timed out for '{}'",
+                        it.title
+                    ))),
+                }
+            } else {
+                self.refresh_item_metadata(&it.id, force).await
+            };
+            match item_res {
                 Ok(rep) => {
                     if rep.updated || rep.poster_updated || rep.fanart_updated {
                         updated += 1;

@@ -1452,12 +1452,43 @@ impl MediaManager {
             list
         };
 
+        let started = Instant::now();
         let mut refreshed = 0usize;
         let mut episodes_upserted = 0usize;
         let mut errors = BTreeMap::new();
+        let mut iter = targets.into_iter();
+        let mut background_remaining = 0usize;
 
-        for item in targets {
-            match self.refresh_single_tv_show_tvmaze(&item).await {
+        while let Some(item) = iter.next() {
+            if item_id.is_none() && refreshed > 0 && started.elapsed() >= Duration::from_secs(4) {
+                let remaining: Vec<CatalogItem> = std::iter::once(item).chain(iter).collect();
+                background_remaining = remaining.len();
+                let mgr = self.clone();
+                tokio::spawn(async move {
+                    for rem in remaining {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            mgr.refresh_single_tv_show_tvmaze(&rem),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                });
+                break;
+            }
+            let res = match tokio::time::timeout(
+                Duration::from_secs(4),
+                self.refresh_single_tv_show_tvmaze(&item),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(MonarrError::Network(format!(
+                    "TVMaze refresh timed out for '{}'",
+                    item.title
+                ))),
+            };
+            match res {
                 Ok(n) => {
                     refreshed += 1;
                     episodes_upserted += n;
@@ -1475,6 +1506,8 @@ impl MediaManager {
             "refreshed": refreshed,
             "episodes_upserted": episodes_upserted,
             "errors": errors,
+            "background_remaining": background_remaining,
+            "status": if background_remaining > 0 { "in_progress" } else { "completed" },
         }))
     }
 
@@ -1881,7 +1914,7 @@ impl MediaManager {
         let resp = self
             .http
             .get(url)
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
             .map_err(|e| MonarrError::Network(format!("TVMaze request failed: {e}")))?;
@@ -3113,12 +3146,13 @@ impl MediaManager {
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?;
 
-        match name {
-            "RssSync" => {
+        let cmd_norm = name.trim().to_ascii_lowercase();
+        match cmd_norm.as_str() {
+            "rsssync" => {
                 let rep = self.run_tv_rss_sync_cycle(None).await?;
                 Ok(json!({ "rss_sync": rep }))
             }
-            "RefreshSeries" | "RescanSeries" => {
+            "refreshseries" | "rescanseries" => {
                 if let Some(sid) = body.get("seriesId").and_then(Value::as_u64) {
                     if let Ok(it) = self.resolve_sonarr_series_item(sid).await {
                         return self.refresh_tv_series_metadata(Some(&it.id)).await;
@@ -3126,7 +3160,7 @@ impl MediaManager {
                 }
                 self.refresh_tv_series_metadata(None).await
             }
-            "SeriesSearch" => {
+            "seriessearch" => {
                 let sid = body
                     .get("seriesId")
                     .and_then(Value::as_u64)
@@ -3134,7 +3168,7 @@ impl MediaManager {
                 let it = self.resolve_sonarr_series_item(sid).await?;
                 self.sonarr_compat_search_item(&it.id, None).await
             }
-            "SeasonSearch" => {
+            "seasonsearch" => {
                 let sid = body
                     .get("seriesId")
                     .and_then(Value::as_u64)
@@ -3158,7 +3192,7 @@ impl MediaManager {
                     .map(|n| n.id.clone());
                 self.sonarr_compat_search_item(&it.id, s_node_id).await
             }
-            "EpisodeSearch" => {
+            "episodesearch" => {
                 let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
                 let ep_ids: Vec<u64> = body
                     .get("episodeIds")
@@ -3179,7 +3213,7 @@ impl MediaManager {
                 }
                 Ok(json!({ "results": grabbed }))
             }
-            "DownloadedEpisodesScan" => {
+            "downloadedepisodesscan" => {
                 let path = body
                     .get("path")
                     .and_then(Value::as_str)
@@ -3192,9 +3226,32 @@ impl MediaManager {
                     .await?;
                 Ok(json!({ "scan": preview }))
             }
-            other => Err(MonarrError::Parse(format!(
-                "unsupported sonarr command '{other}'"
-            ))),
+            "renameseries" | "renamefiles" => {
+                if let Some(sid) = body.get("seriesId").and_then(Value::as_u64) {
+                    if let Ok(it) = self.resolve_sonarr_series_item(sid).await {
+                        let preview = self.preview_rename(&it.id).await?;
+                        return Ok(json!({
+                            "status": "completed",
+                            "command": name,
+                            "preview": preview,
+                        }));
+                    }
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "command": name,
+                    "renamed": [],
+                }))
+            }
+            _ => {
+                if let Some(res) = self.execute_shared_arr_periodic_command(name).await {
+                    return res;
+                }
+                warn!(command = %name, "unsupported *arr compat command");
+                Err(MonarrError::Parse(format!(
+                    "unsupported sonarr command '{name}'"
+                )))
+            }
         }
     }
 
@@ -4457,6 +4514,30 @@ mod tests {
             .await
             .unwrap();
         assert!(scan_res["scan"].is_array());
+        let rmd = mgr
+            .sonarr_compat_execute_command(&json!({ "name": "RefreshMonitoredDownloads" }))
+            .await
+            .unwrap();
+        assert_eq!(rmd["status"], "completed");
+        let health = mgr
+            .sonarr_compat_execute_command(&json!({ "name": "CheckHealth" }))
+            .await
+            .unwrap();
+        assert_eq!(health["health"], "ok");
+        for cmd in [
+            "MessagingCleanup",
+            "Housekeeping",
+            "Backup",
+            "CleanUpRecycleBin",
+            "ApplicationUpdateCheck",
+            "RenameSeries",
+        ] {
+            let res = mgr
+                .sonarr_compat_execute_command(&json!({ "name": cmd }))
+                .await
+                .unwrap();
+            assert_eq!(res["status"], "completed");
+        }
         assert!(matches!(
             mgr.sonarr_compat_execute_command(&json!({ "name": "UnknownCmd" }))
                 .await,

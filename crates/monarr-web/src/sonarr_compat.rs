@@ -690,10 +690,11 @@ async fn manual_import_post(
 
 async fn health_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    arr_compat::health_list(st, DOMAIN, headers, q).await
+    arr_compat::health_list(st, &cache, DOMAIN, headers, q).await
 }
 
 async fn release_push(
@@ -781,10 +782,11 @@ async fn config_mediamanagement_get(
 
 async fn download_clients_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    arr_compat::download_clients_list(st, DOMAIN, headers, q).await
+    arr_compat::download_clients_list(st, &cache, DOMAIN, headers, q).await
 }
 
 async fn notifications_list(

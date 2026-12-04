@@ -146,7 +146,7 @@ impl TmdbClient {
                 pairs.append_pair(k, v);
             }
         }
-        let mut req = self.http.get(url);
+        let mut req = self.http.get(url).timeout(std::time::Duration::from_secs(5));
         if self.is_bearer_token() {
             req = req.bearer_auth(self.api_key.expose_secret().trim());
         }

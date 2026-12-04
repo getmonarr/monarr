@@ -154,6 +154,7 @@ pub(crate) struct CachedGlobeSnapshot {
 pub(crate) struct WebReadCache {
     heavy_fetch_sem: Arc<Semaphore>,
     status_json: SingleFlightCache<Bytes>,
+    onboarding_status_json: SingleFlightCache<Bytes>,
     transfers: SingleFlightCache<Vec<TransferInfo>>,
     transfers_full_json: SingleFlightCache<Bytes>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
@@ -177,6 +178,7 @@ impl WebReadCache {
         Self {
             heavy_fetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_FETCHES)),
             status_json: SingleFlightCache::new(Duration::from_secs(4)),
+            onboarding_status_json: SingleFlightCache::new(Duration::from_secs(5)),
             transfers: SingleFlightCache::new(Duration::from_secs(4)),
             transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
@@ -238,8 +240,25 @@ impl WebReadCache {
             .await
     }
 
+    pub(crate) async fn get_status_value(&self, st: &WebAppState) -> Result<Value> {
+        let raw = self.get_status_json(st).await?;
+        serde_json::from_slice(raw.as_ref()).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub(crate) async fn get_onboarding_status_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.onboarding_status_json
+            .get_or_fetch(|| async {
+                let val = st.control.onboarding_status().await?;
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
     pub(crate) async fn invalidate_status(&self) {
         self.status_json.invalidate().await;
+        self.onboarding_status_json.invalidate().await;
     }
 
     pub(crate) async fn get_transfers(&self, st: &WebAppState) -> Result<Arc<Vec<TransferInfo>>> {
@@ -581,6 +600,7 @@ impl WebReadCache {
         let compat = Duration::from_secs(9);
         let tiny = Duration::from_secs(5);
         self.status_json.prune_if_expired(short).await;
+        self.onboarding_status_json.prune_if_expired(short).await;
         self.transfers.prune_if_expired(short).await;
         self.transfers_full_json.prune_if_expired(short).await;
         self.library_all.prune_if_expired(short).await;
@@ -5899,18 +5919,23 @@ async fn api_email_send(
     }
 }
 
-async fn api_onboarding_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_onboarding_status(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.onboarding_status().await {
-        Ok(v) => Json(v).into_response(),
+    match cache.get_onboarding_status_json(&st).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_onboarding_irc_bridge(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -5918,13 +5943,17 @@ async fn api_onboarding_irc_bridge(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.onboarding_configure_irc_bridge(body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_status().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
 
 async fn api_onboarding_provision_irc_bridge(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -5932,7 +5961,10 @@ async fn api_onboarding_provision_irc_bridge(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.onboarding_provision_irc_bridge(body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            cache.invalidate_status().await;
+            Json(v).into_response()
+        }
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }

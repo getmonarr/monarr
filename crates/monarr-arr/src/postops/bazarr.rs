@@ -11,20 +11,27 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 const OPENSUBTITLES_API_BASE: &str = "https://api.opensubtitles.com/api/v1";
 const EMBEDDED_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(60);
+const SCAN_EMBEDDED_BUDGET_MS: u64 = 2_500;
+const EMBEDDED_PROBE_CACHE_MAX_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleScanReport {
     pub scanned_files: usize,
     pub missing_count: usize,
     pub items: Vec<SubtitleFileStatus>,
+    #[serde(default)]
+    pub truncated_embedded_probes: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +53,8 @@ pub struct BazarrEngine {
     http: reqwest::Client,
     events: Option<EventBus>,
     api_base_url: Option<String>,
+    scan_cache: Arc<Mutex<Option<(Instant, SubtitleScanReport)>>>,
+    embedded_probe_cache: Arc<Mutex<HashMap<String, (u64, Vec<SubtitleTrackState>)>>>,
 }
 
 impl BazarrEngine {
@@ -68,6 +77,8 @@ impl BazarrEngine {
             http,
             events: None,
             api_base_url: None,
+            scan_cache: Arc::new(Mutex::new(None)),
+            embedded_probe_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -103,6 +114,9 @@ impl BazarrEngine {
         }
         if let Ok(mut guard) = self.api_key.write() {
             *guard = api_key.filter(|s| !s.trim().is_empty());
+        }
+        if let Ok(mut guard) = self.scan_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -222,6 +236,17 @@ impl BazarrEngine {
     }
 
     pub async fn scan_library(&self, dry_run: bool) -> Result<SubtitleScanReport> {
+        let started = Instant::now();
+        if dry_run {
+            if let Ok(guard) = self.scan_cache.lock() {
+                if let Some((cached_at, report)) = guard.as_ref() {
+                    if cached_at.elapsed() < SCAN_CACHE_TTL {
+                        return Ok(report.clone());
+                    }
+                }
+            }
+        }
+
         let files = self.db.list_media_files(None).await?;
         let catalog = self.db.list_catalog_items(None).await?;
         let video_ids: HashSet<String> = catalog
@@ -235,9 +260,13 @@ impl BazarrEngine {
             .collect();
 
         let langs = self.current_languages();
-        let scanned = tokio::task::spawn_blocking(move || {
+        let norm_langs: Vec<String> = langs.iter().map(|l| normalize_lang_code(l)).collect();
+        let embedded_cache = Arc::clone(&self.embedded_probe_cache);
+        let (scanned, truncated_embedded_probes) = tokio::task::spawn_blocking(move || {
+            let probe_started = Instant::now();
             let mut dir_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
             let mut out = Vec::with_capacity(video_files.len());
+            let mut truncated = false;
             for f in video_files {
                 let mut present =
                     match (f.path.parent(), f.path.file_stem().and_then(|s| s.to_str())) {
@@ -256,7 +285,42 @@ impl BazarrEngine {
                         }
                         _ => Vec::new(),
                     };
-                present.extend(Self::probe_embedded_subtitle_languages(&f.id, &f.path));
+
+                let sidecars_cover_all = !norm_langs.is_empty()
+                    && norm_langs.iter().all(|nl| {
+                        present
+                            .iter()
+                            .any(|t| normalize_lang_code(&t.language) == *nl)
+                    });
+
+                if !sidecars_cover_all {
+                    let cached_tracks = embedded_cache.lock().ok().and_then(|guard| {
+                        guard.get(&f.id).and_then(|(sz, tracks)| {
+                            if *sz == f.size_bytes {
+                                Some(tracks.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+
+                    if let Some(tracks) = cached_tracks {
+                        present.extend(tracks);
+                    } else if probe_started.elapsed().as_millis() as u64 >= SCAN_EMBEDDED_BUDGET_MS
+                    {
+                        truncated = true;
+                    } else {
+                        let tracks = Self::probe_embedded_subtitle_languages(&f.id, &f.path);
+                        if let Ok(mut guard) = embedded_cache.lock() {
+                            if guard.len() >= EMBEDDED_PROBE_CACHE_MAX_ENTRIES {
+                                guard.clear();
+                            }
+                            guard.insert(f.id.clone(), (f.size_bytes, tracks.clone()));
+                        }
+                        present.extend(tracks);
+                    }
+                }
+
                 let missing_languages: Vec<String> = langs
                     .iter()
                     .filter(|lang| {
@@ -267,7 +331,7 @@ impl BazarrEngine {
                     .collect();
                 out.push((f, present, missing_languages));
             }
-            out
+            (out, truncated)
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("subtitle scan task failed: {e}")))?;
@@ -305,11 +369,21 @@ impl BazarrEngine {
 
         let _ = self.db.insert_postprocess_jobs_batch(&db_jobs).await;
 
-        Ok(SubtitleScanReport {
+        let report = SubtitleScanReport {
             scanned_files: items.len(),
             missing_count,
             items,
-        })
+            truncated_embedded_probes,
+            duration_ms: started.elapsed().as_millis() as u64,
+        };
+        if let Ok(mut guard) = self.scan_cache.lock() {
+            if dry_run {
+                *guard = Some((Instant::now(), report.clone()));
+            } else {
+                *guard = None;
+            }
+        }
+        Ok(report)
     }
 
     pub async fn fetch_missing_for_file(
@@ -780,5 +854,83 @@ impl PostImportProcessor for BazarrEngine {
             "missing_languages": missing,
             "dry_run": dry_run,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_db::MediaFileEntry;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn scan_library_caches_dry_run_and_skips_embedded_probe_when_sidecars_cover_langs() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("bazarr.db")).unwrap();
+
+        let mkv_path = dir.path().join("Show.S01E01.mkv");
+        // Write valid MKV header + no embedded tracks; if sidecar covers "en", embedded probe isn't needed.
+        std::fs::write(&mkv_path, [0x1A, 0x45, 0xDF, 0xA3, 0x00, 0x00, 0x00, 0x00]).unwrap();
+        std::fs::write(
+            dir.path().join("Show.S01E01.en.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-1".into(),
+            kind: MediaKind::Tv,
+            title: "Show".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-1".into(),
+            catalog_item_id: "tv-1".into(),
+            path: mkv_path.clone(),
+            size_bytes: 8,
+            dev: 1,
+            ino: 1,
+            quality_label: "WEB-1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        let bazarr = BazarrEngine::new(db.clone(), vec!["en".into()]);
+        let rep1 = bazarr.scan_library(true).await.unwrap();
+        assert_eq!(rep1.scanned_files, 1);
+        assert_eq!(rep1.missing_count, 0);
+        assert!(!rep1.truncated_embedded_probes);
+        // Sidecar covered "en", so embedded_probe_cache should NOT have been populated.
+        assert!(bazarr.embedded_probe_cache.lock().unwrap().is_empty());
+
+        // Remove sidecar, update languages to ["en", "es"]; scan_cache must be invalidated and embedded probe runs.
+        let _ = std::fs::remove_file(dir.path().join("Show.S01E01.en.srt"));
+        bazarr.update_config(vec!["en".into(), "es".into()], None);
+        let rep2 = bazarr.scan_library(true).await.unwrap();
+        assert_eq!(rep2.missing_count, 1);
+        assert!(bazarr.embedded_probe_cache.lock().unwrap().contains_key("mf-1"));
+
+        // Repeated dry_run scan hits 60s scan_cache even if DB changes.
+        db.delete_catalog_item("tv-1").await.unwrap();
+        let rep3 = bazarr.scan_library(true).await.unwrap();
+        assert_eq!(rep3.scanned_files, 1);
+
+        // Non-dry-run bypasses and clears scan_cache.
+        let rep4 = bazarr.scan_library(false).await.unwrap();
+        assert_eq!(rep4.scanned_files, 0);
     }
 }

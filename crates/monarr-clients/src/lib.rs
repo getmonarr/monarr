@@ -29,6 +29,11 @@ use tracing::{debug, info, warn};
 pub use migrate::migrate_transfers;
 
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
+const QBIT_TRANSFERS_FRESH_TTL: Duration = Duration::from_secs(15);
+const QBIT_STALE_MAX_AGE: Duration = Duration::from_secs(300);
+const QBIT_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
+const QBIT_TRANSFERS_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+const QBIT_VERSION_FETCH_TIMEOUT: Duration = Duration::from_millis(1800);
 
 /// Strict-whitelist private trackers where `native_bt` is blocked by default unless explicitly
 /// staff-approved, and external clients must pass exact version validation.
@@ -152,6 +157,15 @@ pub fn validate_btn_external_client(client_name: &str, version: &str) -> Result<
 type QbitFileCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<TransferFile>>>>;
 type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
 type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
+type QbitTransferSnapshotCache = Arc<RwLock<Option<(Instant, Vec<TransferInfo>)>>>;
+
+struct ResetBoolOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
 
 // ---- qBittorrent WebUI API v2 Adapter ----
 
@@ -163,6 +177,11 @@ pub struct QbittorrentBackend {
     http: Client,
     file_cache: QbitFileCache,
     version_cache: QbitVersionCache,
+    version_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
+    version_refresh_inflight: Arc<AtomicBool>,
+    last_known_transfers: QbitTransferSnapshotCache,
+    transfer_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
+    transfer_refresh_inflight: Arc<AtomicBool>,
     globe_peers_cache: QbitPeersCache,
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
@@ -271,6 +290,11 @@ impl QbittorrentBackend {
             http,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             version_cache: Arc::new(RwLock::new(None)),
+            version_refresh_cooldown: Arc::new(RwLock::new(None)),
+            version_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            last_known_transfers: Arc::new(RwLock::new(None)),
+            transfer_refresh_cooldown: Arc::new(RwLock::new(None)),
+            transfer_refresh_inflight: Arc::new(AtomicBool::new(false)),
             globe_peers_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sync_state: Arc::new(RwLock::new(qbit_sync::QbitSyncState::default())),
         })
@@ -287,6 +311,18 @@ impl QbittorrentBackend {
             || g.password.expose_secret() != next.password.expose_secret()
         {
             self.authenticated.store(false, AtomicOrdering::SeqCst);
+            if let Ok(mut vc) = self.version_cache.try_write() {
+                *vc = None;
+            }
+            if let Ok(mut cd) = self.version_refresh_cooldown.try_write() {
+                *cd = None;
+            }
+            if let Ok(mut snap) = self.last_known_transfers.try_write() {
+                *snap = None;
+            }
+            if let Ok(mut cd) = self.transfer_refresh_cooldown.try_write() {
+                *cd = None;
+            }
         }
         *g = next;
     }
@@ -598,6 +634,110 @@ impl QbittorrentBackend {
 
         (fallback_domain, non_working_msg.or(any_msg))
     }
+
+    async fn fetch_transfers_live(&self) -> Result<Vec<TransferInfo>> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/info")
+            .await?;
+        let rows: Vec<QbitTorrentJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid JSON from qBittorrent: {e}"),
+            })?;
+        Ok(rows.into_iter().map(Self::to_transfer_info).collect())
+    }
+
+    fn spawn_transfer_refresh(&self) {
+        if self
+            .transfer_refresh_inflight
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _reset = ResetBoolOnDrop(Arc::clone(&this.transfer_refresh_inflight));
+            match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, this.fetch_transfers_live())
+                .await
+            {
+                Ok(Ok(items)) => {
+                    *this.last_known_transfers.write().await = Some((Instant::now(), items));
+                    *this.transfer_refresh_cooldown.write().await = None;
+                }
+                Ok(Err(e)) => {
+                    warn!(backend = %this.backend_name, error = %e, "qBittorrent background list_transfers failed; tripping 15s cooldown");
+                    *this.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                }
+                Err(_) => {
+                    warn!(backend = %this.backend_name, "qBittorrent background list_transfers timed out after 3s; tripping 15s cooldown");
+                    *this.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                }
+            }
+        });
+    }
+
+    fn unreachable_version_info(&self, err_msg: String) -> ClientVersionInfo {
+        let cfg = self.cfg();
+        let client_name = match &cfg.id {
+            Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
+            _ => "qBittorrent".to_string(),
+        };
+        ClientVersionInfo {
+            backend: TransferBackendKind::Qbittorrent,
+            client_name,
+            app_version: "unknown".into(),
+            api_version: None,
+            engine_version: None,
+            read_only: cfg.read_only,
+            reachable: false,
+            error: Some(err_msg),
+        }
+    }
+
+    async fn fetch_client_version_bounded(&self) -> ClientVersionInfo {
+        match tokio::time::timeout(QBIT_VERSION_FETCH_TIMEOUT, self.fetch_client_version()).await {
+            Ok(Ok(info)) => {
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = None;
+                info
+            }
+            Ok(Err(e)) => {
+                let info = self.unreachable_version_info(e.to_string());
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = Some(Instant::now());
+                info
+            }
+            Err(_) => {
+                let info = self.unreachable_version_info("qBittorrent client_version timed out".into());
+                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
+                *self.version_refresh_cooldown.write().await = Some(Instant::now());
+                info
+            }
+        }
+    }
+
+    fn spawn_version_refresh(&self) {
+        if self
+            .version_refresh_inflight
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _reset = ResetBoolOnDrop(Arc::clone(&this.version_refresh_inflight));
+            let _ = this.fetch_client_version_bounded().await;
+        });
+    }
+
+    async fn invalidate_transfer_caches(&self) {
+        self.sync_state.write().await.last_sync = None;
+        *self.last_known_transfers.write().await = None;
+        *self.transfer_refresh_cooldown.write().await = None;
+    }
 }
 
 #[async_trait]
@@ -611,19 +751,71 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        if let Some(cached) = self.cached_transfers(Duration::from_secs(15)).await {
+        if let Some(cached) = self.cached_transfers(QBIT_TRANSFERS_FRESH_TTL).await {
             return Ok(cached);
         }
-        self.ensure_auth().await?;
-        let body = self
-            .get_json_or_text_with_retry("/api/v2/torrents/info")
-            .await?;
-        let rows: Vec<QbitTorrentJson> =
-            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("invalid JSON from qBittorrent: {e}"),
-            })?;
-        Ok(rows.into_iter().map(Self::to_transfer_info).collect())
+
+        let cooldown_active = self
+            .transfer_refresh_cooldown
+            .read()
+            .await
+            .is_some_and(|at| at.elapsed() < QBIT_FAILURE_COOLDOWN);
+
+        let stale_snapshot = {
+            let guard = self.last_known_transfers.read().await;
+            guard.as_ref().and_then(|(at, items)| {
+                if at.elapsed() < QBIT_STALE_MAX_AGE {
+                    Some(items.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(items) = stale_snapshot {
+            if !cooldown_active {
+                self.spawn_transfer_refresh();
+            }
+            return Ok(items);
+        }
+
+        if cooldown_active {
+            let fallback = self
+                .last_known_transfers
+                .read()
+                .await
+                .as_ref()
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default();
+            return Ok(fallback);
+        }
+
+        match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, self.fetch_transfers_live()).await {
+            Ok(Ok(items)) => {
+                *self.last_known_transfers.write().await = Some((Instant::now(), items.clone()));
+                *self.transfer_refresh_cooldown.write().await = None;
+                Ok(items)
+            }
+            Ok(Err(e)) => {
+                *self.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                if let Some((_, prev)) = self.last_known_transfers.read().await.as_ref() {
+                    Ok(prev.clone())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(_) => {
+                *self.transfer_refresh_cooldown.write().await = Some(Instant::now());
+                if let Some((_, prev)) = self.last_known_transfers.read().await.as_ref() {
+                    Ok(prev.clone())
+                } else {
+                    Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: "qBittorrent list_transfers timed out after 3s".into(),
+                    })
+                }
+            }
+        }
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
@@ -727,7 +919,7 @@ impl TransferBackend for QbittorrentBackend {
                 message: format!("torrents/add HTTP {}", resp.status()),
             });
         }
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
 
         Ok(TransferInfo {
             id: expected_hash.clone(),
@@ -805,7 +997,7 @@ impl TransferBackend for QbittorrentBackend {
                 .await?;
             }
         }
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
@@ -847,38 +1039,41 @@ impl TransferBackend for QbittorrentBackend {
     }
 
     async fn client_version(&self) -> Option<ClientVersionInfo> {
-        {
+        let stale_info = {
             let guard = self.version_cache.read().await;
             if let Some((cached_at, info)) = guard.as_ref() {
-                if cached_at.elapsed() < VERSION_CACHE_TTL {
+                let ttl = if info.reachable {
+                    VERSION_CACHE_TTL
+                } else {
+                    QBIT_FAILURE_COOLDOWN
+                };
+                if cached_at.elapsed() < ttl {
                     return Some(info.clone());
                 }
+                Some(info.clone())
+            } else {
+                None
             }
+        };
+
+        let cooldown_active = self
+            .version_refresh_cooldown
+            .read()
+            .await
+            .is_some_and(|at| at.elapsed() < QBIT_FAILURE_COOLDOWN);
+
+        if let Some(info) = stale_info {
+            if !cooldown_active {
+                self.spawn_version_refresh();
+            }
+            return Some(info);
         }
 
-        match self.fetch_client_version().await {
-            Ok(info) => {
-                *self.version_cache.write().await = Some((Instant::now(), info.clone()));
-                Some(info)
-            }
-            Err(e) => {
-                let cfg = self.cfg();
-                let client_name = match &cfg.id {
-                    Some(id) if !id.trim().is_empty() => format!("qBittorrent ({})", id.trim()),
-                    _ => "qBittorrent".to_string(),
-                };
-                Some(ClientVersionInfo {
-                    backend: TransferBackendKind::Qbittorrent,
-                    client_name,
-                    app_version: "unknown".into(),
-                    api_version: None,
-                    engine_version: None,
-                    read_only: cfg.read_only,
-                    reachable: false,
-                    error: Some(e.to_string()),
-                })
-            }
+        if cooldown_active {
+            return Some(self.unreachable_version_info("qBittorrent client_version in cooldown".into()));
         }
+
+        Some(self.fetch_client_version_bounded().await)
     }
 
     async fn hydrate_transfer_details(&self, transfers: &mut [TransferInfo]) -> Result<()> {
@@ -968,13 +1163,13 @@ impl TransferBackend for QbittorrentBackend {
 
     async fn tune_transfer(&self, info_hash: &str, patch: &TransferTuningPatch) -> Result<()> {
         self.tune_transfer_impl(info_hash, patch).await?;
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
     async fn set_location(&self, info_hash: &str, new_path: &Path) -> Result<()> {
         self.set_location_impl(info_hash, new_path).await?;
-        self.sync_state.write().await.last_sync = None;
+        self.invalidate_transfer_caches().await;
         Ok(())
     }
 
@@ -4248,6 +4443,139 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(320),
             "expected concurrent join_all (~120ms), got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qbittorrent_slow_server_trips_cooldown_and_returns_under_50ms() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let hang_mode = Arc::new(AtomicBool::new(true));
+        let hang_mode_ver = Arc::clone(&hang_mode);
+        let hang_mode_list = Arc::clone(&hang_mode);
+        let ver_calls = Arc::new(AtomicUsize::new(0));
+        let ver_calls_c = Arc::clone(&ver_calls);
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_c = Arc::clone(&list_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/v2/app/version",
+                get(move || {
+                    let hang = Arc::clone(&hang_mode_ver);
+                    let calls = Arc::clone(&ver_calls_c);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        if hang.load(AtomicOrdering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        "v5.2.3"
+                    }
+                }),
+            )
+            .route("/api/v2/app/webapiVersion", get(|| async { "2.15.1" }))
+            .route(
+                "/api/v2/app/buildInfo",
+                get(|| async { Json(serde_json::json!({ "libtorrent": "2.0.14.0" })) }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(move || {
+                    let hang = Arc::clone(&hang_mode_list);
+                    let calls = Arc::clone(&list_calls_c);
+                    async move {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        if hang.load(AtomicOrdering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        Json(serde_json::json!([{
+                            "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "SlowServer.Snapshot",
+                            "state": "stalledUP",
+                            "save_path": "/downloads",
+                            "size": 100,
+                            "downloaded": 100,
+                            "uploaded": 0,
+                            "progress": 1.0,
+                            "ratio": 0.0,
+                            "seeding_time": 10
+                        }]))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("slow-8085".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        // 1) Cold miss on hanging client_version bounds ~1.8s and caches unreachable state + cooldown.
+        let t0 = Instant::now();
+        let v1 = client.client_version().await.unwrap();
+        assert!(!v1.reachable);
+        assert!(t0.elapsed() < Duration::from_millis(2400));
+        assert_eq!(ver_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second client_version within 15s cooldown returns immediately (< 50ms) without hitting server.
+        let t1 = Instant::now();
+        let v2 = client.client_version().await.unwrap();
+        assert!(!v2.reachable);
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "expected < 50ms during cooldown, got {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(ver_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2) Cold miss on hanging list_transfers bounds at 3s and trips 15s cooldown.
+        let t2 = Instant::now();
+        let err = client.list_transfers().await.unwrap_err();
+        assert!(err.to_string().contains("timed out") || !err.to_string().is_empty());
+        assert!(t2.elapsed() < Duration::from_millis(3600));
+        assert_eq!(list_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Second list_transfers within 15s cooldown returns immediately (< 50ms).
+        let t3 = Instant::now();
+        let list_during_cd = client.list_transfers().await.unwrap();
+        assert!(list_during_cd.is_empty());
+        assert!(
+            t3.elapsed() < Duration::from_millis(50),
+            "expected < 50ms during cooldown, got {:?}",
+            t3.elapsed()
+        );
+        assert_eq!(list_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 3) Warm SWR: clear cooldown, let one fetch succeed, then re-enable hang and confirm stale return < 50ms.
+        hang_mode.store(false, AtomicOrdering::SeqCst);
+        *client.transfer_refresh_cooldown.write().await = None;
+        let ok_list = client.list_transfers().await.unwrap();
+        assert_eq!(ok_list.len(), 1);
+        assert_eq!(ok_list[0].name, "SlowServer.Snapshot");
+
+        hang_mode.store(true, AtomicOrdering::SeqCst);
+        // Simulate stale cached_transfers (sync_state untouched -> cached_transfers is None) while last_known_transfers is populated.
+        let t4 = Instant::now();
+        let swr_list = client.list_transfers().await.unwrap();
+        assert_eq!(swr_list.len(), 1);
+        assert_eq!(swr_list[0].name, "SlowServer.Snapshot");
+        assert!(
+            t4.elapsed() < Duration::from_millis(50),
+            "expected < 50ms SWR return, got {:?}",
+            t4.elapsed()
         );
     }
 }

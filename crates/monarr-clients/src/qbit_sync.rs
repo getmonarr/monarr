@@ -295,6 +295,11 @@ impl QbittorrentBackend {
                 .retain(|(h, _), _| !removed_hashes.contains(h));
         }
 
+        if let Some(snapshot) = self.cached_transfers(Duration::from_secs(15)).await {
+            *self.last_known_transfers.write().await = Some((Instant::now(), snapshot));
+            *self.transfer_refresh_cooldown.write().await = None;
+        }
+
         Ok(completions)
     }
 
