@@ -145,6 +145,8 @@ pub struct SonarrSeriesMeta {
     pub genres: Vec<String>,
     #[serde(default)]
     pub monitor_new_items: NewItemMonitorType,
+    #[serde(default)]
+    pub monitor_specials: bool,
 }
 
 fn default_true() -> bool {
@@ -194,6 +196,14 @@ pub struct SonarrEpisodeMeta {
     pub runtime: u32,
     #[serde(default)]
     pub episode_file_id: Option<String>,
+    #[serde(default)]
+    pub special_type: Option<String>,
+    #[serde(default)]
+    pub airs_before_season: Option<i32>,
+    #[serde(default)]
+    pub airs_before_episode: Option<i32>,
+    #[serde(default)]
+    pub tvmaze_episode_id: Option<u64>,
 }
 
 impl SonarrEpisodeMeta {
@@ -238,6 +248,21 @@ pub struct SonarrCandidateDecision {
     pub decision: DownloadDecision,
     pub title_matched: bool,
     pub target_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TvHuntTarget {
+    SeasonPack {
+        season_number: i32,
+        season_node_id: Option<String>,
+        episode_node_ids: Vec<String>,
+    },
+    Episode {
+        node_id: String,
+        season_number: i32,
+        episode_number: i32,
+    },
 }
 
 pub struct SonarrDomain;
@@ -486,6 +511,36 @@ impl SonarrDomain {
             vec![5000, 5030, 5040]
         };
 
+        let is_season_pack = node.is_some_and(|n| {
+            matches!(
+                n.node_kind,
+                CatalogNodeKind::Season | CatalogNodeKind::Special
+            )
+        });
+        let daily_air_date = if meta.series_type == SeriesType::Daily {
+            node.and_then(|n| n.air_or_release_at)
+                .map(|dt| dt.date_naive())
+        } else {
+            None
+        };
+        let anime_abs = if meta.series_type == SeriesType::Anime {
+            ep_meta
+                .as_ref()
+                .and_then(|m| {
+                    m.scene_absolute_episode_number
+                        .or(m.absolute_episode_number)
+                })
+                .or_else(|| {
+                    node.and_then(|n| n.domain_meta.get("absolute"))
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                })
+                .filter(|&v| v > 0)
+                .map(|v| v as u32)
+        } else {
+            None
+        };
+
         let mut queries = Vec::new();
         if tvdb_id.is_some() && meta.series_type != SeriesType::Daily {
             // Canonical Torznab ID lookup first (matches upstream Sonarr against BTN/Prowlarr).
@@ -497,6 +552,9 @@ impl SonarrDomain {
                 season,
                 episode,
                 categories: cats.clone(),
+                air_date: daily_air_date,
+                absolute_episode: anime_abs,
+                season_pack: if is_season_pack { Some(true) } else { None },
                 ..Default::default()
             });
         }
@@ -512,18 +570,7 @@ impl SonarrDomain {
                     }
                 }
                 SeriesType::Anime => {
-                    if let Some(abs) = ep_meta
-                        .as_ref()
-                        .and_then(|m| {
-                            m.scene_absolute_episode_number
-                                .or(m.absolute_episode_number)
-                        })
-                        .or_else(|| {
-                            node.and_then(|n| n.domain_meta.get("absolute"))
-                                .and_then(|v| v.as_i64())
-                                .map(|v| v as i32)
-                        })
-                    {
+                    if let Some(abs) = anime_abs {
                         format!("{title} {abs:02}")
                     } else if let (Some(s), Some(e)) = (season, episode) {
                         format!("{title} S{s:02}E{e:02}")
@@ -550,6 +597,9 @@ impl SonarrDomain {
                 season: if tvdb_id.is_some() { None } else { season },
                 episode: if tvdb_id.is_some() { None } else { episode },
                 categories: cats.clone(),
+                air_date: daily_air_date,
+                absolute_episode: anime_abs,
+                season_pack: if is_season_pack { Some(true) } else { None },
                 ..Default::default()
             });
         }
@@ -1006,6 +1056,90 @@ impl SonarrDomain {
             seasons,
         }
     }
+
+    /// Recompute TV series `catalog_items.status` from episode nodes so importing a single
+    /// episode into a multi-episode series marks it `"partial"` rather than `"available"`.
+    pub fn compute_tv_item_status(
+        nodes: &[CatalogNode],
+        series_monitored: bool,
+        now: DateTime<Utc>,
+    ) -> &'static str {
+        let episodes: Vec<&CatalogNode> = nodes
+            .iter()
+            .filter(|n| n.node_kind == CatalogNodeKind::Episode)
+            .collect();
+        let any_available = episodes.iter().any(|e| e.status == NodeStatus::Available);
+        let aired_monitored: Vec<&CatalogNode> = episodes
+            .iter()
+            .copied()
+            .filter(|e| e.monitored && e.air_or_release_at.is_some_and(|dt| dt <= now))
+            .collect();
+
+        if !aired_monitored.is_empty()
+            && aired_monitored
+                .iter()
+                .all(|e| e.status == NodeStatus::Available)
+        {
+            return "available";
+        }
+        if any_available {
+            return "partial";
+        }
+        if series_monitored || episodes.iter().any(|e| e.monitored) {
+            "wanted"
+        } else {
+            "unmonitored"
+        }
+    }
+
+    /// Group missing aired monitored episodes into season-pack targets (>=3 missing episodes
+    /// in a regular season) or individual episode targets.
+    pub fn group_missing_episodes_for_hunt(
+        nodes: &[CatalogNode],
+        now: DateTime<Utc>,
+    ) -> Vec<TvHuntTarget> {
+        let mut by_season: BTreeMap<i32, Vec<&CatalogNode>> = BTreeMap::new();
+        let mut season_node_ids: HashMap<i32, String> = HashMap::new();
+        for n in nodes {
+            if matches!(
+                n.node_kind,
+                CatalogNodeKind::Season | CatalogNodeKind::Special
+            ) {
+                if let Some(s) = n.index_number {
+                    season_node_ids.insert(s, n.id.clone());
+                }
+            } else if n.node_kind == CatalogNodeKind::Episode
+                && n.monitored
+                && n.status != NodeStatus::Available
+                && n.air_or_release_at.is_some_and(|dt| dt <= now)
+            {
+                by_season
+                    .entry(n.index_number.unwrap_or(0))
+                    .or_default()
+                    .push(n);
+            }
+        }
+
+        let mut targets = Vec::new();
+        for (s_num, eps) in by_season {
+            if s_num > 0 && eps.len() >= 3 {
+                targets.push(TvHuntTarget::SeasonPack {
+                    season_number: s_num,
+                    season_node_id: season_node_ids.get(&s_num).cloned(),
+                    episode_node_ids: eps.into_iter().map(|e| e.id.clone()).collect(),
+                });
+            } else {
+                for ep in eps {
+                    targets.push(TvHuntTarget::Episode {
+                        node_id: ep.id.clone(),
+                        season_number: s_num,
+                        episode_number: ep.secondary_index.unwrap_or(0),
+                    });
+                }
+            }
+        }
+        targets
+    }
 }
 
 impl ArrCatalogDomain for SonarrDomain {
@@ -1194,5 +1328,133 @@ mod tests {
                 .unwrap()
                 .monitored
         );
+    }
+
+    #[test]
+    fn daily_anime_and_status_and_hunt_grouping_parity() {
+        let now = Utc::now();
+        let aired = now - Duration::days(2);
+        let mut nodes = SonarrDomain::build_season_nodes(
+            "show",
+            1,
+            &[
+                (1, "Ep1".into(), Some(aired)),
+                (2, "Ep2".into(), Some(aired)),
+                (3, "Ep3".into(), Some(aired)),
+            ],
+            true,
+        );
+        // 0 available -> wanted
+        assert_eq!(SonarrDomain::compute_tv_item_status(&nodes, true, now), "wanted");
+
+        // Group >=3 missing episodes in a season as a single SeasonPack hunt target
+        let targets = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
+        assert_eq!(
+            targets,
+            vec![TvHuntTarget::SeasonPack {
+                season_number: 1,
+                season_node_id: Some("show:s01".into()),
+                episode_node_ids: vec![
+                    "show:s01e01".into(),
+                    "show:s01e02".into(),
+                    "show:s01e03".into()
+                ],
+            }]
+        );
+
+        // Single episode available -> partial (NOT available!)
+        nodes[1].status = NodeStatus::Available;
+        assert_eq!(SonarrDomain::compute_tv_item_status(&nodes, true, now), "partial");
+        let targets_after = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
+        assert_eq!(targets_after.len(), 2);
+
+        // All monitored aired available -> available
+        nodes[2].status = NodeStatus::Available;
+        nodes[3].status = NodeStatus::Available;
+        assert_eq!(
+            SonarrDomain::compute_tv_item_status(&nodes, true, now),
+            "available"
+        );
+
+        // Daily air_date query & resolution
+        let daily_item = CatalogItem {
+            id: "daily1".into(),
+            kind: MediaKind::Tv,
+            title: "The Daily Show".into(),
+            year: Some(1996),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/The Daily Show"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "series_type": "daily" }),
+            created_at: now,
+            updated_at: now,
+        };
+        let daily_ep = CatalogNode {
+            id: "daily1:s01e01".into(),
+            catalog_item_id: "daily1".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Guest".into(),
+            monitored: true,
+            air_or_release_at: Some(aired),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let dq = SonarrDomain::build_sonarr_search_queries(
+            &daily_item,
+            Some(&daily_ep),
+            &[],
+            &[],
+        );
+        assert_eq!(dq[0].air_date, Some(aired.date_naive()));
+
+        // Anime absolute_episode query & resolution
+        let anime_item = CatalogItem {
+            id: "ani1".into(),
+            kind: MediaKind::Tv,
+            title: "Frieren".into(),
+            year: Some(2023),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/Frieren"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "series_type": "anime", "tvdb_id": 424536 }),
+            created_at: now,
+            updated_at: now,
+        };
+        let anime_ep = CatalogNode {
+            id: "ani1:s01e28".into(),
+            catalog_item_id: "ani1".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(28),
+            title: "Finale".into(),
+            monitored: true,
+            air_or_release_at: Some(aired),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: serde_json::json!({ "absolute_episode_number": 28 }),
+            created_at: now,
+            updated_at: now,
+        };
+        let aq = SonarrDomain::build_sonarr_search_queries(
+            &anime_item,
+            Some(&anime_ep),
+            &[],
+            &[],
+        );
+        assert_eq!(aq[0].absolute_episode, Some(28));
+        let parsed_ani = parse_episode_title("[SubsPlease] Frieren - 28 (1080p)");
+        let ani_ids = SonarrDomain::resolve_file_to_episodes(&parsed_ani, &[anime_ep], &[], false);
+        assert_eq!(ani_ids, vec!["ani1:s01e28"]);
     }
 }

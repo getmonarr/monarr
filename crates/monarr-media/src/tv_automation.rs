@@ -1,14 +1,22 @@
 use crate::sonarr_radarr::InteractiveSearchRequest;
 use crate::{build_safety_verdict, MediaManager};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 #[cfg(feature = "tv")]
-use monarr_arr::domains::sonarr::{SeriesStatus, SonarrDomain, SonarrSeriesMeta};
-use monarr_core::{
-    CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, MediaKind,
-    MonarrError, NodeStatus, ReleaseCandidate, Result, SearchQuery, TransferBackend,
-    TransferBinding, TransferBindingState,
+use monarr_arr::domains::sonarr::{
+    SeriesStatus, SeriesType, SonarrDomain, SonarrSeriesMeta, TvHuntTarget,
 };
-use monarr_db::{ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry};
+use monarr_core::{
+    mediainfo_fingerprint, CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef,
+    ExternalIdScheme, IndexerSearchIntent, MediaAudioTrack, MediaInfoSummary, MediaKind,
+    MediaSubtitleTrack, MonarrError, MonarrEvent, NodeStatus, ReleaseCandidate, Result,
+    SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
+};
+use monarr_db::{
+    rusqlite::{params, OptionalExtension},
+    BlocklistEntryRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry,
+    ReleaseProfileRow,
+};
+use monarr_kernel::{AdmissionKind, SharedAdmissionController};
 use monarr_scoring::{
     canonical_title_matches, normalize_search_title, parse_episode_title, ArrQuality, CustomFormat,
     DelayProfile, QualityModel, ReleaseProfile,
@@ -19,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -990,7 +1000,7 @@ impl MediaManager {
                 let p = parse_episode_title(&tb.release_title);
                 let snap = monarr_scoring::ExistingMediaSnapshot {
                     quality: p.quality,
-                    custom_format_score: tb.grab_score.unwrap_or(0),
+                    custom_format_score: tb.grab_cf_score,
                     release_group: p.release_group,
                 };
                 for nid in &tb.node_ids {
@@ -1417,8 +1427,103 @@ impl MediaManager {
         Ok(Some(binding))
     }
 
-    /// Fetch TV series metadata from TVMaze (preserving TVDB/IMDb IDs) and upsert missing/updated
-    /// Season & Episode `CatalogNode`s, preserving existing file mappings and monitoring flags.
+    /// Cursor-based incremental metadata refresh query eliminating the legacy 25-show cap.
+    pub async fn list_tv_items_for_metadata_refresh(
+        &self,
+        staleness_cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<CatalogItem>> {
+        let cutoff_iso = staleness_cutoff.to_rfc3339();
+        let eff_limit = limit.clamp(1, 500) as i64;
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, kind, title, year, external_id, monitored, quality_profile,
+                                root_path, status, metadata_json, created_at, updated_at
+                         FROM catalog_items
+                         WHERE kind = 'tv'
+                           AND monitored = 1
+                           AND COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') < ?1
+                         ORDER BY
+                           CASE WHEN COALESCE(json_extract(metadata_json, '$.series_status'), 'continuing') = 'continuing' THEN 0 ELSE 1 END ASC,
+                           COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') ASC,
+                           updated_at ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![cutoff_iso, eff_limit], |row| {
+                        let kind_s: String = row.get(1)?;
+                        let root_s: String = row.get(7)?;
+                        let meta_s: String = row.get(9)?;
+                        let created_s: String = row.get(10)?;
+                        let updated_s: String = row.get(11)?;
+                        let year_i: Option<i64> = row.get(3)?;
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            kind_s,
+                            row.get::<_, String>(2)?,
+                            year_i,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, String>(6)?,
+                            root_s,
+                            row.get::<_, String>(8)?,
+                            meta_s,
+                            created_s,
+                            updated_s,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for row_res in rows {
+                    let (
+                        id,
+                        kind_s,
+                        title,
+                        year_i,
+                        external_id,
+                        monitored_i,
+                        quality_profile,
+                        root_s,
+                        status,
+                        meta_s,
+                        created_s,
+                        updated_s,
+                    ) = row_res.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let kind = MediaKind::parse(&kind_s).unwrap_or(MediaKind::Tv);
+                    let metadata_json: Value =
+                        serde_json::from_str(&meta_s).unwrap_or_else(|_| json!({}));
+                    let created_at = DateTime::parse_from_rfc3339(&created_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    let updated_at = DateTime::parse_from_rfc3339(&updated_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    out.push(CatalogItem {
+                        id,
+                        kind,
+                        title,
+                        year: year_i.and_then(|y| u16::try_from(y).ok()),
+                        external_id,
+                        monitored: monitored_i != 0,
+                        quality_profile,
+                        root_path: PathBuf::from(root_s),
+                        status,
+                        metadata_json,
+                        created_at,
+                        updated_at,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Fetch TV series metadata from TVMaze (with `?specials=1`, falling back to TMDB / TVDB v4)
+    /// and upsert missing/updated Season & Episode `CatalogNode`s, preserving existing file mappings
+    /// and monitoring flags without a 25-show starvation cap.
     #[cfg(feature = "tv")]
     pub async fn refresh_tv_series_metadata(&self, item_id: Option<&str>) -> Result<Value> {
         let targets: Vec<CatalogItem> = if let Some(id) = item_id {
@@ -1429,27 +1534,10 @@ impl MediaManager {
                 .ok_or_else(|| MonarrError::NotFound(format!("series '{id}' not found")))?;
             vec![item]
         } else {
-            let mut list: Vec<CatalogItem> = self
-                .db
-                .list_catalog_items(Some(MediaKind::Tv))
+            let batch_size = self.media_cfg().tv_metadata_batch_size.clamp(5, 100);
+            let cutoff = Utc::now() - ChronoDuration::hours(12);
+            self.list_tv_items_for_metadata_refresh(cutoff, batch_size)
                 .await?
-                .into_iter()
-                .filter(|i| i.monitored)
-                .collect();
-            list.sort_by_key(|i| {
-                let st = i
-                    .metadata_json
-                    .get("series_status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("continuing");
-                if st == "continuing" {
-                    0u8
-                } else {
-                    1u8
-                }
-            });
-            list.truncate(25);
-            list
         };
 
         let started = Instant::now();
@@ -1570,53 +1658,56 @@ impl MediaManager {
                 }
             };
             let show_val = match show_val {
-                Some(v) => v,
-                None => {
-                    self.tvmaze_get_json(&format!(
+                Some(v) => Some(v),
+                None => self
+                    .tvmaze_get_json(&format!(
                         "https://api.tvmaze.com/singlesearch/shows?q={}",
                         crate::urlencoding_simple(&item.title)
                     ))
-                    .await?
-                }
+                    .await
+                    .ok(),
             };
-            tvmaze_id = show_val.get("id").and_then(Value::as_u64);
-            resolved_poster_url = show_val
-                .pointer("/image/original")
-                .or_else(|| show_val.pointer("/image/medium"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://"))
-                .map(ToOwned::to_owned);
-            if let Some(tid) = show_val
-                .pointer("/externals/thetvdb")
-                .and_then(Value::as_u64)
-            {
-                let _ = self
-                    .db
-                    .upsert_external_id(&ExternalIdRef {
-                        catalog_item_id: item.id.clone(),
-                        scheme: ExternalIdScheme::Tvdb,
-                        value: tid.to_string(),
-                    })
-                    .await;
-            }
-            if let Some(iid) = show_val.pointer("/externals/imdb").and_then(Value::as_str) {
-                let _ = self
-                    .db
-                    .upsert_external_id(&ExternalIdRef {
-                        catalog_item_id: item.id.clone(),
-                        scheme: ExternalIdScheme::Imdb,
-                        value: iid.to_string(),
-                    })
-                    .await;
+            if let Some(show_val) = show_val {
+                tvmaze_id = show_val.get("id").and_then(Value::as_u64);
+                resolved_poster_url = show_val
+                    .pointer("/image/original")
+                    .or_else(|| show_val.pointer("/image/medium"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .map(ToOwned::to_owned);
+                if let Some(tid) = show_val
+                    .pointer("/externals/thetvdb")
+                    .and_then(Value::as_u64)
+                {
+                    let _ = self
+                        .db
+                        .upsert_external_id(&ExternalIdRef {
+                            catalog_item_id: item.id.clone(),
+                            scheme: ExternalIdScheme::Tvdb,
+                            value: tid.to_string(),
+                        })
+                        .await;
+                }
+                if let Some(iid) = show_val.pointer("/externals/imdb").and_then(Value::as_str) {
+                    let _ = self
+                        .db
+                        .upsert_external_id(&ExternalIdRef {
+                            catalog_item_id: item.id.clone(),
+                            scheme: ExternalIdScheme::Imdb,
+                            value: iid.to_string(),
+                        })
+                        .await;
+                }
             }
         }
 
         let Some(maze_id) = tvmaze_id else {
-            return Err(MonarrError::NotFound(format!(
-                "unable to resolve TVMaze ID for '{}'",
-                item.title
-            )));
+            let fallback_count = self
+                .refresh_tv_episodes_fallback(item, &ext_ids)
+                .await?;
+            self.stamp_tv_metadata_refreshed(item).await;
+            return Ok(fallback_count);
         };
         let mut resolved_overview: Option<String> = None;
         let mut resolved_network: Option<String> = None;
@@ -1758,20 +1849,67 @@ impl MediaManager {
             })
             .await;
 
-        let eps_val = self
-            .tvmaze_get_json(&format!("https://api.tvmaze.com/shows/{maze_id}/episodes"))
-            .await?;
-        let eps_arr = eps_val.as_array().ok_or_else(|| {
-            MonarrError::Parse("TVMaze episodes response was not an array".into())
-        })?;
+        let eps_val_res = self
+            .tvmaze_get_json(&format!(
+                "https://api.tvmaze.com/shows/{maze_id}/episodes?specials=1"
+            ))
+            .await;
+        let eps_arr = match eps_val_res {
+            Ok(v) => match v.as_array() {
+                Some(arr) if !arr.is_empty() => arr.clone(),
+                _ => {
+                    if let Ok(fallback_count) = self.refresh_tv_episodes_fallback(item, &ext_ids).await
+                    {
+                        self.stamp_tv_metadata_refreshed(item).await;
+                        return Ok(fallback_count);
+                    }
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                if let Ok(fallback_count) = self.refresh_tv_episodes_fallback(item, &ext_ids).await
+                {
+                    self.stamp_tv_metadata_refreshed(item).await;
+                    return Ok(fallback_count);
+                }
+                return Err(e);
+            }
+        };
 
+        let upserted = self
+            .sync_tv_episodes_from_tvmaze_array(item, &eps_arr)
+            .await?;
+        self.stamp_tv_metadata_refreshed(item).await;
+        Ok(upserted)
+    }
+
+    #[cfg(feature = "tv")]
+    pub(crate) async fn sync_tv_episodes_from_tvmaze_array(
+        &self,
+        item: &CatalogItem,
+        eps_arr: &[Value],
+    ) -> Result<usize> {
         let existing_nodes = self.db.list_catalog_nodes(&item.id).await?;
         let mut by_key: HashMap<(CatalogNodeKind, i32, Option<i32>), CatalogNode> = HashMap::new();
-        for n in existing_nodes {
+        let mut existing_special_by_maze_id: HashMap<u64, i32> = HashMap::new();
+        let mut max_existing_special_ep: i32 = 0;
+        for n in &existing_nodes {
             by_key.insert(
                 (n.node_kind, n.index_number.unwrap_or(0), n.secondary_index),
-                n,
+                n.clone(),
             );
+            if n.node_kind == CatalogNodeKind::Episode && n.index_number == Some(0) {
+                if let Some(ep_n) = n.secondary_index {
+                    max_existing_special_ep = max_existing_special_ep.max(ep_n);
+                    if let Some(mid) = n
+                        .domain_meta
+                        .get("tvmaze_episode_id")
+                        .and_then(Value::as_u64)
+                    {
+                        existing_special_by_maze_id.insert(mid, ep_n);
+                    }
+                }
+            }
         }
 
         let meta = SonarrSeriesMeta::from_catalog_item(item);
@@ -1781,30 +1919,95 @@ impl MediaManager {
                 monarr_arr::domains::sonarr::NewItemMonitorType::None
             );
         let now = Utc::now();
+
+        // Normalize TVMaze episodes: map regular episodes + `S00` specials deterministically.
+        // Specials (`season == 0` or `type` in `significant_special` / `insignificant_special`)
+        // with `number == null` are sorted deterministically by `(airstamp, id)` and assigned
+        // sequential `S00E##` numbers (preserving any existing `tvmaze_episode_id` assignment).
+        let mut normalized: Vec<(i32, i32, &Value, Option<&str>)> = Vec::with_capacity(eps_arr.len());
+        let mut unnumbered_specials: Vec<(&Value, Option<&str>)> = Vec::new();
+        let mut used_special_nums: HashSet<i32> = existing_special_by_maze_id.values().copied().collect();
+
+        for ep in eps_arr {
+            let ep_type = ep.get("type").and_then(Value::as_str);
+            let raw_s = ep.get("season").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let raw_e = ep.get("number").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let is_special = raw_s == 0
+                || matches!(
+                    ep_type,
+                    Some("significant_special" | "insignificant_special")
+                );
+            if is_special {
+                if raw_e > 0 && raw_s == 0 {
+                    used_special_nums.insert(raw_e);
+                    normalized.push((0, raw_e, ep, ep_type));
+                } else {
+                    unnumbered_specials.push((ep, ep_type));
+                }
+            } else if raw_s > 0 && raw_e > 0 {
+                normalized.push((raw_s, raw_e, ep, ep_type));
+            }
+        }
+
+        unnumbered_specials.sort_by_key(|(ep, _)| {
+            let air = ep
+                .get("airstamp")
+                .and_then(Value::as_str)
+                .or_else(|| ep.get("airdate").and_then(Value::as_str))
+                .unwrap_or("9999-12-31")
+                .to_string();
+            let id = ep.get("id").and_then(Value::as_u64).unwrap_or(u64::MAX);
+            (air, id)
+        });
+        let mut next_special_ep = max_existing_special_ep + 1;
+        for (ep, ep_type) in unnumbered_specials {
+            let maze_ep_id = ep.get("id").and_then(Value::as_u64);
+            let assigned = maze_ep_id
+                .and_then(|mid| existing_special_by_maze_id.get(&mid).copied())
+                .unwrap_or_else(|| {
+                    while used_special_nums.contains(&next_special_ep) {
+                        next_special_ep += 1;
+                    }
+                    let num = next_special_ep;
+                    used_special_nums.insert(num);
+                    next_special_ep += 1;
+                    num
+                });
+            normalized.push((0, assigned, ep, ep_type));
+        }
+
         let mut batch: Vec<CatalogNode> = Vec::new();
         let mut seen_seasons: HashSet<i32> = HashSet::new();
 
-        for ep in eps_arr {
-            let s_num = ep.get("season").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let e_num = ep.get("number").and_then(Value::as_i64).unwrap_or(0) as i32;
-            if s_num <= 0 || e_num <= 0 {
-                continue;
-            }
+        for (s_num, e_num, ep, ep_type) in normalized {
             if seen_seasons.insert(s_num)
                 && !by_key.contains_key(&(CatalogNodeKind::Season, s_num, None))
                 && !by_key.contains_key(&(CatalogNodeKind::Special, s_num, None))
             {
+                let season_mon = if s_num == 0 {
+                    meta.monitor_specials
+                } else {
+                    default_monitored
+                };
                 batch.push(CatalogNode {
                     id: format!("{}:s{s_num:02}", item.id),
                     catalog_item_id: item.id.clone(),
                     parent_node_id: None,
-                    node_kind: CatalogNodeKind::Season,
+                    node_kind: if s_num == 0 {
+                        CatalogNodeKind::Special
+                    } else {
+                        CatalogNodeKind::Season
+                    },
                     index_number: Some(s_num),
                     secondary_index: None,
-                    title: format!("Season {s_num:02}"),
-                    monitored: default_monitored,
+                    title: if s_num == 0 {
+                        "Specials".to_string()
+                    } else {
+                        format!("Season {s_num:02}")
+                    },
+                    monitored: season_mon,
                     air_or_release_at: None,
-                    status: if default_monitored {
+                    status: if season_mon {
                         NodeStatus::Wanted
                     } else {
                         NodeStatus::Unmonitored
@@ -1838,6 +2041,17 @@ impl MediaManager {
                 .get("summary")
                 .and_then(Value::as_str)
                 .map(strip_basic_html);
+            let tvmaze_ep_id = ep.get("id").and_then(Value::as_u64);
+            let airs_before_season = if s_num == 0 {
+                ep.get("season").and_then(Value::as_i64).filter(|&v| v > 0)
+            } else {
+                None
+            };
+            let airs_before_episode = if s_num == 0 {
+                ep.get("number").and_then(Value::as_i64).filter(|&v| v > 0)
+            } else {
+                None
+            };
 
             if let Some(mut existing) = by_key
                 .get(&(CatalogNodeKind::Episode, s_num, Some(e_num)))
@@ -1863,6 +2077,50 @@ impl MediaManager {
                         changed = true;
                     }
                 }
+                if let Some(mid) = tvmaze_ep_id {
+                    if existing
+                        .domain_meta
+                        .get("tvmaze_episode_id")
+                        .and_then(Value::as_u64)
+                        .is_none()
+                    {
+                        existing.domain_meta["tvmaze_episode_id"] = json!(mid);
+                        changed = true;
+                    }
+                }
+                if let Some(st) = ep_type {
+                    if existing
+                        .domain_meta
+                        .get("special_type")
+                        .and_then(Value::as_str)
+                        .is_none()
+                    {
+                        existing.domain_meta["special_type"] = json!(st);
+                        changed = true;
+                    }
+                }
+                if let Some(abs) = airs_before_season {
+                    if existing
+                        .domain_meta
+                        .get("airs_before_season")
+                        .and_then(Value::as_i64)
+                        .is_none()
+                    {
+                        existing.domain_meta["airs_before_season"] = json!(abs);
+                        changed = true;
+                    }
+                }
+                if let Some(abe) = airs_before_episode {
+                    if existing
+                        .domain_meta
+                        .get("airs_before_episode")
+                        .and_then(Value::as_i64)
+                        .is_none()
+                    {
+                        existing.domain_meta["airs_before_episode"] = json!(abe);
+                        changed = true;
+                    }
+                }
                 if changed {
                     existing.updated_at = now;
                     batch.push(existing);
@@ -1870,8 +2128,13 @@ impl MediaManager {
             } else {
                 let season_monitored = by_key
                     .get(&(CatalogNodeKind::Season, s_num, None))
+                    .or_else(|| by_key.get(&(CatalogNodeKind::Special, s_num, None)))
                     .map(|s| s.monitored)
-                    .unwrap_or(default_monitored);
+                    .unwrap_or(if s_num == 0 {
+                        meta.monitor_specials
+                    } else {
+                        default_monitored
+                    });
                 batch.push(CatalogNode {
                     id: format!("{}:s{s_num:02}e{e_num:02}", item.id),
                     catalog_item_id: item.id.clone(),
@@ -1891,6 +2154,10 @@ impl MediaManager {
                     domain_meta: json!({
                         "overview": overview,
                         "runtime": runtime,
+                        "special_type": ep_type,
+                        "tvmaze_episode_id": tvmaze_ep_id,
+                        "airs_before_season": airs_before_season,
+                        "airs_before_episode": airs_before_episode,
                     }),
                     created_at: now,
                     updated_at: now,
@@ -1903,6 +2170,263 @@ impl MediaManager {
             self.db.upsert_catalog_nodes_batch(&batch).await?;
         }
         Ok(upserted)
+    }
+
+    #[cfg(feature = "tv")]
+    async fn stamp_tv_metadata_refreshed(&self, item: &CatalogItem) {
+        if let Ok(Some(mut current)) = self.db.get_catalog_item(&item.id).await {
+            let now = Utc::now();
+            if let Ok(nodes) = self.db.list_catalog_nodes(&item.id).await {
+                if !nodes.is_empty() {
+                    current.status =
+                        SonarrDomain::compute_tv_item_status(&nodes, current.monitored, now)
+                            .to_string();
+                }
+            }
+            if !current.metadata_json.is_object() {
+                current.metadata_json = json!({});
+            }
+            if let Some(obj) = current.metadata_json.as_object_mut() {
+                obj.insert("metadata_refreshed_at".to_string(), json!(now.to_rfc3339()));
+            }
+            current.updated_at = now;
+            let _ = self.db.upsert_catalog_item(&current).await;
+        }
+    }
+
+    #[cfg(feature = "tv")]
+    async fn refresh_tv_episodes_fallback(
+        &self,
+        item: &CatalogItem,
+        ext_ids: &[ExternalIdRef],
+    ) -> Result<usize> {
+        // 1. Try TMDB TV Seasons API (including Season 0 Specials) if TMDB key is configured.
+        if let Some(tmdb_client) = self.tmdb_client() {
+            let mut tmdb_id = ext_ids
+                .iter()
+                .find(|e| e.scheme == ExternalIdScheme::Tmdb)
+                .and_then(|e| e.value.parse::<u64>().ok())
+                .or_else(|| item.metadata_json.get("tmdb_id").and_then(Value::as_u64));
+            if tmdb_id.is_none() {
+                if let Some(tvdb_s) = ext_ids
+                    .iter()
+                    .find(|e| e.scheme == ExternalIdScheme::Tvdb)
+                    .map(|e| e.value.as_str())
+                {
+                    if let Ok(found) = tmdb_client.find_by_external_id("tvdb_id", tvdb_s).await {
+                        tmdb_id = found.tv_id;
+                    }
+                }
+            }
+            if let Some(tid) = tmdb_id {
+                if let Ok(count) = self.refresh_tv_episodes_from_tmdb(item, tid).await {
+                    if count > 0 {
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+
+        // 2. Try TVDB v4 API if `media.tvdb_api_key` is configured.
+        let tvdb_id = ext_ids
+            .iter()
+            .find(|e| e.scheme == ExternalIdScheme::Tvdb)
+            .and_then(|e| e.value.parse::<u64>().ok())
+            .or_else(|| item.metadata_json.get("tvdb_id").and_then(Value::as_u64));
+        if let Some(tid) = tvdb_id {
+            if let Ok(count) = self.refresh_tv_episodes_from_tvdb(item, tid).await {
+                if count > 0 {
+                    return Ok(count);
+                }
+            }
+        }
+
+        Err(MonarrError::NotFound(format!(
+            "unable to resolve TVMaze, TMDB, or TVDB episodes for '{}'",
+            item.title
+        )))
+    }
+
+    #[cfg(feature = "tv")]
+    async fn refresh_tv_episodes_from_tmdb(
+        &self,
+        item: &CatalogItem,
+        tmdb_id: u64,
+    ) -> Result<usize> {
+        let Some(tmdb_client) = self.tmdb_client() else {
+            return Err(MonarrError::Config("TMDB API key not configured".into()));
+        };
+        let detail = tmdb_client.tv_detail(tmdb_id).await?;
+        let base_url = self
+            .media_cfg()
+            .tmdb_base_url
+            .unwrap_or_else(|| "https://api.themoviedb.org/3".to_string());
+        let api_key = self
+            .media_cfg()
+            .tmdb_api_key
+            .map(|s| s.expose_secret().to_string())
+            .unwrap_or_default();
+        if api_key.trim().is_empty() {
+            return Err(MonarrError::Config("TMDB API key not configured".into()));
+        }
+
+        let mut synthetic_eps = Vec::new();
+        let mut season_nums: Vec<i32> = detail.seasons.iter().map(|s| s.season_number).collect();
+        if !season_nums.contains(&0) {
+            season_nums.insert(0, 0);
+        }
+        for s_num in season_nums {
+            self.tmdb_limiter.acquire().await;
+            let url = format!(
+                "{}/tv/{tmdb_id}/season/{s_num}?api_key={api_key}",
+                base_url.trim_end_matches('/')
+            );
+            let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(6)).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<Value>().await else {
+                continue;
+            };
+            if let Some(eps) = val.get("episodes").and_then(Value::as_array) {
+                for ep in eps {
+                    let e_num = ep.get("episode_number").and_then(Value::as_i64).unwrap_or(0);
+                    if e_num <= 0 {
+                        continue;
+                    }
+                    synthetic_eps.push(json!({
+                        "id": ep.get("id").cloned().unwrap_or(Value::Null),
+                        "season": s_num,
+                        "number": e_num,
+                        "name": ep.get("name").and_then(Value::as_str).unwrap_or("Episode"),
+                        "airdate": ep.get("air_date").cloned().unwrap_or(Value::Null),
+                        "runtime": ep.get("runtime").cloned().unwrap_or(json!(0)),
+                        "summary": ep.get("overview").cloned().unwrap_or(Value::Null),
+                        "type": if s_num == 0 { "significant_special" } else { "regular" },
+                    }));
+                }
+            }
+        }
+        self.sync_tv_episodes_from_tvmaze_array(item, &synthetic_eps)
+            .await
+    }
+
+    #[cfg(feature = "tv")]
+    async fn refresh_tv_episodes_from_tvdb(
+        &self,
+        item: &CatalogItem,
+        tvdb_id: u64,
+    ) -> Result<usize> {
+        let Some(api_key) = self
+            .media_cfg()
+            .tvdb_api_key
+            .map(|s| s.expose_secret().trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(MonarrError::Config("TVDB API key not configured".into()));
+        };
+
+        let token = self.tvdb_v4_token(&api_key).await?;
+        let mut synthetic_eps = Vec::new();
+        let mut page = 0u32;
+        loop {
+            let url = format!(
+                "https://api4.thetvdb.com/v4/series/{tvdb_id}/episodes/default?page={page}"
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+                .map_err(|e| MonarrError::Network(format!("TVDB request failed: {e}")))?;
+            if !resp.status().is_success() {
+                break;
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| MonarrError::Parse(format!("TVDB JSON parse failed: {e}")))?;
+            let eps = body
+                .pointer("/data/episodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if eps.is_empty() {
+                break;
+            }
+            for ep in &eps {
+                let s_num = ep.get("seasonNumber").and_then(Value::as_i64).unwrap_or(0);
+                let e_num = ep.get("number").and_then(Value::as_i64).unwrap_or(0);
+                if e_num <= 0 {
+                    continue;
+                }
+                synthetic_eps.push(json!({
+                    "id": ep.get("id").cloned().unwrap_or(Value::Null),
+                    "season": s_num,
+                    "number": e_num,
+                    "name": ep.get("name").and_then(Value::as_str).unwrap_or("Episode"),
+                    "airdate": ep.get("aired").cloned().unwrap_or(Value::Null),
+                    "runtime": ep.get("runtime").cloned().unwrap_or(json!(0)),
+                    "summary": ep.get("overview").cloned().unwrap_or(Value::Null),
+                    "type": if s_num == 0 { "significant_special" } else { "regular" },
+                }));
+            }
+            let has_next = body
+                .pointer("/links/next")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_next || page >= 20 {
+                break;
+            }
+            page += 1;
+        }
+        self.sync_tv_episodes_from_tvmaze_array(item, &synthetic_eps)
+            .await
+    }
+
+    #[cfg(feature = "tv")]
+    async fn tvdb_v4_token(&self, api_key: &str) -> Result<String> {
+        static TVDB_JWT_CACHE: OnceLock<Mutex<Option<(String, DateTime<Utc>)>>> = OnceLock::new();
+        let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((tok, exp)) = guard.as_ref() {
+                if *exp > Utc::now() + ChronoDuration::minutes(5) {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+        let resp = self
+            .http
+            .post("https://api4.thetvdb.com/v4/login")
+            .json(&json!({ "apikey": api_key }))
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("TVDB login failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "TVDB login HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| MonarrError::Parse(format!("TVDB login JSON error: {e}")))?;
+        let token = body
+            .pointer("/data/token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("TVDB login missing token".into()))?
+            .to_string();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((token.clone(), Utc::now() + ChronoDuration::hours(24)));
+        }
+        Ok(token)
     }
 
     #[cfg(not(feature = "tv"))]
@@ -2189,6 +2713,25 @@ impl MediaManager {
         let clean = normalize_search_title(&item.title);
         let slug = title_slug(&item.title);
         let sid = sonarr_compat_series_id(item);
+        let mut images = Vec::new();
+        if let Some(ref poster) = meta.poster_url {
+            if !poster.trim().is_empty() {
+                images.push(json!({
+                    "coverType": "poster",
+                    "url": poster,
+                    "remoteUrl": poster,
+                }));
+            }
+        }
+        if let Some(ref fanart) = meta.fanart_url {
+            if !fanart.trim().is_empty() {
+                images.push(json!({
+                    "coverType": "fanart",
+                    "url": fanart,
+                    "remoteUrl": fanart,
+                }));
+            }
+        }
 
         json!({
             "id": sid,
@@ -2198,7 +2741,7 @@ impl MediaManager {
             "ended": meta.series_status == SeriesStatus::Ended,
             "overview": meta.overview,
             "network": meta.network,
-            "images": [],
+            "images": images,
             "seasons": seasons,
             "year": item.year.unwrap_or(0),
             "path": item.root_path.to_string_lossy().to_string(),
@@ -2222,7 +2765,7 @@ impl MediaManager {
             "imdbId": meta.imdb_id,
             "titleSlug": slug,
             "certification": meta.certification,
-            "genres": [],
+            "genres": meta.genres,
             "tags": tag_ids,
             "added": item.created_at.to_rfc3339(),
             "statistics": {
@@ -2564,15 +3107,102 @@ impl MediaManager {
                 item.quality_profile = row.name.clone();
             }
         }
-        if let Some(p) = body
+        let next_root_folder = body
+            .get("rootFolderPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_path = body
             .get("path")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rf) = next_root_folder {
+            let check_item_path = next_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(rf).join(sanitize_folder_name(&item.title)));
+            self.validate_compat_media_paths(MediaKind::Tv, Path::new(rf), &check_item_path)
+                .await?;
+            if !item.metadata_json.is_object() {
+                item.metadata_json = json!({});
+            }
+            if let Some(obj) = item.metadata_json.as_object_mut() {
+                obj.insert("root_folder_path".to_string(), json!(rf));
+            }
+            if next_path.is_none() {
+                item.root_path = check_item_path;
+            }
+        }
+        if let Some(p) = next_path {
+            let root_for_check = next_root_folder
+                .map(PathBuf::from)
+                .or_else(|| {
+                    item.metadata_json
+                        .get("root_folder_path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| self.default_root_for(MediaKind::Tv));
+            self.validate_compat_media_paths(MediaKind::Tv, &root_for_check, Path::new(p))
+                .await?;
             item.root_path = PathBuf::from(p);
         }
+
+        if !item.metadata_json.is_object() {
+            item.metadata_json = json!({});
+        }
+        if let Some(obj) = item.metadata_json.as_object_mut() {
+            if let Some(st) = body.get("seriesType").and_then(Value::as_str) {
+                let parsed_st = match SeriesType::parse(st) {
+                    SeriesType::Daily => "daily",
+                    SeriesType::Anime => "anime",
+                    SeriesType::Standard => "standard",
+                };
+                obj.insert("series_type".to_string(), json!(parsed_st));
+            }
+            if let Some(sf) = body.get("seasonFolder").and_then(Value::as_bool) {
+                obj.insert("season_folder".to_string(), json!(sf));
+            }
+            if let Some(usn) = body.get("useSceneNumbering").and_then(Value::as_bool) {
+                obj.insert("use_scene_numbering".to_string(), json!(usn));
+            }
+            if let Some(mni) = body.get("monitorNewItems").and_then(Value::as_str) {
+                let norm = if mni.trim().eq_ignore_ascii_case("none") {
+                    "none"
+                } else {
+                    "all"
+                };
+                obj.insert("monitor_new_items".to_string(), json!(norm));
+            }
+            if let Some(ms) = body.get("monitorSpecials").and_then(Value::as_bool) {
+                obj.insert("monitor_specials".to_string(), json!(ms));
+            }
+        }
+
         item.updated_at = Utc::now();
         self.db.upsert_catalog_item(&item).await?;
+
+        if let Some(tags_arr) = body.get("tags").and_then(Value::as_array) {
+            let all_tags = self.db.list_tags().await.unwrap_or_default();
+            let mut labels = Vec::new();
+            for t in tags_arr {
+                if let Some(tid) = t.as_u64() {
+                    if let Some(row) = all_tags.iter().find(|r| {
+                        r.id.strip_prefix("sonarr:")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or_else(|| deterministic_compat_id(&r.id, 100))
+                            == tid
+                    }) {
+                        labels.push(row.label.clone());
+                    }
+                } else if let Some(lbl) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    labels.push(lbl.to_string());
+                }
+            }
+            self.db.set_item_tags(&item.id, &labels).await?;
+        }
 
         if let Some(seasons) = body.get("seasons").and_then(Value::as_array) {
             let mut nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -2611,76 +3241,26 @@ impl MediaManager {
         delete_files: bool,
         add_import_exclusion: bool,
     ) -> Result<Value> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "sonarr_compat_series_delete")?;
         let item = self.resolve_sonarr_series_item(id).await?;
-        let meta = SonarrSeriesMeta::from_catalog_item(&item);
-
-        let mut exclusion_added = false;
-        if add_import_exclusion {
-            if let Some(tid) = meta.tvdb_id.filter(|&v| v > 0) {
-                let row = ImportExclusionRow {
-                    id: format!("monarr:ex:tv:{tid}"),
-                    kind: MediaKind::Tv,
-                    external_id: tid.to_string(),
-                    title: item.title.trim().to_string(),
-                    year: item.year,
-                    created_at: Utc::now(),
-                };
-                if self.db.upsert_import_exclusion(&row).await.is_ok() {
-                    exclusion_added = true;
-                }
-            }
-        }
-
-        let mut files_deleted = 0usize;
-        let mut files_preserved = 0usize;
-        if delete_files {
-            let files = self
-                .db
-                .list_media_files(Some(item.id.clone()))
-                .await
-                .unwrap_or_default();
-            let bindings = self
-                .db
-                .list_transfer_bindings_for_item(&item.id)
-                .await
-                .unwrap_or_default();
-            let file_paths: Vec<PathBuf> = files.iter().map(|mf| mf.path.clone()).collect();
-            let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
-                file_paths
-                    .into_iter()
-                    .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
-                    .collect()
-            })
-            .await
-            .unwrap_or_else(|_| vec![1; files.len()]);
-            for (mf, nlink) in files.into_iter().zip(nlinks.into_iter()) {
-                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                    bindings
-                        .iter()
-                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-                });
-                let verdict = build_safety_verdict(nlink, hnr_locked);
-                if verdict.safe_to_delete_file {
-                    if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
-                        let _ = tokio::fs::remove_file(&mf.path).await;
-                    }
-                    let _ = self.db.delete_media_file(&mf.id).await;
-                    files_deleted += 1;
-                } else {
-                    files_preserved += 1;
-                }
-            }
-        }
-
-        self.db.delete_catalog_item(&item.id).await?;
+        let rep = self
+            .delete_catalog_item_with_files(
+                &item.id,
+                CatalogDeleteOptions {
+                    delete_files,
+                    delete_empty_folder: false,
+                    remove_transfers: false,
+                    add_import_exclusion,
+                    force_delete_protected: false,
+                },
+            )
+            .await?;
         Ok(json!({
-            "deleted": true,
+            "deleted": rep.deleted,
             "id": id,
-            "catalog_item_id": item.id,
-            "files_deleted": files_deleted,
-            "files_preserved_for_safety": files_preserved,
-            "exclusion_added": exclusion_added,
+            "catalog_item_id": rep.catalog_item_id,
+            "files_deleted": rep.files_deleted,
+            "files_preserved_for_safety": rep.files_skipped_protected,
+            "exclusion_added": rep.exclusion_added,
         }))
     }
 
@@ -2754,6 +3334,13 @@ impl MediaManager {
                     details_by_item.remove(&it.id).unwrap_or_default(),
                 )
             };
+            let mediainfo_map = if include_episode_file {
+                self.load_mediainfo_map_for_item(&it.id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
             for n in nodes {
                 if n.node_kind != CatalogNodeKind::Episode {
@@ -2812,6 +3399,7 @@ impl MediaManager {
                             det,
                             n.index_number,
                             n.cutoff_met,
+                            mediainfo_map.get(&mf.id),
                         );
                     }
                 }
@@ -2935,6 +3523,11 @@ impl MediaManager {
                 )
             };
 
+            let mediainfo_map = self
+                .load_mediainfo_map_for_item(&it.id)
+                .await
+                .unwrap_or_default();
+
             for mf in files {
                 let fid = sonarr_compat_episode_file_id(&mf);
                 if let Some(ref wanted) = file_ids {
@@ -2954,8 +3547,9 @@ impl MediaManager {
                     });
                 let season_num = matched_node.and_then(|n| n.index_number);
                 let cutoff_met = matched_node.map(|n| n.cutoff_met).unwrap_or(true);
+                let mi = mediainfo_map.get(&mf.id);
                 out.push(episode_file_to_sonarr_json(
-                    &it, sid, &mf, det, season_num, cutoff_met,
+                    &it, sid, &mf, det, season_num, cutoff_met, mi,
                 ));
             }
         }
@@ -2964,7 +3558,6 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "sonarr_compat_episode_file_delete")?;
         let resolved_id = self
             .db
             .resolve_compat_id("sonarr", "file", file_id)
@@ -2983,70 +3576,71 @@ impl MediaManager {
                 MonarrError::NotFound(format!("sonarr episodefile {file_id} not found"))
             })?;
 
-        let bindings = self
-            .db
-            .list_transfer_bindings_for_item(&mf.catalog_item_id)
-            .await
-            .unwrap_or_default();
-        let mf_path = mf.path.clone();
-        let nlink = tokio::task::spawn_blocking(move || {
-            StorageEngine::inspect_file(&mf_path)
-                .map(|i| i.nlink)
-                .unwrap_or(1)
-        })
-        .await
-        .unwrap_or(1);
-        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-            bindings
-                .iter()
-                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-        });
-        let verdict = build_safety_verdict(nlink, hnr_locked);
-        if verdict.safe_to_delete_file {
-            if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&mf.path).await;
-            }
-            self.db.delete_media_file(&mf.id).await?;
-            let mut nodes = self
-                .db
-                .list_catalog_nodes(&mf.catalog_item_id)
-                .await
-                .unwrap_or_default();
-            let now = Utc::now();
-            let mut dirty_nodes = Vec::new();
-            for mut n in nodes.drain(..) {
-                if n.node_kind == CatalogNodeKind::Episode
-                    && n.domain_meta.get("episode_file_id").and_then(Value::as_str)
-                        == Some(mf.id.as_str())
-                {
-                    if let Some(obj) = n.domain_meta.as_object_mut() {
-                        obj.remove("episode_file_id");
-                    }
-                    n.status = if n.monitored {
-                        NodeStatus::Wanted
-                    } else {
-                        NodeStatus::Unmonitored
-                    };
-                    n.updated_at = now;
-                    dirty_nodes.push(n);
-                }
-            }
-            if !dirty_nodes.is_empty() {
-                let _ = self.db.upsert_catalog_nodes_batch(&dirty_nodes).await;
-            }
-        } else {
-            self.db.mark_media_file_superseded(&mf.id).await?;
-        }
+        let rep = self
+            .delete_media_file_and_reset_status(
+                &mf.catalog_item_id,
+                &mf.id,
+                FileDeleteOptions {
+                    delete_from_disk: true,
+                    force_delete_protected: false,
+                },
+            )
+            .await?;
         Ok(json!({
-            "deleted": verdict.safe_to_delete_file,
-            "superseded": !verdict.safe_to_delete_file,
+            "deleted": rep.deleted_from_disk,
+            "superseded": rep.superseded,
             "id": file_id,
         }))
     }
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_root_folders(&self) -> Result<Value> {
-        self.arr_compat_root_folders(MediaKind::Tv).await
+        let default_root = self.media_cfg().tv_root;
+        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        let mut roots: BTreeMap<String, usize> = BTreeMap::new();
+        roots
+            .entry(default_root.to_string_lossy().to_string())
+            .or_insert(0);
+        for it in items {
+            let r = it
+                .metadata_json
+                .get("root_folder_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| it.root_path.parent().map(|p| p.to_string_lossy().to_string()));
+            if let Some(root_s) = r {
+                *roots.entry(root_s).or_insert(0) += 1;
+            }
+        }
+        let root_paths: Vec<String> = roots.into_keys().collect();
+        let disk_spaces = tokio::task::spawn_blocking(move || {
+            root_paths
+                .into_iter()
+                .map(|p| {
+                    let ds = StorageEngine::disk_space(Path::new(&p));
+                    (p, ds)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("root_folders disk_space failed: {e}")))?;
+        let arr: Vec<Value> = disk_spaces
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (p, ds))| {
+                json!({
+                    "id": idx + 1,
+                    "path": p,
+                    "label": ds.label,
+                    "accessible": ds.accessible,
+                    "freeSpace": ds.free_space_bytes,
+                    "totalSpace": ds.total_space_bytes,
+                    "unmappedFolders": [],
+                })
+            })
+            .collect();
+        Ok(Value::Array(arr))
     }
 
     #[cfg(feature = "tv")]
@@ -3350,6 +3944,43 @@ impl MediaManager {
             extra: BTreeMap::new(),
         };
 
+        let blocklist_rows = self
+            .db
+            .list_blocklist_entries(None)
+            .await
+            .unwrap_or_default();
+        let all_bindings = self
+            .db
+            .list_all_transfer_bindings()
+            .await
+            .unwrap_or_default();
+        let mut bl_hashes = HashSet::new();
+        let mut bl_titles = HashSet::new();
+        for b in &blocklist_rows {
+            if let Some(ref ih) = b.info_hash {
+                bl_hashes.insert(ih.to_ascii_lowercase());
+            }
+            bl_titles.insert(b.source_title.clone());
+        }
+        for tb in &all_bindings {
+            if tb.blocklisted {
+                bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
+                bl_titles.insert(tb.release_title.clone());
+            }
+        }
+        let files = self
+            .db
+            .list_media_files(Some(item.id.clone()))
+            .await
+            .unwrap_or_default();
+        let file_details = self
+            .db
+            .list_media_file_details_for_item(&item.id)
+            .await
+            .unwrap_or_default();
+        let (existing_by_node, queue_by_node) =
+            Self::build_tv_item_snapshots(&item.id, &files, &file_details, &all_bindings);
+
         let decisions = SonarrDomain::evaluate_sonarr_candidates(
             &item,
             &nodes,
@@ -3361,10 +3992,10 @@ impl MediaManager {
             &release_profiles,
             &all_scene,
             &item_tags,
-            &HashSet::new(),
-            &HashSet::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            &bl_hashes,
+            &bl_titles,
+            &existing_by_node,
+            &queue_by_node,
             false,
         );
         let Some(dec) = decisions.into_iter().next() else {
@@ -3604,6 +4235,38 @@ impl MediaManager {
 }
 
 #[cfg(feature = "tv")]
+fn mediainfo_summary_to_sonarr_json(mi: &MediaInfoSummary) -> Value {
+    let resolution = match (mi.video_width, mi.video_height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+        _ => None,
+    };
+    let run_time = mi.duration_secs.map(|secs| {
+        let total = secs.round().max(0.0) as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        format!("{h}:{m:02}:{s:02}")
+    });
+    json!({
+        "audioBitrate": mi.audio_bitrate_bps.unwrap_or(0),
+        "audioChannels": mi.audio_channels_raw.unwrap_or(0) as f64,
+        "audioCodec": mi.audio_codec,
+        "audioLanguages": mi.audio_languages.join("/"),
+        "audioStreamCount": mi.audio_tracks.len(),
+        "videoBitDepth": mi.video_bit_depth.unwrap_or(8),
+        "videoBitrate": mi.video_bitrate_bps.unwrap_or(0),
+        "videoCodec": mi.video_codec,
+        "videoDynamicRange": mi.video_dynamic_range,
+        "videoDynamicRangeType": mi.video_dynamic_range_type,
+        "videoFps": mi.video_fps.unwrap_or(0.0),
+        "resolution": resolution,
+        "runTime": run_time,
+        "scanType": "Progressive",
+        "subtitles": mi.subtitle_languages.join("/"),
+    })
+}
+
+#[cfg(feature = "tv")]
 fn episode_file_to_sonarr_json(
     item: &CatalogItem,
     series_id: u64,
@@ -3611,6 +4274,7 @@ fn episode_file_to_sonarr_json(
     det: Option<&MediaFileDetailsRow>,
     season_number: Option<i32>,
     cutoff_met: bool,
+    mediainfo: Option<&MediaInfoSummary>,
 ) -> Value {
     let fid = sonarr_compat_episode_file_id(mf);
     let path_str = mf.path.to_string_lossy().to_string();
@@ -3635,7 +4299,7 @@ fn episode_file_to_sonarr_json(
         .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
         .unwrap_or_else(|| json!([{ "id": 1, "name": "English" }]));
 
-    json!({
+    let mut obj = json!({
         "id": fid,
         "seriesId": series_id,
         "seasonNumber": season_number.unwrap_or(1),
@@ -3653,7 +4317,3932 @@ fn episode_file_to_sonarr_json(
         "customFormats": cfs,
         "customFormatScore": mf.score,
         "qualityCutoffNotMet": !cutoff_met,
+    });
+    if let Some(mi) = mediainfo {
+        obj["mediaInfo"] = mediainfo_summary_to_sonarr_json(mi);
+    }
+    obj
+}
+
+// =============================================================================
+// Migration 0020: MediaInfo Probe Cache, Import Lists Engine, Unified Delete,
+// Series Edit / Mass Editor / Wall Projection / Backlog Hunt / Failed Retry
+// =============================================================================
+
+static DEFAULT_ADMISSION: OnceLock<SharedAdmissionController> = OnceLock::new();
+static TV_FAILED_RETRY_TRACKER: OnceLock<Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>> =
+    OnceLock::new();
+
+const MAX_FFPROBE_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_IMPORT_LIST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMPORT_LIST_ITEMS: usize = 2000;
+const MAX_IMPORT_LIST_RUNS: usize = 100;
+const MAX_BULK_ITEMS: usize = 200;
+
+fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "Media".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn shared_admission_or_default(
+    admission: Option<&SharedAdmissionController>,
+) -> &SharedAdmissionController {
+    admission.unwrap_or_else(|| DEFAULT_ADMISSION.get_or_init(SharedAdmissionController::detect))
+}
+
+/// Compute `(dev, ino, size_bytes, mtime_unix)` fingerprint for MediaInfo cache invalidation.
+pub fn compute_path_mediainfo_fingerprint(path: &Path) -> Result<String> {
+    let id = StorageEngine::inspect_file(path)?;
+    Ok(mediainfo_fingerprint(
+        id.dev,
+        id.ino,
+        id.size_bytes,
+        id.modified_at.timestamp(),
+    ))
+}
+
+fn parse_ffprobe_rate(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() || s == "0/0" {
+        return None;
+    }
+    if let Some((a, b)) = s.split_once('/') {
+        let num: f64 = a.trim().parse().ok()?;
+        let den: f64 = b.trim().parse().ok()?;
+        if den > 0.0 {
+            let fps = num / den;
+            return Some((fps * 1000.0).round() / 1000.0);
+        }
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|&v| v > 0.0)
+}
+
+fn normalize_ffprobe_video_codec(codec_name: &str) -> String {
+    match codec_name.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" => "x265".to_string(),
+        "h264" | "avc" => "x264".to_string(),
+        "av1" => "AV1".to_string(),
+        "vp9" => "VP9".to_string(),
+        "mpeg2video" => "MPEG2".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn format_audio_channels(channels: Option<u32>, channel_layout: Option<&str>) -> Option<String> {
+    if let Some(layout) = channel_layout.map(str::trim).filter(|s| !s.is_empty()) {
+        if layout.contains("7.1") {
+            return Some("7.1".to_string());
+        }
+        if layout.contains("5.1") {
+            return Some("5.1".to_string());
+        }
+        if layout.contains("2.1") {
+            return Some("2.1".to_string());
+        }
+        if layout.eq_ignore_ascii_case("stereo") {
+            return Some("2.0".to_string());
+        }
+        if layout.eq_ignore_ascii_case("mono") {
+            return Some("1.0".to_string());
+        }
+    }
+    channels.map(|c| match c {
+        1 => "1.0".to_string(),
+        2 => "2.0".to_string(),
+        3 => "2.1".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        other => format!("{other}.0"),
     })
+}
+
+fn infer_bit_depth(stream: &Value) -> Option<u8> {
+    if let Some(b) = stream
+        .get("bits_per_raw_sample")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .filter(|&b| b > 0 && b <= 32)
+    {
+        return Some(b as u8);
+    }
+    let pix = stream
+        .get("pix_fmt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if pix.contains("12le") || pix.contains("12be") || pix.contains("p12") {
+        Some(12)
+    } else if pix.contains("10le") || pix.contains("10be") || pix.contains("p10") {
+        Some(10)
+    } else if !pix.is_empty() {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+fn detect_dynamic_range(stream: &Value) -> (String, String) {
+    let mut has_dv = false;
+    let mut has_hdr10_plus = false;
+    if let Some(side_data) = stream.get("side_data_list").and_then(Value::as_array) {
+        for sd in side_data {
+            let st = sd
+                .get("side_data_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if st.contains("dovi") || st.contains("dolby vision") {
+                has_dv = true;
+            }
+            if st.contains("2094-40") || st.contains("hdr10+") || st.contains("dynamic metadata") {
+                has_hdr10_plus = true;
+            }
+        }
+    }
+    let color_transfer = stream
+        .get("color_transfer")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let color_primaries = stream
+        .get("color_primaries")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let is_pq = color_transfer == "smpte2084";
+    let is_hlg = color_transfer == "arib-std-b67";
+    let is_hdr10 = is_pq && color_primaries.contains("bt2020");
+
+    if has_dv && has_hdr10_plus {
+        ("HDR".to_string(), "DV HDR10+".to_string())
+    } else if has_dv && is_hdr10 {
+        ("HDR".to_string(), "DV HDR10".to_string())
+    } else if has_dv {
+        ("HDR".to_string(), "DV".to_string())
+    } else if has_hdr10_plus {
+        ("HDR".to_string(), "HDR10+".to_string())
+    } else if is_hdr10 {
+        ("HDR".to_string(), "HDR10".to_string())
+    } else if is_hlg {
+        ("HDR".to_string(), "HLG".to_string())
+    } else if is_pq {
+        ("HDR".to_string(), "PQ".to_string())
+    } else {
+        ("SDR".to_string(), "SDR".to_string())
+    }
+}
+
+/// Parse `ffprobe -print_format json -show_format -show_streams` output into canonical `MediaInfoSummary`.
+pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaInfoSummary> {
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|e| MonarrError::Parse(format!("invalid ffprobe json: {e}")))?;
+
+    let mut summary = MediaInfoSummary {
+        probe_source: "ffprobe".to_string(),
+        ..Default::default()
+    };
+
+    if let Some(fmt) = root.get("format") {
+        summary.container = fmt
+            .get("format_name")
+            .and_then(Value::as_str)
+            .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty());
+        summary.duration_secs = fmt
+            .get("duration")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            })
+            .filter(|&d| d.is_finite() && d > 0.0);
+    }
+
+    let streams = root
+        .get("streams")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut video_found = false;
+    let mut primary_audio_set = false;
+    let mut audio_langs = Vec::new();
+    let mut sub_langs = Vec::new();
+
+    for st in &streams {
+        let codec_type = st
+            .get("codec_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let stream_index = st.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let codec_raw = st
+            .get("codec_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let profile = st
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let tags = st.get("tags");
+        let lang = tags
+            .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "und");
+        let title = tags
+            .and_then(|t| t.get("title").or_else(|| t.get("TITLE")))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let disp = st.get("disposition");
+        let disp_default = disp
+            .and_then(|d| d.get("default"))
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v != 0);
+        let disp_forced = disp
+            .and_then(|d| d.get("forced"))
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v != 0);
+        let disp_hi = disp
+            .and_then(|d| d.get("hearing_impaired"))
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v != 0);
+
+        match codec_type {
+            "video" if !video_found => {
+                let disp_pic = disp
+                    .and_then(|d| d.get("attached_pic"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| v != 0);
+                if disp_pic {
+                    continue;
+                }
+                video_found = true;
+                summary.video_width = st.get("width").and_then(Value::as_u64).map(|v| v as u32);
+                summary.video_height = st.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                if !codec_raw.is_empty() {
+                    summary.video_codec = Some(normalize_ffprobe_video_codec(&codec_raw));
+                }
+                summary.video_bit_depth = infer_bit_depth(st);
+                summary.video_fps = parse_ffprobe_rate(
+                    st.get("avg_frame_rate")
+                        .and_then(Value::as_str)
+                        .or_else(|| st.get("r_frame_rate").and_then(Value::as_str)),
+                );
+                summary.video_bitrate_bps = st.get("bit_rate").and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                });
+                let (dr, dr_type) = detect_dynamic_range(st);
+                summary.video_dynamic_range = Some(dr);
+                summary.video_dynamic_range_type = Some(dr_type);
+            }
+            "audio" => {
+                let channels_raw = st
+                    .get("channels")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let channels_fmt = format_audio_channels(
+                    channels_raw,
+                    st.get("channel_layout").and_then(Value::as_str),
+                );
+                let title_lower = title.as_deref().unwrap_or_default().to_ascii_lowercase();
+                let atmos = profile.contains("atmos") || title_lower.contains("atmos");
+                let dts_x = profile.contains("dts:x")
+                    || profile.contains("dts-x")
+                    || title_lower.contains("dts:x")
+                    || title_lower.contains("dts-x");
+
+                if let Some(ref l) = lang {
+                    if !audio_langs.contains(l) {
+                        audio_langs.push(l.clone());
+                    }
+                }
+                let track = MediaAudioTrack {
+                    stream_index,
+                    codec: codec_raw.to_ascii_uppercase(),
+                    channels: channels_fmt.clone(),
+                    language: lang.clone(),
+                    title: title.clone(),
+                    default: disp_default,
+                    forced: disp_forced,
+                    atmos,
+                    dts_x,
+                };
+                if !primary_audio_set || disp_default {
+                    primary_audio_set = true;
+                    if !codec_raw.is_empty() {
+                        summary.audio_codec = Some(codec_raw.to_ascii_uppercase());
+                    }
+                    summary.audio_channels = channels_fmt;
+                    summary.audio_channels_raw = channels_raw;
+                    summary.audio_atmos = atmos;
+                    summary.audio_dts_x = dts_x;
+                    summary.audio_bitrate_bps = st.get("bit_rate").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    });
+                    summary.audio_sample_rate_hz = st
+                        .get("sample_rate")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .map(|v| v as u32);
+                }
+                summary.audio_tracks.push(track);
+            }
+            "subtitle" => {
+                let title_lower = title.as_deref().unwrap_or_default().to_ascii_lowercase();
+                let title_forced = title_lower.contains("forced");
+                let title_hi = title_lower.contains("sdh")
+                    || title_lower.contains("(cc)")
+                    || title_lower.contains("hearing");
+                if let Some(ref l) = lang {
+                    if !sub_langs.contains(l) {
+                        sub_langs.push(l.clone());
+                    }
+                }
+                summary.subtitle_tracks.push(MediaSubtitleTrack {
+                    stream_index,
+                    codec: codec_raw.to_ascii_lowercase(),
+                    language: lang,
+                    title,
+                    default: disp_default,
+                    forced: disp_forced || title_forced,
+                    hearing_impaired: disp_hi || title_hi,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    summary.audio_languages = audio_langs;
+    summary.subtitle_languages = sub_langs;
+    Ok(summary)
+}
+
+/// Pure-Rust container header fallback probe used when `ffprobe` is absent in minimal containers.
+pub fn probe_container_header(path: &Path) -> Result<MediaInfoSummary> {
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        MonarrError::Storage(format!(
+            "container header probe failed to open '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let container = if buf.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        if buf.windows(4).any(|w| w == b"webm") {
+            Some("webm".to_string())
+        } else {
+            Some("matroska".to_string())
+        }
+    } else if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        Some("mp4".to_string())
+    } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"AVI " {
+        Some("avi".to_string())
+    } else if buf.len() >= 189 && buf[0] == 0x47 && buf[188] == 0x47 {
+        Some("mpegts".to_string())
+    } else {
+        ext
+    };
+
+    let hay = String::from_utf8_lossy(&buf);
+    let video_codec = if hay.contains("V_MPEGH/ISO/HEVC") || hay.contains("hev1") || hay.contains("hvc1") {
+        Some("x265".to_string())
+    } else if hay.contains("V_MPEG4/ISO/AVC") || hay.contains("avc1") {
+        Some("x264".to_string())
+    } else if hay.contains("V_AV1") || hay.contains("av01") {
+        Some("AV1".to_string())
+    } else if hay.contains("V_VP9") {
+        Some("VP9".to_string())
+    } else {
+        None
+    };
+    let audio_codec = if hay.contains("A_TRUEHD") {
+        Some("TRUEHD".to_string())
+    } else if hay.contains("A_EAC3") || hay.contains("ec-3") {
+        Some("EAC3".to_string())
+    } else if hay.contains("A_AC3") || hay.contains("ac-3") {
+        Some("AC3".to_string())
+    } else if hay.contains("A_DTS") {
+        Some("DTS".to_string())
+    } else if hay.contains("A_AAC") || hay.contains("mp4a") {
+        Some("AAC".to_string())
+    } else if hay.contains("A_OPUS") {
+        Some("OPUS".to_string())
+    } else {
+        None
+    };
+
+    Ok(MediaInfoSummary {
+        container,
+        video_codec,
+        audio_codec,
+        probe_source: "container_header".to_string(),
+        ..Default::default()
+    })
+}
+
+/// Probe a media file via bounded `ffprobe` gated by `SharedAdmissionController`,
+/// gracefully falling back to `probe_container_header` if `ffprobe` is absent.
+pub async fn probe_mediainfo_file(
+    path: &Path,
+    ffprobe_bin: &str,
+    admission: Option<&SharedAdmissionController>,
+) -> Result<MediaInfoSummary> {
+    let ctrl = shared_admission_or_default(admission);
+    let _permit = ctrl.acquire(AdmissionKind::DiskProbe).await?;
+
+    let mut cmd = tokio::process::Command::new(ffprobe_bin);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let p = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || probe_container_header(&p))
+                .await
+                .map_err(|je| MonarrError::Storage(format!("header probe task failed: {je}")))?;
+        }
+        Err(e) => {
+            return Err(MonarrError::Storage(format!(
+                "failed to spawn '{ffprobe_bin}': {e}"
+            )));
+        }
+    };
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MonarrError::Storage("ffprobe stdout missing".into()))?;
+
+    let read_fut = async move {
+        let mut buf = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|e| MonarrError::Storage(format!("ffprobe stdout read failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if buf.len() + n > MAX_FFPROBE_OUTPUT_BYTES {
+                return Err(MonarrError::Storage(format!(
+                    "ffprobe output exceeded {MAX_FFPROBE_OUTPUT_BYTES} byte safety cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| MonarrError::Storage(format!("ffprobe wait failed: {e}")))?;
+        if !status.success() {
+            return Err(MonarrError::Storage(format!(
+                "ffprobe exited with status {status}"
+            )));
+        }
+        parse_ffprobe_json(&buf)
+    };
+
+    match tokio::time::timeout(Duration::from_secs(10), read_fut).await {
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(_)) | Err(_) => {
+            let p = path.to_path_buf();
+            tokio::task::spawn_blocking(move || probe_container_header(&p))
+                .await
+                .map_err(|je| MonarrError::Storage(format!("header probe task failed: {je}")))?
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportListRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub provider: String,
+    pub enabled: bool,
+    pub enable_auto_add: bool,
+    pub search_on_add: bool,
+    pub monitor_mode: String,
+    pub quality_profile: String,
+    pub root_path: String,
+    pub tags: Vec<String>,
+    pub config_json: Value,
+    pub vault_secret_key: Option<String>,
+    pub sync_interval_secs: i64,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportListUpsertRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub provider: String,
+    #[serde(default = "default_import_list_true")]
+    pub enabled: bool,
+    #[serde(default = "default_import_list_true")]
+    pub enable_auto_add: bool,
+    #[serde(default)]
+    pub search_on_add: bool,
+    #[serde(default = "default_import_list_monitor")]
+    pub monitor_mode: String,
+    #[serde(default = "default_import_list_qp")]
+    pub quality_profile: String,
+    #[serde(default)]
+    pub root_path: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub config_json: Value,
+    #[serde(default)]
+    pub vault_secret_key: Option<String>,
+    #[serde(default)]
+    pub sync_interval_secs: Option<i64>,
+}
+
+fn default_import_list_true() -> bool {
+    true
+}
+fn default_import_list_monitor() -> String {
+    "all".to_string()
+}
+fn default_import_list_qp() -> String {
+    "HD-1080p".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportListItemRecord {
+    pub list_id: String,
+    pub scheme: String,
+    pub external_id: String,
+    pub kind: String,
+    pub title: String,
+    pub year: Option<u16>,
+    pub rank: Option<i32>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportListRunRecord {
+    pub id: String,
+    pub list_id: String,
+    pub status: String,
+    pub fetched_count: usize,
+    pub added_count: usize,
+    pub excluded_count: usize,
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportListCandidate {
+    pub scheme: String,
+    pub external_id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub year: Option<u16>,
+    pub rank: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportListSyncReport {
+    pub list_id: String,
+    pub list_name: String,
+    pub status: String,
+    pub fetched_count: usize,
+    pub stored_count: usize,
+    pub added_count: usize,
+    pub excluded_count: usize,
+    pub skipped_existing: usize,
+    pub searched_count: usize,
+    pub dry_run: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatalogDeleteOptions {
+    pub delete_files: bool,
+    pub delete_empty_folder: bool,
+    pub remove_transfers: bool,
+    pub add_import_exclusion: bool,
+    pub force_delete_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogDeletePreviewFile {
+    pub media_file_id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub nlink: u64,
+    pub hnr_locked: bool,
+    pub safe_to_delete: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogDeletePreviewTransfer {
+    pub info_hash: String,
+    pub name: String,
+    pub hnr_locked: bool,
+    pub safe_to_remove: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogDeletePreview {
+    pub catalog_item_id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub mutations_locked: bool,
+    pub db_only_allowed: bool,
+    pub files: Vec<CatalogDeletePreviewFile>,
+    pub linked_transfers: Vec<CatalogDeletePreviewTransfer>,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub folder_path: Option<String>,
+    pub sidecar_count: usize,
+    pub protected_file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogDeleteReport {
+    pub catalog_item_id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub deleted: bool,
+    pub files_deleted: usize,
+    pub files_skipped_protected: usize,
+    pub transfers_removed: usize,
+    pub transfers_skipped_protected: usize,
+    pub sidecars_deleted: usize,
+    pub folder_deleted: bool,
+    pub exclusion_added: bool,
+    pub skipped_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkDeleteItemResult {
+    pub catalog_item_id: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub report: Option<CatalogDeleteReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkDeleteReport {
+    pub requested: usize,
+    pub deleted_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<BulkDeleteItemResult>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileDeleteOptions {
+    pub delete_from_disk: bool,
+    pub force_delete_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDeleteReport {
+    pub catalog_item_id: String,
+    pub media_file_id: String,
+    pub deleted_from_disk: bool,
+    pub superseded: bool,
+    pub sidecars_deleted: usize,
+    pub skipped_protected: bool,
+    pub reasons: Vec<String>,
+    pub item_status_after: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogWallItem {
+    pub id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub sort_title: String,
+    pub alpha_bucket: char,
+    pub year: Option<u16>,
+    pub status: String,
+    pub monitored: bool,
+    pub poster_url: Option<String>,
+    pub quality_profile: String,
+    pub tags: Vec<String>,
+    pub episode_file_count: usize,
+    pub total_episode_count: usize,
+    pub media_info_badges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TvSeriesEditPatch {
+    pub monitored: Option<bool>,
+    pub quality_profile: Option<String>,
+    pub root_path: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub series_type: Option<String>,
+    pub season_folder: Option<bool>,
+    pub use_scene_numbering: Option<bool>,
+    pub monitor_new_items: Option<String>,
+    pub monitor_specials: Option<bool>,
+    pub move_files: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TvBulkEditRequest {
+    pub item_ids: Vec<String>,
+    pub monitored: Option<bool>,
+    pub quality_profile: Option<String>,
+    pub root_path: Option<String>,
+    pub series_type: Option<String>,
+    pub season_folder: Option<bool>,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkEditReport {
+    pub requested: usize,
+    pub updated_count: usize,
+    pub failed_count: usize,
+    pub errors: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvisionTvRequest {
+    pub title: String,
+    pub year: Option<u16>,
+    pub tvdb_id: Option<u64>,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub seasons: Vec<i32>,
+    pub quality_profile: Option<String>,
+    pub root_path: Option<String>,
+    pub search_now: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvisionTvResult {
+    pub catalog_item_id: String,
+    pub created: bool,
+    pub monitored_seasons: Vec<i32>,
+    pub immediate_searched_seasons: Vec<i32>,
+    pub queued_for_hunt_seasons: Vec<i32>,
+    pub grabbed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvBacklogHuntReport {
+    pub dry_run: bool,
+    pub targets_considered: usize,
+    pub searched_count: usize,
+    pub grabbed_count: usize,
+    pub skipped_cooldown: usize,
+    pub errors: BTreeMap<String, String>,
+}
+
+/// Strip leading English articles (`The `, `A `, `An `) for Sonarr/Radarr A-Z library sorting.
+pub fn strip_sort_article(title: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["the ", "a ", "an "] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            return trimmed[prefix.len()..].trim_start().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn alpha_bucket_for_sort_title(sort_title: &str) -> char {
+    match sort_title.chars().find(|c| c.is_alphanumeric()) {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+        _ => '#',
+    }
+}
+
+fn is_known_sidecar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "poster.jpg"
+            | "poster.png"
+            | "fanart.jpg"
+            | "fanart.png"
+            | "banner.jpg"
+            | "banner.png"
+            | "tvshow.nfo"
+            | "movie.nfo"
+    ) {
+        return true;
+    }
+    if lower.starts_with("season") && (lower.ends_with(".jpg") || lower.ends_with(".png")) {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("nfo" | "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "smi")
+    )
+}
+
+fn is_subtitle_sidecar_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "smi"
+    )
+}
+
+fn cleanup_matching_subtitle_sidecars_sync(video_path: &Path) -> usize {
+    let Some(parent) = video_path.parent() else {
+        return 0;
+    };
+    let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let stem_dot = format!("{stem}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_subtitle_sidecar_ext(ext) {
+            continue;
+        }
+        if fname.starts_with(&stem_dot) && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        let Some(parent) = cur.parent() else {
+            return normalize_path_lexical(path);
+        };
+        cur = parent;
+    }
+    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| normalize_path_lexical(cur));
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    normalize_path_lexical(&base)
+}
+
+fn is_path_strictly_inside_roots(target: &Path, roots: &[PathBuf]) -> bool {
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let norm_target = resolve_existing_or_lexical(target);
+    roots.iter().any(|r| {
+        let norm_root = resolve_existing_or_lexical(r);
+        norm_target != norm_root && norm_target.starts_with(&norm_root)
+    })
+}
+
+fn is_media_video_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mkv" | "mp4" | "m4v" | "avi" | "ts" | "m2ts" | "webm" | "mov" | "wmv" | "flv")
+    )
+}
+
+fn count_folder_sidecars_sync(folder: &Path) -> usize {
+    if !folder.is_dir() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_known_sidecar_name)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn delete_empty_item_folder_sync(folder: &Path, roots: &[PathBuf]) -> (bool, usize) {
+    if !is_path_strictly_inside_roots(folder, roots) || !folder.is_dir() {
+        return (false, 0);
+    }
+    let mut dirs = Vec::new();
+    let mut stack = vec![folder.to_path_buf()];
+    let mut non_sidecar_files = Vec::new();
+    let mut sidecars = Vec::new();
+    while let Some(d) = stack.pop() {
+        dirs.push(d.clone());
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_known_sidecar_name)
+            {
+                sidecars.push(p);
+            } else if is_media_video_extension(&p) || p.is_file() {
+                non_sidecar_files.push(p);
+            }
+        }
+    }
+    if !non_sidecar_files.is_empty() {
+        return (false, 0);
+    }
+    let mut sidecars_deleted = 0usize;
+    for sc in sidecars {
+        if std::fs::remove_file(&sc).is_ok() {
+            sidecars_deleted += 1;
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in dirs {
+        let _ = std::fs::remove_dir(&d);
+    }
+    (!folder.exists(), sidecars_deleted)
+}
+
+fn map_import_list_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<ImportListRecord> {
+    let tags_s: String = row.get(10)?;
+    let cfg_s: String = row.get(11)?;
+    let last_synced_s: Option<String> = row.get(14)?;
+    let created_s: String = row.get(16)?;
+    let updated_s: String = row.get(17)?;
+    Ok(ImportListRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        provider: row.get(3)?,
+        enabled: row.get::<_, i64>(4)? != 0,
+        enable_auto_add: row.get::<_, i64>(5)? != 0,
+        search_on_add: row.get::<_, i64>(6)? != 0,
+        monitor_mode: row.get(7)?,
+        quality_profile: row.get(8)?,
+        root_path: row.get(9)?,
+        tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+        config_json: serde_json::from_str(&cfg_s).unwrap_or_else(|_| json!({})),
+        vault_secret_key: row.get(12)?,
+        sync_interval_secs: row.get(13)?,
+        last_synced_at: last_synced_s
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc)),
+        last_error: row.get(15)?,
+        created_at: DateTime::parse_from_rfc3339(&created_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        updated_at: DateTime::parse_from_rfc3339(&updated_s)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn extract_xml_tag_text(chunk: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let start_idx = chunk.find(&open)?;
+    let after_open = &chunk[start_idx + open.len()..];
+    let gt = after_open.find('>')?;
+    let rest = &after_open[gt + 1..];
+    let close = format!("</{tag}>");
+    let end_idx = rest.find(&close)?;
+    let raw = rest[..end_idx]
+        .trim()
+        .trim_start_matches("<![CDATA[")
+        .trim_end_matches("]]>")
+        .trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn extract_imdb_tt_id(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b't' && bytes[i + 1] == b't' && bytes[i + 2].is_ascii_digit() {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - (i + 2) >= 5 {
+                return Some(raw[i..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_numeric_id(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        if n > 0 {
+            return Some(n.to_string());
+        }
+    }
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToOwned::to_owned)
+}
+
+/// Parse provider payloads (`trakt`, `tmdb`, `imdb`, `mdblist`, `plex_watchlist`, `rss`, `stevenlu`)
+/// into bounded, deduplicated `ImportListCandidate` entries.
+pub fn parse_import_list_payload(
+    provider: &str,
+    default_kind: MediaKind,
+    bytes: &[u8],
+) -> Result<Vec<ImportListCandidate>> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let push_unique = |out: &mut Vec<ImportListCandidate>,
+                       seen: &mut HashSet<(String, String)>,
+                       cand: ImportListCandidate| {
+        if out.len() >= MAX_IMPORT_LIST_ITEMS || cand.external_id.trim().is_empty() {
+            return;
+        }
+        let key = (cand.scheme.clone(), cand.external_id.clone());
+        if seen.insert(key) {
+            out.push(cand);
+        }
+    };
+
+    if matches!(prov.as_str(), "rss" | "imdb") && bytes.iter().any(|&b| b == b'<') {
+        let text = String::from_utf8_lossy(bytes);
+        let mut rest: &str = text.as_ref();
+        let mut rank = 1i32;
+        while let Some(pos) = rest.find("<item").or_else(|| rest.find("<entry")) {
+            let after = &rest[pos..];
+            let end_pos = after
+                .find("</item>")
+                .or_else(|| after.find("</entry>"))
+                .unwrap_or(after.len());
+            let block = &after[..end_pos];
+            let title = extract_xml_tag_text(block, "title").unwrap_or_default();
+            let link = extract_xml_tag_text(block, "link")
+                .or_else(|| extract_xml_tag_text(block, "guid"))
+                .unwrap_or_default();
+            let imdb_id = extract_imdb_tt_id(&link).or_else(|| extract_imdb_tt_id(block));
+            if let Some(ext) = imdb_id {
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    ImportListCandidate {
+                        scheme: "imdb".to_string(),
+                        external_id: ext,
+                        kind: default_kind,
+                        title: if title.is_empty() {
+                            "Untitled".to_string()
+                        } else {
+                            title
+                        },
+                        year: None,
+                        rank: Some(rank),
+                    },
+                );
+                rank += 1;
+            }
+            rest = &after[end_pos.min(after.len())..];
+            if rest.is_empty() || out.len() >= MAX_IMPORT_LIST_ITEMS {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    if prov == "imdb" && !bytes.trim_ascii_start().starts_with(b"{") && !bytes.trim_ascii_start().starts_with(b"[") {
+        let text = String::from_utf8_lossy(bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if idx == 0 && line.to_ascii_lowercase().contains("const") {
+                continue;
+            }
+            if let Some(imdb) = extract_imdb_tt_id(line) {
+                let cols: Vec<&str> = line.split(',').collect();
+                let title = cols
+                    .get(5)
+                    .or_else(|| cols.get(1))
+                    .map(|s| s.trim_matches('"').trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&imdb)
+                    .to_string();
+                let next_rank = (out.len() + 1) as i32;
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    ImportListCandidate {
+                        scheme: "imdb".to_string(),
+                        external_id: imdb,
+                        kind: default_kind,
+                        title,
+                        year: None,
+                        rank: Some(next_rank),
+                    },
+                );
+            }
+        }
+        return Ok(out);
+    }
+
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|e| MonarrError::Parse(format!("invalid {prov} import list JSON: {e}")))?;
+
+    let rows: Vec<&Value> = match prov.as_str() {
+        "tmdb" => val
+            .get("results")
+            .or_else(|| val.get("items"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+        "plex_watchlist" => val
+            .pointer("/MediaContainer/Metadata")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+        _ => val
+            .as_array()
+            .or_else(|| val.get("items").and_then(Value::as_array))
+            .map(|a| a.iter().collect())
+            .unwrap_or_default(),
+    };
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        let rank = Some((idx + 1) as i32);
+        match prov.as_str() {
+            "trakt" => {
+                let (kind, obj) = if let Some(s) = row.get("show") {
+                    (MediaKind::Tv, s)
+                } else if let Some(m) = row.get("movie") {
+                    (MediaKind::Movie, m)
+                } else {
+                    (default_kind, row)
+                };
+                let title = obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = obj.get("year").and_then(Value::as_u64).map(|y| y as u16);
+                let ids = obj.get("ids");
+                let (scheme, ext) = if kind == MediaKind::Tv {
+                    extract_numeric_id(ids.and_then(|i| i.get("tvdb")))
+                        .map(|id| ("tvdb".to_string(), id))
+                        .or_else(|| {
+                            extract_numeric_id(ids.and_then(|i| i.get("tmdb")))
+                                .map(|id| ("tmdb".to_string(), id))
+                        })
+                        .or_else(|| {
+                            ids.and_then(|i| i.get("imdb"))
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb".to_string(), id.to_string()))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    extract_numeric_id(ids.and_then(|i| i.get("tmdb")))
+                        .map(|id| ("tmdb".to_string(), id))
+                        .or_else(|| {
+                            ids.and_then(|i| i.get("imdb"))
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb".to_string(), id.to_string()))
+                        })
+                        .unwrap_or_default()
+                };
+                if !ext.is_empty() {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        ImportListCandidate {
+                            scheme,
+                            external_id: ext,
+                            kind,
+                            title,
+                            year,
+                            rank,
+                        },
+                    );
+                }
+            }
+            "tmdb" => {
+                let mt = row
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let kind = match mt {
+                    "tv" => MediaKind::Tv,
+                    "movie" => MediaKind::Movie,
+                    _ => default_kind,
+                };
+                if let Some(ext) = extract_numeric_id(row.get("id")) {
+                    let title = row
+                        .get("title")
+                        .or_else(|| row.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let year = row
+                        .get("release_date")
+                        .or_else(|| row.get("first_air_date"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.get(..4))
+                        .and_then(|y| y.parse::<u16>().ok());
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        ImportListCandidate {
+                            scheme: "tmdb".to_string(),
+                            external_id: ext,
+                            kind,
+                            title,
+                            year,
+                            rank,
+                        },
+                    );
+                }
+            }
+            "mdblist" => {
+                let mt = row
+                    .get("mediatype")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let kind = match mt {
+                    "show" | "tv" => MediaKind::Tv,
+                    "movie" => MediaKind::Movie,
+                    _ => default_kind,
+                };
+                let title = row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = row
+                    .get("release_year")
+                    .or_else(|| row.get("year"))
+                    .and_then(Value::as_u64)
+                    .map(|y| y as u16);
+                let (scheme, ext) = if kind == MediaKind::Tv {
+                    extract_numeric_id(row.get("tvdbid").or_else(|| row.get("tvdb_id")))
+                        .map(|id| ("tvdb".to_string(), id))
+                        .or_else(|| {
+                            extract_numeric_id(row.get("tmdbid").or_else(|| row.get("tmdb_id")))
+                                .map(|id| ("tmdb".to_string(), id))
+                        })
+                        .or_else(|| {
+                            row.get("imdb_id")
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb".to_string(), id.to_string()))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    extract_numeric_id(row.get("tmdbid").or_else(|| row.get("tmdb_id")))
+                        .map(|id| ("tmdb".to_string(), id))
+                        .or_else(|| {
+                            row.get("imdb_id")
+                                .and_then(Value::as_str)
+                                .map(|id| ("imdb".to_string(), id.to_string()))
+                        })
+                        .unwrap_or_default()
+                };
+                if !ext.is_empty() {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        ImportListCandidate {
+                            scheme,
+                            external_id: ext,
+                            kind,
+                            title,
+                            year,
+                            rank,
+                        },
+                    );
+                }
+            }
+            "plex_watchlist" => {
+                let mt = row.get("type").and_then(Value::as_str).unwrap_or_default();
+                let kind = match mt {
+                    "show" => MediaKind::Tv,
+                    "movie" => MediaKind::Movie,
+                    _ => default_kind,
+                };
+                let title = row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = row.get("year").and_then(Value::as_u64).map(|y| y as u16);
+                let guids = row.get("Guid").and_then(Value::as_array);
+                let mut found = None;
+                if let Some(gs) = guids {
+                    for g in gs {
+                        if let Some(id_s) = g.get("id").and_then(Value::as_str) {
+                            if let Some(rest) = id_s.strip_prefix("tvdb://") {
+                                found = Some(("tvdb".to_string(), rest.to_string()));
+                                break;
+                            }
+                            if let Some(rest) = id_s.strip_prefix("tmdb://") {
+                                found = Some(("tmdb".to_string(), rest.to_string()));
+                            } else if let Some(rest) = id_s.strip_prefix("imdb://") {
+                                found.get_or_insert(("imdb".to_string(), rest.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some((scheme, ext)) = found {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        ImportListCandidate {
+                            scheme,
+                            external_id: ext,
+                            kind,
+                            title,
+                            year,
+                            rank,
+                        },
+                    );
+                }
+            }
+            _ => {
+                // `stevenlu` / generic `imdb` JSON arrays
+                let title = row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let year = row.get("year").and_then(Value::as_u64).map(|y| y as u16);
+                let (scheme, ext) = extract_numeric_id(row.get("tmdb_id"))
+                    .map(|id| ("tmdb".to_string(), id))
+                    .or_else(|| {
+                        row.get("imdb_id")
+                            .or_else(|| row.get("id"))
+                            .and_then(Value::as_str)
+                            .map(|id| ("imdb".to_string(), id.to_string()))
+                    })
+                    .unwrap_or_default();
+                if !ext.is_empty() {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        ImportListCandidate {
+                            scheme,
+                            external_id: ext,
+                            kind: default_kind,
+                            title,
+                            year,
+                            rank,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+async fn read_bounded_http_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(MonarrError::Network(format!("HTTP {status}")));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| MonarrError::Network(format!("HTTP body read failed: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(MonarrError::Network(format!(
+            "HTTP response exceeded {max_bytes} byte cap"
+        )));
+    }
+    Ok(bytes.to_vec())
+}
+
+impl MediaManager {
+    // -------------------------------------------------------------------------
+    // MediaInfo Probe Cache (Migration 0020)
+    // -------------------------------------------------------------------------
+
+    pub async fn get_media_file_mediainfo(
+        &self,
+        media_file_id: &str,
+    ) -> Result<Option<(MediaInfoSummary, Option<DateTime<Utc>>, Option<String>)>> {
+        let fid = media_file_id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT mediainfo_json, mediainfo_probed_at, mediainfo_fingerprint
+                         FROM media_file_details WHERE media_file_id = ?1",
+                        params![fid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some((json_opt, probed_opt, fp_opt)) = row else {
+                    return Ok(None);
+                };
+                let Some(json_s) = json_opt else {
+                    return Ok(None);
+                };
+                let summary: MediaInfoSummary = serde_json::from_str(&json_s)
+                    .map_err(|e| MonarrError::Parse(format!("corrupt mediainfo_json: {e}")))?;
+                let probed_at = probed_opt
+                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                Ok(Some((summary, probed_at, fp_opt)))
+            })
+            .await
+    }
+
+    pub async fn update_media_file_mediainfo(
+        &self,
+        media_file_id: &str,
+        info: &MediaInfoSummary,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let fid = media_file_id.to_string();
+        let json_s = serde_json::to_string(info)
+            .map_err(|e| MonarrError::Internal(format!("serialize mediainfo failed: {e}")))?;
+        let now_s = Utc::now().to_rfc3339();
+        let fp = fingerprint.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO media_file_details
+                        (media_file_id, node_ids_json, quality_json, custom_formats_json,
+                         languages_json, updated_at, mediainfo_json, mediainfo_probed_at, mediainfo_fingerprint)
+                     VALUES (?1, '[]', '{}', '[]', '[]', ?2, ?3, ?2, ?4)
+                     ON CONFLICT(media_file_id) DO UPDATE SET
+                        mediainfo_json = excluded.mediainfo_json,
+                        mediainfo_probed_at = excluded.mediainfo_probed_at,
+                        mediainfo_fingerprint = excluded.mediainfo_fingerprint,
+                        updated_at = excluded.updated_at",
+                    params![fid, now_s, json_s, fp],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn list_unprobed_media_files(&self, limit: usize) -> Result<Vec<MediaFileEntry>> {
+        let eff_limit = limit.clamp(1, 500) as i64;
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT mf.id, mf.catalog_item_id, mf.path, mf.size_bytes, mf.dev, mf.ino,
+                                mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at
+                         FROM media_files mf
+                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                         WHERE COALESCE(mf.superseded, 0) = 0
+                           AND (mfd.mediainfo_probed_at IS NULL OR mfd.mediainfo_json IS NULL)
+                         ORDER BY mf.imported_at DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![eff_limit], |r| {
+                        let path_s: String = r.get(2)?;
+                        let imp_s: String = r.get(9)?;
+                        let imp_at = DateTime::parse_from_rfc3339(&imp_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now());
+                        Ok(MediaFileEntry {
+                            id: r.get(0)?,
+                            catalog_item_id: r.get(1)?,
+                            path: PathBuf::from(path_s),
+                            size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                            dev: r.get::<_, i64>(4)?.max(0) as u64,
+                            ino: r.get::<_, i64>(5)?.max(0) as u64,
+                            quality_label: r.get(6)?,
+                            score: r.get(7)?,
+                            source_info_hash: r.get(8)?,
+                            imported_at: imp_at,
+                        })
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn load_mediainfo_map_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<HashMap<String, MediaInfoSummary>> {
+        let iid = item_id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT mfd.media_file_id, mfd.mediainfo_json
+                         FROM media_file_details mfd
+                         INNER JOIN media_files mf ON mf.id = mfd.media_file_id
+                         WHERE mf.catalog_item_id = ?1 AND mfd.mediainfo_json IS NOT NULL",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![iid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut map = HashMap::new();
+                for r in rows {
+                    let (fid, json_s) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Ok(summary) = serde_json::from_str::<MediaInfoSummary>(&json_s) {
+                        map.insert(fid, summary);
+                    }
+                }
+                Ok(map)
+            })
+            .await
+    }
+
+    pub async fn probe_and_cache_mediainfo(
+        &self,
+        media_file_id: &str,
+        catalog_item_id: &str,
+        kind: MediaKind,
+        path: &Path,
+        admission: Option<&SharedAdmissionController>,
+    ) -> Result<MediaInfoSummary> {
+        let path_owned = path.to_path_buf();
+        let fp = tokio::task::spawn_blocking(move || compute_path_mediainfo_fingerprint(&path_owned))
+            .await
+            .map_err(|e| MonarrError::Storage(format!("fingerprint task failed: {e}")))??;
+
+        if let Some((cached, _, Some(cached_fp))) =
+            self.get_media_file_mediainfo(media_file_id).await?
+        {
+            if cached_fp == fp {
+                return Ok(cached);
+            }
+        }
+
+        let ffprobe_bin = self.media_cfg().ffprobe_bin;
+        let summary = probe_mediainfo_file(path, &ffprobe_bin, admission).await?;
+        self.update_media_file_mediainfo(media_file_id, &summary, &fp)
+            .await?;
+        self.events.publish(MonarrEvent::MediaProbed {
+            catalog_item_id: catalog_item_id.to_string(),
+            media_file_id: media_file_id.to_string(),
+            kind,
+            at: Utc::now(),
+        });
+        Ok(summary)
+    }
+
+    pub async fn backfill_unprobed_mediainfo(
+        &self,
+        batch_limit: usize,
+        admission: Option<&SharedAdmissionController>,
+    ) -> Result<usize> {
+        if self.is_stream_deferred() {
+            return Ok(0);
+        }
+        let unprobed = self.list_unprobed_media_files(batch_limit.min(50)).await?;
+        let mut probed = 0usize;
+        for mf in unprobed {
+            if self.is_stream_deferred() {
+                break;
+            }
+            if !mf.path.exists() {
+                continue;
+            }
+            let kind = self
+                .db
+                .get_catalog_item(&mf.catalog_item_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|i| i.kind)
+                .unwrap_or(MediaKind::Tv);
+            if self
+                .probe_and_cache_mediainfo(&mf.id, &mf.catalog_item_id, kind, &mf.path, admission)
+                .await
+                .is_ok()
+            {
+                probed += 1;
+            }
+        }
+        Ok(probed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic Import Lists CRUD & Sync Engine (Migration 0020)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_import_lists(
+        &self,
+        kind: Option<MediaKind>,
+    ) -> Result<Vec<ImportListRecord>> {
+        let kind_s = kind.map(|k| k.as_str().to_string());
+        self.db
+            .with_conn(move |conn| {
+                let sql = if kind_s.is_some() {
+                    "SELECT id, name, kind, provider, enabled, enable_auto_add, search_on_add,
+                            monitor_mode, quality_profile, root_path, tags_json, config_json,
+                            vault_secret_key, sync_interval_secs, last_synced_at, last_error,
+                            created_at, updated_at
+                     FROM import_lists
+                     WHERE kind = ?1 OR kind = 'any'
+                     ORDER BY name ASC, created_at ASC"
+                } else {
+                    "SELECT id, name, kind, provider, enabled, enable_auto_add, search_on_add,
+                            monitor_mode, quality_profile, root_path, tags_json, config_json,
+                            vault_secret_key, sync_interval_secs, last_synced_at, last_error,
+                            created_at, updated_at
+                     FROM import_lists
+                     ORDER BY name ASC, created_at ASC"
+                };
+                let mut stmt = conn
+                    .prepare(sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                if let Some(ref k) = kind_s {
+                    let rows = stmt
+                        .query_map(params![k], map_import_list_row)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                } else {
+                    let rows = stmt
+                        .query_map([], map_import_list_row)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn get_import_list(&self, id: &str) -> Result<Option<ImportListRecord>> {
+        let lid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT id, name, kind, provider, enabled, enable_auto_add, search_on_add,
+                            monitor_mode, quality_profile, root_path, tags_json, config_json,
+                            vault_secret_key, sync_interval_secs, last_synced_at, last_error,
+                            created_at, updated_at
+                     FROM import_lists WHERE id = ?1",
+                    params![lid],
+                    map_import_list_row,
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    pub async fn upsert_import_list(
+        &self,
+        req: ImportListUpsertRequest,
+    ) -> Result<ImportListRecord> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(MonarrError::Parse("import list name cannot be empty".into()));
+        }
+        let kind = req.kind.trim().to_ascii_lowercase();
+        if !matches!(kind.as_str(), "tv" | "movie" | "any") {
+            return Err(MonarrError::Parse(format!(
+                "invalid import list kind '{kind}' (expected tv|movie|any)"
+            )));
+        }
+        let provider = req.provider.trim().to_ascii_lowercase();
+        if !matches!(
+            provider.as_str(),
+            "trakt" | "tmdb" | "imdb" | "mdblist" | "plex_watchlist" | "rss" | "stevenlu"
+        ) {
+            return Err(MonarrError::Parse(format!(
+                "unsupported import list provider '{provider}'"
+            )));
+        }
+        let id = req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let existing = self.get_import_list(&id).await?;
+        let now = Utc::now();
+        let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
+        let sync_interval_secs = req.sync_interval_secs.unwrap_or(21600).max(300);
+        let record = ImportListRecord {
+            id: id.clone(),
+            name,
+            kind,
+            provider,
+            enabled: req.enabled,
+            enable_auto_add: req.enable_auto_add,
+            search_on_add: req.search_on_add,
+            monitor_mode: if req.monitor_mode.trim().is_empty() {
+                "all".to_string()
+            } else {
+                req.monitor_mode.trim().to_string()
+            },
+            quality_profile: if req.quality_profile.trim().is_empty() {
+                "HD-1080p".to_string()
+            } else {
+                req.quality_profile.trim().to_string()
+            },
+            root_path: req.root_path.trim().to_string(),
+            tags: req.tags,
+            config_json: if req.config_json.is_null() {
+                json!({})
+            } else {
+                req.config_json
+            },
+            vault_secret_key: req.vault_secret_key.filter(|s| !s.trim().is_empty()),
+            sync_interval_secs,
+            last_synced_at: existing.as_ref().and_then(|e| e.last_synced_at),
+            last_error: existing.and_then(|e| e.last_error),
+            created_at,
+            updated_at: now,
+        };
+        let rec_clone = record.clone();
+        self.db
+            .with_conn(move |conn| {
+                let tags_json = serde_json::to_string(&rec_clone.tags).unwrap_or_else(|_| "[]".into());
+                let cfg_json =
+                    serde_json::to_string(&rec_clone.config_json).unwrap_or_else(|_| "{}".into());
+                conn.execute(
+                    "INSERT INTO import_lists
+                        (id, name, kind, provider, enabled, enable_auto_add, search_on_add,
+                         monitor_mode, quality_profile, root_path, tags_json, config_json,
+                         vault_secret_key, sync_interval_secs, last_synced_at, last_error,
+                         created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        kind = excluded.kind,
+                        provider = excluded.provider,
+                        enabled = excluded.enabled,
+                        enable_auto_add = excluded.enable_auto_add,
+                        search_on_add = excluded.search_on_add,
+                        monitor_mode = excluded.monitor_mode,
+                        quality_profile = excluded.quality_profile,
+                        root_path = excluded.root_path,
+                        tags_json = excluded.tags_json,
+                        config_json = excluded.config_json,
+                        vault_secret_key = excluded.vault_secret_key,
+                        sync_interval_secs = excluded.sync_interval_secs,
+                        updated_at = excluded.updated_at",
+                    params![
+                        rec_clone.id,
+                        rec_clone.name,
+                        rec_clone.kind,
+                        rec_clone.provider,
+                        i64::from(rec_clone.enabled),
+                        i64::from(rec_clone.enable_auto_add),
+                        i64::from(rec_clone.search_on_add),
+                        rec_clone.monitor_mode,
+                        rec_clone.quality_profile,
+                        rec_clone.root_path,
+                        tags_json,
+                        cfg_json,
+                        rec_clone.vault_secret_key,
+                        rec_clone.sync_interval_secs,
+                        rec_clone.last_synced_at.map(|d| d.to_rfc3339()),
+                        rec_clone.last_error,
+                        rec_clone.created_at.to_rfc3339(),
+                        rec_clone.updated_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
+        Ok(record)
+    }
+
+    pub async fn delete_import_list(&self, id: &str) -> Result<bool> {
+        let lid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let n = conn
+                    .execute("DELETE FROM import_lists WHERE id = ?1", params![lid])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    pub async fn list_import_list_items(&self, list_id: &str) -> Result<Vec<ImportListItemRecord>> {
+        let lid = list_id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT list_id, scheme, external_id, kind, title, year, rank, fetched_at
+                         FROM import_list_items
+                         WHERE list_id = ?1
+                         ORDER BY COALESCE(rank, 999999) ASC, title ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![lid], |r| {
+                        let year_i: Option<i64> = r.get(5)?;
+                        let rank_i: Option<i64> = r.get(6)?;
+                        let fetched_s: String = r.get(7)?;
+                        Ok(ImportListItemRecord {
+                            list_id: r.get(0)?,
+                            scheme: r.get(1)?,
+                            external_id: r.get(2)?,
+                            kind: r.get(3)?,
+                            title: r.get(4)?,
+                            year: year_i.and_then(|y| u16::try_from(y).ok()),
+                            rank: rank_i.map(|v| v as i32),
+                            fetched_at: DateTime::parse_from_rfc3339(&fetched_s)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now()),
+                        })
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn replace_import_list_items(
+        &self,
+        list_id: &str,
+        items: &[ImportListItemRecord],
+    ) -> Result<usize> {
+        let lid = list_id.to_string();
+        let capped: Vec<ImportListItemRecord> = items.iter().take(MAX_IMPORT_LIST_ITEMS).cloned().collect();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM import_list_items WHERE list_id = ?1",
+                    params![lid],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut inserted = 0usize;
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "INSERT OR REPLACE INTO import_list_items
+                                (list_id, scheme, external_id, kind, title, year, rank, fetched_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for it in &capped {
+                        stmt.execute(params![
+                            lid,
+                            it.scheme,
+                            it.external_id,
+                            it.kind,
+                            it.title,
+                            it.year.map(i64::from),
+                            it.rank.map(i64::from),
+                            it.fetched_at.to_rfc3339(),
+                        ])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        inserted += 1;
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(inserted)
+            })
+            .await
+    }
+
+    pub async fn record_import_list_run(
+        &self,
+        run: &ImportListRunRecord,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let run_owned = run.clone();
+        let err_owned = last_error.map(ToOwned::to_owned);
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO import_list_runs
+                        (id, list_id, status, fetched_count, added_count, excluded_count, error, started_at, finished_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        run_owned.id,
+                        run_owned.list_id,
+                        run_owned.status,
+                        run_owned.fetched_count as i64,
+                        run_owned.added_count as i64,
+                        run_owned.excluded_count as i64,
+                        run_owned.error,
+                        run_owned.started_at.to_rfc3339(),
+                        run_owned.finished_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "UPDATE import_lists
+                     SET last_synced_at = ?2, last_error = ?3, updated_at = ?2
+                     WHERE id = ?1",
+                    params![
+                        run_owned.list_id,
+                        run_owned.finished_at.to_rfc3339(),
+                        err_owned,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM import_list_runs
+                     WHERE id NOT IN (
+                        SELECT id FROM import_list_runs
+                        ORDER BY started_at DESC
+                        LIMIT ?1
+                     )",
+                    params![MAX_IMPORT_LIST_RUNS as i64],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn list_import_list_runs(
+        &self,
+        list_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ImportListRunRecord>> {
+        let lid = list_id.map(ToOwned::to_owned);
+        let eff_limit = limit.clamp(1, MAX_IMPORT_LIST_RUNS) as i64;
+        self.db
+            .with_conn(move |conn| {
+                let mut out = Vec::new();
+                if let Some(ref l) = lid {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, list_id, status, fetched_count, added_count, excluded_count, error, started_at, finished_at
+                             FROM import_list_runs
+                             WHERE list_id = ?1
+                             ORDER BY started_at DESC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![l, eff_limit], |r| {
+                            let s_at: String = r.get(7)?;
+                            let f_at: String = r.get(8)?;
+                            Ok(ImportListRunRecord {
+                                id: r.get(0)?,
+                                list_id: r.get(1)?,
+                                status: r.get(2)?,
+                                fetched_count: r.get::<_, i64>(3)?.max(0) as usize,
+                                added_count: r.get::<_, i64>(4)?.max(0) as usize,
+                                excluded_count: r.get::<_, i64>(5)?.max(0) as usize,
+                                error: r.get(6)?,
+                                started_at: DateTime::parse_from_rfc3339(&s_at)
+                                    .map(|d| d.with_timezone(&Utc))
+                                    .unwrap_or_else(|_| Utc::now()),
+                                finished_at: DateTime::parse_from_rfc3339(&f_at)
+                                    .map(|d| d.with_timezone(&Utc))
+                                    .unwrap_or_else(|_| Utc::now()),
+                            })
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, list_id, status, fetched_count, added_count, excluded_count, error, started_at, finished_at
+                             FROM import_list_runs
+                             ORDER BY started_at DESC
+                             LIMIT ?1",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map(params![eff_limit], |r| {
+                            let s_at: String = r.get(7)?;
+                            let f_at: String = r.get(8)?;
+                            Ok(ImportListRunRecord {
+                                id: r.get(0)?,
+                                list_id: r.get(1)?,
+                                status: r.get(2)?,
+                                fetched_count: r.get::<_, i64>(3)?.max(0) as usize,
+                                added_count: r.get::<_, i64>(4)?.max(0) as usize,
+                                excluded_count: r.get::<_, i64>(5)?.max(0) as usize,
+                                error: r.get(6)?,
+                                started_at: DateTime::parse_from_rfc3339(&s_at)
+                                    .map(|d| d.with_timezone(&Utc))
+                                    .unwrap_or_else(|_| Utc::now()),
+                                finished_at: DateTime::parse_from_rfc3339(&f_at)
+                                    .map(|d| d.with_timezone(&Utc))
+                                    .unwrap_or_else(|_| Utc::now()),
+                            })
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    async fn fetch_import_list_candidates(
+        &self,
+        list: &ImportListRecord,
+    ) -> Result<Vec<ImportListCandidate>> {
+        let default_kind = match list.kind.as_str() {
+            "movie" => MediaKind::Movie,
+            _ => MediaKind::Tv,
+        };
+        let cfg = &list.config_json;
+        let url_override = cfg
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let url = match list.provider.as_str() {
+            "rss" | "stevenlu" => {
+                if let Some(u) = url_override {
+                    u.to_string()
+                } else if list.provider == "stevenlu" {
+                    "https://s3.amazonaws.com/popular-movies/movies.json".to_string()
+                } else {
+                    return Err(MonarrError::Config(
+                        "RSS import list missing config_json.url".into(),
+                    ));
+                }
+            }
+            "mdblist" => {
+                if let Some(u) = url_override {
+                    u.to_string()
+                } else if let (Some(user), Some(slug)) = (
+                    cfg.get("user").and_then(Value::as_str),
+                    cfg.get("slug").and_then(Value::as_str),
+                ) {
+                    format!("https://mdblist.com/lists/{user}/{slug}/json")
+                } else if let Some(list_id) = cfg.get("list_id").and_then(Value::as_str) {
+                    format!("https://mdblist.com/lists/{list_id}/json")
+                } else {
+                    return Err(MonarrError::Config(
+                        "MDBList import list missing url or user/slug".into(),
+                    ));
+                }
+            }
+            "imdb" => {
+                if let Some(u) = url_override {
+                    u.to_string()
+                } else if let Some(lid) = cfg.get("list_id").and_then(Value::as_str) {
+                    format!("https://www.imdb.com/list/{lid}/export")
+                } else {
+                    return Err(MonarrError::Config(
+                        "IMDb import list missing url or list_id".into(),
+                    ));
+                }
+            }
+            "tmdb" => {
+                if let Some(u) = url_override {
+                    u.to_string()
+                } else {
+                    let api_key = self
+                        .media_cfg()
+                        .tmdb_api_key
+                        .map(|s| s.expose_secret().to_string())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| MonarrError::Config("TMDB API key not configured".into()))?;
+                    let base = self
+                        .media_cfg()
+                        .tmdb_base_url
+                        .unwrap_or_else(|| "https://api.themoviedb.org/3".to_string());
+                    let endpoint = cfg
+                        .get("endpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if default_kind == MediaKind::Tv {
+                            "tv/popular"
+                        } else {
+                            "movie/popular"
+                        });
+                    format!(
+                        "{}/{}?api_key={api_key}",
+                        base.trim_end_matches('/'),
+                        endpoint.trim_start_matches('/')
+                    )
+                }
+            }
+            "trakt" => {
+                if let Some(u) = url_override {
+                    u.to_string()
+                } else {
+                    let endpoint = cfg
+                        .get("endpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if default_kind == MediaKind::Tv {
+                            "shows/trending"
+                        } else {
+                            "movies/trending"
+                        });
+                    format!("https://api.trakt.tv/{}", endpoint.trim_start_matches('/'))
+                }
+            }
+            "plex_watchlist" => url_override
+                .unwrap_or("https://discover.provider.plex.tv/library/sections/watchlist/all")
+                .to_string(),
+            other => {
+                return Err(MonarrError::Config(format!(
+                    "unsupported import list provider '{other}'"
+                )));
+            }
+        };
+
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(15));
+        if list.provider == "trakt" {
+            if let Some(cid) = cfg.get("client_id").and_then(Value::as_str) {
+                req = req
+                    .header("trakt-api-version", "2")
+                    .header("trakt-api-key", cid);
+            }
+        }
+        if list.provider == "plex_watchlist" {
+            if let Some(tok) = self
+                .media_cfg()
+                .plex_token
+                .map(|s| s.expose_secret().to_string())
+                .filter(|s| !s.trim().is_empty())
+            {
+                req = req
+                    .header("X-Plex-Token", tok)
+                    .header("Accept", "application/json");
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| MonarrError::Network(format!("import list fetch failed: {e}")))?;
+        let body = read_bounded_http_bytes(resp, MAX_IMPORT_LIST_BODY_BYTES).await?;
+        parse_import_list_payload(&list.provider, default_kind, &body)
+    }
+
+    pub async fn sync_import_list(
+        &self,
+        list_id: &str,
+        dry_run_override: Option<bool>,
+    ) -> Result<ImportListSyncReport> {
+        let list = self
+            .get_import_list(list_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("import list '{list_id}' not found")))?;
+        let started_at = Utc::now();
+        match self.fetch_import_list_candidates(&list).await {
+            Ok(candidates) => {
+                self.sync_import_list_with_candidates(&list, candidates, dry_run_override)
+                    .await
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                let run = ImportListRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    list_id: list.id.clone(),
+                    status: "error".to_string(),
+                    fetched_count: 0,
+                    added_count: 0,
+                    excluded_count: 0,
+                    error: Some(err_msg.clone()),
+                    started_at,
+                    finished_at: Utc::now(),
+                };
+                let _ = self.record_import_list_run(&run, Some(&err_msg)).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn sync_import_list_with_candidates(
+        &self,
+        list: &ImportListRecord,
+        candidates: Vec<ImportListCandidate>,
+        dry_run_override: Option<bool>,
+    ) -> Result<ImportListSyncReport> {
+        let started_at = Utc::now();
+        let fetched_count = candidates.len();
+        let rows: Vec<ImportListItemRecord> = candidates
+            .iter()
+            .take(MAX_IMPORT_LIST_ITEMS)
+            .map(|c| ImportListItemRecord {
+                list_id: list.id.clone(),
+                scheme: c.scheme.clone(),
+                external_id: c.external_id.clone(),
+                kind: c.kind.as_str().to_string(),
+                title: c.title.clone(),
+                year: c.year,
+                rank: c.rank,
+                fetched_at: started_at,
+            })
+            .collect();
+        let stored_count = self.replace_import_list_items(&list.id, &rows).await?;
+
+        let mut added_count = 0usize;
+        let mut excluded_count = 0usize;
+        let mut skipped_existing = 0usize;
+        let mut searched_count = 0usize;
+        let dry_run = dry_run_override.unwrap_or(false);
+
+        if list.enable_auto_add {
+            let tv_items = self
+                .db
+                .list_catalog_items(Some(MediaKind::Tv))
+                .await
+                .unwrap_or_default();
+            let mv_items = self
+                .db
+                .list_catalog_items(Some(MediaKind::Movie))
+                .await
+                .unwrap_or_default();
+            let mut existing_ext: HashSet<(MediaKind, String)> = HashSet::new();
+            for it in tv_items.iter().chain(mv_items.iter()) {
+                if let Some(ref ext) = it.external_id {
+                    existing_ext.insert((it.kind, ext.to_ascii_lowercase()));
+                    if let Some((_, val)) = ext.split_once(':') {
+                        existing_ext.insert((it.kind, val.to_ascii_lowercase()));
+                    }
+                }
+                for key in ["tvdb_id", "tmdb_id", "imdb_id"] {
+                    if let Some(v) = it.metadata_json.get(key) {
+                        if let Some(n) = v.as_u64() {
+                            existing_ext.insert((it.kind, n.to_string()));
+                        } else if let Some(s) = v.as_str() {
+                            existing_ext.insert((it.kind, s.to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+
+            let policy = self.mutation_policy();
+            for cand in &candidates {
+                if list.kind != "any" && list.kind != cand.kind.as_str() {
+                    continue;
+                }
+                if self
+                    .db
+                    .is_excluded(cand.kind, &cand.external_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    excluded_count += 1;
+                    continue;
+                }
+                let ext_key = format!("{}:{}", cand.scheme, cand.external_id).to_ascii_lowercase();
+                if existing_ext.contains(&(cand.kind, ext_key.clone()))
+                    || existing_ext.contains(&(cand.kind, cand.external_id.to_ascii_lowercase()))
+                {
+                    skipped_existing += 1;
+                    continue;
+                }
+                if dry_run || !policy.allows_kind(cand.kind) {
+                    continue;
+                }
+
+                let base_root = if list.root_path.trim().is_empty() {
+                    self.default_root_for(cand.kind)
+                } else {
+                    PathBuf::from(list.root_path.trim())
+                };
+                let item_id = Uuid::new_v4().to_string();
+                let mut meta = json!({
+                    "root_folder_path": base_root.to_string_lossy(),
+                    "import_list_id": list.id,
+                });
+                if cand.scheme == "tvdb" {
+                    if let Ok(n) = cand.external_id.parse::<u64>() {
+                        meta["tvdb_id"] = json!(n);
+                    }
+                } else if cand.scheme == "tmdb" {
+                    if let Ok(n) = cand.external_id.parse::<u64>() {
+                        meta["tmdb_id"] = json!(n);
+                    }
+                } else if cand.scheme == "imdb" {
+                    meta["imdb_id"] = json!(cand.external_id);
+                }
+
+                let now = Utc::now();
+                let new_item = CatalogItem {
+                    id: item_id.clone(),
+                    kind: cand.kind,
+                    title: cand.title.clone(),
+                    year: cand.year,
+                    external_id: Some(format!("{}:{}", cand.scheme, cand.external_id)),
+                    monitored: !list.monitor_mode.eq_ignore_ascii_case("none"),
+                    quality_profile: list.quality_profile.clone(),
+                    root_path: base_root.join(sanitize_folder_name(&cand.title)),
+                    status: if list.monitor_mode.eq_ignore_ascii_case("none") {
+                        "unmonitored".to_string()
+                    } else {
+                        "wanted".to_string()
+                    },
+                    metadata_json: meta,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.db.upsert_catalog_item(&new_item).await?;
+                let scheme = ExternalIdScheme::parse(&cand.scheme);
+                let _ = self
+                    .db
+                    .upsert_external_id(&ExternalIdRef {
+                        catalog_item_id: item_id.clone(),
+                        scheme,
+                        value: cand.external_id.clone(),
+                    })
+                    .await;
+                if !list.tags.is_empty() {
+                    let _ = self.db.set_item_tags(&item_id, &list.tags).await;
+                }
+                existing_ext.insert((cand.kind, cand.external_id.to_ascii_lowercase()));
+                existing_ext.insert((cand.kind, ext_key));
+                added_count += 1;
+
+                self.events.publish(MonarrEvent::CatalogItemAdded {
+                    catalog_item_id: item_id.clone(),
+                    kind: cand.kind,
+                    title: cand.title.clone(),
+                    external_id: new_item.external_id.clone(),
+                    at: now,
+                });
+
+                if list.search_on_add && searched_count < 5 {
+                    searched_count += 1;
+                    let _ = self
+                        .interactive_search(
+                            &item_id,
+                            InteractiveSearchRequest {
+                                node_id: None,
+                                season: None,
+                                profile: None,
+                                user_invoked: Some(false),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+
+        let run = ImportListRunRecord {
+            id: Uuid::new_v4().to_string(),
+            list_id: list.id.clone(),
+            status: "ok".to_string(),
+            fetched_count,
+            added_count,
+            excluded_count,
+            error: None,
+            started_at,
+            finished_at: Utc::now(),
+        };
+        self.record_import_list_run(&run, None).await?;
+
+        Ok(ImportListSyncReport {
+            list_id: list.id.clone(),
+            list_name: list.name.clone(),
+            status: "ok".to_string(),
+            fetched_count,
+            stored_count,
+            added_count,
+            excluded_count,
+            skipped_existing,
+            searched_count,
+            dry_run,
+            error: None,
+        })
+    }
+
+    pub async fn sync_due_import_lists(&self) -> Result<Vec<ImportListSyncReport>> {
+        let lists = self.list_import_lists(None).await?;
+        let now = Utc::now();
+        let mut reports = Vec::new();
+        for list in lists {
+            if !list.enabled {
+                continue;
+            }
+            let due = match list.last_synced_at {
+                Some(last) => (now - last).num_seconds() >= list.sync_interval_secs.max(300),
+                None => true,
+            };
+            if !due {
+                continue;
+            }
+            match self.sync_import_list(&list.id, None).await {
+                Ok(rep) => reports.push(rep),
+                Err(e) => reports.push(ImportListSyncReport {
+                    list_id: list.id,
+                    list_name: list.name,
+                    status: "error".to_string(),
+                    fetched_count: 0,
+                    stored_count: 0,
+                    added_count: 0,
+                    excluded_count: 0,
+                    skipped_existing: 0,
+                    searched_count: 0,
+                    dry_run: false,
+                    error: Some(e.to_string()),
+                }),
+            }
+        }
+        Ok(reports)
+    }
+
+    pub async fn list_import_exclusions(
+        &self,
+        kind: Option<MediaKind>,
+    ) -> Result<Vec<ImportExclusionRow>> {
+        self.db.list_import_exclusions(kind).await
+    }
+
+    pub async fn add_import_exclusion(
+        &self,
+        kind: MediaKind,
+        external_id: &str,
+        title: &str,
+        year: Option<u16>,
+    ) -> Result<ImportExclusionRow> {
+        let ext = external_id.trim();
+        if ext.is_empty() {
+            return Err(MonarrError::Parse("exclusion external_id cannot be empty".into()));
+        }
+        let row = ImportExclusionRow {
+            id: format!("monarr:ex:{}:{ext}", kind.as_str()),
+            kind,
+            external_id: ext.to_string(),
+            title: title.trim().to_string(),
+            year,
+            created_at: Utc::now(),
+        };
+        self.db.upsert_import_exclusion(&row).await?;
+        Ok(row)
+    }
+
+    pub async fn delete_import_exclusion(&self, id: &str) -> Result<usize> {
+        self.db.delete_import_exclusion(id).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Catalog Delete, File Delete & Option B Shadow Read-Only Gating
+    // -------------------------------------------------------------------------
+
+    fn configured_media_roots(&self, kind: MediaKind) -> Vec<PathBuf> {
+        let cfg = self.media_cfg();
+        let mut roots = vec![
+            self.default_root_for(kind),
+            cfg.tv_root.clone(),
+            cfg.movie_root.clone(),
+            cfg.music_root.clone(),
+            cfg.book_root.clone(),
+        ];
+        roots.extend(self.discovery_roots.iter().cloned());
+        roots.extend(cfg.discovery_roots.iter().cloned());
+        roots
+    }
+
+    pub async fn catalog_delete_preview(&self, item_id: &str) -> Result<CatalogDeletePreview> {
+        let item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let files = self
+            .db
+            .list_media_files(Some(item.id.clone()))
+            .await
+            .unwrap_or_default();
+        let bindings = self
+            .db
+            .list_transfer_bindings_for_item(&item.id)
+            .await
+            .unwrap_or_default();
+        let live_transfers = self.transfers.list_transfers().await.unwrap_or_default();
+
+        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let item_folder = item.root_path.clone();
+        let (nlinks, sidecar_count) = tokio::task::spawn_blocking(move || {
+            let nl: Vec<u64> = paths
+                .into_iter()
+                .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                .collect();
+            let sc = count_folder_sidecars_sync(&item_folder);
+            (nl, sc)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("delete preview fs task failed: {e}")))?;
+
+        let mut preview_files = Vec::with_capacity(files.len());
+        let mut total_bytes = 0u64;
+        let mut reclaimable_bytes = 0u64;
+        let mut protected_file_count = 0usize;
+
+        for (mf, nlink) in files.into_iter().zip(nlinks.into_iter()) {
+            total_bytes = total_bytes.saturating_add(mf.size_bytes);
+            let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+                bindings
+                    .iter()
+                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+            });
+            let verdict = build_safety_verdict(nlink, hnr_locked);
+            if verdict.safe_to_delete_file {
+                reclaimable_bytes = reclaimable_bytes.saturating_add(mf.size_bytes);
+            } else {
+                protected_file_count += 1;
+            }
+            preview_files.push(CatalogDeletePreviewFile {
+                media_file_id: mf.id,
+                path: mf.path.to_string_lossy().to_string(),
+                size_bytes: mf.size_bytes,
+                nlink,
+                hnr_locked,
+                safe_to_delete: verdict.safe_to_delete_file,
+                reasons: verdict.reasons,
+            });
+        }
+
+        let mut linked_transfers = Vec::new();
+        let mut seen_hashes = HashSet::new();
+        for tb in &bindings {
+            let h_low = tb.info_hash.to_ascii_lowercase();
+            if !seen_hashes.insert(h_low.clone()) {
+                continue;
+            }
+            let live = live_transfers
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&h_low));
+            let hnr_locked = tb.hnr_protected || live.is_some_and(|t| t.is_private);
+            let verdict = build_safety_verdict(1, hnr_locked);
+            linked_transfers.push(CatalogDeletePreviewTransfer {
+                info_hash: tb.info_hash.clone(),
+                name: live
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| tb.release_title.clone()),
+                hnr_locked,
+                safe_to_remove: verdict.safe_to_delete_file,
+                reasons: verdict.reasons,
+            });
+        }
+
+        let policy = self.mutation_policy();
+        Ok(CatalogDeletePreview {
+            catalog_item_id: item.id,
+            kind: item.kind,
+            title: item.title,
+            mutations_locked: !policy.allows_kind(item.kind),
+            db_only_allowed: policy.allows_catalog_untrack_only(),
+            files: preview_files,
+            linked_transfers,
+            total_bytes,
+            reclaimable_bytes,
+            folder_path: Some(item.root_path.to_string_lossy().to_string()),
+            sidecar_count,
+            protected_file_count,
+        })
+    }
+
+    pub async fn delete_catalog_item_with_files(
+        &self,
+        item_id: &str,
+        opts: CatalogDeleteOptions,
+    ) -> Result<CatalogDeleteReport> {
+        let item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+
+        let touches_disk_or_transfers =
+            opts.delete_files || opts.delete_empty_folder || opts.remove_transfers;
+        let policy = self.mutation_policy();
+        if !policy.allows_destructive_delete(item.kind, touches_disk_or_transfers) {
+            return Err(MonarrError::Policy(format!(
+                "runtime mutations are locked in config; destructive delete for '{}' refused (DB-only untrack allowed)",
+                item.title
+            )));
+        }
+
+        let roots = self.configured_media_roots(item.kind);
+        let files = self
+            .db
+            .list_media_files(Some(item.id.clone()))
+            .await
+            .unwrap_or_default();
+        let bindings = self
+            .db
+            .list_transfer_bindings_for_item(&item.id)
+            .await
+            .unwrap_or_default();
+
+        let mut transfers_removed = 0usize;
+        let mut transfers_skipped_protected = 0usize;
+        let mut skipped_reasons = Vec::new();
+
+        if opts.remove_transfers {
+            let mut seen = HashSet::new();
+            for tb in &bindings {
+                let h_low = tb.info_hash.to_ascii_lowercase();
+                if !seen.insert(h_low.clone()) {
+                    continue;
+                }
+                if tb.hnr_protected && !opts.force_delete_protected {
+                    transfers_skipped_protected += 1;
+                    skipped_reasons.push(format!(
+                        "transfer {} skipped: private-tracker HnR protection active",
+                        tb.info_hash
+                    ));
+                    continue;
+                }
+                let del_policy = if opts.force_delete_protected {
+                    monarr_core::DeletePolicy::ForceDelete
+                } else {
+                    monarr_core::DeletePolicy::SafeHardlink
+                };
+                match self
+                    .transfers
+                    .control_transfer(
+                        &tb.info_hash,
+                        monarr_core::TransferAction::Remove,
+                        del_policy,
+                    )
+                    .await
+                {
+                    Ok(()) => transfers_removed += 1,
+                    Err(e) => {
+                        transfers_skipped_protected += 1;
+                        skipped_reasons.push(format!("transfer {} removal failed: {e}", tb.info_hash));
+                    }
+                }
+            }
+        }
+
+        let mut files_deleted = 0usize;
+        let mut files_skipped_protected = 0usize;
+        let mut sidecars_deleted = 0usize;
+        let mut deleted_file_ids = Vec::new();
+
+        if opts.delete_files && !files.is_empty() {
+            let file_paths: Vec<PathBuf> = files.iter().map(|mf| mf.path.clone()).collect();
+            let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
+                file_paths
+                    .into_iter()
+                    .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|_| vec![1; files.len()]);
+
+            for (mf, nlink) in files.iter().zip(nlinks.into_iter()) {
+                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+                    bindings
+                        .iter()
+                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+                });
+                let verdict = build_safety_verdict(nlink, hnr_locked);
+                if !verdict.safe_to_delete_file && !opts.force_delete_protected {
+                    files_skipped_protected += 1;
+                    skipped_reasons.extend(verdict.reasons);
+                    continue;
+                }
+                let path_clone = mf.path.clone();
+                let roots_clone = roots.clone();
+                let (removed_file, sc_removed) = tokio::task::spawn_blocking(move || {
+                    if !is_path_strictly_inside_roots(&path_clone, &roots_clone) {
+                        return (false, 0);
+                    }
+                    let sc = cleanup_matching_subtitle_sidecars_sync(&path_clone);
+                    let ok = if path_clone.exists() {
+                        std::fs::remove_file(&path_clone).is_ok()
+                    } else {
+                        true
+                    };
+                    (ok, sc)
+                })
+                .await
+                .unwrap_or((false, 0));
+
+                if removed_file {
+                    let _ = self.db.remove_inode(&mf.path).await;
+                    files_deleted += 1;
+                    sidecars_deleted += sc_removed;
+                    deleted_file_ids.push(mf.id.clone());
+                } else {
+                    files_skipped_protected += 1;
+                    skipped_reasons.push(format!(
+                        "file '{}' refused deletion (outside configured media roots or I/O error)",
+                        mf.path.display()
+                    ));
+                }
+            }
+        }
+
+        let mut folder_deleted = false;
+        if opts.delete_empty_folder {
+            let folder = item.root_path.clone();
+            let roots_clone = roots.clone();
+            let (f_del, sc_del) = tokio::task::spawn_blocking(move || {
+                delete_empty_item_folder_sync(&folder, &roots_clone)
+            })
+            .await
+            .unwrap_or((false, 0));
+            folder_deleted = f_del;
+            sidecars_deleted += sc_del;
+        }
+
+        let exclusion = if opts.add_import_exclusion {
+            let ext_val = item
+                .metadata_json
+                .get("tvdb_id")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v.to_string())
+                .or_else(|| {
+                    item.metadata_json
+                        .get("tmdb_id")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .map(|v| v.to_string())
+                })
+                .or_else(|| item.external_id.clone());
+            ext_val.map(|ext| ImportExclusionRow {
+                id: format!("monarr:ex:{}:{ext}", item.kind.as_str()),
+                kind: item.kind,
+                external_id: ext,
+                title: item.title.trim().to_string(),
+                year: item.year,
+                created_at: Utc::now(),
+            })
+        } else {
+            None
+        };
+        let exclusion_added = exclusion.is_some();
+
+        let item_id_owned = item.id.clone();
+        let kind = item.kind;
+        let all_file_ids: Vec<String> = if deleted_file_ids.is_empty() {
+            files.iter().map(|f| f.id.clone()).collect()
+        } else {
+            deleted_file_ids
+        };
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let now_s = Utc::now().to_rfc3339();
+                if let Some(ref ex) = exclusion {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO import_exclusions
+                            (id, kind, external_id, title, year, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            ex.id,
+                            ex.kind.as_str(),
+                            ex.external_id,
+                            ex.title,
+                            ex.year.map(i64::from),
+                            ex.created_at.to_rfc3339(),
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                if kind == MediaKind::ChannelFeed {
+                    let _ = tx.execute(
+                        "UPDATE youtube_channels SET download_enabled = 0, updated_at = ?2 WHERE catalog_item_id = ?1",
+                        params![item_id_owned, now_s],
+                    );
+                    for fid in &all_file_ids {
+                        let _ = tx.execute(
+                            "UPDATE youtube_videos SET status = 'deleted', media_file_id = NULL, updated_at = ?2 WHERE media_file_id = ?1",
+                            params![fid, now_s],
+                        );
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM compat_id_map WHERE entity_kind = 'item' AND internal_id = ?1",
+                    params![item_id_owned],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM compat_id_map WHERE entity_kind = 'node' AND internal_id IN (SELECT id FROM catalog_nodes WHERE catalog_item_id = ?1)",
+                    params![item_id_owned],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM compat_id_map WHERE entity_kind = 'file' AND internal_id IN (SELECT id FROM media_files WHERE catalog_item_id = ?1)",
+                    params![item_id_owned],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM catalog_items WHERE id = ?1",
+                    params![item_id_owned],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
+
+        self.events.publish(MonarrEvent::CatalogItemDeleted {
+            catalog_item_id: item.id.clone(),
+            kind: item.kind,
+            title: item.title.clone(),
+            deleted_files: files_deleted,
+            added_exclusion: exclusion_added,
+            at: Utc::now(),
+        });
+
+        Ok(CatalogDeleteReport {
+            catalog_item_id: item.id,
+            kind: item.kind,
+            title: item.title,
+            deleted: true,
+            files_deleted,
+            files_skipped_protected,
+            transfers_removed,
+            transfers_skipped_protected,
+            sidecars_deleted,
+            folder_deleted,
+            exclusion_added,
+            skipped_reasons,
+        })
+    }
+
+    pub async fn bulk_delete_catalog_items(
+        &self,
+        item_ids: &[String],
+        opts: CatalogDeleteOptions,
+    ) -> Result<BulkDeleteReport> {
+        if item_ids.len() > MAX_BULK_ITEMS {
+            return Err(MonarrError::Parse(format!(
+                "bulk delete capped at {MAX_BULK_ITEMS} items per request (got {})",
+                item_ids.len()
+            )));
+        }
+        let mut results = Vec::with_capacity(item_ids.len());
+        let mut deleted_count = 0usize;
+        let mut failed_count = 0usize;
+        for id in item_ids {
+            match self.delete_catalog_item_with_files(id, opts.clone()).await {
+                Ok(rep) => {
+                    deleted_count += 1;
+                    results.push(BulkDeleteItemResult {
+                        catalog_item_id: id.clone(),
+                        ok: true,
+                        error: None,
+                        report: Some(rep),
+                    });
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    results.push(BulkDeleteItemResult {
+                        catalog_item_id: id.clone(),
+                        ok: false,
+                        error: Some(e.to_string()),
+                        report: None,
+                    });
+                }
+            }
+        }
+        Ok(BulkDeleteReport {
+            requested: item_ids.len(),
+            deleted_count,
+            failed_count,
+            results,
+        })
+    }
+
+    pub async fn delete_media_file_and_reset_status(
+        &self,
+        item_id: &str,
+        file_id: &str,
+        opts: FileDeleteOptions,
+    ) -> Result<FileDeleteReport> {
+        let mut item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        if !self
+            .mutation_policy()
+            .allows_destructive_delete(item.kind, opts.delete_from_disk)
+        {
+            return Err(MonarrError::Policy(format!(
+                "runtime mutations are locked in config; file delete for '{}' refused",
+                item.title
+            )));
+        }
+        let files = self.db.list_media_files(Some(item.id.clone())).await?;
+        let mf = files
+            .into_iter()
+            .find(|f| f.id == file_id)
+            .ok_or_else(|| MonarrError::NotFound(format!("media file '{file_id}' not found")))?;
+        let old_path_str = mf.path.to_string_lossy().to_string();
+
+        let bindings = self
+            .db
+            .list_transfer_bindings_for_item(&item.id)
+            .await
+            .unwrap_or_default();
+        let mf_path = mf.path.clone();
+        let nlink = tokio::task::spawn_blocking(move || {
+            StorageEngine::inspect_file(&mf_path)
+                .map(|i| i.nlink)
+                .unwrap_or(1)
+        })
+        .await
+        .unwrap_or(1);
+        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+            bindings
+                .iter()
+                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+        });
+        let verdict = build_safety_verdict(nlink, hnr_locked);
+
+        let mut deleted_from_disk = false;
+        let mut superseded = false;
+        let mut sidecars_deleted = 0usize;
+        let mut skipped_protected = false;
+        let mut reasons = verdict.reasons.clone();
+
+        if opts.delete_from_disk {
+            if verdict.safe_to_delete_file || opts.force_delete_protected {
+                let roots = self.configured_media_roots(item.kind);
+                let p = mf.path.clone();
+                let (ok, sc) = tokio::task::spawn_blocking(move || {
+                    if !is_path_strictly_inside_roots(&p, &roots) {
+                        return (false, 0);
+                    }
+                    let sc = cleanup_matching_subtitle_sidecars_sync(&p);
+                    let ok = if p.exists() {
+                        std::fs::remove_file(&p).is_ok()
+                    } else {
+                        true
+                    };
+                    (ok, sc)
+                })
+                .await
+                .unwrap_or((false, 0));
+                if ok {
+                    let _ = self.db.remove_inode(&mf.path).await;
+                    self.db.delete_media_file(&mf.id).await?;
+                    deleted_from_disk = true;
+                    sidecars_deleted = sc;
+                } else {
+                    skipped_protected = true;
+                    reasons.push("file path outside configured media roots".to_string());
+                }
+            } else {
+                self.db.mark_media_file_superseded(&mf.id).await?;
+                superseded = true;
+                skipped_protected = true;
+            }
+        } else {
+            self.db.delete_media_file(&mf.id).await?;
+            superseded = true;
+        }
+
+        // Reconcile episode nodes & item status
+        let now = Utc::now();
+        if item.kind == MediaKind::Tv {
+            let mut nodes = self.db.list_catalog_nodes(&item.id).await.unwrap_or_default();
+            let mut dirty = Vec::new();
+            for n in &mut nodes {
+                if n.node_kind == CatalogNodeKind::Episode
+                    && n.domain_meta.get("episode_file_id").and_then(Value::as_str)
+                        == Some(mf.id.as_str())
+                {
+                    if let Some(obj) = n.domain_meta.as_object_mut() {
+                        obj.remove("episode_file_id");
+                    }
+                    n.cutoff_met = false;
+                    n.status = if n.monitored {
+                        NodeStatus::Wanted
+                    } else {
+                        NodeStatus::Unmonitored
+                    };
+                    n.updated_at = now;
+                    dirty.push(n.clone());
+                }
+            }
+            if !dirty.is_empty() {
+                let _ = self.db.upsert_catalog_nodes_batch(&dirty).await;
+            }
+            let next_status = {
+                #[cfg(feature = "tv")]
+                {
+                    SonarrDomain::compute_tv_item_status(&nodes, item.monitored, now).to_string()
+                }
+                #[cfg(not(feature = "tv"))]
+                {
+                    if nodes.iter().any(|n| n.status == NodeStatus::Available) {
+                        "partial".to_string()
+                    } else if item.monitored {
+                        "wanted".to_string()
+                    } else {
+                        "unmonitored".to_string()
+                    }
+                }
+            };
+            if item.status != next_status {
+                item.status = next_status;
+                item.updated_at = now;
+                let _ = self.db.upsert_catalog_item(&item).await;
+            }
+        } else {
+            let remaining = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
+            if remaining.is_empty() {
+                let next_status = if item.monitored {
+                    "wanted".to_string()
+                } else {
+                    "unmonitored".to_string()
+                };
+                if item.status != next_status {
+                    item.status = next_status;
+                    item.updated_at = now;
+                    let _ = self.db.upsert_catalog_item(&item).await;
+                }
+            }
+        }
+
+        if deleted_from_disk || superseded {
+            self.events.publish(MonarrEvent::MediaFileDeleted {
+                catalog_item_id: item.id.clone(),
+                media_file_id: mf.id.clone(),
+                old_path: old_path_str,
+                replaced_by_upgrade: false,
+                at: now,
+            });
+        }
+
+        Ok(FileDeleteReport {
+            catalog_item_id: item.id,
+            media_file_id: mf.id,
+            deleted_from_disk,
+            superseded,
+            sidecars_deleted,
+            skipped_protected,
+            reasons,
+            item_status_after: item.status,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // A-Z Wall Projection & Delay/Release/Quality/CF Profile CRUD Helpers
+    // -------------------------------------------------------------------------
+
+    pub async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Vec<CatalogWallItem>> {
+        let items = self.db.list_catalog_items(Some(kind)).await?;
+        let tags_map = self.db.list_all_item_tags().await.unwrap_or_default();
+        let nodes = self
+            .db
+            .list_catalog_nodes_for_kind(kind)
+            .await
+            .unwrap_or_default();
+        let mut ep_counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for n in nodes {
+            if n.node_kind == CatalogNodeKind::Episode {
+                let e = ep_counts.entry(n.catalog_item_id).or_insert((0, 0));
+                e.1 += 1;
+                if n.status == NodeStatus::Available {
+                    e.0 += 1;
+                }
+            }
+        }
+        let mut wall: Vec<CatalogWallItem> = items
+            .into_iter()
+            .map(|it| {
+                let sort_title = strip_sort_article(&it.title);
+                let alpha_bucket = alpha_bucket_for_sort_title(&sort_title);
+                let poster_url = it
+                    .metadata_json
+                    .get("poster_url")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let (avail, total) = ep_counts.get(&it.id).copied().unwrap_or((0, 0));
+                CatalogWallItem {
+                    id: it.id.clone(),
+                    kind: it.kind,
+                    title: it.title,
+                    sort_title,
+                    alpha_bucket,
+                    year: it.year,
+                    status: it.status,
+                    monitored: it.monitored,
+                    poster_url,
+                    quality_profile: it.quality_profile,
+                    tags: tags_map.get(&it.id).cloned().unwrap_or_default(),
+                    episode_file_count: avail,
+                    total_episode_count: total,
+                    media_info_badges: Vec::new(),
+                }
+            })
+            .collect();
+        wall.sort_by(|a, b| {
+            a.sort_title
+                .to_ascii_lowercase()
+                .cmp(&b.sort_title.to_ascii_lowercase())
+                .then_with(|| a.year.cmp(&b.year))
+        });
+        Ok(wall)
+    }
+
+    pub async fn upsert_delay_profile_record(
+        &self,
+        row: &DelayProfileRow,
+    ) -> Result<DelayProfileRow> {
+        self.ensure_domain_mutation_allowed(row.kind, "upsert_delay_profile")?;
+        self.db.upsert_delay_profile(row).await?;
+        Ok(row.clone())
+    }
+
+    pub async fn delete_delay_profile_record(&self, id: &str) -> Result<usize> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_delay_profile")?;
+        let pid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute("DELETE FROM delay_profiles WHERE id = ?1", params![pid])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    pub async fn upsert_release_profile_record(
+        &self,
+        row: &ReleaseProfileRow,
+    ) -> Result<ReleaseProfileRow> {
+        self.ensure_domain_mutation_allowed(row.kind, "upsert_release_profile")?;
+        self.db.upsert_release_profile(row).await?;
+        Ok(row.clone())
+    }
+
+    pub async fn delete_release_profile_record(&self, id: &str) -> Result<usize> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_release_profile")?;
+        let pid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute("DELETE FROM release_profiles WHERE id = ?1", params![pid])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    pub async fn delete_quality_profile_record(&self, id: &str) -> Result<usize> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_quality_profile")?;
+        let pid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute("DELETE FROM quality_profiles WHERE id = ?1", params![pid])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    pub async fn delete_custom_format_record(&self, id: &str) -> Result<usize> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_custom_format")?;
+        let cid = id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute("DELETE FROM custom_formats WHERE id = ?1", params![cid])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+}
+
+#[cfg(feature = "tv")]
+impl MediaManager {
+    pub async fn update_tv_series(
+        &self,
+        item_id: &str,
+        patch: TvSeriesEditPatch,
+    ) -> Result<CatalogItem> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "update_tv_series")?;
+        let mut item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("series '{item_id}' not found")))?;
+        if item.kind != MediaKind::Tv {
+            return Err(MonarrError::Config(format!(
+                "catalog item '{item_id}' is {}, not tv",
+                item.kind.as_str()
+            )));
+        }
+
+        if let Some(mon) = patch.monitored {
+            item.monitored = mon;
+        }
+        if let Some(ref qp) = patch.quality_profile {
+            let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
+            let resolved = profiles
+                .iter()
+                .find(|p| p.id == *qp || p.name.eq_ignore_ascii_case(qp))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| qp.trim().to_string());
+            if !resolved.is_empty() {
+                item.quality_profile = resolved;
+            }
+        }
+        if let Some(ref rp) = patch.root_path {
+            let trimmed = rp.trim();
+            if !trimmed.is_empty() {
+                let target_root = PathBuf::from(trimmed);
+                let target_item_path =
+                    target_root.join(sanitize_folder_name(&item.title));
+                self.validate_compat_media_paths(MediaKind::Tv, &target_root, &target_item_path)
+                    .await?;
+                if !item.metadata_json.is_object() {
+                    item.metadata_json = json!({});
+                }
+                if let Some(obj) = item.metadata_json.as_object_mut() {
+                    obj.insert("root_folder_path".to_string(), json!(trimmed));
+                }
+                item.root_path = target_item_path;
+            }
+        }
+        if !item.metadata_json.is_object() {
+            item.metadata_json = json!({});
+        }
+        if let Some(obj) = item.metadata_json.as_object_mut() {
+            if let Some(ref st) = patch.series_type {
+                let norm = match SeriesType::parse(st) {
+                    SeriesType::Daily => "daily",
+                    SeriesType::Anime => "anime",
+                    SeriesType::Standard => "standard",
+                };
+                obj.insert("series_type".to_string(), json!(norm));
+            }
+            if let Some(sf) = patch.season_folder {
+                obj.insert("season_folder".to_string(), json!(sf));
+            }
+            if let Some(usn) = patch.use_scene_numbering {
+                obj.insert("use_scene_numbering".to_string(), json!(usn));
+            }
+            if let Some(ref mni) = patch.monitor_new_items {
+                let norm = if mni.trim().eq_ignore_ascii_case("none") {
+                    "none"
+                } else {
+                    "all"
+                };
+                obj.insert("monitor_new_items".to_string(), json!(norm));
+            }
+            if let Some(ms) = patch.monitor_specials {
+                obj.insert("monitor_specials".to_string(), json!(ms));
+            }
+        }
+
+        item.updated_at = Utc::now();
+        self.db.upsert_catalog_item(&item).await?;
+        if let Some(ref tags) = patch.tags {
+            self.db.set_item_tags(&item.id, tags).await?;
+        }
+        Ok(item)
+    }
+
+    pub async fn bulk_edit_tv_series(&self, req: TvBulkEditRequest) -> Result<BulkEditReport> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "bulk_edit_tv_series")?;
+        if req.item_ids.len() > MAX_BULK_ITEMS {
+            return Err(MonarrError::Parse(format!(
+                "bulk edit capped at {MAX_BULK_ITEMS} items per request"
+            )));
+        }
+        let mut updated_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut errors = BTreeMap::new();
+        for id in &req.item_ids {
+            let mut tags_next = None;
+            if !req.add_tags.is_empty() || !req.remove_tags.is_empty() {
+                let mut current = self.db.list_item_tags(id).await.unwrap_or_default();
+                for t in &req.add_tags {
+                    if !current.iter().any(|c| c.eq_ignore_ascii_case(t)) {
+                        current.push(t.clone());
+                    }
+                }
+                current.retain(|c| !req.remove_tags.iter().any(|r| r.eq_ignore_ascii_case(c)));
+                tags_next = Some(current);
+            }
+            let patch = TvSeriesEditPatch {
+                monitored: req.monitored,
+                quality_profile: req.quality_profile.clone(),
+                root_path: req.root_path.clone(),
+                tags: tags_next,
+                series_type: req.series_type.clone(),
+                season_folder: req.season_folder,
+                ..Default::default()
+            };
+            match self.update_tv_series(id, patch).await {
+                Ok(_) => updated_count += 1,
+                Err(e) => {
+                    failed_count += 1;
+                    errors.insert(id.clone(), e.to_string());
+                }
+            }
+        }
+        Ok(BulkEditReport {
+            requested: req.item_ids.len(),
+            updated_count,
+            failed_count,
+            errors,
+        })
+    }
+
+    pub async fn set_tv_season_monitored(
+        &self,
+        item_id: &str,
+        season_number: i32,
+        monitored: bool,
+    ) -> Result<Value> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "set_tv_season_monitored")?;
+        let item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("series '{item_id}' not found")))?;
+        let mut nodes = self.db.list_catalog_nodes(&item.id).await?;
+        let now = Utc::now();
+        let mut updated_nodes = Vec::new();
+        for mut n in nodes.drain(..) {
+            if n.index_number == Some(season_number) {
+                n.monitored = monitored;
+                if !monitored && n.status == NodeStatus::Wanted {
+                    n.status = NodeStatus::Unmonitored;
+                } else if monitored && n.status == NodeStatus::Unmonitored {
+                    n.status = NodeStatus::Wanted;
+                }
+                n.updated_at = now;
+                updated_nodes.push(n);
+            }
+        }
+        if !updated_nodes.is_empty() {
+            self.db.upsert_catalog_nodes_batch(&updated_nodes).await?;
+        }
+        Ok(json!({
+            "item_id": item_id,
+            "season_number": season_number,
+            "monitored": monitored,
+            "nodes_updated": updated_nodes.len(),
+        }))
+    }
+
+    /// Season-scoped TV provisioning contract consumed by `seerr-planner` (`RequestCatalogProvisioner`).
+    /// Additively monitors requested seasons without unmonitoring already-monitored seasons.
+    pub async fn provision_tv_request(
+        &self,
+        req: ProvisionTvRequest,
+    ) -> Result<ProvisionTvResult> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "provision_tv_request")?;
+        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        let existing = items.into_iter().find(|it| {
+            req.tvdb_id
+                .is_some_and(|tid| it.metadata_json.get("tvdb_id").and_then(Value::as_u64) == Some(tid))
+                || req
+                    .tmdb_id
+                    .is_some_and(|tid| it.metadata_json.get("tmdb_id").and_then(Value::as_u64) == Some(tid))
+                || (!req.title.trim().is_empty() && it.title.eq_ignore_ascii_case(req.title.trim()))
+        });
+
+        let (item, created) = if let Some(mut it) = existing {
+            if !it.monitored {
+                it.monitored = true;
+                it.updated_at = Utc::now();
+                self.db.upsert_catalog_item(&it).await?;
+            }
+            (it, false)
+        } else {
+            let root = req
+                .root_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.default_root_for(MediaKind::Tv));
+            let now = Utc::now();
+            let id = req
+                .tvdb_id
+                .map(|tid| format!("sonarr:{tid}"))
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let new_item = CatalogItem {
+                id: id.clone(),
+                kind: MediaKind::Tv,
+                title: req.title.trim().to_string(),
+                year: req.year,
+                external_id: req.tvdb_id.map(|tid| format!("tvdb:{tid}")),
+                monitored: true,
+                quality_profile: req
+                    .quality_profile
+                    .clone()
+                    .unwrap_or_else(|| "HD-1080p".to_string()),
+                root_path: root.join(sanitize_folder_name(&req.title)),
+                status: "wanted".to_string(),
+                metadata_json: json!({
+                    "tvdb_id": req.tvdb_id,
+                    "tmdb_id": req.tmdb_id,
+                    "imdb_id": req.imdb_id,
+                    "root_folder_path": root.to_string_lossy(),
+                }),
+                created_at: now,
+                updated_at: now,
+            };
+            self.db.upsert_catalog_item(&new_item).await?;
+            if let Some(tid) = req.tvdb_id {
+                let _ = self
+                    .db
+                    .upsert_external_id(&ExternalIdRef {
+                        catalog_item_id: id.clone(),
+                        scheme: ExternalIdScheme::Tvdb,
+                        value: tid.to_string(),
+                    })
+                    .await;
+            }
+            if let Some(tid) = req.tmdb_id {
+                let _ = self
+                    .db
+                    .upsert_external_id(&ExternalIdRef {
+                        catalog_item_id: id.clone(),
+                        scheme: ExternalIdScheme::Tmdb,
+                        value: tid.to_string(),
+                    })
+                    .await;
+            }
+            let _ = self.refresh_single_tv_show_tvmaze(&new_item).await;
+            (new_item, true)
+        };
+
+        let mut nodes = self.db.list_catalog_nodes(&item.id).await?;
+        let requested_set: HashSet<i32> = req.seasons.iter().copied().collect();
+        let now = Utc::now();
+        let mut dirty = Vec::new();
+        for n in &mut nodes {
+            if n.index_number.is_some_and(|s| requested_set.contains(&s)) && !n.monitored {
+                n.monitored = true;
+                if n.status == NodeStatus::Unmonitored {
+                    n.status = NodeStatus::Wanted;
+                }
+                n.updated_at = now;
+                dirty.push(n.clone());
+            }
+        }
+        if !dirty.is_empty() {
+            self.db.upsert_catalog_nodes_batch(&dirty).await?;
+        }
+
+        let mut immediate_searched_seasons = Vec::new();
+        let mut queued_for_hunt_seasons = Vec::new();
+        let mut grabbed_count = 0usize;
+        if req.search_now {
+            for (idx, &s) in req.seasons.iter().enumerate() {
+                if idx < 3 {
+                    immediate_searched_seasons.push(s);
+                    let s_node_id = nodes
+                        .iter()
+                        .find(|n| {
+                            matches!(
+                                n.node_kind,
+                                CatalogNodeKind::Season | CatalogNodeKind::Special
+                            ) && n.index_number == Some(s)
+                        })
+                        .map(|n| n.id.clone());
+                    if let Ok(res) = self.sonarr_compat_search_item(&item.id, s_node_id).await {
+                        if res.get("grabbed").and_then(Value::as_bool) == Some(true) {
+                            grabbed_count += 1;
+                        }
+                    }
+                } else {
+                    queued_for_hunt_seasons.push(s);
+                }
+            }
+        }
+
+        Ok(ProvisionTvResult {
+            catalog_item_id: item.id,
+            created,
+            monitored_seasons: req.seasons,
+            immediate_searched_seasons,
+            queued_for_hunt_seasons,
+            grabbed_count,
+        })
+    }
+
+    /// Bounded backlog hunter executing real `SonarrDomain::build_sonarr_search_queries`
+    /// with `IndexerSearchIntent::BacklogHunt` (protecting BTN's interactive reserve) and
+    /// grouping `>=3` missing episodes in a season into a single season-pack hunt.
+    pub async fn run_tv_backlog_hunt(
+        &self,
+        batch_limit: usize,
+        dry_run_override: Option<bool>,
+    ) -> Result<TvBacklogHuntReport> {
+        static HUNT_COOLDOWNS: OnceLock<Mutex<HashMap<String, DateTime<Utc>>>> = OnceLock::new();
+        let dry_run = dry_run_override.unwrap_or_else(|| self.media_cfg().tv_automation_dry_run);
+        if !dry_run {
+            self.ensure_domain_mutation_allowed(MediaKind::Tv, "run_tv_backlog_hunt")?;
+        }
+
+        let now = Utc::now();
+        let eff_limit = batch_limit.clamp(1, 50);
+        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        let canary_ids = self.media_cfg().tv_canary_item_ids;
+        let canary_only = !canary_ids.is_empty();
+
+        let all_scene = self.db.list_scene_mappings(None).await.unwrap_or_default();
+        let blocklist_rows = self
+            .db
+            .list_blocklist_entries(None)
+            .await
+            .unwrap_or_default();
+        let all_bindings = self
+            .db
+            .list_all_transfer_bindings()
+            .await
+            .unwrap_or_default();
+        let mut bl_hashes = HashSet::new();
+        let mut bl_titles = HashSet::new();
+        for b in &blocklist_rows {
+            if let Some(ref ih) = b.info_hash {
+                bl_hashes.insert(ih.to_ascii_lowercase());
+            }
+            bl_titles.insert(b.source_title.clone());
+        }
+        for tb in &all_bindings {
+            if tb.blocklisted {
+                bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
+                bl_titles.insert(tb.release_title.clone());
+            }
+        }
+        let custom_formats = self.load_custom_formats_for(MediaKind::Tv).await;
+        let delay_profiles = self.load_delay_profiles_for(MediaKind::Tv).await;
+        let release_profiles = self.load_release_profiles_for(MediaKind::Tv).await;
+
+        let mut targets_considered = 0usize;
+        let mut searched_count = 0usize;
+        let mut grabbed_count = 0usize;
+        let mut skipped_cooldown = 0usize;
+        let mut errors = BTreeMap::new();
+
+        for item in items.into_iter().filter(|i| {
+            i.monitored && (!canary_only || canary_ids.contains(&i.id))
+        }) {
+            if searched_count >= eff_limit {
+                break;
+            }
+            let nodes = self.db.list_catalog_nodes(&item.id).await.unwrap_or_default();
+            let hunt_targets = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
+            if hunt_targets.is_empty() {
+                continue;
+            }
+            let ids = self.db.list_external_ids(&item.id).await.unwrap_or_default();
+            let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
+            let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
+            let profile = self
+                .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
+                .await;
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
+            let file_details = self
+                .db
+                .list_media_file_details_for_item(&item.id)
+                .await
+                .unwrap_or_default();
+            let (existing_by_node, queue_by_node) =
+                Self::build_tv_item_snapshots(&item.id, &files, &file_details, &all_bindings);
+
+            for target in hunt_targets {
+                if searched_count >= eff_limit {
+                    break;
+                }
+                targets_considered += 1;
+                let (cooldown_key, target_node_ref) = match &target {
+                    TvHuntTarget::SeasonPack {
+                        season_number,
+                        season_node_id,
+                        ..
+                    } => (
+                        format!("{}:s{season_number:02}", item.id),
+                        season_node_id
+                            .as_ref()
+                            .and_then(|nid| nodes.iter().find(|n| &n.id == nid)),
+                    ),
+                    TvHuntTarget::Episode { node_id, .. } => (
+                        node_id.clone(),
+                        nodes.iter().find(|n| &n.id == node_id),
+                    ),
+                };
+
+                {
+                    let map = HUNT_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()));
+                    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|_, ts| (now - *ts) < ChronoDuration::hours(24));
+                    if guard.contains_key(&cooldown_key) {
+                        skipped_cooldown += 1;
+                        continue;
+                    }
+                    if guard.len() >= 2048 {
+                        if let Some(oldest_k) =
+                            guard.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+                        {
+                            guard.remove(&oldest_k);
+                        }
+                    }
+                    guard.insert(cooldown_key.clone(), now);
+                }
+
+                let queries =
+                    SonarrDomain::build_sonarr_search_queries(&item, target_node_ref, &ids, &all_scene);
+                let mut candidates = Vec::new();
+                for q in &queries {
+                    let rep = self
+                        .indexers
+                        .search_with_intent(q, IndexerSearchIntent::BacklogHunt)
+                        .await;
+                    candidates.extend(rep.results);
+                    if !candidates.is_empty() {
+                        break;
+                    }
+                }
+                searched_count += 1;
+
+                let decisions = SonarrDomain::evaluate_sonarr_candidates(
+                    &item,
+                    &nodes,
+                    target_node_ref,
+                    &candidates,
+                    &profile,
+                    &custom_formats,
+                    &delay_profile,
+                    &release_profiles,
+                    &all_scene,
+                    &item_tags,
+                    &bl_hashes,
+                    &bl_titles,
+                    &existing_by_node,
+                    &queue_by_node,
+                    false,
+                );
+                if let Some(best) = decisions.into_iter().find(|d| d.decision.approved) {
+                    if !dry_run {
+                        let legacy_profile = self.resolve_profile(&item.quality_profile).await;
+                        let mut eval =
+                            monarr_scoring::evaluate_release(&best.candidate.title, &legacy_profile);
+                        eval.custom_format_score = best.decision.custom_format_score;
+                        match self
+                            .grab_candidate_for_item(
+                                &item.id,
+                                best.target_node_ids,
+                                &best.candidate,
+                                &eval,
+                                Some(self.media_cfg().tv_download_category),
+                            )
+                            .await
+                        {
+                            Ok(_) => grabbed_count += 1,
+                            Err(e) => {
+                                errors.insert(cooldown_key, e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(TvBacklogHuntReport {
+            dry_run,
+            targets_considered,
+            searched_count,
+            grabbed_count,
+            skipped_cooldown,
+            errors,
+        })
+    }
+
+    /// Handle `MonarrEvent::TransferFailed` for TV items: blocklist the failed release
+    /// and run at most 2 bounded replacement searches per `(catalog_item_id, node_id)` per 24h.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_tv_transfer_failed(
+        &self,
+        info_hash: &str,
+        catalog_item_id: Option<&str>,
+        node_ids: &[String],
+        release_title: &str,
+        reason: &str,
+        should_blocklist: bool,
+        already_blocklisted: bool,
+        auto_retry: bool,
+    ) -> Result<Value> {
+        let mut blocklisted_now = false;
+        if should_blocklist && !already_blocklisted {
+            let entry = BlocklistEntryRow {
+                id: Uuid::new_v4().to_string(),
+                catalog_item_id: catalog_item_id.map(ToOwned::to_owned),
+                node_ids: node_ids.to_vec(),
+                source_title: release_title.to_string(),
+                info_hash: Some(info_hash.to_ascii_lowercase()),
+                protocol: "torrent".to_string(),
+                indexer: None,
+                quality_json: json!({}),
+                languages_json: json!([]),
+                message: Some(reason.to_string()),
+                created_at: Utc::now(),
+            };
+            let _ = self.db.insert_blocklist_entry(&entry).await;
+            let _ = self
+                .db
+                .mark_transfer_binding_blocklisted(info_hash, reason)
+                .await;
+            blocklisted_now = true;
+        }
+
+        let mut retried_nodes = 0usize;
+        let mut skipped_cap = 0usize;
+        let mut grabbed = 0usize;
+
+        if auto_retry && self.mutation_policy().allows_kind(MediaKind::Tv) {
+            if let Some(cid) = catalog_item_id {
+                let target_nodes: Vec<String> = if node_ids.is_empty() {
+                    self.db
+                        .list_catalog_nodes(cid)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| {
+                            n.node_kind == CatalogNodeKind::Episode
+                                && n.monitored
+                                && n.status != NodeStatus::Available
+                        })
+                        .take(1)
+                        .map(|n| n.id)
+                        .collect()
+                } else {
+                    node_ids.to_vec()
+                };
+
+                let now = Utc::now();
+                for nid in target_nodes {
+                    let allowed = {
+                        let tracker = TV_FAILED_RETRY_TRACKER
+                            .get_or_init(|| Mutex::new(HashMap::new()));
+                        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|_, times| {
+                            times.retain(|t| (now - *t) < ChronoDuration::hours(24));
+                            !times.is_empty()
+                        });
+                        if guard.len() >= 1024 {
+                            if let Some(k) = guard.keys().next().cloned() {
+                                guard.remove(&k);
+                            }
+                        }
+                        let times = guard
+                            .entry((cid.to_string(), nid.clone()))
+                            .or_default();
+                        if times.len() >= 2 {
+                            false
+                        } else {
+                            times.push(now);
+                            true
+                        }
+                    };
+                    if !allowed {
+                        skipped_cap += 1;
+                        continue;
+                    }
+                    retried_nodes += 1;
+                    if let Ok(res) = self.sonarr_compat_search_item(cid, Some(nid)).await {
+                        if res.get("grabbed").and_then(Value::as_bool) == Some(true) {
+                            grabbed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "info_hash": info_hash,
+            "blocklisted_now": blocklisted_now,
+            "retried_nodes": retried_nodes,
+            "skipped_cap": skipped_cap,
+            "grabbed": grabbed,
+        }))
+    }
 }
 
 #[cfg(all(test, feature = "tv"))]
@@ -4599,5 +9188,620 @@ mod tests {
         assert_eq!(wanted_p2["pageSize"], 2);
         assert_eq!(wanted_p2["totalRecords"], 3);
         assert_eq!(wanted_p2["records"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn import_lists_honor_import_exclusions_and_auto_add_false_and_caps() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        // Provider payload parsing across Trakt/TMDB/MDBList/Plex/RSS/IMDb
+        let trakt = br#"[{"show":{"title":"The Bear","year":2022,"ids":{"tvdb":403294,"imdb":"tt14452776"}}}]"#;
+        let parsed_trakt = parse_import_list_payload("trakt", MediaKind::Tv, trakt).unwrap();
+        assert_eq!(parsed_trakt.len(), 1);
+        assert_eq!(parsed_trakt[0].scheme, "tvdb");
+        assert_eq!(parsed_trakt[0].external_id, "403294");
+
+        let plex = br#"{"MediaContainer":{"Metadata":[{"title":"Andor","year":2022,"type":"show","Guid":[{"id":"tvdb://399999"}]}]}}"#;
+        let parsed_plex = parse_import_list_payload("plex_watchlist", MediaKind::Tv, plex).unwrap();
+        assert_eq!(parsed_plex[0].external_id, "399999");
+
+        // Upsert import list with enable_auto_add = false (Kometa chart-only mode)
+        let chart_list = mgr
+            .upsert_import_list(ImportListUpsertRequest {
+                id: Some("chart-1".into()),
+                name: "Trending Chart".into(),
+                kind: "tv".into(),
+                provider: "trakt".into(),
+                enabled: true,
+                enable_auto_add: false,
+                search_on_add: false,
+                monitor_mode: "all".into(),
+                quality_profile: "HD-1080p".into(),
+                root_path: tv_root.to_string_lossy().to_string(),
+                tags: vec!["chart".into()],
+                config_json: json!({}),
+                vault_secret_key: None,
+                sync_interval_secs: Some(3600),
+            })
+            .await
+            .unwrap();
+        let rep_chart = mgr
+            .sync_import_list_with_candidates(&chart_list, parsed_trakt.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(rep_chart.stored_count, 1);
+        assert_eq!(rep_chart.added_count, 0);
+        assert!(mgr.list_items(Some(MediaKind::Tv)).await.unwrap().is_empty());
+        assert_eq!(
+            mgr.list_import_list_items("chart-1").await.unwrap().len(),
+            1
+        );
+
+        // Exclusion blocks auto-add while non-excluded candidate is added
+        mgr.add_import_exclusion(MediaKind::Tv, "399999", "Andor", Some(2022))
+            .await
+            .unwrap();
+        let auto_list = mgr
+            .upsert_import_list(ImportListUpsertRequest {
+                id: Some("auto-1".into()),
+                name: "Auto List".into(),
+                kind: "tv".into(),
+                provider: "trakt".into(),
+                enabled: true,
+                enable_auto_add: true,
+                search_on_add: false,
+                monitor_mode: "all".into(),
+                quality_profile: "HD-1080p".into(),
+                root_path: tv_root.to_string_lossy().to_string(),
+                tags: vec!["auto".into()],
+                config_json: json!({}),
+                vault_secret_key: None,
+                sync_interval_secs: Some(3600),
+            })
+            .await
+            .unwrap();
+        let combined = vec![parsed_plex[0].clone(), parsed_trakt[0].clone()];
+        let rep_auto = mgr
+            .sync_import_list_with_candidates(&auto_list, combined, None)
+            .await
+            .unwrap();
+        assert_eq!(rep_auto.excluded_count, 1);
+        assert_eq!(rep_auto.added_count, 1);
+        let tv_items = mgr.list_items(Some(MediaKind::Tv)).await.unwrap();
+        assert_eq!(tv_items.len(), 1);
+        assert_eq!(tv_items[0].title, "The Bear");
+
+        // Verify <= 100 run history pruning & delete
+        for i in 0..105 {
+            let run = ImportListRunRecord {
+                id: format!("run-{i:03}"),
+                list_id: "auto-1".into(),
+                status: "ok".into(),
+                fetched_count: 1,
+                added_count: 0,
+                excluded_count: 0,
+                error: None,
+                started_at: Utc::now() + Duration::seconds(i),
+                finished_at: Utc::now() + Duration::seconds(i),
+            };
+            mgr.record_import_list_run(&run, None).await.unwrap();
+        }
+        let runs = mgr.list_import_list_runs(None, 200).await.unwrap();
+        assert_eq!(runs.len(), MAX_IMPORT_LIST_RUNS);
+        assert!(mgr.delete_import_list("chart-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mediainfo_cache_and_ffprobe_parser_and_fingerprint_invalidation() {
+        let ffprobe_sample = br#"{
+            "format": { "format_name": "matroska,webm", "duration": "3245.5" },
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video", "codec_name": "hevc",
+                    "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+                    "avg_frame_rate": "24000/1001", "bit_rate": "18000000",
+                    "color_transfer": "smpte2084", "color_primaries": "bt2020",
+                    "side_data_list": [{ "side_data_type": "DOVI configuration record" }]
+                },
+                {
+                    "index": 1, "codec_type": "audio", "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Dolby Atmos", "channels": 8,
+                    "channel_layout": "7.1", "sample_rate": "48000",
+                    "disposition": { "default": 1 },
+                    "tags": { "language": "eng", "title": "TrueHD Atmos 7.1" }
+                },
+                {
+                    "index": 2, "codec_type": "subtitle", "codec_name": "subrip",
+                    "disposition": { "default": 0, "forced": 0, "hearing_impaired": 1 },
+                    "tags": { "language": "eng", "title": "English SDH" }
+                }
+            ]
+        }"#;
+        let parsed = parse_ffprobe_json(ffprobe_sample).unwrap();
+        assert_eq!(parsed.container.as_deref(), Some("matroska"));
+        assert_eq!(parsed.video_codec.as_deref(), Some("x265"));
+        assert_eq!(parsed.video_bit_depth, Some(10));
+        assert_eq!(parsed.video_dynamic_range.as_deref(), Some("HDR"));
+        assert_eq!(parsed.video_dynamic_range_type.as_deref(), Some("DV HDR10"));
+        assert_eq!(parsed.audio_codec.as_deref(), Some("TRUEHD"));
+        assert_eq!(parsed.audio_channels.as_deref(), Some("7.1"));
+        assert!(parsed.audio_atmos);
+        assert_eq!(parsed.subtitle_languages, vec!["eng".to_string()]);
+        assert!(parsed.subtitle_tracks[0].hearing_impaired);
+
+        // Cache hit & invalidation on DB + header fallback
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mkv_path = dir.path().join("sample.mkv");
+        let mut mkv_bytes = vec![0x1A, 0x45, 0xDF, 0xA3];
+        mkv_bytes.extend_from_slice(b"V_MPEGH/ISO/HEVC_A_EAC3");
+        std::fs::write(&mkv_path, &mkv_bytes).unwrap();
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: dir.path().to_path_buf(),
+                ffprobe_bin: "monarr-nonexistent-ffprobe-binary".into(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-mi".into(),
+            kind: MediaKind::Tv,
+            title: "ProbeShow".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: dir.path().join("ProbeShow"),
+            status: "wanted".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-mi-1".into(),
+            catalog_item_id: "tv-mi".into(),
+            path: mkv_path.clone(),
+            size_bytes: mkv_bytes.len() as u64,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        assert_eq!(mgr.list_unprobed_media_files(10).await.unwrap().len(), 1);
+
+        let probed = mgr
+            .probe_and_cache_mediainfo("mf-mi-1", "tv-mi", MediaKind::Tv, &mkv_path, None)
+            .await
+            .unwrap();
+        assert_eq!(probed.probe_source, "container_header");
+        assert_eq!(probed.video_codec.as_deref(), Some("x265"));
+        assert_eq!(probed.audio_codec.as_deref(), Some("EAC3"));
+        assert!(mgr.list_unprobed_media_files(10).await.unwrap().is_empty());
+
+        // Cached summary returned via load_mediainfo_map_for_item and episodefile compat JSON
+        let ef_json = mgr.sonarr_compat_episode_files(None, None).await.unwrap();
+        assert_eq!(ef_json[0]["mediaInfo"]["videoCodec"], "x265");
+
+        // Changing file size invalidates fingerprint and triggers re-probe
+        let mut updated_bytes = mkv_bytes.clone();
+        updated_bytes.extend_from_slice(b"_extra_bytes");
+        std::fs::write(&mkv_path, &updated_bytes).unwrap();
+        let fp_new = compute_path_mediainfo_fingerprint(&mkv_path).unwrap();
+        let (_, _, fp_old) = mgr
+            .get_media_file_mediainfo("mf-mi-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(fp_old.as_deref(), Some(fp_new.as_str()));
+        let reprobed = mgr
+            .probe_and_cache_mediainfo("mf-mi-1", "tv-mi", MediaKind::Tv, &mkv_path, None)
+            .await
+            .unwrap();
+        assert_eq!(reprobed.probe_source, "container_header");
+    }
+
+    #[tokio::test]
+    async fn unified_delete_option_b_shadow_read_only_and_status_reset() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tv_root = dir.path().join("tv");
+        let movie_root = dir.path().join("movies");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&movie_root).unwrap();
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events.clone(),
+        );
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: false,
+            allow_movies_in_shadow: false,
+        });
+
+        let now = Utc::now();
+        let mv_dir = movie_root.join("Dune (2021)");
+        std::fs::create_dir_all(&mv_dir).unwrap();
+        let mv_file = mv_dir.join("Dune (2021).mkv");
+        let mv_sub = mv_dir.join("Dune (2021).en.srt");
+        std::fs::write(&mv_file, b"movie").unwrap();
+        std::fs::write(&mv_sub, b"sub").unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mv-1".into(),
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: Some("tmdb:438631".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: mv_dir.clone(),
+            status: "available".into(),
+            metadata_json: json!({ "tmdb_id": 438631 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-mv-1".into(),
+            catalog_item_id: "mv-1".into(),
+            path: mv_file.clone(),
+            size_bytes: 5,
+            dev: 0,
+            ino: 0,
+            quality_label: "Bluray-1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Preview reflects locked state + db_only_allowed = true
+        let prev = mgr.catalog_delete_preview("mv-1").await.unwrap();
+        assert!(prev.mutations_locked);
+        assert!(prev.db_only_allowed);
+        assert_eq!(prev.sidecar_count, 1);
+
+        // Destructive delete fails closed in Shadow Read-Only mode
+        assert!(matches!(
+            mgr.delete_catalog_item_with_files(
+                "mv-1",
+                CatalogDeleteOptions {
+                    delete_files: true,
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Unlock mutations -> file delete resets Movie status from "available" to "wanted"
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy {
+            lock_runtime_mutations: false,
+            ..Default::default()
+        });
+        let f_rep = mgr
+            .delete_media_file_and_reset_status(
+                "mv-1",
+                "mf-mv-1",
+                FileDeleteOptions {
+                    delete_from_disk: true,
+                    force_delete_protected: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(f_rep.deleted_from_disk);
+        assert_eq!(f_rep.sidecars_deleted, 1);
+        assert_eq!(f_rep.item_status_after, "wanted");
+        assert!(!mv_file.exists());
+        assert!(!mv_sub.exists());
+
+        // Lock again -> DB-only untrack + exclusion is ALLOWED even in Shadow Read-Only mode!
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: false,
+            allow_movies_in_shadow: false,
+        });
+        let del_rep = mgr
+            .delete_catalog_item_with_files(
+                "mv-1",
+                CatalogDeleteOptions {
+                    delete_files: false,
+                    delete_empty_folder: false,
+                    remove_transfers: false,
+                    add_import_exclusion: true,
+                    force_delete_protected: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(del_rep.deleted);
+        assert!(del_rep.exclusion_added);
+        assert!(db.is_excluded(MediaKind::Movie, "438631").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tvmaze_specials_s00_and_incremental_cursor_no_starvation() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        // Seed 30 continuing shows to verify incremental cursor orders unrefreshed shows without 25-cap drop
+        for i in 0..30 {
+            let refreshed = if i < 25 {
+                Some((now - Duration::hours(2)).to_rfc3339())
+            } else {
+                None
+            };
+            db.upsert_catalog_item(&CatalogItem {
+                id: format!("tv-cur-{i:02}"),
+                kind: MediaKind::Tv,
+                title: format!("Show {i:02}"),
+                year: Some(2024),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: dir.path().join(format!("Show {i:02}")),
+                status: "wanted".into(),
+                metadata_json: json!({
+                    "series_status": "continuing",
+                    "metadata_refreshed_at": refreshed,
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let batch = mgr
+            .list_tv_items_for_metadata_refresh(now - Duration::hours(1), 10)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 10);
+        // The 5 never-refreshed shows (25..30) come first instead of being starved behind 0..25!
+        let batch_ids: Vec<&str> = batch.iter().map(|i| i.id.as_str()).collect();
+        assert!(batch_ids[..5].iter().all(|id| id.starts_with("tv-cur-2")));
+
+        // Verify S00 specials deterministic sync (including number: null TVMaze specials)
+        let show = mgr.db.get_catalog_item("tv-cur-25").await.unwrap().unwrap();
+        let tvmaze_eps = vec![
+            json!({ "id": 1001, "season": 1, "number": 1, "name": "Pilot", "airstamp": "2024-01-01T00:00:00Z", "type": "regular" }),
+            json!({ "id": 1002, "season": 1, "number": null, "name": "Behind the Scenes", "airstamp": "2024-01-08T00:00:00Z", "type": "significant_special" }),
+            json!({ "id": 1003, "season": 0, "number": 2, "name": "Holiday Special", "airstamp": "2024-12-25T00:00:00Z", "type": "insignificant_special" }),
+        ];
+        let count = mgr
+            .sync_tv_episodes_from_tvmaze_array(&show, &tvmaze_eps)
+            .await
+            .unwrap();
+        assert_eq!(count, 5); // S01, S01E01, S00, S00E02, S00E01 (or S00E03)
+        let nodes = db.list_catalog_nodes(&show.id).await.unwrap();
+        let s00_eps: Vec<&CatalogNode> = nodes
+            .iter()
+            .filter(|n| n.node_kind == CatalogNodeKind::Episode && n.index_number == Some(0))
+            .collect();
+        assert_eq!(s00_eps.len(), 2);
+        assert!(s00_eps.iter().any(|e| e.title == "Behind the Scenes"));
+        assert!(s00_eps.iter().any(|e| e.title == "Holiday Special"));
+    }
+
+    #[tokio::test]
+    async fn release_push_respects_blocklist_and_existing_cf_score_and_retry_cap() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-rp".into(),
+            kind: MediaKind::Tv,
+            title: "The Pitt".into(),
+            year: Some(2025),
+            external_id: Some("tvdb:444111".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: tv_root.join("The Pitt"),
+            status: "wanted".into(),
+            metadata_json: json!({ "tvdb_id": 444111 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_node(&CatalogNode {
+            id: "tv-rp:s01e01".into(),
+            catalog_item_id: "tv-rp".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "7:00 A.M.".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(2)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Wall item strips leading "The "
+        let wall = mgr.list_catalog_wall_items(MediaKind::Tv).await.unwrap();
+        assert_eq!(wall[0].sort_title, "Pitt");
+        assert_eq!(wall[0].alpha_bucket, 'P');
+
+        // Blocklist entry rejects release_push!
+        db.insert_blocklist_entry(&BlocklistEntryRow {
+            id: "bl-1".into(),
+            catalog_item_id: Some("tv-rp".into()),
+            node_ids: vec!["tv-rp:s01e01".into()],
+            source_title: "The.Pitt.S01E01.1080p.WEB-DL-BAD".into(),
+            info_hash: Some("deadbeef0001".into()),
+            protocol: "torrent".into(),
+            indexer: Some("BTN".into()),
+            quality_json: json!({}),
+            languages_json: json!([]),
+            message: Some("corrupt".into()),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        let push_res = mgr
+            .sonarr_compat_release_push(json!({
+                "title": "The.Pitt.S01E01.1080p.WEB-DL-BAD",
+                "downloadUrl": "https://example.com/dl/1.torrent",
+                "infoHash": "deadbeef0001",
+                "protocol": "torrent",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(push_res[0]["approved"], false);
+
+        // Failed download auto-retry caps at 2 per (item, node) per 24h
+        let r1 = mgr
+            .handle_tv_transfer_failed(
+                "hash-1",
+                Some("tv-rp"),
+                &["tv-rp:s01e01".into()],
+                "The.Pitt.S01E01.720p-FAIL1",
+                "stalled",
+                true,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1["blocklisted_now"], true);
+        assert_eq!(r1["retried_nodes"], 1);
+        let r2 = mgr
+            .handle_tv_transfer_failed(
+                "hash-2",
+                Some("tv-rp"),
+                &["tv-rp:s01e01".into()],
+                "The.Pitt.S01E01.720p-FAIL2",
+                "stalled",
+                true,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["retried_nodes"], 1);
+        let r3 = mgr
+            .handle_tv_transfer_failed(
+                "hash-3",
+                Some("tv-rp"),
+                &["tv-rp:s01e01".into()],
+                "The.Pitt.S01E01.720p-FAIL3",
+                "stalled",
+                true,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3["retried_nodes"], 0);
+        assert_eq!(r3["skipped_cap"], 1);
+
+        // Additive season provisioning preserves already-monitored seasons
+        let prov = mgr
+            .provision_tv_request(ProvisionTvRequest {
+                title: "The Pitt".into(),
+                tvdb_id: Some(444111),
+                seasons: vec![1, 2],
+                search_now: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!prov.created);
+        assert_eq!(prov.monitored_seasons, vec![1, 2]);
     }
 }
