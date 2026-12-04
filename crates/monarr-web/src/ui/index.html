@@ -7,7 +7,7 @@
 <style>/*__MONARR_CSS__*/</style>
 </head>
 <body>
-<div id="auth-gate" class="auth-gate">
+<div id="auth-gate" class="auth-gate hidden">
 <div class="auth-card">
 <div class="auth-head">
 <span class="brand-mark" data-ico="brand" data-ico-size="24"></span>
@@ -16,15 +16,17 @@
 <div class="small muted">Unified Media, Acquisition &amp; HnR Control Plane</div>
 </div>
 </div>
-<p class="auth-sub">Enter your Bearer token to unlock the dashboard. Unauthenticated reads stay fail-closed.</p>
+<p class="auth-sub">Sign in with your Monarr access token to unlock the dashboard.</p>
+<form id="gate-form">
 <div class="field-row" style="margin-bottom:10px;">
-<input id="gate-token-input" type="password" placeholder="Bearer token..." style="flex:1;" autocomplete="current-password" />
+<input id="gate-token-input" type="password" placeholder="Access token..." style="flex:1;" autocomplete="current-password" />
 <button id="gate-reveal-btn" class="btn" type="button">Show</button>
-<button id="gate-unlock-btn" class="btn primary" type="button">Unlock</button>
+<button id="gate-unlock-btn" class="btn primary" type="submit">Unlock</button>
 </div>
 <label class="check-label">
 <input id="gate-remember" type="checkbox" checked /> Keep unlocked in this browser
 </label>
+</form>
 <div id="gate-error" class="alert-err hidden"></div>
 <div class="hint-box">
 Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">auth_token</span>). MCP endpoint: <span class="mono">/mcp</span>.
@@ -173,14 +175,15 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </aside>
 <div class="main-col">
 <div id="tv-nag-banner" class="tv-nag-banner hidden" role="alert">
-<div class="flex" style="min-width:0;gap:10px;flex:1;">
-<span class="pill solid-bad">TV NAG ACTIVE</span>
+<div class="flex" style="min-width:0;gap:8px;flex:1;">
+<span class="pill solid-warn">TV Migration Pending — Review &amp; Unlock When Ready</span>
 <strong id="tv-nag-title" class="trunc">Action needed</strong>
 <span id="tv-nag-message" class="small soft trunc"></span>
 <a id="tv-nag-pr-link" class="btn sm hidden" href="#" target="_blank" rel="noopener noreferrer">Open PR</a>
 </div>
 <div class="flex" style="gap:6px;flex-shrink:0;">
-<button class="btn sm primary" type="button" onclick="clearAllTvAlerts()">Mark Done (Clear TV)</button>
+<button class="btn sm" type="button" onclick="dismissTvBannerSession()">Dismiss</button>
+<button class="btn sm primary" type="button" onclick="clearAllTvAlerts()">Mark Done</button>
 </div>
 </div>
 <main class="content">
@@ -193,6 +196,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <button class="tb-btn" type="button" onclick="showTab('tv')"><span data-ico="tv"></span><span>Series</span></button>
 <button class="tb-btn" type="button" onclick="showTab('movies')"><span data-ico="movie"></span><span>Movies</span></button>
 <button class="tb-btn" type="button" onclick="showWantedSub('missing')"><span data-ico="wanted"></span><span>Wanted</span></button>
+<button class="tb-btn" type="button" onclick="openOverviewPortArr()"><span data-ico="download"></span><span>Port *arr</span></button>
 </div>
 <div class="tb-group">
 <span class="small muted mono" id="overview-runtime-meta"></span>
@@ -513,7 +517,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <button class="seg-btn active" data-cal-view="month" type="button" onclick="setCalendarView('month')" title="Month Grid + Day Inspector (1)">Month</button>
 <button class="seg-btn" data-cal-view="week" type="button" onclick="setCalendarView('week')" title="7-Day Release Board (2)">Week</button>
 <button class="seg-btn" data-cal-view="agenda" type="button" onclick="setCalendarView('agenda')" title="Today-Anchored Agenda (3)">Agenda</button>
-<button class="seg-btn" data-cal-view="forecast" type="button" onclick="setCalendarView('forecast')" title="Actionable Triage Forecast (4)">Forecast</button>
+<button class="seg-btn" data-cal-view="forecast" type="button" onclick="setCalendarView('forecast')" title="Horizon Radar &amp; Triage View (4)">Horizon</button>
 </div>
 <button class="btn sm" id="cal-week-start-btn" type="button" onclick="toggleCalendarWeekStart()" title="Toggle start of week">Mon Start</button>
 <button class="btn sm" id="cal-radar-ops-btn" type="button" onclick="openHorizonDrawer('recent')" title="Horizon Radar Ops: Recent Additions, Conflicts, Sources">
@@ -636,6 +640,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="tb-group">
 <button class="tb-btn" type="button" onclick="openAddMagnetModal()"><span data-ico="plus"></span><span>Add Magnet</span></button>
 <button class="tb-btn" type="button" onclick="refreshActiveTab(true)"><span data-ico="refresh"></span><span>Refresh</span></button>
+<button class="tb-btn" id="bt-panel-toggle-btn" type="button" onclick="toggleBtPanel()"><span data-ico="activity"></span><span>Native BT Dials</span></button>
 <button class="tb-btn" type="button" onclick="showTab('globe')"><span data-ico="globe"></span><span>Swarm Globe</span></button>
 </div>
 <div class="tb-group">
@@ -650,7 +655,27 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 <div class="arr-page-body">
-<div class="row"><span class="small muted" id="transfers-summary">Unified qBittorrent / Transmission / Native BT torrent &amp; usenet queue</span></div>
+<div class="row">
+<span class="small muted" id="transfers-summary">Unified qBittorrent / Transmission / Native BT torrent &amp; usenet queue · Click any row to inspect &amp; control</span>
+<button class="btn sm" type="button" onclick="toggleBtPanel()">Native BT Telemetry &amp; Dials</button>
+</div>
+<div id="bt-panel" class="card hidden">
+<div class="card-head">
+<div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
+<h2>Native BT Engine — Telemetry &amp; Tuning Dials</h2>
+<span id="bt-strict-pill" class="pill muted">Checking...</span>
+</div>
+<div class="flex" style="gap:6px;flex-wrap:wrap;">
+<div class="segmented" id="bt-panel-tabs">
+<button class="seg-btn active" data-btview="telemetry" type="button" onclick="setBtPanelTab('telemetry')">Telemetry</button>
+<button class="seg-btn" data-btview="dials" type="button" onclick="setBtPanelTab('dials')">Tuning Dials</button>
+</div>
+<button class="btn sm" type="button" onclick="loadBtPanel()">Refresh</button>
+<button class="btn sm" type="button" onclick="toggleBtPanel(false)">Hide</button>
+</div>
+</div>
+<div id="bt-panel-body" class="view-stack" style="gap:10px;"></div>
+</div>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Name &amp; Tracker</th><th>State</th><th>Progress</th><th>Size</th><th>Ratio / Seed</th><th>Category / Tags</th></tr></thead>
@@ -669,6 +694,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="globe-a11y-live" class="sr-only" aria-live="polite"></div>
 <div id="globe-tooltip" class="globe-tooltip hidden"></div>
 
+<div class="globe-hud-top">
 <!-- Zone 1: Unified Top Telemetry Bar -->
 <header class="globe-topbar" aria-label="Swarm Globe Controls">
 <div class="globe-topbar-left">
@@ -737,6 +763,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="globe-empty-title" class="globe-empty-title">No visible peers</div>
 <div id="globe-empty-desc" class="globe-empty-desc"></div>
 <div id="globe-empty-actions" class="globe-empty-actions"></div>
+</div>
 </div>
 </div>
 
@@ -929,6 +956,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <option value="hd-web">hd-web</option>
 <option value="lossless-flac">lossless-flac</option>
 </select>
+<button class="btn sm" type="button" onclick="loadScorerSample()">Try Sample</button>
 <button class="btn primary" type="button" onclick="runScorerLab()">Evaluate Release</button>
 </div>
 <div id="lab-output"></div>
@@ -1026,7 +1054,11 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="card">
 <div class="card-head">
 <h2>Retention, Telemetry &amp; Live TV</h2>
+<div class="flex" style="gap:6px;flex-wrap:wrap;">
+<button class="btn sm" type="button" onclick="openRetentionRuleModal()">+ Retention Rule</button>
 <button class="btn sm" type="button" onclick="runRetentionDry()">Evaluate Retention</button>
+<button class="btn sm" type="button" onclick="testNotificationFromUi(this)">Test Notification</button>
+</div>
 </div>
 <div id="ops-summary-box" class="view-stack" style="gap:8px;"></div>
 </div>
@@ -1054,13 +1086,22 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="rules-summary" class="chip-bar" style="margin-bottom:14px;"></div>
 <div class="two-col" style="margin-bottom:14px;">
 <div class="subbox">
-<div class="row" style="margin-bottom:8px;"><strong>Quality Profiles</strong><span id="qp-count" class="small muted"></span></div>
+<div class="row" style="margin-bottom:8px;">
+<strong>Quality Profiles</strong>
+<div class="flex" style="gap:8px;align-items:center;">
+<span id="qp-count" class="small muted"></span>
+<button class="btn sm primary" type="button" onclick="openQualityProfileModal()">+ Add Profile</button>
+</div>
+</div>
 <div id="rules-qp-cards" class="view-stack" style="gap:8px;"></div>
 </div>
 <div class="subbox">
-<div class="row" style="margin-bottom:8px;">
+<div class="row" style="margin-bottom:8px;flex-wrap:wrap;">
 <strong>Custom Formats</strong>
-<input id="cf-filter" type="text" placeholder="Filter CF..." oninput="renderRulesCfList()" style="width:150px;padding:4px 8px;" />
+<div class="flex" style="gap:6px;align-items:center;">
+<input id="cf-filter" type="text" placeholder="Filter CF..." oninput="renderRulesCfList()" style="width:140px;padding:4px 8px;" />
+<button class="btn sm primary" type="button" onclick="openCustomFormatModal()">+ Add Custom Format</button>
+</div>
 </div>
 <div id="rules-cf-cards" class="view-stack" style="gap:6px;max-height:360px;overflow-y:auto;"></div>
 </div>
@@ -1137,7 +1178,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 </div>
 <div class="arr-page-body">
-<div class="card" style="margin-bottom:16px;">
+<div id="config-view-banner" class="hint-box hidden" style="margin-top:0;"></div>
+<div id="vault-card" class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
 <h2>Secrets &amp; Credentials Vault (AES-256-GCM)</h2>
@@ -1178,7 +1220,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <span class="pill info" id="btn-sync-pill">Checking...</span>
 </div>
 <div class="flex" style="gap:6px;flex-wrap:wrap;">
-<button id="btn-horizon-sync-btn" class="btn sm" type="button" onclick="syncHorizonBtnNow()">Sync Horizon BTN (3b)</button>
+<button id="btn-horizon-sync-btn" class="btn sm" type="button" onclick="syncHorizonBtnNow()">Sync Horizon BTN</button>
 <button id="btn-sync-now-btn" class="btn sm primary" type="button" onclick="syncBtnAccountNow()">Sync Account Now</button>
 </div>
 </div>
@@ -1197,7 +1239,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="card" style="margin-bottom:16px;">
 <div class="card-head">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
-<h2>Pre-2023 BTN Infohash Cross-Seed Scanner (3c)</h2>
+<h2>Pre-2023 BTN Infohash Cross-Seed Scanner</h2>
 <span class="pill info" id="btn-xseed-pill">Ready</span>
 </div>
 <button id="btn-xseed-scan-btn" class="btn sm primary" type="button" onclick="scanBtnCrossSeedHashes()">Scan Transfers</button>
@@ -1418,8 +1460,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="modal-head">
 <div style="min-width:0;">
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
-<h3 id="help-modal-title" style="margin:0;font-size:15.5px;">Help &amp; AGY Assistant</h3>
-<span id="help-modal-badge" class="pill info">Hydrogen / Neon</span>
+<h3 id="help-modal-title" style="margin:0;font-size:15.5px;">Help &amp; AI Assistant</h3>
+<span id="help-modal-badge" class="pill info">AI Assistant</span>
 </div>
 <div id="help-modal-sub" class="small muted" style="margin-top:2px;"></div>
 </div>
@@ -1427,15 +1469,15 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div class="modal-body" style="gap:12px;">
 <div id="help-static-box" class="subbox view-stack" style="gap:6px;"></div>
-<div id="help-sidecar-status" class="small muted">Checking NAS AGY &amp; TV Gateway status...</div>
+<div id="help-sidecar-status" class="small muted">Checking Assistant &amp; TV Alert status...</div>
 <div class="flex" style="gap:8px;flex-wrap:wrap;">
-<button id="help-diagnose-btn" class="btn primary" type="button" onclick="runHelpDiagnose()">Diagnose with AGY (Hydrogen)</button>
-<button id="help-repair-btn" class="btn" type="button" onclick="runHelpRepair()">Propose Code Fix + Nag TV (Neon)</button>
-<button id="help-tv-nag-btn" class="btn" type="button" onclick="sendTvNagFromAssistant()">Send TV Nag</button>
+<button id="help-diagnose-btn" class="btn primary" type="button" onclick="runHelpDiagnose()">Diagnose with AI</button>
+<button id="help-repair-btn" class="btn" type="button" onclick="runHelpRepair()">Propose Code Fix + TV Alert</button>
+<button id="help-tv-nag-btn" class="btn" type="button" onclick="sendTvNagFromAssistant()">Send TV Alert</button>
 <button id="help-tv-clear-btn" class="btn sm hidden" type="button" onclick="clearAllTvAlerts()">Clear TV Banner</button>
 </div>
 <div class="view-stack" style="gap:6px;">
-<label for="help-repair-note" class="small soft">Optional repair note for AGY Neon</label>
+<label for="help-repair-note" class="small soft">Optional repair note for AI Assistant</label>
 <input id="help-repair-note" type="text" placeholder="e.g. Explain why this warning fired or propose a targeted fix" />
 </div>
 <div id="help-ai-output" class="view-stack" style="gap:8px;"></div>
