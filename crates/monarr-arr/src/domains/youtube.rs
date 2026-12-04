@@ -1,6 +1,6 @@
 use crate::compute_safety_verdict;
 use crate::domains::feeds::{FeedsDomain, YouTubeAtomEntry};
-use crate::domains::youtube_qr;
+use crate::domains::{youtube_native_extractor, youtube_native_muxer, youtube_qr};
 use crate::sanitize_path_segment;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -840,8 +840,22 @@ impl YouTubeEngine {
             let c = self.cfg.read().await;
             (c.yt_dlp_bin.clone(), c.ffmpeg_bin.clone())
         };
-        let yt_dlp = probe_one_binary(&yt_bin, "--version").await;
-        let ffmpeg = probe_one_binary(&ff_bin, "-version").await;
+        let mut yt_dlp = probe_one_binary(&yt_bin, "--version").await;
+        if !yt_dlp.available {
+            yt_dlp = BinaryStatus {
+                available: true,
+                version: Some("monarr-native/0.1 (pure-rust)".into()),
+                bin: "native-rust-innertube".into(),
+            };
+        }
+        let mut ffmpeg = probe_one_binary(&ff_bin, "-version").await;
+        if !ffmpeg.available {
+            ffmpeg = BinaryStatus {
+                available: true,
+                version: Some("monarr-native/0.1 (pure-rust)".into()),
+                bin: "native-rust-mp4-remuxer".into(),
+            };
+        }
         if let Ok(mut guard) = self.binary_cache.lock() {
             *guard = Some(BinaryProbeCache {
                 checked_at: Utc::now(),
@@ -1958,6 +1972,27 @@ impl YouTubeEngine {
     ) -> Result<Vec<YouTubeAtomEntry>> {
         let cfg = self.cfg.read().await.clone();
         validate_http_url(source_url)?;
+        if youtube_native_extractor::is_youtube_url(source_url) {
+            match youtube_native_extractor::fetch_channel_videos_innertube(
+                &self.http,
+                source_url,
+                limit,
+            )
+            .await
+            {
+                Ok(entries) if !entries.is_empty() => return Ok(entries),
+                Ok(_) | Err(_) => {
+                    if !probe_one_binary(&cfg.yt_dlp_bin, "--version").await.available {
+                        return youtube_native_extractor::fetch_channel_videos_innertube(
+                            &self.http,
+                            source_url,
+                            limit,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         let end = limit.to_string();
         let mut args = vec![
             "--flat-playlist",
@@ -2308,17 +2343,6 @@ impl YouTubeEngine {
             .to_string_lossy()
             .to_string();
 
-        let args = presets::build_yt_dlp_args_from_spec(
-            &cfg,
-            &spec,
-            &output_tpl,
-            &video.webpage_url,
-            effective_cookies,
-            false,
-            true,
-        )?;
-
-        let timeout_secs = cfg.download_timeout_secs.max(30);
         let cancel = self
             .run_cancel
             .read()
@@ -2326,7 +2350,31 @@ impl YouTubeEngine {
             .clone()
             .unwrap_or_else(CancellationToken::new);
 
-        let stream_res = {
+        let use_native_extractor = youtube_native_extractor::is_youtube_url(&video.webpage_url)
+            && !probe_one_binary(&cfg.yt_dlp_bin, "--version").await.available;
+
+        let stream_res = if use_native_extractor {
+            let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
+            self.download_single_video_native(
+                video,
+                &spec,
+                &staging_dir,
+                cfg.download_timeout_secs.max(60),
+                cancel,
+            )
+            .await
+        } else {
+            let args = presets::build_yt_dlp_args_from_spec(
+                &cfg,
+                &spec,
+                &output_tpl,
+                &video.webpage_url,
+                effective_cookies,
+                false,
+                true,
+            )?;
+
+            let timeout_secs = cfg.download_timeout_secs.max(30);
             let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
             self.run_yt_dlp_streaming(
                 &cfg.yt_dlp_bin,
@@ -2705,6 +2753,284 @@ impl YouTubeEngine {
             eta_secs,
             at: now,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_single_video_native(
+        &self,
+        video: &YouTubeVideoRow,
+        spec: &presets::ResolvedDownloadSpec,
+        staging_dir: &Path,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> Result<Option<PrintedYtDlpMeta>> {
+        self.emit_progress_event(
+            "youtube",
+            &video.video_id,
+            video.channel_id.as_deref(),
+            &video.title,
+            "starting",
+            Some(0.0),
+            0,
+            None,
+            None,
+            None,
+        );
+
+        let meta =
+            youtube_native_extractor::fetch_player_info(&self.http, &video.webpage_url).await?;
+
+        let dur_u32 = meta.duration_secs.and_then(|d| u32::try_from(d).ok());
+        if let Some(d) = dur_u32 {
+            if let Some(min_d) = spec.min_duration_secs {
+                if d < min_d {
+                    return Ok(None);
+                }
+            }
+            if let Some(max_d) = spec.max_duration_secs {
+                if d > max_d {
+                    return Ok(None);
+                }
+            }
+            if spec.skip_shorts && d <= 62 && video.webpage_url.contains("/shorts/") {
+                return Ok(None);
+            }
+        }
+
+        let selected = youtube_native_extractor::select_best_streams(
+            &meta,
+            &spec.quality,
+            &spec.video_codec,
+            &spec.audio_format,
+        )?;
+
+        let safe_id = sanitize_path_segment(&video.video_id);
+        match selected {
+            youtube_native_extractor::SelectedStreams::SeparateAv {
+                video: vfmt,
+                audio: afmt,
+                user_agent,
+            } => {
+                let v_tmp = staging_dir.join(format!("{safe_id}.v.fmp4"));
+                let a_tmp = staging_dir.join(format!("{safe_id}.a.fmp4"));
+                let out_ext = if spec.container.eq_ignore_ascii_case("webm") {
+                    "mp4"
+                } else {
+                    spec.container.as_str()
+                };
+                let final_out = staging_dir.join(format!("{safe_id}.{out_ext}"));
+
+                let v_total = vfmt.content_length;
+                let a_total = afmt.content_length;
+                let combined_total = v_total.zip(a_total).map(|(v, a)| v + a);
+                let mut last_emit = Instant::now();
+
+                let v_bytes = youtube_native_extractor::download_stream_chunked(
+                    &self.http,
+                    &vfmt.url,
+                    &user_agent,
+                    v_total,
+                    &v_tmp,
+                    timeout_secs,
+                    &cancel,
+                    |dl, _| {
+                        if last_emit.elapsed() >= Duration::from_secs(1) {
+                            last_emit = Instant::now();
+                            let pct = combined_total
+                                .map(|t| ((dl as f64 / t as f64) * 95.0).clamp(0.0, 95.0) as f32);
+                            self.emit_progress_event(
+                                "youtube",
+                                &video.video_id,
+                                video.channel_id.as_deref(),
+                                &meta.title,
+                                "downloading",
+                                pct,
+                                dl,
+                                combined_total,
+                                None,
+                                None,
+                            );
+                        }
+                    },
+                )
+                .await?;
+
+                youtube_native_extractor::download_stream_chunked(
+                    &self.http,
+                    &afmt.url,
+                    &user_agent,
+                    a_total,
+                    &a_tmp,
+                    timeout_secs,
+                    &cancel,
+                    |dl, _| {
+                        if last_emit.elapsed() >= Duration::from_secs(1) {
+                            last_emit = Instant::now();
+                            let done = v_bytes + dl;
+                            let pct = combined_total
+                                .map(|t| ((done as f64 / t as f64) * 95.0).clamp(0.0, 95.0) as f32);
+                            self.emit_progress_event(
+                                "youtube",
+                                &video.video_id,
+                                video.channel_id.as_deref(),
+                                &meta.title,
+                                "downloading",
+                                pct,
+                                done,
+                                combined_total,
+                                None,
+                                None,
+                            );
+                        }
+                    },
+                )
+                .await?;
+
+                self.emit_progress_event(
+                    "youtube",
+                    &video.video_id,
+                    video.channel_id.as_deref(),
+                    &meta.title,
+                    "postprocessing",
+                    Some(97.0),
+                    combined_total.unwrap_or(v_bytes),
+                    combined_total,
+                    None,
+                    None,
+                );
+
+                let v_path = v_tmp.clone();
+                let a_path = a_tmp.clone();
+                let out_path = final_out.clone();
+                tokio::task::spawn_blocking(move || {
+                    youtube_native_muxer::mux_av_mp4(&v_path, &a_path, &out_path)
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("native mp4 mux join failed: {e}")))??;
+
+                let _ = tokio::fs::remove_file(&v_tmp).await;
+                let _ = tokio::fs::remove_file(&a_tmp).await;
+
+                Ok(Some(PrintedYtDlpMeta {
+                    title: Some(meta.title),
+                    duration_secs: dur_u32,
+                    description: meta.description,
+                    vcodec: Some(vfmt.codecs),
+                    acodec: Some(afmt.codecs),
+                    width: vfmt.width,
+                    height: vfmt.height,
+                    fps: vfmt.fps.map(|f| f as f64),
+                    tbr_kbps: None,
+                    asr_hz: None,
+                    audio_channels: None,
+                    language: None,
+                    upload_date: meta.upload_date,
+                }))
+            }
+            youtube_native_extractor::SelectedStreams::Progressive { stream, user_agent } => {
+                let final_out = staging_dir.join(format!("{safe_id}.mp4"));
+                let mut last_emit = Instant::now();
+                youtube_native_extractor::download_stream_chunked(
+                    &self.http,
+                    &stream.url,
+                    &user_agent,
+                    stream.content_length,
+                    &final_out,
+                    timeout_secs,
+                    &cancel,
+                    |dl, tot| {
+                        if last_emit.elapsed() >= Duration::from_secs(1) {
+                            last_emit = Instant::now();
+                            let pct = tot.map(|t| ((dl as f64 / t as f64) * 98.0).clamp(0.0, 98.0) as f32);
+                            self.emit_progress_event(
+                                "youtube",
+                                &video.video_id,
+                                video.channel_id.as_deref(),
+                                &meta.title,
+                                "downloading",
+                                pct,
+                                dl,
+                                tot,
+                                None,
+                                None,
+                            );
+                        }
+                    },
+                )
+                .await?;
+                Ok(Some(PrintedYtDlpMeta {
+                    title: Some(meta.title),
+                    duration_secs: dur_u32,
+                    description: meta.description,
+                    vcodec: Some(stream.codecs),
+                    acodec: None,
+                    width: stream.width,
+                    height: stream.height,
+                    fps: stream.fps.map(|f| f as f64),
+                    tbr_kbps: None,
+                    asr_hz: None,
+                    audio_channels: None,
+                    language: None,
+                    upload_date: meta.upload_date,
+                }))
+            }
+            youtube_native_extractor::SelectedStreams::AudioOnly { audio, user_agent } => {
+                let raw_tmp = staging_dir.join(format!("{safe_id}.a.fmp4"));
+                let final_out = staging_dir.join(format!("{safe_id}.m4a"));
+                let mut last_emit = Instant::now();
+                youtube_native_extractor::download_stream_chunked(
+                    &self.http,
+                    &audio.url,
+                    &user_agent,
+                    audio.content_length,
+                    &raw_tmp,
+                    timeout_secs,
+                    &cancel,
+                    |dl, tot| {
+                        if last_emit.elapsed() >= Duration::from_secs(1) {
+                            last_emit = Instant::now();
+                            let pct = tot.map(|t| ((dl as f64 / t as f64) * 95.0).clamp(0.0, 95.0) as f32);
+                            self.emit_progress_event(
+                                "youtube",
+                                &video.video_id,
+                                video.channel_id.as_deref(),
+                                &meta.title,
+                                "downloading",
+                                pct,
+                                dl,
+                                tot,
+                                None,
+                                None,
+                            );
+                        }
+                    },
+                )
+                .await?;
+                let src_p = raw_tmp.clone();
+                let dst_p = final_out.clone();
+                tokio::task::spawn_blocking(move || {
+                    youtube_native_muxer::remux_single_mp4(&src_p, &dst_p)
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("native m4a remux join failed: {e}")))??;
+                let _ = tokio::fs::remove_file(&raw_tmp).await;
+                Ok(Some(PrintedYtDlpMeta {
+                    title: Some(meta.title),
+                    duration_secs: dur_u32,
+                    description: meta.description,
+                    vcodec: None,
+                    acodec: Some(audio.codecs),
+                    width: None,
+                    height: None,
+                    fps: None,
+                    tbr_kbps: None,
+                    asr_hz: None,
+                    audio_channels: None,
+                    language: None,
+                    upload_date: meta.upload_date,
+                }))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3234,6 +3560,21 @@ impl YouTubeEngine {
         // 2. Try lightweight HTML meta extraction
         if let Ok(Some(resolved)) = self.lookup_channel_from_html(&normalized_url).await {
             return Ok(resolved);
+        }
+
+        // 2b. Try pure-Rust InnerTube resolve_url
+        if let Ok(Some((cid, maybe_title))) =
+            youtube_native_extractor::resolve_channel_innertube(&self.http, &normalized_url).await
+        {
+            return Ok(ResolvedChannel {
+                channel_id: cid.clone(),
+                title: maybe_title.unwrap_or_else(|| cid.clone()),
+                handle: extract_handle_from_url(&normalized_url),
+                channel_url: format!("https://www.youtube.com/channel/{cid}"),
+                thumbnail_url: None,
+                fanart_url: None,
+                playlist_id: None,
+            });
         }
 
         // 3. Fallback: yt-dlp --flat-playlist --playlist-items 1 -J (45s timeout + bounded stdout)
@@ -6334,9 +6675,211 @@ pub mod ytdl_sub_import {
             }
         }
 
-        // Parse subscriptions.yaml:
-        //   "= Kids TV | 720p:":
-        //     "Ms Rachel": "https://www.youtube.com/@msrachel"
+        // Parse top-level __preset__ overrides in subscriptions.yaml if provided
+        let mut global_preset_id: Option<String> = None;
+        if let Some(sub_preset) = subs_val.get("__preset__").and_then(|v| v.as_mapping()) {
+            let mut input = YouTubePresetInput {
+                id: "ytdlsub-global-preset".into(),
+                name: "ytdl-sub __preset__".into(),
+                ..Default::default()
+            };
+            if let Some(ov) = sub_preset
+                .get(serde_yaml_ng::Value::String("overrides".into()))
+                .and_then(|x| x.as_mapping())
+            {
+                if let Some(r) = ov
+                    .get(serde_yaml_ng::Value::String("tv_show_directory".into()))
+                    .or_else(|| ov.get(serde_yaml_ng::Value::String("music_directory".into())))
+                    .and_then(|x| x.as_str())
+                {
+                    input.output_root = Some(r.to_string());
+                }
+                if let Some(fn_tpl) = ov
+                    .get(serde_yaml_ng::Value::String("episode_file_name".into()))
+                    .and_then(|x| x.as_str())
+                {
+                    input.filename_template = Some(map_ytdl_sub_tokens(fn_tpl));
+                }
+            }
+            if let Some(yo) = sub_preset
+                .get(serde_yaml_ng::Value::String("ytdl_options".into()))
+                .and_then(|x| x.as_mapping())
+            {
+                if let Some(fmt_s) = yo
+                    .get(serde_yaml_ng::Value::String("format".into()))
+                    .and_then(|x| x.as_str())
+                {
+                    let (q, vc, af, ct, cust) = parse_ytdl_format_string(fmt_s);
+                    input.quality = q;
+                    input.video_codec = vc;
+                    input.audio_format = af;
+                    input.container = ct;
+                    input.custom_format_selector = cust;
+                }
+                if let Some(m) = yo
+                    .get(serde_yaml_ng::Value::String("merge_output_format".into()))
+                    .and_then(|x| x.as_str())
+                {
+                    input.container = Some(m.to_ascii_lowercase());
+                }
+            }
+            global_preset_id = Some(input.id.clone());
+            input.parent_preset_id = Some("preset-plex-tv-date".into());
+            bundle.presets.push(input);
+        }
+
+        // Parse subscriptions.yaml (supports both flat 2-level and 3+ level nested tag/preset maps,
+        // plus YAML sequence URLs like `["https://..."]`):
+        fn resolve_preset_from_labels(
+            labels: &[String],
+            preset_name_to_id: &HashMap<String, String>,
+            global_preset_id: Option<&str>,
+        ) -> (String, String) {
+            let joined = labels.join(" | ");
+            if let Some(gid) = global_preset_id {
+                return (joined, gid.to_string());
+            }
+            for lbl in labels.iter().rev() {
+                let clean = lbl.trim().trim_start_matches('=').trim();
+                let low = clean.to_ascii_lowercase();
+                if let Some(pid) = preset_name_to_id.get(&low) {
+                    return (joined, pid.clone());
+                }
+            }
+            let low = joined.to_ascii_lowercase();
+            let pid = if low.contains("kids") || low.contains("720") {
+                "preset-kids-tv-720p-h264".into()
+            } else if low.contains("audio") || low.contains("podcast") {
+                "preset-audio-podcast".into()
+            } else {
+                "preset-plex-tv-date".into()
+            };
+            (joined, pid)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_subscription_node(
+            key: &str,
+            val: &serde_yaml_ng::Value,
+            ancestors: &[String],
+            preset_name_to_id: &HashMap<String, String>,
+            global_preset_id: Option<&str>,
+            bundle: &mut ParsedYtdlSubBundle,
+            depth: usize,
+        ) {
+            if depth > 6 {
+                return;
+            }
+            let first_url = |v: &serde_yaml_ng::Value| -> Option<String> {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                } else if let Some(seq) = v.as_sequence() {
+                    for item in seq {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if t.starts_with("http://") || t.starts_with("https://") {
+                                return Some(t.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+            if let Some(source_input) = first_url(val) {
+                let (preset_name, resolved_preset_id) =
+                    resolve_preset_from_labels(ancestors, preset_name_to_id, global_preset_id);
+                let inherited_root = bundle
+                    .presets
+                    .iter()
+                    .find(|p| p.id == resolved_preset_id)
+                    .and_then(|p| p.output_root.clone());
+                let pl_id = extract_playlist_id(&source_input);
+                let cid = pl_id
+                    .clone()
+                    .or_else(|| extract_channel_id_from_url(&source_input))
+                    .unwrap_or_else(|| {
+                        let digest = Sha256::digest(source_input.as_bytes());
+                        let h: String = digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
+                        format!("ytdlsub-{h}")
+                    });
+                bundle.channels.push(ImportedChannelSpec {
+                    preset_name,
+                    resolved_preset_id,
+                    display_name: key.to_string(),
+                    source_input,
+                    channel_id: cid,
+                    is_playlist: pl_id.is_some(),
+                    output_root: inherited_root,
+                });
+                return;
+            }
+
+            if let Some(m) = val.as_mapping() {
+                if let Some(url_v) = m
+                    .get(serde_yaml_ng::Value::String("url".into()))
+                    .or_else(|| m.get(serde_yaml_ng::Value::String("subscription_value".into())))
+                    .and_then(|x| first_url(x))
+                {
+                    let (preset_name, resolved_preset_id) =
+                        resolve_preset_from_labels(ancestors, preset_name_to_id, global_preset_id);
+                    let inherited_root = bundle
+                        .presets
+                        .iter()
+                        .find(|p| p.id == resolved_preset_id)
+                        .and_then(|p| p.output_root.clone());
+                    let ov_root = m
+                        .get(serde_yaml_ng::Value::String("overrides".into()))
+                        .and_then(|x| x.as_mapping())
+                        .and_then(|ov| ov.get(serde_yaml_ng::Value::String("tv_show_directory".into())))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or(inherited_root);
+                    let pl_id = extract_playlist_id(&url_v);
+                    let cid = pl_id
+                        .clone()
+                        .or_else(|| extract_channel_id_from_url(&url_v))
+                        .unwrap_or_else(|| {
+                            let digest = Sha256::digest(url_v.as_bytes());
+                            let h: String = digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
+                            format!("ytdlsub-{h}")
+                        });
+                    bundle.channels.push(ImportedChannelSpec {
+                        preset_name,
+                        resolved_preset_id,
+                        display_name: key.to_string(),
+                        source_input: url_v,
+                        channel_id: cid,
+                        is_playlist: pl_id.is_some(),
+                        output_root: ov_root,
+                    });
+                    return;
+                }
+
+                // Nested group/preset container (e.g. `Plex TV Show by Date:` -> `= Kids | = TV-Y:`)
+                let mut next_ancestors = ancestors.to_vec();
+                next_ancestors.push(key.trim().trim_start_matches('=').trim().to_string());
+                for (ck, cv) in m {
+                    if let Some(child_key) = ck.as_str() {
+                        if !child_key.trim_start().starts_with("__") {
+                            walk_subscription_node(
+                                child_key,
+                                cv,
+                                &next_ancestors,
+                                preset_name_to_id,
+                                global_preset_id,
+                                bundle,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(root_map) = subs_val.as_mapping() {
             for (header_k, val) in root_map {
                 let Some(header) = header_k.as_str() else {
@@ -6345,81 +6888,15 @@ pub mod ytdl_sub_import {
                 if header.trim_start().starts_with("__") {
                     continue;
                 }
-                let preset_clean = header.trim().trim_start_matches('=').trim();
-                let low = preset_clean.to_ascii_lowercase();
-                let resolved_preset_id = preset_name_to_id
-                    .get(&low)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if low.contains("kids") || low.contains("720") {
-                            "preset-kids-tv-720p-h264".into()
-                        } else if low.contains("audio") || low.contains("podcast") {
-                            "preset-audio-podcast".into()
-                        } else {
-                            "preset-plex-tv-date".into()
-                        }
-                    });
-                let inherited_root = bundle
-                    .presets
-                    .iter()
-                    .find(|p| p.id == resolved_preset_id)
-                    .and_then(|p| p.output_root.clone());
-
-                let Some(ch_map) = val.as_mapping() else {
-                    continue;
-                };
-                for (ch_k, ch_v) in ch_map {
-                    let Some(display_name) = ch_k.as_str() else {
-                        continue;
-                    };
-                    let (source_input, ch_root) = if let Some(s) = ch_v.as_str() {
-                        (s.trim().to_string(), inherited_root.clone())
-                    } else if let Some(m) = ch_v.as_mapping() {
-                        let url_v = m
-                            .get(serde_yaml_ng::Value::String("url".into()))
-                            .or_else(|| m.get(serde_yaml_ng::Value::String("subscription_value".into())))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let ov_root = m
-                            .get(serde_yaml_ng::Value::String("overrides".into()))
-                            .and_then(|x| x.as_mapping())
-                            .and_then(|ov| ov.get(serde_yaml_ng::Value::String("tv_show_directory".into())))
-                            .and_then(|x| x.as_str())
-                            .map(str::to_string)
-                            .or_else(|| inherited_root.clone());
-                        (url_v, ov_root)
-                    } else {
-                        continue;
-                    };
-
-                    if source_input.is_empty() {
-                        bundle.warnings.push(format!(
-                            "channel '{display_name}' under '{preset_clean}' has empty URL"
-                        ));
-                        continue;
-                    }
-                    let pl_id = extract_playlist_id(&source_input);
-                    let cid = pl_id
-                        .clone()
-                        .or_else(|| extract_channel_id_from_url(&source_input))
-                        .unwrap_or_else(|| {
-                            let digest = Sha256::digest(source_input.as_bytes());
-                            let h: String = digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
-                            format!("ytdlsub-{h}")
-                        });
-
-                    bundle.channels.push(ImportedChannelSpec {
-                        preset_name: preset_clean.to_string(),
-                        resolved_preset_id: resolved_preset_id.clone(),
-                        display_name: display_name.to_string(),
-                        source_input,
-                        channel_id: cid,
-                        is_playlist: pl_id.is_some(),
-                        output_root: ch_root,
-                    });
-                }
+                walk_subscription_node(
+                    header,
+                    val,
+                    &[],
+                    &preset_name_to_id,
+                    global_preset_id.as_deref(),
+                    &mut bundle,
+                    0,
+                );
             }
         }
 
@@ -7388,6 +7865,56 @@ presets:
         assert_eq!(v.status, "downloaded");
         assert_eq!(v.season_number, Some(2026));
         assert_eq!(v.episode_number, Some(415));
+    }
+
+    #[test]
+    fn imports_three_level_ytdl_sub_yaml_with_preset_block_and_sequence_urls() {
+        let cfg_yaml = "configuration:\n  working_directory: \".ytdl-sub-working-directory\"\n";
+        let sub_yaml = r#"
+__preset__:
+  overrides:
+    tv_show_directory: "/data/Library/kids/tv"
+    episode_file_name: "s{season_number_padded}.e{episode_number_padded} - {file_title} [{uid}]"
+  ytdl_options:
+    format: "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best"
+    merge_output_format: "mp4"
+
+Plex TV Show by Date:
+  = Kids | = TV-Y:
+    "Blippi":
+      - "https://www.youtube.com/channel/UC5PYHgAzJ1wLEidB58SK6Xw/videos"
+    "Blippi Wonders":
+      - "https://www.youtube.com/channel/UC_dpB5SImaseMZpLu8s-r7w/videos"
+    "Blippi's Vehicle Adventures":
+      - "https://www.youtube.com/channel/UCjL3lA1cygbQuSrarxWxQ4A/videos"
+    "Blippi and Meekah":
+      - "https://www.youtube.com/channel/UCj-GAUi7XDsAF2BJ7IBqLdg/videos"
+    "Blippi Songs":
+      - "https://www.youtube.com/channel/UC-cqh4Vn_MtV_wbuK2PtS4Q/videos"
+    "Ms Rachel - Songs for Littles":
+      - "https://www.youtube.com/channel/UCG2CL6EUjG8TVT1Tpl9nJdg/videos"
+    "Masha and the Bear":
+      - "https://www.youtube.com/channel/UCu59yAFE8fM0sVNTipR4edw/videos"
+    "Masha and the Bear (RU)":
+      - "https://www.youtube.com/channel/UCRv76wLBC73jiP7LX4C3l8Q/videos"
+    "Tuttle Twins":
+      - "https://www.youtube.com/channel/UCEtlXZzzllBh9x-kEiENMLg/videos"
+"#;
+        let bundle = ytdl_sub_import::parse_ytdl_sub_yaml_bundle(cfg_yaml, sub_yaml).unwrap();
+        assert!(bundle.warnings.is_empty(), "warnings={:?}", bundle.warnings);
+        assert_eq!(bundle.channels.len(), 9);
+        assert_eq!(bundle.presets.len(), 1);
+        let gp = &bundle.presets[0];
+        assert_eq!(gp.output_root.as_deref(), Some("/data/Library/kids/tv"));
+        assert_eq!(gp.quality.as_deref(), Some("720p"));
+        assert_eq!(gp.video_codec.as_deref(), Some("avc1"));
+        assert_eq!(gp.audio_format.as_deref(), Some("m4a"));
+        assert_eq!(gp.container.as_deref(), Some("mp4"));
+        assert!(bundle
+            .channels
+            .iter()
+            .all(|c| c.output_root.as_deref() == Some("/data/Library/kids/tv")
+                && c.channel_id.starts_with("UC")));
     }
 
     #[cfg(unix)]
