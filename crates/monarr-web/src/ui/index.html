@@ -389,7 +389,7 @@ Admins: retrieve token from <span class="mono">monarr.toml</span> (<span class="
 <button class="tb-btn" id="yt-sync-subs-btn" type="button" onclick="syncYoutubeSubscriptions()"><span data-ico="refresh"></span><span>Sync Subs</span></button>
 <button class="tb-btn" id="yt-poll-enabled-btn" type="button" onclick="pollYoutubeChannels()"><span data-ico="activity"></span><span>Poll Enabled</span></button>
 <button class="tb-btn" id="yt-run-queue-btn" type="button" onclick="runYoutubeQueue()"><span data-ico="play"></span><span>Run Queue</span></button>
-<button class="tb-btn" id="yt-oauth-toggle-btn" type="button" onclick="toggleYoutubeOAuthPanel()"><span data-ico="settings"></span><span>OAuth &amp; Engine</span></button>
+<button class="tb-btn" id="yt-oauth-toggle-btn" type="button" onclick="toggleYoutubeOAuthPanel()"><span data-ico="settings"></span><span>Connect &amp; OAuth</span></button>
 <button class="tb-btn" id="yt-import-yaml-btn" type="button" onclick="openYtdlSubImportModal()"><span data-ico="upload"></span><span>Import ytdl-sub</span></button>
 <button class="tb-btn" id="yt-cookies-btn" type="button" onclick="openYoutubeCookiesModal()"><span data-ico="shield"></span><span>Cookies.txt</span></button>
 </div>
@@ -415,19 +415,126 @@ Admins: retrieve token from <span class="mono">monarr.toml</span> (<span class="
 </div>
 <div id="yt-onboarding-steps" class="yt-stepper"></div>
 </div>
-<!-- COLLAPSIBLE OAUTH & ENGINE PANEL -->
+<!-- COLLAPSIBLE CONNECT YOUTUBE & OAUTH PANEL -->
 <div id="yt-oauth-panel" class="panel hidden">
 <div class="card-head" style="margin-bottom:10px;">
 <div>
-<h3 style="margin:0;font-size:14.5px;">YouTube OAuth Account Sync</h3>
-<div class="small muted">Read-only subscription sync (<span class="mono">youtube.readonly</span>). Channels stay OFF until selected.</div>
+<h3 style="margin:0;font-size:14.5px;">Connect YouTube &amp; Sync Subscriptions</h3>
+<div class="small muted">Import your subscriptions without Google Cloud (Takeout CSV / Cookies), or link Google OAuth for automatic background sync. Channels stay OFF until selected.</div>
 </div>
 <div class="flex" style="gap:8px;align-items:center;">
 <div id="yt-account-badge" class="flex" style="gap:8px;align-items:center;"></div>
 <button class="btn sm" type="button" onclick="toggleYoutubeOAuthPanel()">Hide</button>
 </div>
 </div>
-<div class="view-stack" style="gap:12px;">
+
+<div class="yt-connect-tabs" role="tablist" aria-label="YouTube connection method">
+<button class="yt-connect-tab" id="yt-connect-tab-takeout" role="tab" type="button" onclick="setYoutubeConnectTab('takeout')">
+<strong>1. Takeout CSV</strong>
+<span class="small muted">30 sec · Zero Google Cloud</span>
+</button>
+<button class="yt-connect-tab" id="yt-connect-tab-cookies" role="tab" type="button" onclick="setYoutubeConnectTab('cookies')">
+<strong>2. Cookies.txt Sync</strong>
+<span class="small muted">1-step · Zero Google Cloud</span>
+</button>
+<button class="yt-connect-tab" id="yt-connect-tab-oauth" role="tab" type="button" onclick="setYoutubeConnectTab('oauth')">
+<strong>3. Google OAuth</strong>
+<span class="small muted">Auto-sync · Device QR or Browser</span>
+</button>
+</div>
+
+<!-- TAB 1: GOOGLE TAKEOUT CSV / OPML -->
+<div id="yt-connect-pane-takeout" class="view-stack hidden" style="gap:10px;margin-top:12px;">
+<div class="yt-origin-banner info">
+<div class="small">
+<strong>Fastest option (no Google Cloud project needed):</strong> Export <span class="mono">subscriptions.csv</span> from Google Takeout, then drop it below. Re-importing never overwrites your ON/OFF toggles.
+</div>
+<a class="btn sm" href="https://takeout.google.com/takeout/custom/youtube" target="_blank" rel="noopener noreferrer">Open Google Takeout</a>
+</div>
+<div class="small muted">Tip in Takeout: click <strong>Deselect all</strong> → check <strong>YouTube and YouTube Music</strong> → click <strong>All YouTube data included</strong> → select only <strong>subscriptions</strong>.</div>
+<div id="yt-takeout-dropzone" class="yt-dropzone" tabindex="0" role="button" aria-label="Drop subscriptions.csv or OPML file">
+<input id="yt-takeout-file" type="file" accept=".csv,.opml,.xml,.txt" class="hidden" />
+<div class="small"><strong>Drop <span class="mono">subscriptions.csv</span> or <span class="mono">subscriptions.opml</span> here</strong>, or <button class="btn sm" type="button" onclick="document.getElementById('yt-takeout-file').click()">Browse File</button></div>
+<div id="yt-takeout-preview" class="small muted">Supports Google Takeout CSV (any language) and YouTube OPML exports.</div>
+</div>
+<details>
+<summary class="small soft" style="cursor:pointer;">Or paste CSV / OPML text directly</summary>
+<div class="view-stack" style="gap:6px;margin-top:8px;">
+<textarea id="yt-takeout-text" rows="5" class="mono" placeholder="Channel Id,Channel Url,Channel Title&#10;UC...,https://www.youtube.com/channel/UC...,Channel Name" oninput="previewYoutubeTakeout()"></textarea>
+</div>
+</details>
+<div class="flex" style="gap:8px;justify-content:flex-end;align-items:center;">
+<button class="btn primary" id="yt-takeout-import-btn" type="button" onclick="importYoutubeTakeout()">Import Subscriptions</button>
+</div>
+</div>
+
+<!-- TAB 2: COOKIES.TXT SUBSCRIPTION SYNC -->
+<div id="yt-connect-pane-cookies" class="view-stack hidden" style="gap:10px;margin-top:12px;">
+<div class="yt-origin-banner info">
+<div class="small">
+<strong>One-step browser session sync:</strong> Uses your encrypted <span class="mono">cookies.txt</span> (which also unlocks age-gated/member yt-dlp downloads) to fetch your YouTube subscriptions directly.
+</div>
+<div id="yt-cookies-sync-status" class="pill muted">Checking Vault...</div>
+</div>
+<div id="yt-cookies-dropzone" class="yt-dropzone" tabindex="0" role="button" aria-label="Drop Netscape cookies.txt file">
+<input id="yt-cookies-sync-file" type="file" accept=".txt" class="hidden" />
+<div class="small"><strong>Drop Netscape <span class="mono">cookies.txt</span> here</strong> to update &amp; sync, or <button class="btn sm" type="button" onclick="document.getElementById('yt-cookies-sync-file').click()">Browse File</button></div>
+<div id="yt-cookies-drop-hint" class="small muted">Leave empty if you already sealed cookies.txt in Vault — just click Sync below.</div>
+</div>
+<details>
+<summary class="small soft" style="cursor:pointer;">Or paste cookies.txt content</summary>
+<div class="view-stack" style="gap:6px;margin-top:8px;">
+<textarea id="yt-cookies-sync-text" rows="5" class="mono" placeholder="# Netscape HTTP Cookie File..."></textarea>
+</div>
+</details>
+<div class="flex" style="gap:8px;justify-content:flex-end;align-items:center;">
+<button class="btn primary" id="yt-cookies-sync-btn" type="button" onclick="syncYoutubeFromCookies()">Sync Subscriptions from Cookies</button>
+</div>
+</div>
+
+<!-- TAB 3: OVERHAULED GOOGLE OAUTH -->
+<div id="yt-connect-pane-oauth" class="view-stack hidden" style="gap:12px;margin-top:12px;">
+<div id="yt-oauth-origin-banner" class="yt-origin-banner info"></div>
+
+<div id="yt-oauth-json-dropzone" class="yt-dropzone" tabindex="0" role="button" aria-label="Drop Google Cloud client_secret JSON file">
+<input id="yt-oauth-json-file" type="file" accept=".json,application/json" class="hidden" />
+<div class="small"><strong>Drop Google <span class="mono">client_secret_*.json</span> here</strong> (downloaded from Google Cloud Console), or <button class="btn sm" type="button" onclick="document.getElementById('yt-oauth-json-file').click()">Choose JSON File</button></div>
+<div class="small muted">Auto-extracts Client ID, Client Secret, and client type (Web vs TV/Device) and seals your secret in Vault.</div>
+</div>
+
+<div id="yt-oauth-cred-summary" class="yt-cred-strip"></div>
+
+<div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
+<button class="btn" id="yt-device-auth-btn" type="button" onclick="startYoutubeDeviceAuth()">Device Sign-In (NAS / LAN / QR)</button>
+<button class="btn" id="yt-web-auth-btn" type="button" onclick="startYoutubeWebAuth()">Browser OAuth Sign-In</button>
+<button class="btn danger hidden" id="yt-disconnect-btn" type="button" onclick="disconnectYoutubeOAuth()">Disconnect Account</button>
+</div>
+
+<div id="yt-device-box" class="yt-device-box hidden">
+<div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:14px;align-items:center;">
+<div class="flex" style="gap:14px;align-items:center;flex-wrap:wrap;">
+<div id="yt-device-qr" class="yt-device-qr" aria-label="QR code for Google device sign-in"></div>
+<div>
+<div class="small soft">Scan QR on your phone or open Google device activation and enter:</div>
+<div class="flex" style="gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+<span id="yt-device-code" class="yt-user-code">----</span>
+<button class="btn sm primary" id="yt-device-copy-open-btn" type="button" onclick="copyAndOpenYoutubeDeviceAuth()">Copy Code &amp; Open Google</button>
+<a id="yt-device-link" class="btn sm" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open Page Only</a>
+<button class="btn sm" type="button" onclick="copyYoutubeDeviceCode()">Copy</button>
+<button class="btn sm" type="button" onclick="cancelYoutubeDeviceAuth()">Cancel</button>
+</div>
+</div>
+</div>
+<div class="view-stack" style="gap:2px;text-align:right;">
+<div id="yt-device-status" class="small soft">Waiting for authorization...</div>
+<div id="yt-device-countdown" class="small muted mono"></div>
+</div>
+</div>
+</div>
+
+<details id="yt-oauth-manual-details">
+<summary class="small soft" style="cursor:pointer;">Manual Client ID, Secret &amp; Redirect URI</summary>
+<div class="view-stack" style="gap:10px;margin-top:10px;">
 <div class="yt-oauth-grid">
 <div class="view-stack" style="gap:4px;">
 <label class="small soft" for="yt-client-id">Google OAuth Client ID</label>
@@ -439,35 +546,47 @@ Admins: retrieve token from <span class="mono">monarr.toml</span> (<span class="
 </div>
 <div class="view-stack" style="gap:4px;">
 <label class="small soft" for="yt-redirect-uri">Web Redirect URI (optional, Browser OAuth)</label>
-<input id="yt-redirect-uri" type="text" placeholder="http://localhost:8787/api/v1/youtube/oauth/callback" />
+<input id="yt-redirect-uri" type="text" placeholder="Auto-detected from current browser origin" />
 </div>
 </div>
-<div class="flex" style="gap:8px;flex-wrap:wrap;align-items:center;">
-<button class="btn primary" id="yt-save-oauth-btn" type="button" onclick="saveYoutubeOAuthConfig()">Save Credentials</button>
-<button class="btn" id="yt-device-auth-btn" type="button" onclick="startYoutubeDeviceAuth()">Device Sign-In (NAS / LAN)</button>
-<button class="btn" id="yt-web-auth-btn" type="button" onclick="startYoutubeWebAuth()">Browser OAuth Sign-In</button>
-<button class="btn danger hidden" id="yt-disconnect-btn" type="button" onclick="disconnectYoutubeOAuth()">Disconnect Account</button>
-</div>
-<div id="yt-device-box" class="yt-device-box hidden">
-<div class="flex" style="justify-content:space-between;flex-wrap:wrap;gap:10px;align-items:center;">
-<div>
-<div class="small soft">1. Open Google device activation and enter this code:</div>
-<div class="flex" style="gap:10px;align-items:center;margin-top:6px;flex-wrap:wrap;">
-<span id="yt-device-code" class="yt-user-code">----</span>
-<a id="yt-device-link" class="btn sm primary" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open Google Device Page</a>
-<button class="btn sm" type="button" onclick="copyYoutubeDeviceCode()">Copy Code</button>
-<button class="btn sm" type="button" onclick="cancelYoutubeDeviceAuth()">Cancel</button>
+<div class="flex" style="gap:8px;align-items:center;">
+<button class="btn sm primary" id="yt-save-oauth-btn" type="button" onclick="saveYoutubeOAuthConfig()">Save Credentials</button>
 </div>
 </div>
-<div class="view-stack" style="gap:2px;text-align:right;">
-<div id="yt-device-status" class="small soft">Waiting for authorization...</div>
-<div id="yt-device-countdown" class="small muted mono"></div>
+</details>
+
+<details id="yt-oauth-guide-details">
+<summary class="small soft" style="cursor:pointer;">3-Minute Google Cloud Console Setup Guide (Direct Links)</summary>
+<div class="yt-guide-steps">
+<div class="yt-guide-step">
+<span class="yt-step-num">1</span>
+<div class="small">
+<strong>Enable API:</strong> Enable <strong>YouTube Data API v3</strong> in your Google Cloud project.
+<a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">Open API Library ↗</a>
+</div>
+</div>
+<div class="yt-guide-step">
+<span class="yt-step-num">2</span>
+<div class="small">
+<strong>OAuth Consent &amp; Test User:</strong> Choose <strong>External</strong>, leave Publishing status as <strong>Testing</strong>, and <strong>add your Google email under Test users</strong> (Google blocks sign-in with <span class="mono">403 access_denied</span> if skipped!).
+<a href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener noreferrer">Open Consent Screen ↗</a>
+</div>
+</div>
+<div class="yt-guide-step">
+<span class="yt-step-num">3</span>
+<div class="small">
+<strong>Create OAuth Client:</strong> Use <strong>TVs and Limited Input devices</strong> for LAN/NAS IPs (no redirect URI needed), or <strong>Web application</strong> with the callback URL above for <span class="mono">localhost</span> / HTTPS.
+<a href="https://console.cloud.google.com/apis/credentials/oauthclient" target="_blank" rel="noopener noreferrer">Create OAuth Client ↗</a>
+</div>
+</div>
+<div class="yt-guide-step">
+<span class="yt-step-num">4</span>
+<div class="small">
+<strong>Download JSON &amp; Drop Here:</strong> Click <strong>Download JSON</strong> in Google Cloud and drop <span class="mono">client_secret_*.json</span> into the box above.
 </div>
 </div>
 </div>
-<div class="hint-box small">
-Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create an OAuth 2.0 Client ID (<strong>TVs and Limited Input devices</strong> for NAS/LAN Device Sign-In, or <strong>Web application</strong> with callback <span class="mono">/api/v1/youtube/oauth/callback</span> for localhost).
-</div>
+</details>
 </div>
 </div>
 <!-- COLLAPSIBLE QUICK GRAB BAR -->

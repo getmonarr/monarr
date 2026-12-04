@@ -165,6 +165,14 @@ pub fn router() -> Router<WebAppState> {
             post(api_youtube_cookies_save).delete(api_youtube_cookies_clear),
         )
         .route(
+            "/api/v1/youtube/subscriptions/import-takeout",
+            post(api_youtube_import_takeout).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/youtube/subscriptions/sync-cookies",
+            post(api_youtube_sync_cookies_subscriptions).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
             "/api/v1/youtube/import-ytdl-sub",
             post(api_youtube_import_ytdl_sub).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
@@ -1542,6 +1550,29 @@ async fn api_youtube_cookies_clear(State(st): State<WebAppState>, headers: Heade
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.youtube_clear_cookies().await)
+}
+
+async fn api_youtube_import_takeout(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.youtube_import_takeout(body).await)
+}
+
+async fn api_youtube_sync_cookies_subscriptions(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    json_control_result(st.control.youtube_sync_cookies_subscriptions(payload).await)
 }
 
 async fn api_youtube_import_ytdl_sub(

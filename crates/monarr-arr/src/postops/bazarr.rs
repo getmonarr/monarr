@@ -199,7 +199,7 @@ impl BazarrEngine {
         } else {
             languages
         };
-        let http_pool = HttpClientPool::new().unwrap_or_default();
+        let http_pool = HttpClientPool::default();
         let http = http_pool.no_proxy().clone();
         Self {
             db,

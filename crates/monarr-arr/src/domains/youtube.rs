@@ -1,5 +1,6 @@
 use crate::compute_safety_verdict;
 use crate::domains::feeds::{FeedsDomain, YouTubeAtomEntry};
+use crate::domains::youtube_qr;
 use crate::sanitize_path_segment;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -56,6 +57,7 @@ const MAX_YTDLP_STDOUT_LINE_BYTES: usize = 64 * 1024;
 const MAX_STDERR_RING_LINES: usize = 32;
 const MAX_STDERR_RING_BYTES: usize = 16 * 1024;
 const MAX_COOKIES_BYTES: usize = 512 * 1024;
+const MAX_TAKEOUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct PendingWebOAuth {
@@ -87,6 +89,8 @@ struct StoredOAuthKv {
     #[serde(default)]
     redirect_uri: Option<String>,
     #[serde(default)]
+    client_type: Option<String>,
+    #[serde(default)]
     default_download_enabled: Option<bool>,
     #[serde(default)]
     auto_poll_enabled: Option<bool>,
@@ -97,17 +101,50 @@ struct ResolvedOAuthCreds {
     client_id: String,
     client_secret: String,
     redirect_uri: Option<String>,
+    client_type: Option<String>,
+    credential_source: String,
     default_download_enabled: bool,
     auto_poll_enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct OAuthConfigSaveReq {
+    #[serde(default)]
     pub client_id: String,
+    #[serde(default)]
     pub client_secret: Option<String>,
+    #[serde(default)]
     pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub client_json: Option<String>,
+    #[serde(default)]
+    pub client_type: Option<String>,
     pub default_download_enabled: Option<bool>,
     pub auto_poll_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedGoogleClientJson {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub client_type: String,
+    pub redirect_uris: Vec<String>,
+    pub suggested_redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TakeoutImportReq {
+    pub content: String,
+    #[serde(default)]
+    pub download_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CookiesSyncReq {
+    #[serde(default)]
+    pub cookies_txt: Option<String>,
+    #[serde(default)]
+    pub download_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,6 +489,7 @@ impl YouTubeEngine {
                     let scrubbed_kv = json!({
                         "client_id": k.client_id,
                         "redirect_uri": k.redirect_uri,
+                        "client_type": k.client_type,
                         "default_download_enabled": k.default_download_enabled,
                         "auto_poll_enabled": k.auto_poll_enabled,
                     });
@@ -460,10 +498,15 @@ impl YouTubeEngine {
             }
         }
 
-        let client_id = if !cfg.client_id.trim().is_empty() {
-            cfg.client_id.trim().to_string()
+        let cfg_id = cfg.client_id.trim();
+        let (client_id, credential_source) = if !cfg_id.is_empty() {
+            (cfg_id.to_string(), "config".to_string())
+        } else if let Some(id) = kv_id {
+            (id, "vault".to_string())
+        } else if let Some(id) = env_id {
+            (id, "env".to_string())
         } else {
-            kv_id.or(env_id).unwrap_or_default()
+            (String::new(), "none".to_string())
         };
 
         let cfg_secret = cfg.client_secret.expose_secret().trim().to_string();
@@ -484,6 +527,10 @@ impl YouTubeEngine {
                     .and_then(|k| k.redirect_uri.clone())
                     .filter(|s| !s.trim().is_empty())
             });
+        let client_type = kv
+            .as_ref()
+            .and_then(|k| k.client_type.clone())
+            .filter(|s| !s.trim().is_empty());
 
         let default_download_enabled = kv
             .as_ref()
@@ -498,27 +545,61 @@ impl YouTubeEngine {
             client_id,
             client_secret,
             redirect_uri,
+            client_type,
+            credential_source,
             default_download_enabled,
             auto_poll_enabled,
         }
     }
 
     pub async fn save_oauth_config(&self, req: OAuthConfigSaveReq) -> Result<Value> {
-        let client_id = req.client_id.trim().to_string();
-        if client_id.is_empty() {
+        let parsed_json = match req.client_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(parse_google_oauth_client_json(raw)?),
+            _ => None,
+        };
+
+        let client_id = if !req.client_id.trim().is_empty() {
+            req.client_id.trim().to_string()
+        } else if let Some(ref pj) = parsed_json {
+            pj.client_id.clone()
+        } else {
             return Err(MonarrError::Config(
                 "oauth client_id cannot be empty".into(),
             ));
-        }
+        };
+
         let existing = self.resolve_oauth_creds().await;
         let client_secret = match req.client_secret.as_deref().map(str::trim) {
             Some(s) if !s.is_empty() && s != "[REDACTED]" => s.to_string(),
-            _ => existing.client_secret,
+            _ => parsed_json
+                .as_ref()
+                .and_then(|p| p.client_secret.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(existing.client_secret),
         };
         let redirect_uri = req
             .redirect_uri
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parsed_json
+                    .as_ref()
+                    .and_then(|p| p.suggested_redirect_uri.clone())
+            })
+            .or_else(|| {
+                if parsed_json.is_some() {
+                    None
+                } else {
+                    existing.redirect_uri
+                }
+            });
+        let client_type = req
+            .client_type
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| parsed_json.as_ref().map(|p| p.client_type.clone()))
+            .or(existing.client_type);
+
         let default_download_enabled = req
             .default_download_enabled
             .unwrap_or(existing.default_download_enabled);
@@ -543,6 +624,7 @@ impl YouTubeEngine {
         let kv_val = json!({
             "client_id": client_id,
             "redirect_uri": redirect_uri,
+            "client_type": client_type,
             "default_download_enabled": default_download_enabled,
             "auto_poll_enabled": auto_poll_enabled,
         });
@@ -559,10 +641,18 @@ impl YouTubeEngine {
             };
         }
 
+        let client_secret_hint = if client_secret.is_empty() {
+            Value::Null
+        } else {
+            json!(mask_secret_hint(&client_secret))
+        };
+
         Ok(json!({
             "saved": true,
             "client_id": client_id,
             "client_secret_configured": !client_secret.is_empty(),
+            "client_secret_hint": client_secret_hint,
+            "client_type": client_type,
             "redirect_uri": redirect_uri,
             "default_download_enabled": default_download_enabled,
             "auto_poll_enabled": auto_poll_enabled,
@@ -579,6 +669,11 @@ impl YouTubeEngine {
         let cookies_configured = self.cookies_configured().await;
         let presets_count = self.db.list_youtube_presets().await.map(|p| p.len()).unwrap_or(0);
         let active_progress = self.active_progress_snapshot();
+        let client_secret_hint = if creds.client_secret.is_empty() {
+            Value::Null
+        } else {
+            json!(mask_secret_hint(&creds.client_secret))
+        };
 
         Ok(json!({
             "binaries": {
@@ -589,6 +684,9 @@ impl YouTubeEngine {
                 "client_id": if creds.client_id.is_empty() { Value::Null } else { json!(creds.client_id) },
                 "client_id_configured": !creds.client_id.is_empty(),
                 "client_secret_configured": !creds.client_secret.is_empty(),
+                "client_secret_hint": client_secret_hint,
+                "client_type": creds.client_type,
+                "credential_source": creds.credential_source,
                 "redirect_uri": creds.redirect_uri,
                 "default_download_enabled": creds.default_download_enabled,
                 "auto_poll_enabled": creds.auto_poll_enabled,
@@ -778,16 +876,34 @@ impl YouTubeEngine {
             })?;
 
         let status = resp.status();
-        let body: Value = resp.json().await.map_err(|e| {
+        let mut body: Value = resp.json().await.map_err(|e| {
             MonarrError::Network(format!("google_oauth: invalid device code JSON: {e}"))
         })?;
         if !status.is_success() {
-            let msg = body
+            let err_code = body.get("error").and_then(Value::as_str).unwrap_or("");
+            let desc = body
                 .get("error_description")
-                .or_else(|| body.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or("device code rejected by Google");
-            return Err(MonarrError::Network(format!("google_oauth: {msg}")));
+            return Err(MonarrError::Network(diagnose_google_oauth_error(
+                "device",
+                err_code,
+                desc,
+                !creds.client_secret.is_empty(),
+            )));
+        }
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(verify_url) = obj
+                .get("verification_url")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                if let Some(qr) = youtube_qr::encode_qr_matrix(&verify_url) {
+                    if let Ok(val) = serde_json::to_value(qr) {
+                        obj.insert("qr_matrix".to_string(), val);
+                    }
+                }
+            }
         }
         Ok(body)
     }
@@ -848,14 +964,19 @@ impl YouTubeEngine {
                 })),
                 "access_denied" => Ok(json!({
                     "status": "denied",
-                    "error": "Authorization was denied by the user.",
+                    "error": "Authorization was denied. If your Google Cloud OAuth Consent Screen is in Testing mode, add your Google account under Test users.",
                 })),
                 _ => {
                     let desc = body
                         .get("error_description")
                         .and_then(Value::as_str)
                         .unwrap_or(err_code);
-                    Err(MonarrError::Network(format!("google_oauth: {desc}")))
+                    Err(MonarrError::Network(diagnose_google_oauth_error(
+                        "device",
+                        err_code,
+                        desc,
+                        !creds.client_secret.is_empty(),
+                    )))
                 }
             };
         }
@@ -973,18 +1094,196 @@ impl YouTubeEngine {
             MonarrError::Network(format!("google_oauth: invalid token exchange JSON: {e}"))
         })?;
         if !status.is_success() {
-            let msg = body
+            let err_code = body.get("error").and_then(Value::as_str).unwrap_or("");
+            let desc = body
                 .get("error_description")
-                .or_else(|| body.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or("OAuth code exchange rejected");
-            return Err(MonarrError::Network(format!("google_oauth: {msg}")));
+            return Err(MonarrError::Network(diagnose_google_oauth_error(
+                "web",
+                err_code,
+                desc,
+                !creds.client_secret.is_empty(),
+            )));
         }
 
         let acct = self.persist_token_response(&body, None).await?;
         Ok(json!({
             "status": "connected",
             "account": redact_account(&acct),
+        }))
+    }
+
+    /// Import YouTube subscriptions from Google Takeout `subscriptions.csv` or OPML XML (zero GCP).
+    pub async fn import_takeout_subscriptions(&self, req: TakeoutImportReq) -> Result<Value> {
+        let subs = parse_youtube_takeout_subscriptions(&req.content)?;
+        let dl = req
+            .download_enabled
+            .unwrap_or(self.resolve_oauth_creds().await.default_download_enabled);
+        let summary = self
+            .db
+            .import_youtube_subscriptions("takeout_csv", &subs, dl)
+            .await?;
+        info!(
+            fetched = summary.total_fetched,
+            added = summary.added,
+            updated = summary.updated,
+            "youtube takeout subscription import complete"
+        );
+        Ok(json!({
+            "source": "takeout_csv",
+            "default_download_enabled": dl,
+            "summary": summary,
+        }))
+    }
+
+    /// Sync YouTube subscriptions using sealed/configured `cookies.txt` (zero GCP).
+    pub async fn sync_subscriptions_from_cookies(&self, req: CookiesSyncReq) -> Result<Value> {
+        if let Some(ref raw) = req.cookies_txt {
+            if !raw.trim().is_empty() {
+                self.save_cookies_txt(raw).await?;
+            }
+        }
+
+        let raw_cookies = match self.load_vault_cookies_txt().await {
+            Some(v) => v,
+            None => {
+                let path = self.cfg.read().await.cookies_file.clone();
+                match path {
+                    Some(p) => tokio::fs::read_to_string(&p).await.map_err(|e| {
+                        MonarrError::Config(format!("failed reading configured cookies_file: {e}"))
+                    })?,
+                    None => {
+                        return Err(MonarrError::Config(
+                            "No YouTube cookies.txt found. Upload your cookies.txt first.".into(),
+                        ))
+                    }
+                }
+            }
+        };
+
+        let session = extract_youtube_cookie_session(&raw_cookies)?;
+        if !session.has_auth_cookie {
+            return Err(MonarrError::Config(
+                "cookies.txt does not contain logged-in YouTube session cookies (SID/HSID/SAPISID). Export cookies while signed into YouTube.".into(),
+            ));
+        }
+
+        const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+        let resp = self
+            .http
+            .get("https://www.youtube.com/feed/channels")
+            .header(reqwest::header::COOKIE, &session.cookie_header)
+            .header(reqwest::header::USER_AGENT, CHROME_UA)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header("X-YouTube-Client-Name", "1")
+            .send()
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "youtube_cookies: failed fetching /feed/channels: {e}"
+                ))
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "youtube_cookies: YouTube returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let bytes = resp.bytes().await.map_err(|e| {
+            MonarrError::Network(format!("youtube_cookies: failed reading response: {e}"))
+        })?;
+        let html = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HTML_BODY_BYTES * 8)]);
+
+        let initial_json_str = extract_yt_initial_data_json(&html).ok_or_else(|| {
+            MonarrError::Network(
+                "youtube_cookies: YouTube page did not include subscription data; your cookies may be expired or signed out.".into(),
+            )
+        })?;
+        let initial_val: Value = serde_json::from_str(&initial_json_str).map_err(|e| {
+            MonarrError::Parse(format!("youtube_cookies: invalid ytInitialData JSON: {e}"))
+        })?;
+
+        let mut subs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next_token: Option<String> = None;
+        collect_channel_renderers(&initial_val, &mut subs, &mut seen, &mut next_token);
+
+        if let (Some(mut token), Some(api_key), Some(client_ver)) = (
+            next_token.take(),
+            extract_ytcfg_str(&html, "INNERTUBE_API_KEY"),
+            extract_ytcfg_str(&html, "INNERTUBE_CLIENT_VERSION"),
+        ) {
+            for _ in 0..20 {
+                let mut browse_req = self
+                    .http
+                    .post(format!(
+                        "https://www.youtube.com/youtubei/v1/browse?key={api_key}"
+                    ))
+                    .header(reqwest::header::COOKIE, &session.cookie_header)
+                    .header(reqwest::header::USER_AGENT, CHROME_UA)
+                    .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+                    .header(reqwest::header::REFERER, "https://www.youtube.com/feed/channels")
+                    .header("X-YouTube-Client-Name", "1")
+                    .header("X-YouTube-Client-Version", &client_ver)
+                    .json(&json!({
+                        "context": {
+                            "client": {
+                                "clientName": "WEB",
+                                "clientVersion": client_ver,
+                            }
+                        },
+                        "continuation": token,
+                    }));
+                if let Some(ref sapisid) = session.sapisid {
+                    let ts = Utc::now().timestamp();
+                    let auth = compute_sapisidhash(sapisid, "https://www.youtube.com", ts);
+                    browse_req = browse_req.header(reqwest::header::AUTHORIZATION, auth);
+                }
+                let Ok(page_resp) = browse_req.send().await else {
+                    break;
+                };
+                if !page_resp.status().is_success() {
+                    break;
+                }
+                let Ok(page_val) = page_resp.json::<Value>().await else {
+                    break;
+                };
+                let mut page_next = None;
+                collect_channel_renderers(&page_val, &mut subs, &mut seen, &mut page_next);
+                match page_next {
+                    Some(t) if !t.is_empty() && t != token => token = t,
+                    _ => break,
+                }
+            }
+        }
+
+        if subs.is_empty() {
+            return Err(MonarrError::Network(
+                "youtube_cookies: 0 subscribed channels found. Your cookies.txt may be expired, from an incognito window, or signed into an account without subscriptions.".into(),
+            ));
+        }
+
+        let dl = req
+            .download_enabled
+            .unwrap_or(self.resolve_oauth_creds().await.default_download_enabled);
+        let summary = self
+            .db
+            .import_youtube_subscriptions("cookies_sync", &subs, dl)
+            .await?;
+        info!(
+            fetched = summary.total_fetched,
+            added = summary.added,
+            updated = summary.updated,
+            "youtube cookies subscription sync complete"
+        );
+        Ok(json!({
+            "source": "cookies_sync",
+            "default_download_enabled": dl,
+            "summary": summary,
         }))
     }
 
@@ -3287,6 +3586,627 @@ fn parse_subscription_item(item: &Value) -> Option<OAuthSubscriptionInput> {
         description,
         subscribed_at,
     })
+}
+
+/// Parse a downloaded Google Cloud `client_secret_*.json` (Web, Installed/TV, or flat JSON).
+pub fn parse_google_oauth_client_json(raw: &str) -> Result<ParsedGoogleClientJson> {
+    let val: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| MonarrError::Parse(format!("invalid Google OAuth JSON: {e}")))?;
+
+    let (client_type, obj) = if let Some(web) = val.get("web") {
+        ("web".to_string(), web)
+    } else if let Some(inst) = val.get("installed") {
+        let has_redirects = inst
+            .get("redirect_uris")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let ty = if has_redirects {
+            "installed".to_string()
+        } else {
+            "device".to_string()
+        };
+        (ty, inst)
+    } else {
+        ("unknown".to_string(), &val)
+    };
+
+    let client_id = obj
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            MonarrError::Config("Google OAuth JSON is missing a non-empty 'client_id'".into())
+        })?
+        .to_string();
+
+    let client_secret = obj
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let redirect_uris: Vec<String> = obj
+        .get("redirect_uris")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let suggested_redirect_uri = redirect_uris
+        .iter()
+        .find(|u| u.ends_with("/api/v1/youtube/oauth/callback"))
+        .cloned();
+
+    Ok(ParsedGoogleClientJson {
+        client_id,
+        client_secret,
+        client_type,
+        redirect_uris,
+        suggested_redirect_uri,
+    })
+}
+
+fn diagnose_google_oauth_error(
+    flow: &str,
+    err_code: &str,
+    err_desc: &str,
+    has_secret: bool,
+) -> String {
+    let code_lc = err_code.to_ascii_lowercase();
+    let desc_lc = err_desc.to_ascii_lowercase();
+
+    if flow == "device"
+        && (code_lc == "invalid_client"
+            || code_lc == "unauthorized_client"
+            || desc_lc.contains("client type")
+            || desc_lc.contains("not allowed"))
+    {
+        return "google_oauth: Google rejected this Client ID for Device Sign-In. In Google Cloud Console, create an OAuth Client ID of type 'TVs and Limited Input devices' (Web Application client IDs cannot use Device Sign-In).".to_string();
+    }
+    if code_lc == "invalid_client" && !has_secret {
+        return "google_oauth: invalid_client — Client Secret (GOCSPX-...) is missing. Paste your Client Secret or drop client_secret_*.json.".to_string();
+    }
+    if code_lc == "access_denied" {
+        return "google_oauth: access_denied — If your Google Cloud OAuth Consent Screen is in 'Testing' mode, add your Google account email under Audience → Test users.".to_string();
+    }
+    if code_lc == "redirect_uri_mismatch" || desc_lc.contains("redirect_uri_mismatch") {
+        return "google_oauth: redirect_uri_mismatch — Add your exact Monarr callback URL (/api/v1/youtube/oauth/callback) to Authorized redirect URIs in Google Cloud Console, or use Device Sign-In.".to_string();
+    }
+    let detail = if !err_desc.is_empty() {
+        err_desc
+    } else if !err_code.is_empty() {
+        err_code
+    } else {
+        "Google OAuth request rejected"
+    };
+    format!("google_oauth: {detail}")
+}
+
+/// Parse Google Takeout `subscriptions.csv` or YouTube OPML XML into channel entries.
+pub fn parse_youtube_takeout_subscriptions(raw: &str) -> Result<Vec<OAuthSubscriptionInput>> {
+    if raw.len() > MAX_TAKEOUT_BYTES {
+        return Err(MonarrError::Config(format!(
+            "Takeout file exceeds max size ({} > {} bytes)",
+            raw.len(),
+            MAX_TAKEOUT_BYTES
+        )));
+    }
+    let cleaned = raw.trim_start_matches('\u{feff}').trim();
+    if cleaned.is_empty() {
+        return Err(MonarrError::Config(
+            "Takeout file is empty. Upload subscriptions.csv from Google Takeout.".into(),
+        ));
+    }
+
+    let subs = if cleaned.starts_with('<') || cleaned.contains("<opml") {
+        parse_takeout_opml(cleaned)?
+    } else {
+        parse_takeout_csv(cleaned)?
+    };
+
+    if subs.is_empty() {
+        return Err(MonarrError::Config(
+            "No YouTube channels (UC...) found in file. Expected Google Takeout subscriptions.csv or YouTube OPML XML.".into(),
+        ));
+    }
+    Ok(subs)
+}
+
+fn extract_uc_channel_id(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 24 <= bytes.len() {
+        if bytes[i] == b'U' && bytes[i + 1] == b'C' {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            let body = &bytes[i + 2..i + 24];
+            let body_ok = body
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            let next_ok = i + 24 == bytes.len()
+                || !(bytes[i + 24].is_ascii_alphanumeric()
+                    || bytes[i + 24] == b'_'
+                    || bytes[i + 24] == b'-');
+            if prev_ok && body_ok && next_ok {
+                return std::str::from_utf8(&bytes[i..i + 24])
+                    .ok()
+                    .map(str::to_string);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_takeout_opml(xml: &str) -> Result<Vec<OAuthSubscriptionInput>> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut subs = Vec::new();
+    let mut seen = HashSet::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref() == b"outline" => {
+                let mut title: Option<String> = None;
+                let mut xml_url: Option<String> = None;
+                let mut html_url: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    let val = attr
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    match key {
+                        b"title" => title = Some(val),
+                        b"text" if title.is_none() => title = Some(val),
+                        b"xmlUrl" => xml_url = Some(val),
+                        b"htmlUrl" => html_url = Some(val),
+                        _ => {}
+                    }
+                }
+                let cid = xml_url
+                    .as_deref()
+                    .and_then(extract_uc_channel_id)
+                    .or_else(|| html_url.as_deref().and_then(extract_uc_channel_id));
+                if let Some(channel_id) = cid {
+                    if seen.insert(channel_id.clone()) {
+                        let channel_url = format!("https://www.youtube.com/channel/{channel_id}");
+                        let title = title.unwrap_or_else(|| channel_id.clone());
+                        subs.push(OAuthSubscriptionInput {
+                            channel_id,
+                            title,
+                            handle: None,
+                            channel_url,
+                            thumbnail_url: None,
+                            description: None,
+                            subscribed_at: None,
+                        });
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(MonarrError::Parse(format!(
+                    "invalid Takeout OPML XML: {e}"
+                )))
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(subs)
+}
+
+fn parse_csv_rows(raw: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => {
+                    in_quotes = true;
+                }
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|s| !s.trim().is_empty()) {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|s| !s.trim().is_empty()) {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    row.push(field);
+    if row.iter().any(|s| !s.trim().is_empty()) {
+        rows.push(row);
+    }
+    rows
+}
+
+fn parse_takeout_csv(raw: &str) -> Result<Vec<OAuthSubscriptionInput>> {
+    let rows = parse_csv_rows(raw);
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut id_idx: Option<usize> = None;
+    let mut url_idx: Option<usize> = None;
+    let mut title_idx: Option<usize> = None;
+    let mut start_row = 0usize;
+
+    let first = &rows[0];
+    let first_has_uc = first.iter().any(|c| extract_uc_channel_id(c).is_some());
+    if !first_has_uc {
+        start_row = 1;
+        for (i, col) in first.iter().enumerate() {
+            let lc = col.trim().to_ascii_lowercase();
+            if lc == "channel id" || lc == "channel_id" || lc == "id" {
+                id_idx = Some(i);
+            } else if lc == "channel url" || lc == "channel_url" || lc == "url" {
+                url_idx = Some(i);
+            } else if lc == "channel title" || lc == "channel_title" || lc == "title" || lc == "name" {
+                title_idx = Some(i);
+            }
+        }
+    }
+
+    let mut subs = Vec::new();
+    let mut seen = HashSet::new();
+
+    for cols in rows.iter().skip(start_row) {
+        let mut cid = id_idx
+            .and_then(|i| cols.get(i))
+            .and_then(|v| extract_uc_channel_id(v));
+        if cid.is_none() {
+            cid = url_idx
+                .and_then(|i| cols.get(i))
+                .and_then(|v| extract_uc_channel_id(v));
+        }
+        if cid.is_none() {
+            cid = cols.iter().find_map(|v| extract_uc_channel_id(v));
+        }
+        let Some(channel_id) = cid else {
+            continue;
+        };
+        if !seen.insert(channel_id.clone()) {
+            continue;
+        }
+
+        let title = title_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                cols.iter()
+                    .rev()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty() && extract_uc_channel_id(s).is_none())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| channel_id.clone());
+
+        let channel_url = url_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://www.youtube.com/channel/{channel_id}"));
+
+        subs.push(OAuthSubscriptionInput {
+            channel_id,
+            title,
+            handle: None,
+            channel_url,
+            thumbnail_url: None,
+            description: None,
+            subscribed_at: None,
+        });
+    }
+    Ok(subs)
+}
+
+#[derive(Debug, Clone)]
+struct YouTubeCookieSession {
+    cookie_header: String,
+    sapisid: Option<String>,
+    has_auth_cookie: bool,
+}
+
+fn extract_youtube_cookie_session(raw: &str) -> Result<YouTubeCookieSession> {
+    let sanitized = validate_and_sanitize_netscape_cookies(raw)?;
+    let now_secs = Utc::now().timestamp().max(0) as u64;
+    let mut pairs: Vec<String> = Vec::new();
+    let mut sapisid: Option<String> = None;
+    let mut has_auth_cookie = false;
+
+    for line in sanitized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+        let cols: Vec<&str> = body.split('\t').collect();
+        if cols.len() != 7 {
+            continue;
+        }
+        let domain = cols[0].trim().trim_start_matches('.').to_ascii_lowercase();
+        if domain != "youtube.com" && !domain.ends_with(".youtube.com") {
+            continue;
+        }
+        if let Ok(exp) = cols[4].trim().parse::<u64>() {
+            if exp != 0 && exp < now_secs {
+                continue;
+            }
+        }
+        let name = cols[5].trim();
+        let val = cols[6].trim();
+        if name.is_empty() || val.is_empty() {
+            continue;
+        }
+        if name == "SAPISID" || name == "__Secure-3PAPISID" {
+            if sapisid.is_none() || name == "SAPISID" {
+                sapisid = Some(val.to_string());
+            }
+            has_auth_cookie = true;
+        }
+        if matches!(
+            name,
+            "SID" | "HSID" | "SSID" | "__Secure-1PSID" | "__Secure-3PSID" | "LOGIN_INFO"
+        ) {
+            has_auth_cookie = true;
+        }
+        pairs.push(format!("{name}={val}"));
+    }
+
+    if pairs.is_empty() {
+        return Err(MonarrError::Config(
+            "cookies.txt contains no active youtube.com cookies.".into(),
+        ));
+    }
+
+    Ok(YouTubeCookieSession {
+        cookie_header: pairs.join("; "),
+        sapisid,
+        has_auth_cookie,
+    })
+}
+
+fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: i64) -> String {
+    let payload = format!("{timestamp_secs} {sapisid} {origin}");
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, payload.as_bytes());
+    let hex_digest = hex::encode(digest.as_ref());
+    format!("SAPISIDHASH {timestamp_secs}_{hex_digest}")
+}
+
+fn extract_yt_initial_data_json(html: &str) -> Option<String> {
+    let markers = [
+        "var ytInitialData = ",
+        "var ytInitialData=",
+        "window[\"ytInitialData\"] = ",
+        "window[\"ytInitialData\"]=",
+    ];
+    for marker in markers {
+        if let Some(pos) = html.find(marker) {
+            let after = &html[pos + marker.len()..];
+            let trimmed = after.trim_start();
+            if trimmed.starts_with('{') {
+                if let Some(json_str) = extract_balanced_json_object(trimmed) {
+                    return Some(json_str);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(s[..=idx].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let pos = html.find(&needle)?;
+    let rest = &html[pos + needle.len()..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn collect_channel_renderers(
+    val: &Value,
+    out: &mut Vec<OAuthSubscriptionInput>,
+    seen: &mut HashSet<String>,
+    next_token: &mut Option<String>,
+) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_channel_renderers(item, out, seen, next_token);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(cr) = map.get("channelRenderer").and_then(Value::as_object) {
+                if let Some(cid) = cr
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("UC"))
+                {
+                    if seen.insert(cid.to_string()) {
+                        let title = cr
+                            .get("title")
+                            .and_then(|t| {
+                                t.get("simpleText").and_then(Value::as_str).or_else(|| {
+                                    t.get("runs")
+                                        .and_then(Value::as_array)
+                                        .and_then(|r| r.first())
+                                        .and_then(|x| x.get("text"))
+                                        .and_then(Value::as_str)
+                                })
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(cid)
+                            .to_string();
+
+                        let canon = cr
+                            .get("navigationEndpoint")
+                            .and_then(|n| n.get("browseEndpoint"))
+                            .and_then(|b| b.get("canonicalBaseUrl"))
+                            .and_then(Value::as_str)
+                            .map(str::trim);
+                        let handle = canon
+                            .and_then(|u| u.strip_prefix('/'))
+                            .filter(|u| u.starts_with('@'))
+                            .map(str::to_string);
+
+                        let thumbnail_url = cr
+                            .get("thumbnail")
+                            .and_then(|t| t.get("thumbnails"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(Value::as_str)
+                            .map(|u| {
+                                if u.starts_with("//") {
+                                    format!("https:{u}")
+                                } else {
+                                    u.to_string()
+                                }
+                            });
+
+                        let description = cr
+                            .get("descriptionSnippet")
+                            .and_then(|d| d.get("runs"))
+                            .and_then(Value::as_array)
+                            .map(|runs| {
+                                runs.iter()
+                                    .filter_map(|r| r.get("text").and_then(Value::as_str))
+                                    .collect::<String>()
+                            })
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+
+                        out.push(OAuthSubscriptionInput {
+                            channel_id: cid.to_string(),
+                            title,
+                            handle,
+                            channel_url: format!("https://www.youtube.com/channel/{cid}"),
+                            thumbnail_url,
+                            description,
+                            subscribed_at: None,
+                        });
+                    }
+                }
+            }
+            if next_token.is_none() {
+                if let Some(tok) = map
+                    .get("continuationItemRenderer")
+                    .and_then(|c| c.get("continuationEndpoint"))
+                    .and_then(|e| e.get("continuationCommand"))
+                    .and_then(|cmd| cmd.get("token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *next_token = Some(tok.to_string());
+                }
+            }
+            for v in map.values() {
+                collect_channel_renderers(v, out, seen, next_token);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn validate_http_url(raw: &str) -> Result<url::Url> {
@@ -6026,10 +6946,41 @@ mod tests {
                 redirect_uri: Some("http://localhost:8080/cb".into()),
                 default_download_enabled: Some(true),
                 auto_poll_enabled: Some(false),
+                ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(saved["client_secret_configured"], true);
+
+        let saved_from_json = engine
+            .save_oauth_config(OAuthConfigSaveReq {
+                client_json: Some(
+                    r#"{"web":{"client_id":"cid-json","client_secret":"GOCSPX-jsonsec","redirect_uris":["http://localhost:8787/api/v1/youtube/oauth/callback"]}}"#.into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved_from_json["client_id"], "cid-json");
+        assert_eq!(saved_from_json["client_type"], "web");
+        assert_eq!(saved_from_json["client_secret_configured"], true);
+        let resolved_json = engine.resolve_oauth_creds().await;
+        assert_eq!(resolved_json.client_id, "cid-json");
+        assert_eq!(resolved_json.client_secret, "GOCSPX-jsonsec");
+        assert_eq!(resolved_json.client_type.as_deref(), Some("web"));
+
+        // Restore original for remaining assertions in this test
+        engine
+            .save_oauth_config(OAuthConfigSaveReq {
+                client_id: "cid-123".into(),
+                client_secret: Some("super-secret-oauth".into()),
+                redirect_uri: Some("http://localhost:8080/cb".into()),
+                default_download_enabled: Some(true),
+                auto_poll_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
 
         let raw_kv = db.get_kv(KV_OAUTH_CFG_KEY).await.unwrap().unwrap();
         assert!(!raw_kv.to_string().contains("super-secret-oauth"));
@@ -6539,5 +7490,133 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         }
         assert!(saw_progress);
         assert!(saw_imported);
+    }
+
+    #[test]
+    fn google_client_json_parser_handles_web_device_desktop_and_flat() {
+        let web_json = r#"{
+            "web": {
+                "client_id": "123-web.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-websecret",
+                "redirect_uris": ["http://localhost:8787/api/v1/youtube/oauth/callback"]
+            }
+        }"#;
+        let parsed_web = parse_google_oauth_client_json(web_json).unwrap();
+        assert_eq!(parsed_web.client_type, "web");
+        assert_eq!(parsed_web.client_id, "123-web.apps.googleusercontent.com");
+        assert_eq!(parsed_web.client_secret.as_deref(), Some("GOCSPX-websecret"));
+        assert_eq!(
+            parsed_web.suggested_redirect_uri.as_deref(),
+            Some("http://localhost:8787/api/v1/youtube/oauth/callback")
+        );
+
+        let tv_json = r#"{
+            "installed": {
+                "client_id": "123-tv.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-tvsecret"
+            }
+        }"#;
+        let parsed_tv = parse_google_oauth_client_json(tv_json).unwrap();
+        assert_eq!(parsed_tv.client_type, "device");
+        assert!(parsed_tv.suggested_redirect_uri.is_none());
+
+        let desktop_json = r#"{
+            "installed": {
+                "client_id": "123-desk.apps.googleusercontent.com",
+                "redirect_uris": ["http://localhost"]
+            }
+        }"#;
+        assert_eq!(
+            parse_google_oauth_client_json(desktop_json).unwrap().client_type,
+            "installed"
+        );
+
+        let flat_json = r#"{"client_id":"flat-id"}"#;
+        assert_eq!(
+            parse_google_oauth_client_json(flat_json).unwrap().client_type,
+            "unknown"
+        );
+        assert!(parse_google_oauth_client_json(r#"{"web":{}}"#).is_err());
+    }
+
+    #[test]
+    fn oauth_error_diagnostics_surface_actionable_fixes() {
+        let dev_mismatch =
+            diagnose_google_oauth_error("device", "invalid_client", "Invalid client type", true);
+        assert!(dev_mismatch.contains("TVs and Limited Input devices"));
+
+        let missing_sec = diagnose_google_oauth_error("web", "invalid_client", "Unauthorized", false);
+        assert!(missing_sec.contains("Client Secret"));
+
+        let test_user = diagnose_google_oauth_error("web", "access_denied", "Access blocked", true);
+        assert!(test_user.contains("Test users"));
+
+        let redir =
+            diagnose_google_oauth_error("web", "redirect_uri_mismatch", "Mismatch", true);
+        assert!(redir.contains("Authorized redirect URIs"));
+    }
+
+    #[test]
+    fn takeout_parser_supports_csv_localized_csv_and_opml() {
+        let csv = "\u{feff}Channel Id,Channel Url,Channel Title\r\n\
+            UC_x5XG1OV2P6uZZ5FSM9Ttw,http://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw,\"Google, Inc.\"\r\n\
+            UC_x5XG1OV2P6uZZ5FSM9Ttw,http://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw,Duplicate\r\n\
+            UCBJycsmduvYEL83R_U4JriQ,http://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ,MKBHD\r\n";
+        let parsed = parse_youtube_takeout_subscriptions(csv).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].channel_id, "UC_x5XG1OV2P6uZZ5FSM9Ttw");
+        assert_eq!(parsed[0].title, "Google, Inc.");
+        assert_eq!(parsed[1].channel_id, "UCBJycsmduvYEL83R_U4JriQ");
+        assert_eq!(parsed[1].title, "MKBHD");
+
+        let localized = "ID de la chaîne,URL de la chaîne,Titre de la chaîne\n\
+            UCVHFbw7woebKtffvU3d_Jqg,https://www.youtube.com/channel/UCVHFbw7woebKtffvU3d_Jqg,Android Developers\n";
+        let loc_parsed = parse_youtube_takeout_subscriptions(localized).unwrap();
+        assert_eq!(loc_parsed.len(), 1);
+        assert_eq!(loc_parsed[0].title, "Android Developers");
+
+        let opml = r#"<opml version="1.1"><body><outline text="YouTube Subscriptions" title="YouTube Subscriptions">
+            <outline type="rss" text="Veritasium" title="Veritasium" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA" />
+        </outline></body></opml>"#;
+        let opml_parsed = parse_youtube_takeout_subscriptions(opml).unwrap();
+        assert_eq!(opml_parsed.len(), 1);
+        assert_eq!(opml_parsed[0].channel_id, "UCHnyfMqiRRG1u-2MsSQLbXA");
+        assert_eq!(opml_parsed[0].title, "Veritasium");
+
+        assert!(parse_youtube_takeout_subscriptions("Channel Id,Channel Url,Channel Title\n").is_err());
+    }
+
+    #[test]
+    fn cookie_session_sapisidhash_and_yt_initial_data_extraction_work() {
+        let cookies = "# Netscape HTTP Cookie File\n\
+            .youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tsecret_sapisid\n\
+            #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tsecret_sid\n\
+            .example.com\tTRUE\t/\tFALSE\t1999999999\tOTHER\tignored\n";
+        let sess = extract_youtube_cookie_session(cookies).unwrap();
+        assert!(sess.has_auth_cookie);
+        assert_eq!(sess.sapisid.as_deref(), Some("secret_sapisid"));
+        assert!(sess.cookie_header.contains("SAPISID=secret_sapisid"));
+        assert!(!sess.cookie_header.contains("OTHER=ignored"));
+
+        let auth = compute_sapisidhash("secret_sapisid", "https://www.youtube.com", 1700000000);
+        assert!(auth.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(auth.len(), "SAPISIDHASH 1700000000_".len() + 40);
+
+        let html = r#"<html><script>var ytInitialData = {"contents":{"items":[{"channelRenderer":{"channelId":"UC_x5XG1OV2P6uZZ5FSM9Ttw","title":{"simpleText":"Google for Developers"},"navigationEndpoint":{"browseEndpoint":{"canonicalBaseUrl":"/@GoogleDevelopers"}},"thumbnail":{"thumbnails":[{"url":"//yt3.ggpht.com/a=s88"},{"url":"//yt3.ggpht.com/a=s176"}]},"descriptionSnippet":{"runs":[{"text":"Build with Google"}]}}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_123"}}}}]}};</script></html>"#;
+        let json_str = extract_yt_initial_data_json(html).unwrap();
+        let val: Value = serde_json::from_str(&json_str).unwrap();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next = None;
+        collect_channel_renderers(&val, &mut out, &mut seen, &mut next);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].channel_id, "UC_x5XG1OV2P6uZZ5FSM9Ttw");
+        assert_eq!(out[0].title, "Google for Developers");
+        assert_eq!(out[0].handle.as_deref(), Some("@GoogleDevelopers"));
+        assert_eq!(
+            out[0].thumbnail_url.as_deref(),
+            Some("https://yt3.ggpht.com/a=s176")
+        );
+        assert_eq!(next.as_deref(), Some("CONT_123"));
     }
 }

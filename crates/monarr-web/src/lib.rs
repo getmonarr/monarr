@@ -6888,8 +6888,22 @@ async fn api_youtube_oauth_web_callback(
     State(st): State<WebAppState>,
     Query(q): Query<YouTubeOAuthCallbackParams>,
 ) -> Response {
-    let html_page = |title: &str, msg: &str, ok: bool| -> Response {
+    let html_page = |title: &str, msg: &str, ok: bool, label: Option<&str>| -> Response {
         let color = if ok { "#27ae60" } else { "#e74c3c" };
+        let payload_json = serde_json::json!({
+            "type": "monarr-youtube-oauth",
+            "ok": ok,
+            "label": label,
+            "error": if ok { None } else { Some(msg) },
+            "ts": chrono::Utc::now().timestamp_millis(),
+        })
+        .to_string()
+        .replace('<', "\\u003c");
+        let auto_close = if ok {
+            "setTimeout(function(){try{window.close();}catch(_){}},1400);"
+        } else {
+            ""
+        };
         let body = format!(
             "<!doctype html><html><head><meta charset='utf-8'><title>{}</title>\
             <style>body{{font-family:system-ui,sans-serif;background:#181b20;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}\
@@ -6897,18 +6911,21 @@ async fn api_youtube_oauth_web_callback(
             h2{{margin:0 0 10px;color:{color};}}p{{color:#9ba3b0;line-height:1.5;}}\
             a.btn{{display:inline-block;margin-top:16px;padding:9px 18px;background:#3a9efd;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;}}</style></head>\
             <body><div class='card'><h2>{}</h2><p>{}</p><a class='btn' href='/'>Return to Monarr</a></div>\
-            <script>if(window.opener){{try{{window.opener.postMessage({{type:'monarr-youtube-oauth',ok:{}}},window.location.origin);}}catch(_){{}}}}</script></body></html>",
+            <script>(function(){{var payload={payload_json};\
+            try{{if(typeof BroadcastChannel!=='undefined'){{var ch=new BroadcastChannel('monarr-youtube-oauth');ch.postMessage(payload);ch.close();}}}}catch(_){{}}\
+            try{{localStorage.setItem('monarr_yt_oauth_result',JSON.stringify(payload));}}catch(_){{}}\
+            if(window.opener){{try{{window.opener.postMessage(payload,window.location.origin);}}catch(_){{}}}}\
+            {auto_close}}})();</script></body></html>",
             html_escape_text(title),
             html_escape_text(title),
             html_escape_text(msg),
-            ok,
         );
         (StatusCode::OK, Html(body)).into_response()
     };
 
     if let Some(err) = q.error {
         let detail = q.error_description.unwrap_or(err);
-        return html_page("YouTube OAuth Cancelled", &detail, false);
+        return html_page("YouTube OAuth Cancelled", &detail, false, None);
     }
     let code = q.code.as_deref().unwrap_or("");
     let state = q.state.as_deref().unwrap_or("");
@@ -6922,12 +6939,13 @@ async fn api_youtube_oauth_web_callback(
             html_page(
                 "YouTube Connected",
                 &format!(
-                    "Linked {label}. You can close this window and sync subscriptions in Monarr."
+                    "Linked {label}. Returning to Monarr and syncing your subscriptions..."
                 ),
                 true,
+                Some(label),
             )
         }
-        Err(e) => html_page("YouTube OAuth Failed", &e.to_string(), false),
+        Err(e) => html_page("YouTube OAuth Failed", &e.to_string(), false, None),
     }
 }
 
@@ -11052,7 +11070,11 @@ mod tests {
                         start -= 1;
                     }
                     let ident = &stripped[start..i];
+                    let is_method_call = start > 0
+                        && bytes[start - 1] == b'.'
+                        && !stripped[..start].ends_with("window.");
                     if !ident.is_empty()
+                        && !is_method_call
                         && !matches!(ident, "event" | "this" | "if" | "return")
                         && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.starts_with('_'))
                     {
@@ -11738,6 +11760,8 @@ mod tests {
         )
         .to_string();
         assert!(cb_html.contains("Demo Account"));
+        assert!(cb_html.contains("BroadcastChannel('monarr-youtube-oauth')"));
+        assert!(cb_html.contains("monarr_yt_oauth_result"));
     }
 
     #[tokio::test]

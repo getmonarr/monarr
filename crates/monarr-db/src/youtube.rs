@@ -1036,6 +1036,106 @@ impl Database {
         .await
     }
 
+    /// Import subscriptions from non-OAuth sources (e.g. `"takeout_csv"`, `"cookies_sync"`).
+    /// Never overwrites `download_enabled`, `download_after`, `account_id`, `source`, or per-channel overrides.
+    pub async fn import_youtube_subscriptions(
+        &self,
+        source: &str,
+        subs: &[OAuthSubscriptionInput],
+        default_download_enabled: bool,
+    ) -> Result<OAuthSyncDbSummary> {
+        let source = source.trim().to_string();
+        let source = if source.is_empty() {
+            "takeout_csv".to_string()
+        } else {
+            source
+        };
+        let subs = subs.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let now = Utc::now().to_rfc3339();
+            let mut added = 0usize;
+            let mut updated = 0usize;
+
+            for sub in &subs {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM youtube_channels WHERE channel_id = ?1",
+                        params![sub.channel_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                if exists.is_some() {
+                    tx.execute(
+                        "UPDATE youtube_channels
+                         SET title = ?2,
+                             handle = COALESCE(?3, handle),
+                             channel_url = ?4,
+                             thumbnail_url = COALESCE(?5, thumbnail_url),
+                             description = COALESCE(?6, description),
+                             still_subscribed = 1,
+                             updated_at = ?7
+                         WHERE channel_id = ?1",
+                        params![
+                            sub.channel_id,
+                            sub.title,
+                            sub.handle,
+                            sub.channel_url,
+                            sub.thumbnail_url,
+                            sub.description,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    updated += 1;
+                } else {
+                    let initial_cutoff = if default_download_enabled {
+                        Some(now.clone())
+                    } else {
+                        None
+                    };
+                    tx.execute(
+                        "INSERT INTO youtube_channels (
+                            channel_id, account_id, source, title, handle, channel_url,
+                            thumbnail_url, description, subscribed_at, download_enabled,
+                            still_subscribed, download_after, created_at, updated_at
+                         ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?11)",
+                        params![
+                            sub.channel_id,
+                            source,
+                            sub.title,
+                            sub.handle,
+                            sub.channel_url,
+                            sub.thumbnail_url,
+                            sub.description,
+                            sub.subscribed_at.map(|d| d.to_rfc3339()),
+                            i64::from(default_download_enabled),
+                            initial_cutoff,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    added += 1;
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            Ok(OAuthSyncDbSummary {
+                total_fetched: subs.len(),
+                added,
+                updated,
+                marked_unsubscribed: 0,
+            })
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_manual_youtube_channel(
         &self,
@@ -3180,6 +3280,110 @@ mod tests {
         let ch_b_after = db.get_youtube_channel("UC_B").await.unwrap().unwrap();
         assert!(!ch_b_after.still_subscribed);
         assert!(!ch_b_after.download_enabled);
+    }
+
+    #[tokio::test]
+    async fn import_youtube_subscriptions_preserves_toggles_and_account_id() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let acct = YouTubeOAuthAccountRow {
+            id: "acct-existing".into(),
+            account_label: "Existing".into(),
+            youtube_channel_id: Some("UC_OWNER".into()),
+            youtube_handle: None,
+            thumbnail_url: None,
+            access_token: "at".into(),
+            refresh_token: "rt".into(),
+            token_expires_at: Some(now),
+            scope: "youtube.readonly".into(),
+            status: "connected".into(),
+            last_error: None,
+            last_synced_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_youtube_oauth_account(&acct).await.unwrap();
+
+        let oauth_subs = vec![OAuthSubscriptionInput {
+            channel_id: "UC_OAUTH_1".into(),
+            title: "OAuth Channel".into(),
+            handle: Some("@oauth".into()),
+            channel_url: "https://www.youtube.com/channel/UC_OAUTH_1".into(),
+            thumbnail_url: None,
+            description: None,
+            subscribed_at: Some(now),
+        }];
+        db.sync_oauth_youtube_channels("acct-existing", &oauth_subs, false)
+            .await
+            .unwrap();
+        db.update_youtube_channel(
+            "UC_OAUTH_1",
+            YouTubeChannelPatch {
+                download_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let imported = vec![
+            OAuthSubscriptionInput {
+                channel_id: "UC_OAUTH_1".into(),
+                title: "OAuth Channel Updated".into(),
+                handle: None,
+                channel_url: "https://www.youtube.com/channel/UC_OAUTH_1".into(),
+                thumbnail_url: Some("https://img.example/1.jpg".into()),
+                description: None,
+                subscribed_at: None,
+            },
+            OAuthSubscriptionInput {
+                channel_id: "UC_TAKEOUT_2".into(),
+                title: "Takeout Channel".into(),
+                handle: None,
+                channel_url: "https://www.youtube.com/channel/UC_TAKEOUT_2".into(),
+                thumbnail_url: None,
+                description: None,
+                subscribed_at: None,
+            },
+        ];
+        let s1 = db
+            .import_youtube_subscriptions("takeout_csv", &imported, false)
+            .await
+            .unwrap();
+        assert_eq!(s1.total_fetched, 2);
+        assert_eq!(s1.added, 1);
+        assert_eq!(s1.updated, 1);
+        assert_eq!(s1.marked_unsubscribed, 0);
+
+        let existing = db.get_youtube_channel("UC_OAUTH_1").await.unwrap().unwrap();
+        assert_eq!(existing.title, "OAuth Channel Updated");
+        assert!(existing.download_enabled);
+        assert_eq!(existing.account_id.as_deref(), Some("acct-existing"));
+        assert_eq!(existing.source, "oauth_subscription");
+
+        let newly_added = db.get_youtube_channel("UC_TAKEOUT_2").await.unwrap().unwrap();
+        assert!(!newly_added.download_enabled);
+        assert_eq!(newly_added.source, "takeout_csv");
+        assert!(newly_added.account_id.is_none());
+
+        // Enable newly added channel, then re-import -> download_enabled stays true
+        db.update_youtube_channel(
+            "UC_TAKEOUT_2",
+            YouTubeChannelPatch {
+                download_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let s2 = db
+            .import_youtube_subscriptions("takeout_csv", &imported, false)
+            .await
+            .unwrap();
+        assert_eq!(s2.added, 0);
+        assert_eq!(s2.updated, 2);
+        let after = db.get_youtube_channel("UC_TAKEOUT_2").await.unwrap().unwrap();
+        assert!(after.download_enabled);
     }
 
     #[tokio::test]

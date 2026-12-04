@@ -794,6 +794,12 @@ pub trait ControlPlane: Send + Sync {
     async fn youtube_sync_subscriptions(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-feeds".into()))
     }
+    async fn youtube_import_takeout(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
+    async fn youtube_sync_cookies_subscriptions(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+    }
     async fn youtube_channels_list(&self, _query: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-feeds".into()))
     }
