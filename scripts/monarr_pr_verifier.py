@@ -306,7 +306,7 @@ def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api
     build_env = os.environ.copy()
     build_env["CC_x86_64_unknown_linux_musl"] = zig_cc
     build_env["AR_x86_64_unknown_linux_musl"] = zig_ar
-    build_env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = zig_cc
+    build_env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", None)
     build_env["RUSTFLAGS"] = "-C linker-flavor=ld.lld -C target-feature=+crt-static"
     build_env["CARGO_TARGET_DIR"] = os.path.join(repo_dir, "target")
     build_env["MONARR_GIT_SHA"] = target_sha[:12]
