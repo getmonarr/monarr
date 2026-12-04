@@ -44,9 +44,10 @@ USER agent
 ENV PATH="/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ENV npm_config_prefix="/home/agent/.local"
 ENV AGY_BIN="/usr/local/bin/agy-guard"
+ENV PYTHONUNBUFFERED="1"
 COPY --chown=agent:agent assistant_server.py /app/assistant_server.py
 
 WORKDIR /home/agent
 EXPOSE 8788
 
-CMD ["python3", "/app/assistant_server.py"]
+CMD ["python3", "-u", "/app/assistant_server.py"]

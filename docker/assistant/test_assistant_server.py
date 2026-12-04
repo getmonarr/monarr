@@ -434,6 +434,65 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(len(ret_body["incident"]["superseded_prs"]), 1)
         self.assertIsNone(ret_body["incident"]["pr_number"])
 
+    def test_zero_hil_auto_merge_on_verified_pass_syncs_repo(self):
+        _, p1 = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": "runtime:auto-merge-test",
+                "severity": "error",
+                "event_type": "tracing_error",
+                "title": "Background task error",
+                "async_mode": True,
+            }
+        )
+        inc_id = p1["incident"]["id"]
+        assistant_server._update_incident(
+            inc_id,
+            status="pr_open",
+            pr_number=88,
+            pr_url="https://github.com/getmonarr/monarr/pull/88",
+            head_sha="sha-auto-88",
+            changed_files=["crates/monarr-bt/src/swarm.rs"],
+            blast_radius="high",
+        )
+
+        fake_repo = os.path.join(self.cfg_dir, "repo")
+        os.makedirs(os.path.join(fake_repo, ".git"), exist_ok=True)
+        sync_calls = []
+
+        def fake_gh(cmd, cwd=None, timeout=45):
+            if cmd[:3] == ["gh", "pr", "view"] and "state,headRefOid,mergeable" in cmd:
+                return 0, '{"state":"OPEN","headRefOid":"sha-auto-88","mergeable":"MERGEABLE"}', ""
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return 0, "Merged", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, '{"mergeCommit":{"oid":"merge-auto-88"},"mergedAt":"2026-12-04T02:30:00Z"}', ""
+            return 0, "", ""
+
+        def fake_sync():
+            sync_calls.append(True)
+            return True, "merge-auto-8", ""
+
+        with patch.object(assistant_server, "REPO_DIR", fake_repo), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_gh), \
+             patch.object(assistant_server, "sync_repo_locked", side_effect=fake_sync):
+            c_ver, body = assistant_server.handle_incident_verification(
+                inc_id,
+                {
+                    "head_sha": "sha-auto-88",
+                    "status": "pass",
+                    "auto_merge": True,
+                    "runner": "mac-verifier",
+                    "summary": "All checks passed",
+                    "tests_run": ["cargo test -p monarr-bt"],
+                },
+            )
+        self.assertEqual(c_ver, 200)
+        self.assertEqual(body["incident"]["status"], "pr_merged")
+        self.assertTrue(body["auto_merge"]["merged"])
+        self.assertTrue(body["auto_merge"]["repo_synced"])
+        self.assertEqual(body["auto_merge"]["repo_head"], "merge-auto-8")
+        self.assertEqual(len(sync_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

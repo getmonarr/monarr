@@ -13,6 +13,7 @@ import select
 import shutil
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -38,6 +39,31 @@ SECRETS_FILE = os.path.join(CONFIG_DIR, "secrets.json")
 INCIDENTS_FILE = os.path.join(CONFIG_DIR, "incidents.json")
 MAX_INCIDENTS = 50
 DEFAULT_TRIAGE_COOLDOWN_SECS = int(os.environ.get("TRIAGE_COOLDOWN_SECS", "1800") or "1800")
+DEFAULT_AUTO_MERGE_ENABLED = os.environ.get("AUTO_MERGE_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+_LOG_LOCK = threading.Lock()
+
+
+def log_event(level, event, **fields):
+    rec = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "level": str(level).upper(),
+        "target": "monarr_assistant",
+        "event": str(event),
+    }
+    for k, v in fields.items():
+        if v is None:
+            continue
+        if isinstance(v, str):
+            rec[k] = redact_text(v)[:500]
+        else:
+            rec[k] = v
+    line = json.dumps(rec, separators=(",", ":"), default=str)
+    with _LOG_LOCK:
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 BACKEND_DEFAULTS = {
     "agy": {
@@ -174,6 +200,7 @@ def load_config():
             "agy_authenticated": None,
             "auto_triage_enabled": True,
             "auto_repair_enabled": True,
+            "auto_merge_enabled": DEFAULT_AUTO_MERGE_ENABLED,
         }
         if os.path.isfile(CONFIG_FILE):
             try:
@@ -308,7 +335,9 @@ def sync_repo_locked():
         if rc2 != 0:
             return False, "", err2 or out2
     rc_h, head, _ = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_DIR, timeout=10)
-    return True, head if rc_h == 0 else "", ""
+    head_str = head if rc_h == 0 else ""
+    log_event("info", "repo_synced", repo_dir=REPO_DIR, head=head_str)
+    return True, head_str, ""
 
 
 def looks_like_auth_error(text):
@@ -464,6 +493,7 @@ def config_payload():
         "ollama_url": cfg.get("ollama_url") or DEFAULT_OLLAMA_URL,
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
         "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
+        "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
         "active_ready": bool(active.get("installed") and active.get("authenticated")),
         "backends": backends,
         "install_job": install_status_payload(),
@@ -511,6 +541,7 @@ def health_payload():
         "repair_model": cfg.get("repair_model") or DEFAULT_REPAIR_MODEL,
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
         "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
+        "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
         "ssh_auth_hint": os.environ.get("MONARR_ASSISTANT_SSH_AUTH_HINT", "docker exec -it monarr-assistant agy"),
         "ssh_gh_hint": os.environ.get("MONARR_ASSISTANT_SSH_GH_HINT", "docker exec -it monarr-assistant gh auth login"),
     }
@@ -554,8 +585,20 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
         elif mode == "diagnose":
             cmd.extend(["--mode", "plan", "--dangerously-skip-permissions"])
         cmd.extend(["-p", prompt])
+        t0 = time.monotonic()
+        log_event("info", "agy_prompt_start", mode=mode, model=model, cwd=work_dir)
         rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
+        dur_ms = int((time.monotonic() - t0) * 1000)
         combined = redact_text(f"{out}\n{err}".strip())
+        log_event(
+            "info" if rc == 0 else "warn",
+            "agy_prompt_done",
+            mode=mode,
+            model=model,
+            rc=rc,
+            duration_ms=dur_ms,
+            err_tail=(err or "")[-240:] if rc != 0 else None,
+        )
         if rc == 0:
             _AGY_AUTH_COOLDOWN_UNTIL = 0.0
             if not cfg.get("agy_authenticated"):
@@ -1631,12 +1674,42 @@ def handle_incident_verification(inc_id, req):
         _save_incidents_locked(items)
         out_inc = dict(target)
 
-    return 200, {"ok": True, "incident": out_inc}
+    log_event(
+        "info" if ver_status != "fail" else "warn",
+        "incident_verification_recorded",
+        incident_id=inc_id,
+        status=ver_status,
+        head_sha=head_sha[:12],
+        runner=verification["runner"],
+        summary=verification["summary"],
+    )
+
+    resp = {"ok": True, "incident": out_inc}
+    cfg = load_config()
+    req_auto = req.get("auto_merge")
+    should_auto_merge = (
+        ver_status == "pass"
+        and (
+            req_auto is True
+            or (req_auto is None and bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)))
+        )
+    )
+    if should_auto_merge:
+        m_code, m_body = handle_incident_merge(
+            inc_id,
+            {"head_sha": head_sha, "auto_merge": True},
+        )
+        resp["auto_merge"] = {"status_code": m_code, **m_body}
+        if m_code == 200 and isinstance(m_body.get("incident"), dict):
+            resp["incident"] = m_body["incident"]
+
+    return 200, resp
 
 
 def handle_incident_merge(inc_id, req):
     expected_sha = str(req.get("head_sha") or "").strip()
     confirm_phrase = str(req.get("confirm_phrase") or "").strip()
+    auto_merge = bool(req.get("auto_merge"))
     if not expected_sha:
         return 400, {"ok": False, "error": "head_sha is required"}
 
@@ -1652,13 +1725,20 @@ def handle_incident_merge(inc_id, req):
 
     ver = inc.get("verification") if isinstance(inc.get("verification"), dict) else {}
     if ver.get("status") != "pass" or ver.get("head_sha") != expected_sha:
+        log_event(
+            "warn",
+            "incident_merge_blocked",
+            incident_id=inc_id,
+            pr_number=pr_num,
+            reason="not_verified_pass_for_head_sha",
+        )
         return 412, {
             "ok": False,
             "error": "PR is not verified_pass for the requested head_sha (fail-closed)",
         }
 
     blast = inc.get("blast_radius") or classify_blast_radius(inc.get("changed_files"))
-    if blast == "high" and confirm_phrase != f"merge #{pr_num}":
+    if not auto_merge and blast == "high" and confirm_phrase != f"merge #{pr_num}":
         return 400, {
             "ok": False,
             "error": f"High blast-radius PR requires confirm_phrase='merge #{pr_num}'",
@@ -1702,6 +1782,14 @@ def handle_incident_merge(inc_id, req):
         timeout=45,
     )
     if rc_m != 0:
+        log_event(
+            "error",
+            "incident_merge_failed",
+            incident_id=inc_id,
+            pr_number=pr_num,
+            auto_merge=auto_merge,
+            error=m_err or m_out,
+        )
         return 409, {"ok": False, "error": f"gh pr merge failed: {m_err or m_out}"}
 
     merge_commit_sha = None
@@ -1720,18 +1808,40 @@ def handle_incident_merge(inc_id, req):
         except Exception:
             pass
 
+    repo_synced = False
+    repo_head = ""
+    if os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        with _REPO_LOCK:
+            repo_synced, repo_head, sync_err = sync_repo_locked()
+        if not repo_synced:
+            log_event("warn", "post_merge_repo_sync_failed", pr_number=pr_num, error=sync_err)
+
     updated = _update_incident(
         inc_id,
         status="pr_merged",
         merged_at=merged_at,
         merge_commit_sha=merge_commit_sha,
     )
+    log_event(
+        "info",
+        "incident_pr_merged",
+        incident_id=inc_id,
+        pr_number=pr_num,
+        auto_merge=auto_merge,
+        blast_radius=blast,
+        merge_commit_sha=(merge_commit_sha or "")[:12],
+        repo_synced=repo_synced,
+        repo_head=repo_head,
+    )
     return 200, {
         "ok": True,
         "merged": True,
         "deployed": False,
+        "auto_merge": auto_merge,
         "pr_number": pr_num,
         "merge_commit_sha": merge_commit_sha,
+        "repo_synced": repo_synced,
+        "repo_head": repo_head,
         "incident": updated,
     }
 
@@ -1774,6 +1884,7 @@ def reconcile_prs_once():
 
     cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
     updates = {}
+    need_repo_sync = False
     for cand in candidates:
         inc_id = cand.get("id")
         pr_num = cand.get("pr_number") or extract_pr_number(
@@ -1813,6 +1924,14 @@ def reconcile_prs_once():
             patch["merge_commit_sha"] = mc_sha
             if info.get("mergedAt"):
                 patch["merged_at"] = info["mergedAt"]
+            if mc_sha and os.path.isdir(os.path.join(REPO_DIR, ".git")):
+                rc_anc, _, _ = run_cmd(
+                    ["git", "merge-base", "--is-ancestor", mc_sha, "HEAD"],
+                    cwd=REPO_DIR,
+                    timeout=10,
+                )
+                if rc_anc != 0:
+                    need_repo_sync = True
             if _sha_is_deployed(mc_sha, running_sha):
                 patch["status"] = "deployed"
                 patch["deployed_at"] = cand.get("deployed_at") or _utc_now_iso()
@@ -1822,6 +1941,20 @@ def reconcile_prs_once():
             patch["status"] = "pr_closed"
         if patch:
             updates[inc_id] = patch
+
+    if need_repo_sync and os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        with _REPO_LOCK:
+            ok_s, head_s, err_s = sync_repo_locked()
+        if ok_s and running_sha:
+            # Re-evaluate _sha_is_deployed now that local git objects contain the merged commit
+            for inc_id, patch in updates.items():
+                if patch.get("status") == "pr_merged" and _sha_is_deployed(
+                    patch.get("merge_commit_sha"), running_sha
+                ):
+                    patch["status"] = "deployed"
+                    patch["deployed_at"] = _utc_now_iso()
+        elif not ok_s:
+            log_event("warn", "reconciler_repo_sync_failed", error=err_s)
 
     if not updates:
         return 0
@@ -2529,6 +2662,8 @@ def handle_update_config(req):
         cfg["auto_triage_enabled"] = bool(req["auto_triage_enabled"])
     if "auto_repair_enabled" in req and req["auto_repair_enabled"] is not None:
         cfg["auto_repair_enabled"] = bool(req["auto_repair_enabled"])
+    if "auto_merge_enabled" in req and req["auto_merge_enabled"] is not None:
+        cfg["auto_merge_enabled"] = bool(req["auto_merge_enabled"])
 
     secret_updates = {}
     if "anthropic_api_key" in req and req["anthropic_api_key"] is not None:
@@ -2565,6 +2700,9 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8", "replace"))
 
     def log_message(self, fmt, *args):
+        msg = fmt % args if args else fmt
+        if any(code in msg for code in ('" 4', '" 5')) or "/v1/auto-remediate" in msg or "/merge" in msg or "/verification" in msg or "/sync-repo" in msg:
+            log_event("info", "http_request", client=self.address_string(), detail=msg)
         return
 
     def do_GET(self):
@@ -2602,6 +2740,10 @@ class Handler(BaseHTTPRequestHandler):
             with _REPO_LOCK:
                 ok, head, err = sync_repo_locked()
             self._send_json(200 if ok else 500, {"ok": ok, "head": head, "error": err or None})
+            return
+        if path == "/v1/reconcile":
+            applied = reconcile_prs_once()
+            self._send_json(200, {"ok": True, "applied": applied})
             return
         if path == "/v1/config":
             code, payload = handle_update_config(body)
@@ -2663,9 +2805,18 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
-    sweep_zombie_incidents_on_startup()
+    swept = sweep_zombie_incidents_on_startup()
     ensure_triage_worker()
     ensure_pr_reconciler()
     host, _, port_str = BIND_ADDR.rpartition(":")
+    log_event(
+        "info",
+        "assistant_started",
+        bind=BIND_ADDR,
+        repo_dir=REPO_DIR,
+        monarr_status_url=MONARR_STATUS_URL,
+        auto_merge_enabled=bool(load_config().get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
+        zombie_swept=bool(swept),
+    )
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port_str or "8788")), Handler)
     server.serve_forever()

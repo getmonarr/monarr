@@ -6118,7 +6118,7 @@ async fn api_assistant_incidents_verification(
         return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
     }
     let path = format!("/v1/incidents/{id}/verification");
-    assistant_proxy_post(&st, &headers, &path, body, 15).await
+    assistant_proxy_post(&st, &headers, &path, body, 90).await
 }
 
 async fn api_assistant_incidents_merge(
@@ -6140,7 +6140,7 @@ async fn api_assistant_incidents_merge(
         return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
     }
     let path = format!("/v1/incidents/{id}/merge");
-    assistant_proxy_post(&st, &headers, &path, body, 45).await
+    assistant_proxy_post(&st, &headers, &path, body, 90).await
 }
 
 async fn api_tv_alerts_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {

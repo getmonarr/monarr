@@ -1,14 +1,192 @@
+use chrono::Utc;
 use monarr_core::{
     normalize_incident_slug, EventBus, ModuleId, ModuleState, MonarrConfig, MonarrEvent,
 };
 use monarr_kernel::ControlPlane;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::field::{Field, Visit};
+use tracing::{info, warn, Event, Level};
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::Layer;
+
+#[derive(Debug, Clone)]
+pub struct CapturedLogError {
+    pub target: String,
+    pub severity: &'static str,
+    pub message: String,
+}
+
+static ERROR_CAPTURE_TX: OnceLock<StdRwLock<Option<mpsc::Sender<CapturedLogError>>>> =
+    OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn error_capture_slot() -> &'static StdRwLock<Option<mpsc::Sender<CapturedLogError>>> {
+    ERROR_CAPTURE_TX.get_or_init(|| StdRwLock::new(None))
+}
+
+/// Redact common secret query parameters and bearer/API tokens embedded in prose log messages
+/// without collapsing the surrounding diagnostic message.
+pub fn scrub_log_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let needles = [
+            "apikey=",
+            "api_key=",
+            "passkey=",
+            "authkey=",
+            "token=",
+            "password=",
+            "secret=",
+        ];
+        let next_hit = needles
+            .iter()
+            .filter_map(|needle| lower.find(needle).map(|idx| (idx, needle.len())))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((idx, klen)) = next_hit else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx + klen]);
+        out.push_str("[REDACTED]");
+        let after_key = &rest[idx + klen..];
+        let val_end = after_key
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | ']' | ',' | ';'))
+            .unwrap_or(after_key.len());
+        rest = &after_key[val_end..];
+    }
+    out
+}
+
+pub fn emit_captured_error(target: &str, severity: &'static str, message: &str) {
+    if !target.starts_with("monarr") {
+        return;
+    }
+    if target.starts_with("monarr::auto_triage") || target.starts_with("monarr_web") {
+        return;
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("auto-triage") || lower.contains("assistant sidecar") {
+        return;
+    }
+    let clean_msg: String = scrub_log_secrets(trimmed).chars().take(600).collect();
+    if let Ok(guard) = error_capture_slot().read() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(CapturedLogError {
+                target: target.chars().take(96).collect(),
+                severity,
+                message: clean_msg,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct ErrorFieldVisitor {
+    message: String,
+    error: String,
+}
+
+impl Visit for ErrorFieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let name = field.name();
+        if name == "message" {
+            let _ = write!(&mut self.message, "{value:?}");
+        } else if name == "error" || name == "err" {
+            if !self.error.is_empty() {
+                self.error.push_str("; ");
+            }
+            let _ = write!(&mut self.error, "{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let name = field.name();
+        if name == "message" {
+            self.message.push_str(value);
+        } else if name == "error" || name == "err" {
+            if !self.error.is_empty() {
+                self.error.push_str("; ");
+            }
+            self.error.push_str(value);
+        }
+    }
+}
+
+/// Tracing subscriber layer that forwards `ERROR` logs from `monarr*` targets into
+/// the bounded auto-triage pipeline without blocking callers.
+pub struct TracingErrorCaptureLayer;
+
+impl<S: tracing::Subscriber> Layer<S> for TracingErrorCaptureLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() != Level::ERROR {
+            return;
+        }
+        let target = meta.target();
+        if !target.starts_with("monarr") {
+            return;
+        }
+        let mut visitor = ErrorFieldVisitor::default();
+        event.record(&mut visitor);
+        let combined = match (visitor.message.trim(), visitor.error.trim()) {
+            ("", "") => return,
+            (m, "") => m.to_string(),
+            ("", e) => e.to_string(),
+            (m, e) => format!("{m}: {e}"),
+        };
+        emit_captured_error(target, "error", &combined);
+    }
+}
+
+/// Chain the default panic hook so panics are captured into auto-triage and telemetry.
+pub fn install_panic_capture_hook() {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            emit_captured_error("monarr::panic", "critical", &format!("{payload} at {loc}"));
+            prev(info);
+        }));
+    });
+}
+
+fn stable_log_error_fingerprint(target: &str, message: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [target, "|", message] {
+        for b in part.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!(
+        "log_error:{}:{hash:08x}",
+        normalize_incident_slug(target)
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct AutoIncident {
@@ -155,6 +333,25 @@ pub fn classify_warning_incident(event: &MonarrEvent) -> Option<AutoIncident> {
             summary: reason.clone(),
             raw_event,
         }),
+        MonarrEvent::SiteErrorCaptured {
+            fingerprint,
+            severity,
+            source,
+            message,
+            route_or_tab,
+            ..
+        } if source != "monarr-web" => Some(AutoIncident {
+            fingerprint: fingerprint.clone(),
+            severity: if severity.eq_ignore_ascii_case("critical") {
+                "critical"
+            } else {
+                "warning"
+            },
+            event_type: "tracing_error",
+            title: format!("Runtime Error: {route_or_tab}"),
+            summary: message.clone(),
+            raw_event,
+        }),
         _ => None,
     }
 }
@@ -213,6 +410,11 @@ pub fn spawn_auto_triage_watcher(
     control: Arc<dyn ControlPlane>,
     cancel: CancellationToken,
 ) {
+    let (log_tx, mut log_rx) = mpsc::channel::<CapturedLogError>(64);
+    if let Ok(mut guard) = error_capture_slot().write() {
+        *guard = Some(log_tx);
+    }
+
     tokio::spawn(async move {
         let mut rx = events.subscribe();
         let initial_web = config.read().await.web.clone();
@@ -234,6 +436,19 @@ pub fn spawn_auto_triage_watcher(
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                maybe_log = log_rx.recv() => {
+                    let Some(captured) = maybe_log else { continue; };
+                    let fp = stable_log_error_fingerprint(&captured.target, &captured.message);
+                    events.publish(MonarrEvent::SiteErrorCaptured {
+                        fingerprint: fp,
+                        severity: captured.severity.to_string(),
+                        source: captured.target.clone(),
+                        message: captured.message,
+                        route_or_tab: captured.target,
+                        count: 1,
+                        at: Utc::now(),
+                    });
+                }
                 recv = rx.recv() => {
                     let ev = match recv {
                         Ok(ev) => ev,
@@ -323,6 +538,145 @@ pub fn spawn_auto_triage_watcher(
                             warn!(error = %err, url = %url, "failed dispatching auto-triage incident to assistant sidecar");
                         }
                     });
+                }
+            }
+        }
+    });
+}
+
+fn read_process_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return pages.saturating_mul(4096);
+        }
+    }
+    0
+}
+
+fn count_open_fds() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            return entries.count();
+        }
+    }
+    0
+}
+
+fn file_size_or_zero(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn append_rotated_jsonl(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if file_size_or_zero(path) >= max_bytes {
+        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        let _ = std::fs::rename(path, rotated);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")?;
+    Ok(())
+}
+
+/// Persist a bounded 60-second burn-in telemetry JSONL heartbeat under
+/// `{data_dir}/telemetry/burnin-telemetry.jsonl` (rotated at 10 MiB) and emit a structured
+/// `INFO` summary every 5 minutes so multi-day burn-ins have durable resource & fault history.
+pub fn spawn_burnin_telemetry_heartbeat(
+    data_dir: PathBuf,
+    events: EventBus,
+    control: Arc<dyn ControlPlane>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let telemetry_path = data_dir.join("telemetry").join("burnin-telemetry.jsonl");
+        let db_path = data_dir.join("monarr.db");
+        let wal_path = data_dir.join("monarr.db-wal");
+        let shm_path = data_dir.join("monarr.db-shm");
+        let git_sha = option_env!("MONARR_GIT_SHA").unwrap_or("unknown");
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    tick_count = tick_count.saturating_add(1);
+                    let modules = control.list_modules().await;
+                    let running_modules = modules
+                        .iter()
+                        .filter(|m| matches!(m.state, ModuleState::Running))
+                        .count();
+                    let failed_modules: Vec<String> = modules
+                        .iter()
+                        .filter(|m| matches!(m.state, ModuleState::Failed))
+                        .map(|m| m.id.to_string())
+                        .collect();
+                    let recent = events.recent(50);
+                    let recent_error_events = recent
+                        .iter()
+                        .filter(|ev| matches!(
+                            ev,
+                            MonarrEvent::SiteErrorCaptured { .. }
+                                | MonarrEvent::ModuleStateChanged { state: ModuleState::Failed, .. }
+                                | MonarrEvent::IndexerHealthChanged { healthy: false, .. }
+                        ))
+                        .count();
+                    let rss_bytes = read_process_rss_bytes();
+                    let db_bytes = file_size_or_zero(&db_path);
+                    let wal_bytes = file_size_or_zero(&wal_path);
+                    let shm_present = shm_path.exists();
+                    let open_fds = count_open_fds();
+                    let uptime_secs = started.elapsed().as_secs();
+
+                    let sample = json!({
+                        "timestamp": Utc::now().to_rfc3339(),
+                        "uptime_secs": uptime_secs,
+                        "git_sha": git_sha,
+                        "process_rss_bytes": rss_bytes,
+                        "db_bytes": db_bytes,
+                        "db_wal_bytes": wal_bytes,
+                        "db_shm_present": shm_present,
+                        "open_fds": open_fds,
+                        "running_modules": running_modules,
+                        "failed_modules": failed_modules,
+                        "recent_error_events": recent_error_events,
+                    });
+
+                    let write_path = telemetry_path.clone();
+                    let line = sample.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = append_rotated_jsonl(&write_path, &line, 10 * 1024 * 1024) {
+                            warn!(error = %err, path = %write_path.display(), "failed writing burn-in telemetry heartbeat");
+                        }
+                    }).await;
+
+                    if tick_count == 1 || tick_count % 5 == 0 {
+                        info!(
+                            uptime_secs,
+                            rss_mib = (rss_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                            db_mib = (db_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                            wal_mib = (wal_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                            db_shm_present = shm_present,
+                            open_fds,
+                            running_modules,
+                            failed_module_count = failed_modules.len(),
+                            recent_error_events,
+                            "burn-in telemetry heartbeat"
+                        );
+                    }
                 }
             }
         }
@@ -457,6 +811,54 @@ mod tests {
             at: now,
         })
         .is_none());
+
+        // Non-web tracing SiteErrorCaptured classifies; monarr-web does not double-dispatch
+        let runtime_err = classify_warning_incident(&MonarrEvent::SiteErrorCaptured {
+            fingerprint: "log_error:monarr-plex:12345678".into(),
+            severity: "error".into(),
+            source: "monarr_plex".into(),
+            message: "Plex token expired".into(),
+            route_or_tab: "monarr_plex".into(),
+            count: 1,
+            at: now,
+        })
+        .expect("runtime tracing error should classify");
+        assert_eq!(runtime_err.event_type, "tracing_error");
+        assert_eq!(runtime_err.fingerprint, "log_error:monarr-plex:12345678");
+
+        assert!(classify_warning_incident(&MonarrEvent::SiteErrorCaptured {
+            fingerprint: "http-5xx:test:deadbeef".into(),
+            severity: "error".into(),
+            source: "monarr-web".into(),
+            message: "HTTP 502".into(),
+            route_or_tab: "POST /api/v1/test".into(),
+            count: 1,
+            at: now,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn scrub_log_secrets_preserves_prose_and_redacts_tokens() {
+        let raw = "fetch failed for https://tracker.example/rss?apikey=SECRET123&passkey=PASS999 (HTTP 403)";
+        let scrubbed = scrub_log_secrets(raw);
+        assert!(!scrubbed.contains("SECRET123"));
+        assert!(!scrubbed.contains("PASS999"));
+        assert!(scrubbed.contains("HTTP 403"));
+        assert!(scrubbed.contains("apikey=[REDACTED]&passkey=[REDACTED]"));
+    }
+
+    #[test]
+    fn rotated_jsonl_rotates_when_exceeding_cap() {
+        let tmp = std::env::temp_dir().join(format!("monarr-burnin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p = tmp.join("burnin-telemetry.jsonl");
+        append_rotated_jsonl(&p, "{\"a\":1}", 10).unwrap();
+        append_rotated_jsonl(&p, "{\"a\":2}", 10).unwrap();
+        append_rotated_jsonl(&p, "{\"a\":3}", 10).unwrap();
+        assert!(p.exists());
+        assert!(PathBuf::from(format!("{}.1", p.display())).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

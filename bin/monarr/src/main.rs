@@ -389,27 +389,28 @@ enum HorizonCommands {
 }
 
 fn init_logging(level: &str, json: bool, stderr_only: bool) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let capture = crate::auto_triage::TracingErrorCaptureLayer;
+    let reg = tracing_subscriber::registry().with(filter).with(capture);
     if json {
         if stderr_only {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(std::io::stderr)
-                .json()
-                .init();
+            reg.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .json(),
+            )
+            .init();
         } else {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .init();
+            reg.with(tracing_subscriber::fmt::layer().json()).init();
         }
     } else if stderr_only {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+        reg.with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .init();
     } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        reg.with(tracing_subscriber::fmt::layer()).init();
     }
 }
 
@@ -738,6 +739,7 @@ async fn async_main() -> Result<()> {
             }
             let shutdown_timeout = Duration::from_secs(cfg.general.shutdown_timeout_secs.max(3));
             init_logging(&cfg.general.log_level, cfg.general.log_json, false);
+            crate::auto_triage::install_panic_capture_hook();
 
             let rt = MonarrRuntime::build(cfg).await?;
             rt.registry.start_enabled().await;

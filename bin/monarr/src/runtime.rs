@@ -977,11 +977,20 @@ impl MonarrRuntime {
                 .await;
         }
 
+        let heartbeat_events = triage_events.clone();
+        let heartbeat_cancel = triage_cancel.clone();
+        let heartbeat_data_dir = cfg.general.data_dir.clone();
         crate::auto_triage::spawn_auto_triage_watcher(
             triage_events,
             Arc::clone(&runtime.config),
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
             triage_cancel,
+        );
+        crate::auto_triage::spawn_burnin_telemetry_heartbeat(
+            heartbeat_data_dir,
+            heartbeat_events,
+            Arc::clone(&runtime) as Arc<dyn ControlPlane>,
+            heartbeat_cancel,
         );
 
         // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
