@@ -801,7 +801,6 @@ impl MonarrRuntime {
                 Arc::new(indexers.clone());
             #[cfg(feature = "crossseed")]
             crossseed.set_announce_resolver(Some(resolver.clone())).await;
-            #[cfg(feature = "media")]
             media.set_announce_resolver(Some(resolver));
         }
 
