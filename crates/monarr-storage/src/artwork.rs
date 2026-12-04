@@ -6,11 +6,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore};
 
-pub const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_TTL_SECS: i64 = 86_400;
+const LRU_MTIME_REFRESH_AGE: Duration = Duration::from_secs(3600);
 
 const ALLOWED_ARTWORK_HOSTS: &[&str] = &[
     "image.tmdb.org",
@@ -399,6 +400,20 @@ impl ArtworkStore {
     pub fn read_cached(&self, cache_key: &str) -> Option<(Vec<u8>, String)> {
         let (data_path, meta_path) = self.cache_paths_for(cache_key);
         let bytes = std::fs::read(&data_path).ok()?;
+        // Refresh mtime on cache hit (throttled to >1h age) so quota pruning behaves as LRU.
+        if let Ok(meta) = std::fs::metadata(&data_path) {
+            if let Ok(modified) = meta.modified() {
+                let now = SystemTime::now();
+                if now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > LRU_MTIME_REFRESH_AGE)
+                {
+                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&data_path) {
+                        let _ = file.set_modified(now);
+                    }
+                }
+            }
+        }
         let ct = std::fs::read_to_string(&meta_path)
             .ok()
             .map(|s| s.trim().to_string())
@@ -589,7 +604,9 @@ impl ArtworkStore {
             let key = cache_key.to_string();
             let ct = verified_ct.clone();
             let bytes = tokio::task::spawn_blocking(move || {
-                let _ = this.write_cached(&key, &bytes, &ct);
+                if let Err(err) = this.write_cached(&key, &bytes, &ct) {
+                    tracing::warn!(cache_key = %key, error = %err, "failed to write artwork cache");
+                }
                 bytes
             })
             .await
@@ -754,5 +771,106 @@ mod tests {
         assert!(store.read_cached("k0").is_none());
         assert!(store.read_cached("k1").is_some());
         assert!(store.read_cached("k2").is_some());
+    }
+
+    #[tokio::test]
+    async fn accepts_artwork_over_2_mib_and_rejects_over_10_mib() {
+        assert_eq!(MAX_ARTWORK_BYTES, 10 * 1024 * 1024);
+
+        let dir = tempdir().unwrap();
+        let store = ArtworkStore::new(dir.path().to_path_buf(), 32, b"secret-key").unwrap();
+
+        // 2.5 MiB valid JPEG should pass magic check, sidecar read, cache write, and get_or_fetch.
+        let mut big_ok = vec![0u8; 2_600_000];
+        big_ok[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(validate_image_magic(&big_ok), Some("image/jpeg"));
+
+        let sidecar_path = dir.path().join("poster.jpg");
+        std::fs::write(&sidecar_path, &big_ok).unwrap();
+        let (sidecar_bytes, sidecar_ct) = read_sidecar_bytes(&sidecar_path).unwrap();
+        assert_eq!(sidecar_bytes.len(), big_ok.len());
+        assert_eq!(sidecar_ct, "image/jpeg");
+
+        let expected = big_ok.clone();
+        let (fetched, ct) = store
+            .get_or_fetch("big-2_5mib", || async move {
+                Ok((expected, "image/jpeg".to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), big_ok.len());
+        assert_eq!(ct, "image/jpeg");
+        assert_eq!(store.read_cached("big-2_5mib").unwrap().0.len(), big_ok.len());
+
+        // > 10 MiB must be rejected across validation, sidecar, cache write, and get_or_fetch.
+        let mut too_big = vec![0u8; MAX_ARTWORK_BYTES + 1];
+        too_big[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(validate_image_magic(&too_big), None);
+        assert!(store.write_cached("too-big", &too_big, "image/jpeg").is_err());
+
+        let big_sidecar = dir.path().join("fanart.jpg");
+        std::fs::write(&big_sidecar, &too_big).unwrap();
+        assert!(read_sidecar_bytes(&big_sidecar).is_err());
+
+        let err = store
+            .get_or_fetch("too-big-fetch", || async move {
+                Ok((too_big, "image/jpeg".to_string()))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("magic check"));
+    }
+
+    #[test]
+    fn read_cached_refreshes_stale_mtime_for_lru_pruning() {
+        let dir = tempdir().unwrap();
+        let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
+        store.set_max_bytes_for_test(200);
+
+        store.write_cached("k1", &vec![1u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k2", &vec![2u8; 100], "image/jpeg").unwrap();
+
+        // Age k1 > 1h and k2 by 30m so k1 starts older than k2.
+        let now = SystemTime::now();
+        let old_k1 = now - Duration::from_secs(7200);
+        let old_k2 = now - Duration::from_secs(1800);
+        let (k1_path, _) = store.cache_paths_for("k1");
+        let (k2_path, _) = store.cache_paths_for("k2");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&k1_path)
+            .unwrap()
+            .set_modified(old_k1)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&k2_path)
+            .unwrap()
+            .set_modified(old_k2)
+            .unwrap();
+
+        // Reading k2 (<1h old) must NOT churn its mtime.
+        assert!(store.read_cached("k2").is_some());
+        let k2_mtime_after = std::fs::metadata(&k2_path).unwrap().modified().unwrap();
+        assert!(
+            k2_mtime_after.duration_since(old_k2).unwrap_or_default() < Duration::from_secs(5),
+            "fresh entry mtime should not be rewritten on hit"
+        );
+
+        // Reading k1 (>1h old) MUST refresh its mtime to ~now.
+        assert!(store.read_cached("k1").is_some());
+        let k1_mtime_after = std::fs::metadata(&k1_path).unwrap().modified().unwrap();
+        assert!(
+            now.elapsed().unwrap_or_default() < Duration::from_secs(10)
+                && k1_mtime_after > old_k2,
+            "stale entry mtime should be refreshed on hit"
+        );
+
+        // Inserting k3 triggers prune (300 > 200): k2 (now oldest) is evicted, k1 survives.
+        store.write_cached("k3", &vec![3u8; 100], "image/jpeg").unwrap();
+        store.prune_if_over_quota().unwrap();
+        assert!(store.read_cached("k1").is_some(), "hot k1 must survive LRU prune");
+        assert!(store.read_cached("k2").is_none(), "untouched k2 must be evicted");
+        assert!(store.read_cached("k3").is_some());
     }
 }

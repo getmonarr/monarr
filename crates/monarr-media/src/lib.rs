@@ -284,11 +284,12 @@ impl MediaManager {
     }
 
     pub async fn list_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        self.db.list_catalog_items(kind).await
+        let items = self.db.list_catalog_items(kind).await?;
+        Ok(deduplicate_catalog_items(items))
     }
 
     pub async fn list_wanted(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        let items = self.db.list_catalog_items(kind).await?;
+        let items = deduplicate_catalog_items(self.db.list_catalog_items(kind).await?);
         Ok(items
             .into_iter()
             .filter(|i| i.monitored && i.status != "available")
@@ -1212,6 +1213,24 @@ impl MediaManager {
             )
             .await?;
             self.db.upsert_catalog_items_batch(&synced_items).await?;
+            let existing_kind_items = self.db.list_catalog_items(Some(media_kind)).await?;
+            let mut updated_preferred: Vec<CatalogItem> = Vec::new();
+            for fs_item in existing_kind_items
+                .iter()
+                .filter(|item| is_fs_catalog_item(item))
+            {
+                if let Some(matched_idx) = find_matching_preferred_index(&synced_items, fs_item) {
+                    if merge_fs_into_preferred(&mut synced_items[matched_idx], fs_item) {
+                        updated_preferred.push(synced_items[matched_idx].clone());
+                    }
+                    self.db.delete_catalog_item(&fs_item.id).await?;
+                }
+            }
+            if !updated_preferred.is_empty() {
+                self.db
+                    .upsert_catalog_items_batch(&updated_preferred)
+                    .await?;
+            }
             match src.kind {
                 ArrAppKind::Sonarr => {
                     self.sync_sonarr_series_deep(
@@ -1376,13 +1395,47 @@ impl MediaManager {
         // Snapshot catalog items currently in DB (and merge simulated *arr items on dry_run)
         // so Step B deduplicates against authoritative *arr entries and existing fs:* entries.
         let db_items_snapshot = self.db.list_catalog_items(None).await?;
-        let mut existing_keys: HashSet<(MediaKind, String)> = HashSet::new();
-        let mut existing_ids: HashSet<String> = HashSet::new();
-        for item in &db_items_snapshot {
-            existing_ids.insert(item.id.clone());
-            existing_keys.insert((item.kind, normalize_path_key(&item.root_path)));
+        let mut active_items: Vec<CatalogItem> = db_items_snapshot.clone();
+        if !dry_run {
+            let mut non_fs: Vec<CatalogItem> = active_items
+                .iter()
+                .filter(|i| !is_fs_catalog_item(i))
+                .cloned()
+                .collect();
+            let mut updated_preferred: Vec<CatalogItem> = Vec::new();
+            let mut deleted_fs_ids: HashSet<String> = HashSet::new();
+            for fs_item in active_items.iter().filter(|i| is_fs_catalog_item(i)) {
+                if let Some(idx) = find_matching_preferred_index(&non_fs, fs_item) {
+                    if merge_fs_into_preferred(&mut non_fs[idx], fs_item) {
+                        updated_preferred.push(non_fs[idx].clone());
+                    }
+                    self.db.delete_catalog_item(&fs_item.id).await?;
+                    deleted_fs_ids.insert(fs_item.id.clone());
+                }
+            }
+            if !updated_preferred.is_empty() {
+                self.db
+                    .upsert_catalog_items_batch(&updated_preferred)
+                    .await?;
+            }
+            if !deleted_fs_ids.is_empty() {
+                active_items.retain(|i| !deleted_fs_ids.contains(&i.id));
+                for up in updated_preferred {
+                    if let Some(slot) = active_items.iter_mut().find(|i| i.id == up.id) {
+                        *slot = up;
+                    }
+                }
+            }
         }
         for item in &simulated_arr_items {
+            if !active_items.iter().any(|x| x.id == item.id) {
+                active_items.push(item.clone());
+            }
+        }
+
+        let mut existing_keys: HashSet<(MediaKind, String)> = HashSet::new();
+        let mut existing_ids: HashSet<String> = HashSet::new();
+        for item in &active_items {
             existing_ids.insert(item.id.clone());
             existing_keys.insert((item.kind, normalize_path_key(&item.root_path)));
         }
@@ -1406,8 +1459,19 @@ impl MediaManager {
                 entry.kind.as_str(),
                 fnv1a64(norm_path.as_bytes())
             );
+            let matched_non_fs = active_items.iter().any(|existing| {
+                !is_fs_catalog_item(existing)
+                    && fs_entry_matches_catalog_item(
+                        entry.kind,
+                        &entry.title,
+                        entry.year,
+                        &norm_path,
+                        existing,
+                    )
+            });
             if existing_keys.contains(&(entry.kind, norm_path.clone()))
                 || existing_ids.contains(&fs_id)
+                || matched_non_fs
             {
                 fs_skipped_existing += 1;
                 continue;
@@ -1463,9 +1527,9 @@ impl MediaManager {
             for item in new_fs_items {
                 merged.insert(item.id.clone(), item);
             }
-            merged.into_values().collect()
+            deduplicate_catalog_items(merged.into_values().collect())
         } else {
-            self.db.list_catalog_items(None).await?
+            deduplicate_catalog_items(self.db.list_catalog_items(None).await?)
         };
 
         let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -1828,6 +1892,198 @@ fn normalize_path_key(path: &Path) -> String {
         }
     }
     out.to_string_lossy().to_string()
+}
+
+/// Normalize a media title for cross-source catalog deduplication:
+/// lowercase, strip trailing `(YYYY)` year suffix, and collapse `:`, `-`, `_`, `&`,
+/// and other punctuation into single spaces.
+pub fn canonical_title_key(raw: &str) -> String {
+    let (base, _) = parse_title_and_year(raw.trim());
+    let mut out = String::with_capacity(base.len());
+    let mut prev_space = false;
+    for ch in base.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space && !out.is_empty() {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_fs_catalog_item(item: &CatalogItem) -> bool {
+    item.id.starts_with("fs:")
+}
+
+fn catalog_source_priority(id: &str) -> u8 {
+    if id.starts_with("sonarr:")
+        || id.starts_with("radarr:")
+        || id.starts_with("lidarr:")
+        || id.starts_with("readarr:")
+        || id.starts_with("chaptarr:")
+        || id.starts_with("whisparr:")
+    {
+        2
+    } else if id.starts_with("fs:") {
+        0
+    } else {
+        1
+    }
+}
+
+fn effective_catalog_year(item: &CatalogItem) -> Option<u16> {
+    item.year.or_else(|| parse_title_and_year(&item.title).1)
+}
+
+fn fs_entry_matches_catalog_item(
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+    norm_path: &str,
+    existing: &CatalogItem,
+) -> bool {
+    if kind != existing.kind {
+        return false;
+    }
+    let existing_path = normalize_path_key(&existing.root_path);
+    if !norm_path.is_empty() && !existing_path.is_empty() && norm_path == existing_path {
+        return true;
+    }
+    let canon_entry = canonical_title_key(title);
+    let canon_existing = canonical_title_key(&existing.title);
+    if canon_entry.is_empty() || canon_entry != canon_existing {
+        return false;
+    }
+    let eff_year = year.or_else(|| parse_title_and_year(title).1);
+    match (eff_year, effective_catalog_year(existing)) {
+        (Some(ya), Some(yb)) => ya == yb,
+        _ => true,
+    }
+}
+
+fn find_matching_preferred_index(
+    preferred: &[CatalogItem],
+    candidate: &CatalogItem,
+) -> Option<usize> {
+    let cand_path = normalize_path_key(&candidate.root_path);
+    if !cand_path.is_empty() {
+        if let Some(idx) = preferred.iter().position(|p| {
+            p.kind == candidate.kind
+                && !p.root_path.as_os_str().is_empty()
+                && normalize_path_key(&p.root_path) == cand_path
+        }) {
+            return Some(idx);
+        }
+    }
+    let cand_title = canonical_title_key(&candidate.title);
+    if cand_title.is_empty() {
+        return None;
+    }
+    let cand_year = effective_catalog_year(candidate);
+    preferred.iter().position(|p| {
+        if p.kind != candidate.kind {
+            return false;
+        }
+        if canonical_title_key(&p.title) != cand_title {
+            return false;
+        }
+        match (effective_catalog_year(p), cand_year) {
+            (Some(ya), Some(yb)) => ya == yb,
+            _ => true,
+        }
+    })
+}
+
+fn merge_fs_into_preferred(preferred: &mut CatalogItem, fs_dup: &CatalogItem) -> bool {
+    let mut changed = false;
+    if preferred.root_path.as_os_str().is_empty() && !fs_dup.root_path.as_os_str().is_empty() {
+        preferred.root_path = fs_dup.root_path.clone();
+        changed = true;
+    }
+    if preferred.year.is_none() && fs_dup.year.is_some() {
+        preferred.year = fs_dup.year;
+        changed = true;
+    }
+    if let (Some(pref_meta), Some(fs_meta)) = (
+        preferred.metadata_json.as_object_mut(),
+        fs_dup.metadata_json.as_object(),
+    ) {
+        if !fs_dup.root_path.as_os_str().is_empty()
+            && normalize_path_key(&preferred.root_path) != normalize_path_key(&fs_dup.root_path)
+            && !pref_meta.contains_key("fs_root_path")
+        {
+            pref_meta.insert(
+                "fs_root_path".to_string(),
+                Value::String(fs_dup.root_path.to_string_lossy().to_string()),
+            );
+            changed = true;
+        }
+        if !pref_meta.contains_key("discovered_root") {
+            if let Some(dr) = fs_meta.get("discovered_root").cloned() {
+                pref_meta.insert("discovered_root".to_string(), dr);
+                changed = true;
+            }
+        }
+        for k in ["file_count", "size_bytes"] {
+            let pref_empty = pref_meta
+                .get(k)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+            let fs_val = fs_meta.get(k).and_then(Value::as_u64).unwrap_or(0);
+            if pref_empty && fs_val > 0 && !pref_meta.contains_key(k) {
+                pref_meta.insert(k.to_string(), Value::from(fs_val));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Deduplicate `fs:*` catalog entries against matched `*arr` / non-`fs` entries,
+/// preserving useful `root_path` / metadata on the preferred entry.
+pub fn deduplicate_catalog_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
+    if items.len() <= 1 {
+        return items;
+    }
+    let mut non_fs: Vec<CatalogItem> = Vec::new();
+    let mut fs_items: Vec<CatalogItem> = Vec::new();
+    for item in items {
+        if is_fs_catalog_item(&item) {
+            fs_items.push(item);
+        } else {
+            non_fs.push(item);
+        }
+    }
+    // Sort higher-priority *arr items first among non-fs so *arr wins if any non-fs duplicates ever existed.
+    non_fs.sort_by(|a, b| {
+        catalog_source_priority(&b.id)
+            .cmp(&catalog_source_priority(&a.id))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    let mut kept_fs: Vec<CatalogItem> = Vec::new();
+    let mut seen_fs_paths: HashSet<(MediaKind, String)> = HashSet::new();
+    for fs_item in fs_items {
+        if let Some(idx) = find_matching_preferred_index(&non_fs, &fs_item) {
+            merge_fs_into_preferred(&mut non_fs[idx], &fs_item);
+            continue;
+        }
+        let norm_path = normalize_path_key(&fs_item.root_path);
+        if !norm_path.is_empty() && !seen_fs_paths.insert((fs_item.kind, norm_path)) {
+            continue;
+        }
+        kept_fs.push(fs_item);
+    }
+
+    let mut combined = non_fs;
+    combined.extend(kept_fs);
+    combined.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    combined
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -3272,5 +3528,231 @@ mod tests {
         let rss_err = mgr.run_tv_rss_sync_cycle(Some(false)).await;
         assert!(rss_err.is_ok());
         let _ = dir_path;
+    }
+
+    #[tokio::test]
+    async fn deduplicates_fs_vs_arr_for_avatar_and_minecraft_across_list_sync_and_discover() {
+        use axum::{routing::get, Json, Router};
+        use monarr_core::SecretString;
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            canonical_title_key("Avatar: The Last Airbender (2024)"),
+            "avatar the last airbender"
+        );
+        assert_eq!(
+            canonical_title_key("Avatar - The Last Airbender"),
+            "avatar the last airbender"
+        );
+        assert_eq!(
+            canonical_title_key("A_Minecraft-Movie: & Stuff"),
+            "a minecraft movie stuff"
+        );
+
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        let movie_root = dir.path().join("movies");
+        let avatar_fs_dir = tv_root.join("Avatar - The Last Airbender");
+        let minecraft_fs_dir = movie_root.join("A Minecraft Movie");
+        std::fs::create_dir_all(avatar_fs_dir.join("Season 01")).unwrap();
+        std::fs::write(
+            avatar_fs_dir.join("Season 01/Avatar - S01E01.mkv"),
+            b"ep1",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&minecraft_fs_dir).unwrap();
+        std::fs::write(minecraft_fs_dir.join("A Minecraft Movie.mkv"), b"mov").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        // Pre-seed stale fs:* rows with different root paths (e.g. host vs container paths).
+        db.upsert_catalog_items_batch(&[
+            CatalogItem {
+                id: "fs:tv:deadbeef00000001".into(),
+                kind: MediaKind::Tv,
+                title: "Avatar - The Last Airbender".into(),
+                year: None,
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: avatar_fs_dir.clone(),
+                status: "available".into(),
+                metadata_json: json!({
+                    "source_app": "filesystem",
+                    "discovered_root": tv_root.to_string_lossy(),
+                    "file_count": 1,
+                    "size_bytes": 3,
+                }),
+                created_at: now,
+                updated_at: now,
+            },
+            CatalogItem {
+                id: "fs:movie:deadbeef00000002".into(),
+                kind: MediaKind::Movie,
+                title: "A Minecraft Movie".into(),
+                year: Some(2025),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: minecraft_fs_dir.clone(),
+                status: "available".into(),
+                metadata_json: json!({
+                    "source_app": "filesystem",
+                    "discovered_root": movie_root.to_string_lossy(),
+                    "file_count": 1,
+                    "size_bytes": 3,
+                }),
+                created_at: now,
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/sonarr/api/v3/series",
+                get(|| async {
+                    Json(json!([{
+                        "id": 10,
+                        "title": "Avatar: The Last Airbender (2024)",
+                        "year": 2024,
+                        "tvdbId": 385925,
+                        "monitored": true,
+                        "qualityProfileId": 1,
+                        "path": "/container/tv/Avatar The Last Airbender (2024)",
+                        "rootFolderPath": "/container/tv",
+                        "statistics": { "episodeFileCount": 8, "episodeCount": 8, "seasonCount": 1, "sizeOnDisk": 1000 }
+                    }]))
+                }),
+            )
+            .route(
+                "/radarr/api/v3/movie",
+                get(|| async {
+                    Json(json!([{
+                        "id": 20,
+                        "title": "A Minecraft Movie",
+                        "year": 2025,
+                        "tmdbId": 950387,
+                        "monitored": true,
+                        "qualityProfileId": 1,
+                        "path": "/container/movies/A Minecraft Movie (2025)",
+                        "rootFolderPath": "/container/movies",
+                        "hasFile": true,
+                        "sizeOnDisk": 2000
+                    }]))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let arr_sources = vec![
+            ArrSourceConfig {
+                id: "sonarr-main".into(),
+                name: "Sonarr".into(),
+                kind: ArrAppKind::Sonarr,
+                url: format!("{base}/sonarr"),
+                api_key: SecretString::new("k"),
+                enabled: true,
+                sync_indexers: false,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "radarr-main".into(),
+                name: "Radarr".into(),
+                kind: ArrAppKind::Radarr,
+                url: format!("{base}/radarr"),
+                api_key: SecretString::new("k"),
+                enabled: true,
+                sync_indexers: false,
+                sync_library: true,
+            },
+        ];
+
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![dir.path().to_path_buf()],
+            arr_sources,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        // 1. Verify list_items deduplicates even when both fs:* and *arr exist in DB before sync.
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:385925".into(),
+            kind: MediaKind::Tv,
+            title: "Avatar: The Last Airbender (2024)".into(),
+            year: Some(2024),
+            external_id: Some("tvdb:385925".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::new(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let listed_before = mgr.list_items(None).await.unwrap();
+        assert_eq!(listed_before.len(), 2, "list_items must deduplicate Avatar fs vs sonarr");
+        let av_before = listed_before.iter().find(|i| i.id == "sonarr:385925").unwrap();
+        assert_eq!(av_before.root_path, avatar_fs_dir);
+
+        // 2. Verify sync_v3_arr_source + discover_and_catalog purge stale fs:* duplicates and never re-add them.
+        let report = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(report.fs_added, 0);
+        assert_eq!(report.fs_skipped_existing, 2);
+        assert_eq!(report.total_catalog_items, 2);
+
+        let raw_db_items = db.list_catalog_items(None).await.unwrap();
+        assert_eq!(raw_db_items.len(), 2, "stale fs:* rows must be purged from DB");
+        assert!(raw_db_items.iter().any(|i| i.id == "sonarr:385925"));
+        assert!(raw_db_items.iter().any(|i| i.id == "radarr:950387"));
+        let mc = raw_db_items.iter().find(|i| i.id == "radarr:950387").unwrap();
+        assert_eq!(
+            mc.metadata_json.get("fs_root_path").and_then(Value::as_str),
+            Some(minecraft_fs_dir.to_string_lossy().as_ref())
+        );
+
+        // 3. Verify different years for the same title are NOT merged.
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:74852".into(),
+            kind: MediaKind::Tv,
+            title: "Avatar: The Last Airbender".into(),
+            year: Some(2005),
+            external_id: Some("tvdb:74852".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/container/tv/Avatar (2005)"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let with_2005 = mgr.list_items(Some(MediaKind::Tv)).await.unwrap();
+        assert_eq!(with_2005.len(), 2, "2005 and 2024 series must remain distinct");
     }
 }

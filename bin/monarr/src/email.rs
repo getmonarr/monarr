@@ -6,6 +6,7 @@ use monarr_core::error::{MonarrError, Result};
 #[cfg(test)]
 use monarr_core::events::MonarrEvent;
 use monarr_core::secret::SecretString;
+use monarr_core::{mask_secret_hint, SecretVault};
 use monarr_db::Database;
 use reqwest::Url;
 use rustls::pki_types::ServerName;
@@ -21,10 +22,13 @@ use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 pub const EMAIL_KV_KEY: &str = "email_config";
+pub const EMAIL_PASSWORD_VAULT_KEY: &str = "email.password";
+pub const EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY: &str = "email.muddlemail_provision_token";
 pub const IRC_BRIDGE_KV_KEY: &str = "irc_email_bridge";
 pub const IRC_BRIDGE_THREADS_KV_KEY: &str = "irc_bridge_threads";
 pub const IRC_BRIDGE_SEEN_UIDS_KV_KEY: &str = "irc_bridge_seen_uids";
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_IMAP_LITERAL_BYTES: usize = 25 * 1024 * 1024;
 
 /// Unredacted persistence representation stored inside SQLite `kv_settings` so
 /// provisioned/configured credentials survive daemon restarts even when `/config`
@@ -93,6 +97,13 @@ impl StoredEmailConfig {
         }
     }
 
+    fn from_config_redacted(cfg: &EmailConfig) -> Self {
+        let mut stored = Self::from_config(cfg);
+        stored.muddlemail_provision_token = None;
+        stored.password = None;
+        stored
+    }
+
     fn into_config(self) -> EmailConfig {
         EmailConfig {
             enabled: self.enabled,
@@ -106,7 +117,7 @@ impl StoredEmailConfig {
             muddlemail_domain: self.muddlemail_domain,
             muddlemail_provision_token: self
                 .muddlemail_provision_token
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s != "[REDACTED]")
                 .map(SecretString::new),
             incoming_protocol: self.incoming_protocol,
             imap_host: self.imap_host,
@@ -121,26 +132,120 @@ impl StoredEmailConfig {
             username: self.username,
             password: self
                 .password
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s != "[REDACTED]")
                 .map(SecretString::new),
         }
     }
 }
 
-pub async fn load_email_config_from_db(db: &Database) -> Result<Option<EmailConfig>> {
+pub async fn load_email_config_from_db_with_vault(
+    db: &Database,
+    vault: &SecretVault,
+) -> Result<Option<EmailConfig>> {
     let Some(val) = db.get_kv(EMAIL_KV_KEY).await? else {
         return Ok(None);
     };
     let stored: StoredEmailConfig = serde_json::from_value(val)
         .map_err(|e| MonarrError::Parse(format!("invalid persisted email_config: {e}")))?;
-    Ok(Some(stored.into_config()))
+    let had_legacy_plaintext = stored
+        .password
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && s != "[REDACTED]")
+        || stored
+            .muddlemail_provision_token
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "[REDACTED]");
+    let mut cfg = stored.into_config();
+
+    if cfg.password.is_none() {
+        if let Some(blob) = db.get_vault_secret_blob(EMAIL_PASSWORD_VAULT_KEY).await? {
+            if let Ok(secret) = vault.open(EMAIL_PASSWORD_VAULT_KEY, &blob.ciphertext, &blob.nonce) {
+                cfg.password = Some(secret);
+            }
+        }
+    }
+    if cfg.muddlemail_provision_token.is_none() {
+        if let Some(blob) = db
+            .get_vault_secret_blob(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
+            .await?
+        {
+            if let Ok(secret) = vault.open(
+                EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
+                &blob.ciphertext,
+                &blob.nonce,
+            ) {
+                cfg.muddlemail_provision_token = Some(secret);
+            }
+        }
+    }
+
+    // Best-effort migration: seal legacy plaintext kv_settings secrets into vault and redact kv row.
+    if had_legacy_plaintext {
+        let _ = save_email_config_to_db_with_vault(db, vault, &cfg).await;
+    }
+    Ok(Some(cfg))
 }
 
 pub async fn save_email_config_to_db(db: &Database, cfg: &EmailConfig) -> Result<()> {
-    let stored = StoredEmailConfig::from_config(cfg);
+    // Never write plaintext secrets into kv_settings.
+    let stored = StoredEmailConfig::from_config_redacted(cfg);
     let val = serde_json::to_value(stored)
         .map_err(|e| MonarrError::Parse(format!("failed to serialize email_config: {e}")))?;
     db.set_kv(EMAIL_KV_KEY, &val).await
+}
+
+pub async fn save_email_config_to_db_with_vault(
+    db: &Database,
+    vault: &SecretVault,
+    cfg: &EmailConfig,
+) -> Result<()> {
+    match cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+    {
+        Some(pw) => {
+            let (ciphertext, nonce) = vault.seal(EMAIL_PASSWORD_VAULT_KEY, pw)?;
+            db.upsert_vault_secret(
+                EMAIL_PASSWORD_VAULT_KEY,
+                &ciphertext,
+                &nonce,
+                "Email Account Password",
+                &mask_secret_hint(pw),
+            )
+            .await?;
+        }
+        None => {
+            let _ = db.delete_vault_secret(EMAIL_PASSWORD_VAULT_KEY).await?;
+        }
+    }
+
+    match cfg
+        .muddlemail_provision_token
+        .as_ref()
+        .map(|s| s.expose_secret())
+        .filter(|s| !s.is_empty())
+    {
+        Some(tok) => {
+            let (ciphertext, nonce) = vault.seal(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY, tok)?;
+            db.upsert_vault_secret(
+                EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
+                &ciphertext,
+                &nonce,
+                "MuddleMail Provision Token",
+                &mask_secret_hint(tok),
+            )
+            .await?;
+        }
+        None => {
+            let _ = db
+                .delete_vault_secret(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
+                .await?;
+        }
+    }
+
+    save_email_config_to_db(db, cfg).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -972,6 +1077,24 @@ async fn write_all_timeout<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -
     Ok(())
 }
 
+fn reject_crlf(label: &str, value: &str) -> Result<()> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(MonarrError::Parse(format!(
+            "{label} must not contain CR, LF, or NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn strip_imap_tag<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(tag)?;
+    if rest.is_empty() || rest.starts_with(' ') {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 fn quote_imap_string(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
@@ -985,8 +1108,7 @@ async fn imap_wait_tagged<R: AsyncRead + Unpin>(
     loop {
         let line = read_line_timeout(reader).await?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if let Some(rest) = trimmed.strip_prefix(tag) {
-            let status_part = rest.trim_start();
+        if let Some(status_part) = strip_imap_tag(&trimmed, tag) {
             if status_part.to_ascii_uppercase().starts_with("OK") {
                 return Ok((trimmed, lines));
             }
@@ -1006,6 +1128,8 @@ async fn test_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
     username: &str,
     password: &str,
 ) -> Result<Value> {
+    reject_crlf("IMAP username", username)?;
+    reject_crlf("IMAP password", password)?;
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
     let greeting = read_line_timeout(&mut reader).await?;
@@ -1058,6 +1182,8 @@ async fn test_pop3_stream<S: AsyncRead + AsyncWrite + Unpin>(
     username: &str,
     password: &str,
 ) -> Result<Value> {
+    reject_crlf("POP3 username", username)?;
+    reject_crlf("POP3 password", password)?;
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
     let greeting = read_line_timeout(&mut reader).await?;
@@ -1288,11 +1414,15 @@ pub fn build_rfc5322_message_with_html(
     reply_to: Option<&str>,
     message_id: Option<&str>,
 ) -> String {
+    let clean_from = from_addr.replace(['\r', '\n', '\0'], "");
     let from_header = match display_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!("{} <{from_addr}>", name.replace(['\r', '\n'], " ")),
-        None => from_addr.to_string(),
+        Some(name) => format!(
+            "{} <{clean_from}>",
+            name.replace(['\r', '\n', '\0'], " ")
+        ),
+        None => clean_from.clone(),
     };
-    let domain = from_addr
+    let domain = clean_from
         .split_once('@')
         .map(|(_, d)| d)
         .unwrap_or("localhost");
@@ -1300,20 +1430,25 @@ pub fn build_rfc5322_message_with_html(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            if s.starts_with('<') && s.ends_with('>') {
-                s.to_string()
+            let clean = s.replace(['\r', '\n', '\0'], "");
+            if clean.starts_with('<') && clean.ends_with('>') {
+                clean
             } else {
-                format!("<{s}>")
+                format!("<{clean}>")
             }
         })
         .unwrap_or_else(|| format!("<{}@{domain}>", Uuid::new_v4()));
     let clean_subj = encode_rfc2047_header_if_needed(subject);
     let date = Utc::now().to_rfc2822();
-    let to_header = recipients.join(", ");
+    let to_header = recipients
+        .iter()
+        .map(|r| r.replace(['\r', '\n', '\0'], ""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let reply_to_line = reply_to
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|rt| format!("Reply-To: {}\r\n", rt.replace(['\r', '\n'], " ")))
+        .map(|rt| format!("Reply-To: {}\r\n", rt.replace(['\r', '\n', '\0'], " ")))
         .unwrap_or_default();
 
     if let Some(html) = html_body {
@@ -1358,6 +1493,14 @@ async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     reply_to: Option<&str>,
     message_id: Option<&str>,
 ) -> Result<Value> {
+    reject_crlf("SMTP EHLO domain", ehlo_domain)?;
+    reject_crlf("SMTP MAIL FROM address", from_addr)?;
+    for rcpt in recipients {
+        reject_crlf("SMTP RCPT TO address", rcpt)?;
+    }
+    if let Some(mid) = message_id {
+        reject_crlf("SMTP Message-ID", mid)?;
+    }
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
 
@@ -1663,8 +1806,8 @@ async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
     loop {
         let line = read_line_timeout(reader).await?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if let Some(rest) = trimmed.strip_prefix(tag) {
-            if rest.trim_start().to_ascii_uppercase().starts_with("OK") {
+        if let Some(status_part) = strip_imap_tag(trimmed, tag) {
+            if status_part.to_ascii_uppercase().starts_with("OK") {
                 return Ok(best_literal);
             }
             return Err(MonarrError::Network(format!(
@@ -1672,6 +1815,11 @@ async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
             )));
         }
         if let Some(n) = parse_imap_literal_len(&line) {
+            if n > MAX_IMAP_LITERAL_BYTES {
+                return Err(MonarrError::Parse(format!(
+                    "IMAP literal length {n} exceeds {MAX_IMAP_LITERAL_BYTES} byte limit"
+                )));
+            }
             let cap_n = n.min(2 * 1024 * 1024);
             let mut buf = vec![0u8; cap_n];
             timeout(IO_TIMEOUT, reader.read_exact(&mut buf))
@@ -1679,8 +1827,16 @@ async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
                 .map_err(|_| MonarrError::Network("IMAP literal read timed out".into()))?
                 .map_err(|e| MonarrError::Network(format!("IMAP literal read failed: {e}")))?;
             if n > cap_n {
-                let mut discard = vec![0u8; n - cap_n];
-                let _ = timeout(IO_TIMEOUT, reader.read_exact(&mut discard)).await;
+                let mut remaining = n - cap_n;
+                let mut scratch = [0u8; 8192];
+                while remaining > 0 {
+                    let take = remaining.min(scratch.len());
+                    timeout(IO_TIMEOUT, reader.read_exact(&mut scratch[..take]))
+                        .await
+                        .map_err(|_| MonarrError::Network("IMAP literal discard timed out".into()))?
+                        .map_err(|e| MonarrError::Network(format!("IMAP literal discard failed: {e}")))?;
+                    remaining -= take;
+                }
             }
             if buf.len() > best_literal.len() {
                 best_literal = buf;
@@ -1733,6 +1889,8 @@ async fn fetch_unseen_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
     username: &str,
     password: &str,
 ) -> Result<Vec<InboundBridgeEmail>> {
+    reject_crlf("IMAP username", username)?;
+    reject_crlf("IMAP password", password)?;
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
     let greeting = read_line_timeout(&mut reader).await?;
@@ -2611,5 +2769,182 @@ mod tests {
 
         // ASCII subject stays unencoded.
         assert_eq!(encode_rfc2047_header_if_needed("Plain ASCII\r\nSubject"), "Plain ASCII  Subject");
+    }
+
+    #[tokio::test]
+    async fn imap_tag_prefix_does_not_collide_and_literal_limit_is_enforced() {
+        use tokio::io::AsyncWriteExt;
+
+        // "a10 OK" must NOT be mistaken for tag "a1" (which previously failed because "0 OK" != "OK").
+        let (mut client_w, server_r) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = client_w
+                .write_all(b"* CAPABILITY IMAP4rev1\r\na10 OK ignored other tag\r\na1 OK LOGIN completed\r\n")
+                .await;
+        });
+        let mut reader = BufReader::new(server_r);
+        let (tagged_line, untagged) = imap_wait_tagged(&mut reader, "a1").await.unwrap();
+        assert_eq!(tagged_line, "a1 OK LOGIN completed");
+        assert_eq!(untagged.len(), 2);
+
+        // Same check in imap_read_fetch_body: "f10 NO" must not match "f1".
+        let (mut fw, fr) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = fw
+                .write_all(b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nf10 NO unrelated\r\nf1 OK FETCH done\r\n")
+                .await;
+        });
+        let mut freader = BufReader::new(fr);
+        let body = imap_read_fetch_body(&mut freader, "f1").await.unwrap();
+        assert_eq!(body, b"hello");
+
+        // Oversized literal (> MAX_IMAP_LITERAL_BYTES) must fail immediately before allocation.
+        let (mut ow, or) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let over = MAX_IMAP_LITERAL_BYTES + 1;
+            let _ = ow
+                .write_all(format!("* 1 FETCH (BODY[] {{{over}}}\r\n").as_bytes())
+                .await;
+        });
+        let mut oreader = BufReader::new(or);
+        let err = imap_read_fetch_body(&mut oreader, "f0").await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected literal error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_and_pop3_reject_crlf_injection() {
+        let (s1, _s2) = tokio::io::duplex(1024);
+        let err_pop_user = test_pop3_stream(s1, "127.0.0.1", 110, false, "user\r\nQUIT", "pw")
+            .await
+            .unwrap_err();
+        assert!(err_pop_user.to_string().contains("CR, LF"));
+
+        let (s3, _s4) = tokio::io::duplex(1024);
+        let err_pop_pass = test_pop3_stream(s3, "127.0.0.1", 110, false, "user", "pw\nSTAT")
+            .await
+            .unwrap_err();
+        assert!(err_pop_pass.to_string().contains("CR, LF"));
+
+        let (s5, _s6) = tokio::io::duplex(1024);
+        let err_smtp_from = smtp_finish_session(
+            s5,
+            true,
+            "example.com",
+            "from@example.com>\r\nRCPT TO:<evil@example.com",
+            None,
+            "u",
+            "p",
+            &["to@example.com".into()],
+            "subj",
+            "body",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_smtp_from.to_string().contains("CR, LF"));
+
+        let (s7, _s8) = tokio::io::duplex(1024);
+        let err_smtp_rcpt = smtp_finish_session(
+            s7,
+            true,
+            "example.com",
+            "from@example.com",
+            None,
+            "u",
+            "p",
+            &["to@example.com\r\nDATA".into()],
+            "subj",
+            "body",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_smtp_rcpt.to_string().contains("CR, LF"));
+
+        // Direct RFC5322 builder also strips CR/LF from From/To/Message-ID.
+        let built = build_rfc5322_message_with_html(
+            Some("Monarr\r\nBcc: evil@example.com"),
+            "from@example.com\r\nBcc: evil2@example.com",
+            &["to@example.com\r\nBcc: evil3@example.com".into()],
+            "Hello",
+            "Body",
+            None,
+            None,
+            Some("<id@example.com\r\nBcc: evil4@example.com>"),
+        );
+        for line in built.split("\r\n") {
+            assert!(
+                !line.to_ascii_lowercase().starts_with("bcc:"),
+                "CRLF injection leaked header line: {line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn email_secrets_sealed_in_vault_and_legacy_plaintext_migrated() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+
+        let cfg = EmailConfig {
+            enabled: true,
+            mode: "muddlemail".into(),
+            address: Some("monarr@getmonarr.com".into()),
+            muddlemail_provision_token: Some(SecretString::new("mbx_prov_secret")),
+            password: Some(SecretString::new("imap_smtp_secret")),
+            ..Default::default()
+        };
+
+        save_email_config_to_db_with_vault(&db, &vault, &cfg)
+            .await
+            .unwrap();
+
+        // kv_settings must NOT contain plaintext secrets.
+        let raw_kv = db.get_kv(EMAIL_KV_KEY).await.unwrap().unwrap();
+        let kv_str = raw_kv.to_string();
+        assert!(!kv_str.contains("imap_smtp_secret"));
+        assert!(!kv_str.contains("mbx_prov_secret"));
+
+        // Vault must hold both secrets and load_email_config_from_db_with_vault restores them.
+        let loaded = load_email_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.password.unwrap().expose_secret(), "imap_smtp_secret");
+        assert_eq!(
+            loaded.muddlemail_provision_token.unwrap().expose_secret(),
+            "mbx_prov_secret"
+        );
+
+        // Legacy plaintext row in kv_settings must load cleanly and migrate to vault.
+        let legacy_json = serde_json::json!({
+            "enabled": true,
+            "mode": "imap_pop",
+            "address": "legacy@example.com",
+            "password": "legacy-pw-plaintext",
+            "muddlemail_provision_token": "legacy-tok-plaintext"
+        });
+        db.set_kv(EMAIL_KV_KEY, &legacy_json).await.unwrap();
+        let _ = db.delete_vault_secret(EMAIL_PASSWORD_VAULT_KEY).await;
+        let _ = db.delete_vault_secret(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY).await;
+
+        let migrated = load_email_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(migrated.password.unwrap().expose_secret(), "legacy-pw-plaintext");
+        assert_eq!(
+            migrated.muddlemail_provision_token.unwrap().expose_secret(),
+            "legacy-tok-plaintext"
+        );
+        let scrubbed_kv = db.get_kv(EMAIL_KV_KEY).await.unwrap().unwrap().to_string();
+        assert!(!scrubbed_kv.contains("legacy-pw-plaintext"));
+        assert!(!scrubbed_kv.contains("legacy-tok-plaintext"));
     }
 }

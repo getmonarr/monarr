@@ -1,5 +1,6 @@
 use chrono::{DateTime, TimeZone, Utc};
 use monarr_core::{MonarrError, Result, SecretString};
+use monarr_storage::artwork::MAX_ARTWORK_BYTES;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -8,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use url::Url;
-
-const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexIdentity {
@@ -383,7 +382,7 @@ impl PlexClient {
         let path = format!(
             "/photo/:/transcode?width={width}&height={height}&minSize=1&upscale=0&url={enc_thumb}"
         );
-        let resp = self.send_checked(&path, &[]).await?;
+        let mut resp = self.send_checked(&path, &[]).await?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -403,22 +402,30 @@ impl PlexClient {
             )));
         }
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_ARTWORK_BYTES {
+            if len > MAX_ARTWORK_BYTES as u64 {
                 return Err(MonarrError::Parse(
-                    "plex artwork exceeds 2 MiB limit".into(),
+                    "plex artwork exceeds 10 MiB limit".into(),
                 ));
             }
         }
-        let bytes = resp
-            .bytes()
+        let initial_cap = resp
+            .content_length()
+            .map(|l| (l as usize).min(MAX_ARTWORK_BYTES))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| MonarrError::Network(e.to_string()))?;
-        if bytes.len() > MAX_ARTWORK_BYTES {
-            return Err(MonarrError::Parse(
-                "plex artwork exceeds 2 MiB limit".into(),
-            ));
+            .map_err(|e| MonarrError::Network(e.to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+                return Err(MonarrError::Parse(
+                    "plex artwork exceeds 10 MiB limit".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok((bytes.to_vec(), content_type))
+        Ok((bytes, content_type))
     }
 
     pub async fn open_event_stream(&self) -> Result<Response> {
@@ -785,5 +792,76 @@ mod tests {
                 "unexpected error for '{bad}': {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_transcoded_artwork_streams_over_2_mib_and_rejects_over_10_mib() {
+        use axum::{
+            body::{Body, Bytes},
+            extract::Query,
+            http::header,
+            routing::get,
+            Router,
+        };
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        let ok_len = 3 * 1024 * 1024;
+        let over_len = MAX_ARTWORK_BYTES + 4096;
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/photo/:/transcode",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let target = q.get("url").cloned().unwrap_or_default();
+                if target.contains("big-ok") {
+                    let mut payload = vec![0u8; ok_len];
+                    payload[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+                    axum::response::Response::builder()
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .body(Body::from(payload))
+                        .unwrap()
+                } else {
+                    let stream = futures::stream::iter(vec![
+                        Ok::<_, std::convert::Infallible>(Bytes::from(vec![0xFFu8; over_len / 2])),
+                        Ok(Bytes::from(vec![0x00u8; over_len - (over_len / 2)])),
+                    ]);
+                    axum::response::Response::builder()
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let (bytes, ct) = client
+            .fetch_transcoded_artwork("/library/metadata/1/thumb/big-ok", 342, 513)
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/jpeg");
+        assert_eq!(bytes.len(), ok_len);
+
+        let err = client
+            .fetch_transcoded_artwork("/library/metadata/2/thumb/too-big", 342, 513)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("10 MiB limit"),
+            "unexpected error: {err}"
+        );
     }
 }
