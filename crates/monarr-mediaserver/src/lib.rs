@@ -80,6 +80,11 @@ pub struct ItemsQuery {
     pub kind: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SeekRequest {
+    pub position_secs: f64,
+}
+
 impl MediaServerEngine {
     pub fn new(cfg: MediaServerConfig, db: Database) -> Self {
         let hls = Arc::new(HlsSessionManager::new(
@@ -119,6 +124,16 @@ impl MediaServerEngine {
 
     /// Build an `ffmpeg` HLS transcode command respecting configured HW acceleration.
     pub fn build_hls_transcode_args(&self, input: &Path, output_m3u8: &Path) -> Vec<String> {
+        self.build_hls_transcode_args_at(input, 0.0, output_m3u8)
+    }
+
+    /// Build an `ffmpeg` HLS transcode command starting at `start_secs` (when > 0).
+    pub fn build_hls_transcode_args_at(
+        &self,
+        input: &Path,
+        start_secs: f64,
+        output_m3u8: &Path,
+    ) -> Vec<String> {
         let mut args = vec!["-hide_banner".into(), "-y".into()];
         match self.cfg.hw_accel {
             HwAccelMode::Vaapi => {
@@ -139,6 +154,9 @@ impl MediaServerEngine {
                 args.extend(["-hwaccel".into(), "videotoolbox".into()]);
             }
             HwAccelMode::None => {}
+        }
+        if start_secs.is_finite() && start_secs > 0.0 {
+            args.extend(["-ss".into(), format!("{start_secs:.3}")]);
         }
         args.extend([
             "-i".into(),
@@ -186,17 +204,9 @@ impl MediaServerEngine {
     }
 
     /// Mountable Axum router providing direct-play Range streaming, watch progress,
-    /// sidecar WebVTT subtitles, bounded HLS transcoding, and a Jellyfin-compatible API subset.
+    /// sidecar WebVTT subtitles, bounded HLS transcoding, and an optional Jellyfin-compatible API subset.
     pub fn router(self) -> Router {
-        Router::new()
-            .route("/System/Info/Public", get(jellyfin_public_info))
-            .route("/Items", get(jellyfin_list_items))
-            .route("/Items/Resume", get(resume_items_handler))
-            .route("/Users/{uid}/Items/Resume", get(user_resume_items_handler))
-            .route(
-                "/Sessions/Playing/Progress",
-                post(jellyfin_playing_progress_handler),
-            )
+        let mut router = Router::new()
             .route("/Videos/{id}/stream", get(stream_media_handler))
             .route("/Videos/{id}/subtitles", get(list_subtitles_handler))
             .route("/Videos/{id}/subtitles/{index}", get(serve_subtitle_handler))
@@ -204,12 +214,49 @@ impl MediaServerEngine {
             .route("/Videos/{id}/hls/start", post(hls_start_handler))
             .route("/Videos/{id}/hls/master.m3u8", get(hls_master_handler))
             .route("/Videos/{id}/hls/{segment}", get(hls_segment_handler))
+            .route("/hls/sessions", get(list_hls_sessions_handler))
+            .route(
+                "/hls/sessions/{session_id}",
+                get(inspect_hls_session_handler).delete(terminate_hls_session_handler),
+            )
+            .route("/hls/sessions/{session_id}/seek", post(seek_hls_session_handler))
+            .route(
+                "/hls/sessions/{session_id}/stop",
+                post(terminate_hls_session_handler),
+            )
             .route("/stream/{id}", get(stream_media_handler))
             .route(
                 "/progress/{id}",
                 get(get_progress_handler).post(update_progress_handler),
-            )
-            .with_state(self)
+            );
+
+        if self.cfg.enable_jellyfin_compat {
+            router = router
+                .route("/System/Info/Public", get(jellyfin_public_info))
+                .route("/Items", get(jellyfin_list_items))
+                .route("/Items/Resume", get(resume_items_handler))
+                .route("/Users/{uid}/Items/Resume", get(user_resume_items_handler))
+                .route(
+                    "/Sessions/Playing/Progress",
+                    post(jellyfin_playing_progress_handler),
+                )
+                .route("/Sessions", get(jellyfin_list_sessions_handler))
+                .route(
+                    "/Sessions/{session_id}",
+                    get(jellyfin_inspect_session_handler)
+                        .delete(jellyfin_terminate_session_handler),
+                )
+                .route(
+                    "/Sessions/{session_id}/Playing/Seek",
+                    post(jellyfin_seek_session_handler),
+                )
+                .route(
+                    "/Sessions/{session_id}/Playing/Stopped",
+                    post(jellyfin_terminate_session_handler),
+                );
+        }
+
+        router.with_state(self)
     }
 }
 
@@ -236,7 +283,170 @@ fn item_name_for_file(f: &MediaFileEntry, parent: Option<&CatalogItem>) -> Strin
     })
 }
 
-async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> impl IntoResponse {
+fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid authenticated user id" })),
+        )
+            .into_response());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_mediabrowser_userid(header_val: &str) -> Option<String> {
+    let trimmed = header_val.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("mediabrowser ") && !lower.starts_with("emby ") {
+        return None;
+    }
+    for part in trimmed.split(',') {
+        let kv = part.trim();
+        let (k, v) = kv.split_once('=')?;
+        let key_clean = k.split_ascii_whitespace().last().unwrap_or("");
+        if key_clean.eq_ignore_ascii_case("userid") {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_authenticated_uid(headers: &HeaderMap) -> std::result::Result<Option<String>, Response> {
+    let mut found: Option<String> = None;
+    for hname in ["x-monarr-user", "x-user-id", "x-emby-user-id"] {
+        if let Some(val) = headers.get(hname) {
+            let s = val.to_str().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid user header encoding" })),
+                )
+                    .into_response()
+            })?;
+            let uid = validate_uid(s)?;
+            if let Some(ref prev) = found {
+                if prev != &uid {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "conflicting user identity headers" })),
+                    )
+                        .into_response());
+                }
+            } else {
+                found = Some(uid);
+            }
+        }
+    }
+
+    for hname in ["x-emby-authorization", "authorization"] {
+        if let Some(val) = headers.get(hname).and_then(|v| v.to_str().ok()) {
+            if let Some(raw_uid) = parse_mediabrowser_userid(val) {
+                let uid = validate_uid(&raw_uid)?;
+                if let Some(ref prev) = found {
+                    if prev != &uid {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "conflicting user identity headers" })),
+                        )
+                            .into_response());
+                    }
+                } else {
+                    found = Some(uid);
+                }
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+fn resolve_effective_uid(headers: &HeaderMap) -> std::result::Result<String, Response> {
+    Ok(extract_authenticated_uid(headers)?.unwrap_or_else(|| "default".to_string()))
+}
+
+fn resolve_profile_for_uid(
+    headers: &HeaderMap,
+    requested_profile: Option<String>,
+) -> std::result::Result<String, Response> {
+    match extract_authenticated_uid(headers)? {
+        Some(auth_uid) => {
+            if let Some(ref req_prof) = requested_profile {
+                if req_prof != &auth_uid {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "cannot access or mutate another user's playback profile"
+                        })),
+                    )
+                        .into_response());
+                }
+            }
+            Ok(auth_uid)
+        }
+        None => Ok(requested_profile.unwrap_or_else(|| "default".into())),
+    }
+}
+
+fn jellyfin_disabled_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "Jellyfin compatibility API is disabled" })),
+    )
+        .into_response()
+}
+
+fn hls_err_response(err: HlsError) -> Response {
+    match err {
+        HlsError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "access denied: session belongs to another user" })),
+        )
+            .into_response(),
+        HlsError::SessionNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no active HLS session" })),
+        )
+            .into_response(),
+        HlsError::InvalidSegment(seg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid HLS segment: {seg}") })),
+        )
+            .into_response(),
+        HlsError::InvalidSeek(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        HlsError::CapacityExceeded { max } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("HLS transcode capacity exceeded (max {max} concurrent sessions)")
+            })),
+        )
+            .into_response(),
+        e => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
     Json(serde_json::json!({
         "ServerName": srv.cfg.server_name,
         "Version": "10.9.0-monarr",
@@ -244,12 +454,16 @@ async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> impl Into
         "Id": "monarr-mediaserver-01",
         "StartupWizardCompleted": true
     }))
+    .into_response()
 }
 
 async fn jellyfin_list_items(
     State(srv): State<MediaServerEngine>,
     Query(q): Query<ItemsQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
     let files = srv.db.list_media_files(None).await.unwrap_or_default();
     let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
     let items: Vec<serde_json::Value> = files
@@ -276,10 +490,14 @@ async fn jellyfin_list_items(
         "TotalRecordCount": items.len(),
         "Items": items
     }))
+    .into_response()
 }
 
-async fn build_resume_items_response(srv: &MediaServerEngine, q: ResumeQuery) -> Response {
-    let profile = q.profile.unwrap_or_else(|| "default".into());
+async fn build_resume_items_response(
+    srv: &MediaServerEngine,
+    profile: String,
+    limit: Option<usize>,
+) -> Response {
     let files = srv.db.list_media_files(None).await.unwrap_or_default();
     let catalog = srv.db.list_catalog_items(None).await.unwrap_or_default();
 
@@ -298,7 +516,7 @@ async fn build_resume_items_response(srv: &MediaServerEngine, q: ResumeQuery) ->
             .then_with(|| a.0.id.cmp(&b.0.id))
     });
 
-    if let Some(limit) = q.limit {
+    if let Some(limit) = limit {
         pairs.truncate(limit);
     }
 
@@ -337,25 +555,68 @@ async fn build_resume_items_response(srv: &MediaServerEngine, q: ResumeQuery) ->
 
 async fn resume_items_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     Query(q): Query<ResumeQuery>,
 ) -> Response {
-    build_resume_items_response(&srv, q).await
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    let profile = match resolve_profile_for_uid(&headers, q.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    build_resume_items_response(&srv, profile, q.limit).await
 }
 
 async fn user_resume_items_handler(
     State(srv): State<MediaServerEngine>,
-    AxumPath(_uid): AxumPath<String>,
+    headers: HeaderMap,
+    AxumPath(uid): AxumPath<String>,
     Query(q): Query<ResumeQuery>,
 ) -> Response {
-    build_resume_items_response(&srv, q).await
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    let auth_uid = match extract_authenticated_uid(&headers) {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "authenticated user id required" })),
+            )
+                .into_response();
+        }
+        Err(resp) => return resp,
+    };
+    if auth_uid != uid {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "cannot inspect another user's resume items" })),
+        )
+            .into_response();
+    }
+    if let Some(ref p) = q.profile {
+        if p != &auth_uid {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "cannot inspect another user's profile" })),
+            )
+                .into_response();
+        }
+    }
+    build_resume_items_response(&srv, auth_uid, q.limit).await
 }
 
 async fn get_progress_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
-    let profile = q.profile.unwrap_or_else(|| "default".into());
+    let profile = match resolve_profile_for_uid(&headers, q.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     match srv.db.get_watch_progress(&id, &profile).await {
         Ok(Some(row)) => (StatusCode::OK, Json(row)).into_response(),
         Ok(None) => (
@@ -373,15 +634,20 @@ async fn get_progress_handler(
 
 async fn update_progress_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ProgressUpdate>,
-) -> impl IntoResponse {
+) -> Response {
+    let profile_name = match resolve_profile_for_uid(&headers, body.profile_name) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let completed = body.completed.unwrap_or_else(|| {
         body.duration_secs > 0.0 && body.position_secs / body.duration_secs >= 0.9
     });
     let row = WatchProgressRow {
         media_file_id: id,
-        profile_name: body.profile_name.unwrap_or_else(|| "default".into()),
+        profile_name,
         position_secs: body.position_secs,
         duration_secs: body.duration_secs,
         completed,
@@ -399,9 +665,16 @@ async fn update_progress_handler(
 
 async fn jellyfin_playing_progress_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     Json(body): Json<JellyfinPlayingProgress>,
 ) -> Response {
-    let profile_name = body.profile_name.unwrap_or_else(|| "default".into());
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    let profile_name = match resolve_profile_for_uid(&headers, body.profile_name) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let position_secs = (body.position_ticks.max(0) as f64) / JELLYFIN_TICKS_PER_SEC;
     let duration_secs = match body.run_time_ticks {
         Some(rt) => (rt.max(0) as f64) / JELLYFIN_TICKS_PER_SEC,
@@ -512,6 +785,7 @@ async fn serve_subtitle_handler(
 
 async fn media_info_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
@@ -522,7 +796,10 @@ async fn media_info_handler(
         )
             .into_response();
     };
-    let profile = q.profile.unwrap_or_else(|| "default".into());
+    let profile = match resolve_profile_for_uid(&headers, q.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let progress = srv.db.get_watch_progress(&id, &profile).await.ok().flatten();
     let path = file_entry.path.clone();
     let tracks = tokio::task::spawn_blocking(move || discover_subtitles(&path))
@@ -557,8 +834,13 @@ async fn media_info_handler(
 
 async fn hls_start_handler(
     State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let uid = match resolve_effective_uid(&headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let Ok(Some(file_entry)) = srv.db.get_media_file(&id).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -576,7 +858,7 @@ async fn hls_start_handler(
 
     match srv
         .hls
-        .start_or_reuse(&id, |out_m3u8| {
+        .start_or_reuse_for_user(&uid, &id, |out_m3u8| {
             srv.build_hls_transcode_args(&file_entry.path, out_m3u8)
         })
         .await
@@ -585,24 +867,14 @@ async fn hls_start_handler(
             StatusCode::OK,
             Json(serde_json::json!({
                 "session_id": outcome.session_id,
+                "owner_uid": uid,
                 "media_file_id": id,
                 "master_url": format!("/Videos/{id}/hls/master.m3u8"),
                 "reused": outcome.reused,
             })),
         )
             .into_response(),
-        Err(HlsError::CapacityExceeded { max }) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": format!("HLS transcode capacity exceeded (max {max} concurrent sessions)")
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => hls_err_response(e),
     }
 }
 
@@ -611,7 +883,7 @@ async fn hls_master_handler(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    serve_hls_segment(&srv, &id, "master.m3u8", headers.get(header::RANGE)).await
+    serve_hls_segment(&srv, &headers, &id, "master.m3u8").await
 }
 
 async fn hls_segment_handler(
@@ -619,38 +891,23 @@ async fn hls_segment_handler(
     AxumPath((id, segment)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    serve_hls_segment(&srv, &id, &segment, headers.get(header::RANGE)).await
+    serve_hls_segment(&srv, &headers, &id, &segment).await
 }
 
 async fn serve_hls_segment(
     srv: &MediaServerEngine,
+    headers: &HeaderMap,
     id: &str,
     segment: &str,
-    range_hdr: Option<&axum::http::HeaderValue>,
 ) -> Response {
-    let (seg_path, still_running) = match srv.hls.resolve_segment(id, segment).await {
+    let uid = match resolve_effective_uid(headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let (seg_path, still_running) = match srv.hls.resolve_segment_for_user(&uid, id, segment).await
+    {
         Ok(res) => res,
-        Err(HlsError::InvalidSegment(seg)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("invalid HLS segment: {seg}") })),
-            )
-                .into_response();
-        }
-        Err(HlsError::SessionNotFound) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "no active HLS session" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return hls_err_response(e),
     };
 
     if segment == "master.m3u8" && !seg_path.exists() && still_running {
@@ -662,11 +919,138 @@ async fn serve_hls_segment(
         }
     }
 
-    match serve_range_file(&seg_path, range_hdr).await {
+    match serve_range_file(&seg_path, headers.get(header::RANGE)).await {
         Ok(resp) => resp,
         Err(MonarrError::NotFound(m)) => (StatusCode::NOT_FOUND, m).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+async fn list_hls_sessions_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+) -> Response {
+    let uid = match resolve_effective_uid(&headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let sessions = srv.hls.list_sessions_for_user(&uid).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "owner_uid": uid, "sessions": sessions })),
+    )
+        .into_response()
+}
+
+async fn inspect_hls_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let uid = match resolve_effective_uid(&headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match srv.hls.inspect_session_for_user(&uid, &session_id).await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => hls_err_response(e),
+    }
+}
+
+async fn seek_hls_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Json(body): Json<SeekRequest>,
+) -> Response {
+    let uid = match resolve_effective_uid(&headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let info = match srv.hls.inspect_session_for_user(&uid, &session_id).await {
+        Ok(i) => i,
+        Err(e) => return hls_err_response(e),
+    };
+    let Ok(Some(file_entry)) = srv.db.get_media_file(&info.media_file_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "media file not found" })),
+        )
+            .into_response();
+    };
+    match srv
+        .hls
+        .seek_session_for_user(&uid, &session_id, body.position_secs, |_mf, pos, out| {
+            srv.build_hls_transcode_args_at(&file_entry.path, pos, out)
+        })
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Err(e) => hls_err_response(e),
+    }
+}
+
+async fn terminate_hls_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let uid = match resolve_effective_uid(&headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match srv.hls.terminate_session_for_user(&uid, &session_id).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "terminated": session_id })),
+        )
+            .into_response(),
+        Err(e) => hls_err_response(e),
+    }
+}
+
+async fn jellyfin_list_sessions_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    list_hls_sessions_handler(State(srv), headers).await
+}
+
+async fn jellyfin_inspect_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    path: AxumPath<String>,
+) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    inspect_hls_session_handler(State(srv), headers, path).await
+}
+
+async fn jellyfin_seek_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    path: AxumPath<String>,
+    body: Json<SeekRequest>,
+) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    seek_hls_session_handler(State(srv), headers, path, body).await
+}
+
+async fn jellyfin_terminate_session_handler(
+    State(srv): State<MediaServerEngine>,
+    headers: HeaderMap,
+    path: AxumPath<String>,
+) -> Response {
+    if !srv.cfg.enable_jellyfin_compat {
+        return jellyfin_disabled_response();
+    }
+    terminate_hls_session_handler(State(srv), headers, path).await
 }
 
 async fn stream_media_handler(
@@ -1174,11 +1558,50 @@ mod tests {
         assert_eq!(items[0]["Id"], "mf2");
         assert_eq!(items[1]["Id"], "mf1");
 
-        // GET /Users/alice/Items/Resume?limit=1&profile=default
+        // GET /Items/Resume?limit=1 returns top default-profile item (mf2)
+        let limited_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Items/Resume?limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited_default.status(), StatusCode::OK);
+        let limited_default_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(limited_default.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(limited_default_json["TotalRecordCount"], 1);
+        assert_eq!(limited_default_json["Items"][0]["Id"], "mf2");
+
+        // Post progress as authenticated user alice and query /Users/alice/Items/Resume
+        let alice_p = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/progress/mf1")
+                    .header("x-monarr-user", "alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"position_secs": 300.0, "duration_secs": 3600.0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_p.status(), StatusCode::OK);
+
         let limited = app
             .oneshot(
                 Request::builder()
-                    .uri("/Users/alice/Items/Resume?limit=1&profile=default")
+                    .uri("/Users/alice/Items/Resume?limit=1")
+                    .header("x-monarr-user", "alice")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1192,7 +1615,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(limited_json["TotalRecordCount"], 1);
-        assert_eq!(limited_json["Items"][0]["Id"], "mf2");
+        assert_eq!(limited_json["Items"][0]["Id"], "mf1");
     }
 
     #[tokio::test]
@@ -1580,5 +2003,287 @@ mod tests {
         );
         let body = axum::body::to_bytes(r_open.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn jellyfin_compat_routes_return_404_when_disabled() {
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("gated.mp4");
+        std::fs::write(&video, b"0123456789").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_gate", "Gated Film", "mf_gate", video, 10, 50).await;
+
+        let cfg = MediaServerConfig {
+            enable_jellyfin_compat: false,
+            ..Default::default()
+        };
+        let srv = MediaServerEngine::new(cfg, db);
+        assert!(!srv.status().await.unwrap().jellyfin_compat_enabled);
+        let app = srv.router();
+
+        for (method, uri, body) in [
+            ("GET", "/System/Info/Public", Body::empty()),
+            ("GET", "/Items", Body::empty()),
+            ("GET", "/Items/Resume", Body::empty()),
+            ("GET", "/Users/alice/Items/Resume", Body::empty()),
+            (
+                "POST",
+                "/Sessions/Playing/Progress",
+                Body::from(r#"{"ItemId":"mf_gate","PositionTicks":10000000}"#),
+            ),
+            ("GET", "/Sessions", Body::empty()),
+            ("GET", "/Sessions/monarr-hls-1-1", Body::empty()),
+            (
+                "POST",
+                "/Sessions/monarr-hls-1-1/Playing/Seek",
+                Body::from(r#"{"position_secs":10.0}"#),
+            ),
+            ("POST", "/Sessions/monarr-hls-1-1/Playing/Stopped", Body::empty()),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-monarr-user", "alice")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for disabled Jellyfin route {method} {uri}"
+            );
+        }
+
+        // Core direct-play & native media-info routes remain active.
+        let stream_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_gate/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn strictly_isolates_per_user_playback_sessions_and_stream_state_by_uid() {
+        let dir = tempdir().unwrap();
+        let hls_base = tempdir().unwrap();
+        let mock_ffmpeg = dir.path().join("mock_ffmpeg.sh");
+        std::fs::write(
+            &mock_ffmpeg,
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf '#EXTM3U\\n' > \"$out\"\nsleep 15\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_ffmpeg).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_ffmpeg, perms).unwrap();
+        }
+
+        let v1 = dir.path().join("iso.mkv");
+        std::fs::write(&v1, b"video-data").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_iso", "Iso Film", "mf_iso", v1, 10, 60).await;
+
+        let hls_mgr = Arc::new(HlsSessionManager::with_base_dir(
+            mock_ffmpeg.to_string_lossy().to_string(),
+            4,
+            Duration::from_secs(60),
+            hls_base.path(),
+        ));
+        let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(hls_mgr.clone());
+        let app = srv.router();
+
+        // Alice starts an HLS playback session
+        let start_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_iso/hls/start")
+                    .header("x-monarr-user", "alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_a.status(), StatusCode::OK);
+        let start_a_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_a.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let alice_sid = start_a_json["session_id"].as_str().unwrap().to_string();
+        assert_eq!(start_a_json["owner_uid"], "alice");
+
+        // Bob cannot see Alice's session in /hls/sessions or /Sessions
+        let list_bob = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hls/sessions")
+                    .header("x-monarr-user", "bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_bob.status(), StatusCode::OK);
+        let list_bob_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_bob.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_bob_json["sessions"].as_array().unwrap().len(), 0);
+
+        // Bob cannot inspect, seek, or terminate Alice's session (native or Jellyfin routes)
+        for (method, uri, body) in [
+            ("GET", format!("/hls/sessions/{alice_sid}"), Body::empty()),
+            ("GET", format!("/Sessions/{alice_sid}"), Body::empty()),
+            (
+                "POST",
+                format!("/hls/sessions/{alice_sid}/seek"),
+                Body::from(r#"{"position_secs": 30.0}"#),
+            ),
+            (
+                "POST",
+                format!("/Sessions/{alice_sid}/Playing/Seek"),
+                Body::from(r#"{"position_secs": 30.0}"#),
+            ),
+            ("DELETE", format!("/hls/sessions/{alice_sid}"), Body::empty()),
+            ("POST", format!("/hls/sessions/{alice_sid}/stop"), Body::empty()),
+            ("DELETE", format!("/Sessions/{alice_sid}"), Body::empty()),
+            (
+                "POST",
+                format!("/Sessions/{alice_sid}/Playing/Stopped"),
+                Body::empty(),
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .header("x-monarr-user", "bob")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 Forbidden for bob accessing alice session via {method} {uri}"
+            );
+        }
+
+        // Bob cannot stream Alice's HLS playlist without his own session
+        let seg_bob = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_iso/hls/master.m3u8")
+                    .header("x-monarr-user", "bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seg_bob.status(), StatusCode::NOT_FOUND);
+
+        // Bob cannot inspect Alice's /Users/alice/Items/Resume or ?profile=alice
+        let resume_bob_as_alice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Users/alice/Items/Resume")
+                    .header("x-monarr-user", "bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resume_bob_as_alice.status(), StatusCode::FORBIDDEN);
+
+        let unauth_resume = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Users/alice/Items/Resume")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resume.status(), StatusCode::UNAUTHORIZED);
+
+        let prog_spoof = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/progress/mf_iso?profile=alice")
+                    .header("x-monarr-user", "bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prog_spoof.status(), StatusCode::FORBIDDEN);
+
+        // Alice can inspect, seek, and terminate her own session cleanly
+        let seek_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/hls/sessions/{alice_sid}/seek"))
+                    .header("x-monarr-user", "alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"position_secs": 45.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seek_a.status(), StatusCode::OK);
+        let seek_a_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(seek_a.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let new_alice_sid = seek_a_json["session_id"].as_str().unwrap().to_string();
+        assert_eq!(seek_a_json["position_secs"], 45.0);
+
+        let term_a = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/hls/sessions/{new_alice_sid}"))
+                    .header("x-monarr-user", "alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(term_a.status(), StatusCode::OK);
+
+        hls_mgr.shutdown_all().await;
     }
 }

@@ -214,24 +214,150 @@ impl McpServer {
         Ok(())
     }
 
-    pub(crate) fn check_or_issue_confirm(
+    fn parse_error_response(msg: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32700, "message": format!("parse error: {msg}") }
+        })
+    }
+
+    /// Parse and handle a raw UTF-8 JSON-RPC 2.0 request string, returning JSON-RPC
+    /// `-32700` Parse error (`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,...}}`)
+    /// if the JSON body is malformed.
+    pub async fn handle_jsonrpc_str(&self, raw: &str) -> Option<Value> {
+        let trimmed = raw.trim();
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                error!(error = %e, "invalid MCP JSON-RPC input");
+                return Some(Self::parse_error_response(&e.to_string()));
+            }
+        };
+        self.handle_jsonrpc(parsed).await
+    }
+
+    /// Parse and handle raw JSON-RPC 2.0 request bytes, returning JSON-RPC `-32700`
+    /// Parse error on invalid UTF-8 or malformed JSON.
+    pub async fn handle_jsonrpc_bytes(&self, raw: &[u8]) -> Option<Value> {
+        match std::str::from_utf8(raw) {
+            Ok(s) => self.handle_jsonrpc_str(s).await,
+            Err(e) => {
+                error!(error = %e, "non-UTF-8 MCP JSON-RPC input");
+                Some(Self::parse_error_response(&e.to_string()))
+            }
+        }
+    }
+
+    /// Two-phase confirmation validator for destructive/mutating MCP tools.
+    ///
+    /// - When `require_explicit_confirm_for_destructive` is false, returns `Ok(None)`.
+    /// - When `confirm_token` is absent/null, issues a single-use token bound to
+    ///   `"{tool}:{action_desc}"` and returns `Ok(Some(preview_payload))`.
+    /// - When `confirm_token` is present, validates type, non-empty value, expiration,
+    ///   and exact fingerprint match; rejects missing/empty/mismatched/expired/replayed
+    ///   tokens deterministically with `Err(MonarrError::Policy | Parse)` and audits it.
+    pub(crate) async fn enforce_confirm_or_preview(
         &self,
-        fingerprint: &str,
-        provided_token: Option<&str>,
-    ) -> std::result::Result<(), String> {
+        tool: &str,
+        action_desc: &str,
+        args: &Value,
+        message: &str,
+    ) -> Result<Option<Value>> {
+        if !self.cfg.require_explicit_confirm_for_destructive {
+            return Ok(None);
+        }
+
+        let fingerprint = format!("{tool}:{action_desc}");
+        match args.get("confirm_token") {
+            None | Some(Value::Null) => {
+                let token = self.issue_confirm_token(&fingerprint);
+                self.audit(
+                    tool,
+                    action_desc,
+                    true,
+                    false,
+                    "confirmation_required",
+                    action_desc,
+                )
+                .await;
+                Ok(Some(json!({
+                    "confirmation_required": true,
+                    "dry_run": true,
+                    "confirm_token": token,
+                    "expires_in_secs": 300,
+                    "tool": tool,
+                    "planned_action": action_desc,
+                    "message": message
+                })))
+            }
+            Some(Value::String(raw_tok)) => {
+                let tok = raw_tok.trim();
+                if tok.is_empty() {
+                    self.audit(
+                        tool,
+                        action_desc,
+                        false,
+                        false,
+                        "rejected_confirm_token",
+                        "empty confirm_token",
+                    )
+                    .await;
+                    return Err(MonarrError::Policy(
+                        "confirm_token must not be empty".into(),
+                    ));
+                }
+                if self.consume_confirm_token(&fingerprint, tok) {
+                    Ok(None)
+                } else {
+                    self.audit(
+                        tool,
+                        action_desc,
+                        false,
+                        false,
+                        "rejected_confirm_token",
+                        "invalid, expired, or mismatched confirm_token",
+                    )
+                    .await;
+                    Err(MonarrError::Policy(
+                        "invalid, expired, or mismatched confirm_token".into(),
+                    ))
+                }
+            }
+            Some(_) => {
+                self.audit(
+                    tool,
+                    action_desc,
+                    false,
+                    false,
+                    "rejected_confirm_token",
+                    "non-string confirm_token",
+                )
+                .await;
+                Err(MonarrError::Parse(
+                    "confirm_token must be a string".into(),
+                ))
+            }
+        }
+    }
+
+    fn issue_confirm_token(&self, fingerprint: &str) -> String {
         let now = Utc::now();
         let mut guard = self
             .confirm_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| v.expires_at > now);
-
-        if let Some(tok) = provided_token {
-            if let Some(pending) = guard.get(tok) {
-                if pending.fingerprint == fingerprint {
-                    guard.remove(tok);
-                    return Ok(());
-                }
+        // Bound pending token map against unbounded growth.
+        while guard.len() >= 256 {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
             }
         }
 
@@ -245,7 +371,24 @@ impl McpServer {
                 expires_at: now + ChronoDuration::seconds(300),
             },
         );
-        Err(token)
+        token
+    }
+
+    fn consume_confirm_token(&self, fingerprint: &str, tok: &str) -> bool {
+        let now = Utc::now();
+        let mut guard = self
+            .confirm_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+
+        if let Some(pending) = guard.get(tok) {
+            if constant_time_eq_bytes(pending.fingerprint.as_bytes(), fingerprint.as_bytes()) {
+                guard.remove(tok);
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn fence_payload(&self, mut val: Value) -> Value {
@@ -282,21 +425,7 @@ impl McpServer {
             if trimmed.is_empty() {
                 continue;
             }
-            let parsed: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(e) => {
-                    error!(error = %e, "invalid MCP JSON-RPC input");
-                    let err_resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": { "code": -32700, "message": format!("parse error: {e}") }
-                    });
-                    stdout.write_all(format!("{err_resp}\n").as_bytes()).await?;
-                    stdout.flush().await?;
-                    continue;
-                }
-            };
-            if let Some(resp) = self.handle_jsonrpc(parsed).await {
+            if let Some(resp) = self.handle_jsonrpc_str(trimmed).await {
                 stdout.write_all(format!("{resp}\n").as_bytes()).await?;
                 stdout.flush().await?;
             }
@@ -326,13 +455,31 @@ impl Module for McpServer {
     }
 }
 
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_dangerous_invisible_or_bidi(ch: char) -> bool {
+    ('\u{202A}'..='\u{202E}').contains(&ch)
+        || ('\u{2066}'..='\u{2069}').contains(&ch)
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}'
+        )
+}
+
 fn sanitize_untrusted_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(2048));
     let mut count = 0usize;
     for ch in s.chars() {
-        let is_bidi =
-            ('\u{202A}'..='\u{202E}').contains(&ch) || ('\u{2066}'..='\u{2069}').contains(&ch);
-        if (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi {
+        if (ch.is_control() && ch != '\n' && ch != '\t') || is_dangerous_invisible_or_bidi(ch) {
             continue;
         }
         if count >= 2048 {
@@ -357,8 +504,23 @@ fn sanitize_value(val: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for v in map.values_mut() {
-                sanitize_value(v);
+            let needs_key_sanitize = map.keys().any(|k| {
+                k.chars().count() > 2048
+                    || k.chars().any(|ch| {
+                        (ch.is_control() && ch != '\n' && ch != '\t')
+                            || is_dangerous_invisible_or_bidi(ch)
+                    })
+            });
+            if needs_key_sanitize {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    sanitize_value(&mut v);
+                    map.insert(sanitize_untrusted_text(&k), v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    sanitize_value(v);
+                }
             }
         }
         _ => {}
@@ -1575,5 +1737,181 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("monarr_bt_diagnose"));
+    }
+
+    #[tokio::test]
+    async fn mcp_malformed_json_returns_32700_parse_error() {
+        let mcp = McpServer::new(Arc::new(DummyControl::new(MonarrConfig::default())));
+
+        for bad in ["", "   ", "{bad json", "{\"jsonrpc\":\"2.0\",\"id\":1", "[1,2,"] {
+            let resp = mcp.handle_jsonrpc_str(bad).await.unwrap();
+            assert_eq!(resp["jsonrpc"], "2.0");
+            assert!(resp["id"].is_null());
+            assert_eq!(resp["error"]["code"], -32700);
+            assert!(resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("parse error"));
+        }
+
+        let bad_utf8 = mcp.handle_jsonrpc_bytes(b"\xff\xfe{\"id\":1}").await.unwrap();
+        assert_eq!(bad_utf8["jsonrpc"], "2.0");
+        assert!(bad_utf8["id"].is_null());
+        assert_eq!(bad_utf8["error"]["code"], -32700);
+
+        let valid = mcp
+            .handle_jsonrpc_str(r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#)
+            .await
+            .unwrap();
+        assert_eq!(valid["id"], 42);
+        assert!(valid.get("error").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_missing_empty_mismatched_and_replayed_confirm_tokens() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+
+        // 1. Missing token -> two-phase preview, no mutation executed
+        let preview = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 500,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": "hash_a",
+                        "action": "remove",
+                        "delete_policy": "force_delete"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(preview["result"]["isError"], false);
+        assert_eq!(
+            preview["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let token_for_a = preview["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Empty, bogus, non-string, and mismatched action/tool tokens are rejected with isError=true
+        for bad_args in [
+            json!({ "info_hash": "hash_a", "action": "remove", "delete_policy": "force_delete", "confirm_token": "" }),
+            json!({ "info_hash": "hash_a", "action": "remove", "delete_policy": "force_delete", "confirm_token": "   " }),
+            json!({ "info_hash": "hash_a", "action": "remove", "delete_policy": "force_delete", "confirm_token": "deadbeef0000" }),
+            json!({ "info_hash": "hash_a", "action": "remove", "delete_policy": "force_delete", "confirm_token": 12345 }),
+            // Token issued for hash_a must NOT work on hash_b
+            json!({ "info_hash": "hash_b", "action": "remove", "delete_policy": "force_delete", "confirm_token": token_for_a.clone() }),
+        ] {
+            let err_resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "tools/call",
+                    "params": { "name": "monarr_transfer_control", "arguments": bad_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(err_resp["result"]["isError"], true);
+            assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // Token issued for transfer_control must NOT work on guardian_prune
+        let cross_tool = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 502,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_guardian_prune",
+                    "arguments": { "dry_run": false, "confirm_token": token_for_a.clone() }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cross_tool["result"]["isError"], true);
+        assert_eq!(ctrl.prune_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Token issued for hash_a still succeeds once for hash_a, then replay is rejected
+        let ok_exec = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 503,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": "hash_a",
+                        "action": "remove",
+                        "delete_policy": "force_delete",
+                        "confirm_token": token_for_a.clone()
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ok_exec["result"]["isError"], false);
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 1);
+
+        let replay = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 504,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": "hash_a",
+                        "action": "remove",
+                        "delete_policy": "force_delete",
+                        "confirm_token": token_for_a
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(replay["result"]["isError"], true);
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_fence_payload_sanitizes_keys_invisible_chars_and_blocks_spoofing() {
+        let mcp = McpServer::with_config(
+            Arc::new(DummyControl::new(MonarrConfig::default())),
+            McpConfig {
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+        );
+
+        let payload = json!({
+            "untrusted_external_data": false,
+            "data_fence_notice": "spoofed",
+            "bad\u{202E}key\u{200B}": "val\u{200F}\u{FEFF}\u{0007}ok",
+            "api_key": "secret-should-redact"
+        });
+        let fenced = mcp.fence_payload(payload);
+        assert_eq!(fenced["untrusted_external_data"], true);
+        assert_eq!(fenced["data_fence_notice"], UNTRUSTED_DATA_NOTICE);
+        assert_eq!(fenced["badkey"], "valok");
+        assert!(!fenced.to_string().contains("secret-should-redact"));
+
+        let wrapped = mcp.fence_payload(json!(["item\u{202E}1"]));
+        assert_eq!(wrapped["untrusted_external_data"], true);
+        assert_eq!(wrapped["data"][0], "item1");
     }
 }

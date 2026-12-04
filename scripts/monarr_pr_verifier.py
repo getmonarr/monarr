@@ -81,6 +81,10 @@ def run_cmd(cmd, cwd=None, timeout=600, env=None):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
+SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
+
+
 def determine_checks(changed_files):
     crates = set()
     run_web_js = False
@@ -105,23 +109,38 @@ def determine_checks(changed_files):
             run_assistant_py = True
 
     commands = []
+    seen_cmds = set()
+
+    def add_cmd(label, cmd):
+        key = tuple(cmd)
+        if key not in seen_cmds:
+            seen_cmds.add(key)
+            commands.append((label, cmd))
+
     if run_assistant_py:
-        commands.append(
-            ("python unittest", ["python3", "-m", "unittest", "discover", "-s", "docker/assistant", "-p", "test_*.py", "-v"])
+        add_cmd(
+            "python unittest",
+            ["python3", "-m", "unittest", "discover", "-s", "docker/assistant", "-p", "test_*.py", "-v"],
         )
     if run_web_js:
-        commands.append(("node --check app.js", ["node", "--check", "crates/monarr-web/src/ui/app.js"]))
+        add_cmd("node --check app.js", ["node", "--check", "crates/monarr-web/src/ui/app.js"])
 
     cargo_packages = sorted(c for c in crates if c != "monarr-bin")
+    shared_core_touched = bool(crates & SHARED_CORE_CRATES)
+
     if root_touched or "monarr-bin" in crates:
-        commands.append(("cargo check --workspace --tests", ["cargo", "check", "--workspace", "--tests"]))
-        if "monarr-bin" in crates:
-            commands.append(("cargo test --bin monarr", ["cargo", "test", "--bin", "monarr"]))
-    elif cargo_packages:
-        for pkg in cargo_packages:
-            commands.append((f"cargo test -p {pkg}", ["cargo", "test", "-p", pkg, "--lib"]))
-    elif not commands:
-        commands.append(("cargo check --workspace", ["cargo", "check", "--workspace"]))
+        add_cmd("cargo check --workspace --tests", ["cargo", "check", "--workspace", "--tests"])
+    for pkg in cargo_packages:
+        add_cmd(f"cargo test -p {pkg}", ["cargo", "test", "-p", pkg, "--lib"])
+    if shared_core_touched:
+        for downstream in SHARED_DOWNSTREAM_CRATES:
+            add_cmd(f"cargo test -p {downstream}", ["cargo", "test", "-p", downstream, "--lib"])
+        add_cmd("cargo test --bin monarr", ["cargo", "test", "--bin", "monarr"])
+    elif "monarr-bin" in crates:
+        add_cmd("cargo test --bin monarr", ["cargo", "test", "--bin", "monarr"])
+
+    if not commands:
+        add_cmd("cargo check --workspace", ["cargo", "check", "--workspace"])
 
     return commands
 
@@ -297,6 +316,92 @@ exit 1
     log_json("info", "deploy_assistant_done", nas_host=nas_host)
 
 
+def verify_live_health(
+    monarr_url,
+    api_key,
+    target_sha,
+    nas_host,
+    warmup_probes=20,
+    warmup_interval=1.5,
+    confirm_probes=3,
+    confirm_interval=2.0,
+):
+    """Verify live status, SHA match, and absence of monarr.db-shm with bounded retry.
+
+    Phase 1 waits for container bind warmup; Phase 2 runs `confirm_probes` (default 3)
+    spaced `confirm_interval` (default 2s) apart, tolerating a single transient probe
+    network hiccup while failing immediately on SHA mismatch or repeated failures;
+    Phase 3 verifies `monarr.db-shm` absence with bounded retry on transient SSH blips.
+    """
+    warmed_up = False
+    last_err = ""
+    for _ in range(max(1, warmup_probes)):
+        time.sleep(warmup_interval)
+        try:
+            st_code, st_body = api_request(
+                monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5
+            )
+            live_sha = str((st_body or {}).get("git_sha") or "")
+            if st_code == 200 and _sha_matches(live_sha, target_sha):
+                warmed_up = True
+                break
+            last_err = f"status={st_code} live_sha={live_sha}"
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not warmed_up:
+        return False, last_err
+
+    # Bounded confirmation probes to absorb transient single-probe network hiccups
+    ok_probes = 0
+    for idx in range(max(1, confirm_probes)):
+        if idx > 0:
+            time.sleep(confirm_interval)
+        try:
+            st_code, st_body = api_request(
+                monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5
+            )
+            live_sha = str((st_body or {}).get("git_sha") or "")
+            if st_code == 200 and _sha_matches(live_sha, target_sha):
+                ok_probes += 1
+            elif st_code == 200 and live_sha:
+                return False, f"SHA mismatch during confirmation: live_sha={live_sha}"
+            else:
+                last_err = f"status={st_code} live_sha={live_sha}"
+        except Exception as exc:
+            last_err = str(exc)
+
+    required_ok = 2 if confirm_probes >= 3 else 1
+    if ok_probes < required_ok:
+        return False, f"health confirmation failed ({ok_probes}/{confirm_probes} ok): {last_err}"
+
+    shm_ok = False
+    for attempt in range(max(1, confirm_probes)):
+        if attempt > 0:
+            time.sleep(confirm_interval)
+        rc_shm, out_shm, err_shm = run_cmd(
+            [
+                "/usr/bin/ssh",
+                "-o",
+                "ConnectTimeout=5",
+                nas_host,
+                f"if [ -e {shlex.quote(NAS_MONARR_DATA_DIR)}/monarr.db-shm ]; then echo DB_SHM_PRESENT; else echo OK; fi",
+            ],
+            timeout=15,
+        )
+        if "DB_SHM_PRESENT" in (out_shm or ""):
+            return False, "monarr.db-shm unexpectedly present after restart"
+        if rc_shm == 0 and "OK" in (out_shm or ""):
+            shm_ok = True
+            break
+        last_err = f"ssh db-shm check failed (rc={rc_shm}): {(err_shm or out_shm or '').strip()}"
+
+    if not shm_ok:
+        return False, last_err
+
+    return True, ""
+
+
 def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api_key):
     zig_cc = os.path.join(repo_dir, "scripts", "zig-cc-x86_64-musl")
     zig_ar = os.path.join(repo_dir, "scripts", "zig-ar-x86_64-musl")
@@ -383,28 +488,7 @@ $DOCKER run -d --name monarr \
         raise RuntimeError(f"NAS monarr swap failed: {err_s or out_s}")
 
     # Verify live status & SHA + absence of monarr.db-shm; auto-rollback on failure
-    healthy = False
-    last_err = ""
-    for _ in range(20):
-        time.sleep(1.5)
-        try:
-            st_code, st_body = api_request(monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5)
-            live_sha = str((st_body or {}).get("git_sha") or "")
-            if st_code == 200 and _sha_matches(live_sha, target_sha):
-                healthy = True
-                break
-            last_err = f"status={st_code} live_sha={live_sha}"
-        except Exception as exc:
-            last_err = str(exc)
-
-    if healthy:
-        rc_shm, out_shm, _ = run_cmd(
-            ["/usr/bin/ssh", "-o", "ConnectTimeout=5", nas_host, f"test ! -e {shlex.quote(NAS_MONARR_DATA_DIR)}/monarr.db-shm && echo OK"],
-            timeout=15,
-        )
-        if rc_shm != 0 or "OK" not in out_shm:
-            healthy = False
-            last_err = "monarr.db-shm unexpectedly present after restart"
+    healthy, last_err = verify_live_health(monarr_url, api_key, target_sha, nas_host)
 
     if not healthy:
         log_json("error", "deploy_monarr_rollback", target_sha=target_sha[:12], reason=last_err)

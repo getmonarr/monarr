@@ -51,6 +51,11 @@ pub struct NzbDocument {
     pub total_bytes: u64,
 }
 
+pub fn parse_nzb_bytes(raw: &[u8]) -> Result<NzbDocument> {
+    let xml = yenc::decode_utf8_or_latin1(raw);
+    parse_nzb(&xml)
+}
+
 pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -296,6 +301,32 @@ struct JobRecord {
     active: bool,
 }
 
+fn part_file_path(
+    save_path: &Path,
+    job_id: &str,
+    file_idx: usize,
+    expected_name: &str,
+) -> PathBuf {
+    let safe_job: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(20)
+        .collect();
+    let job_tag = if safe_job.is_empty() { "job" } else { &safe_job };
+    let prefix = format!(".monarr.{job_tag}.f{file_idx}.");
+    let suffix = ".part";
+    let max_name_bytes = 240usize.saturating_sub(prefix.len() + suffix.len());
+    let mut name_slice = expected_name;
+    if name_slice.len() > max_name_bytes {
+        let mut end = max_name_bytes;
+        while end > 0 && !name_slice.is_char_boundary(end) {
+            end -= 1;
+        }
+        name_slice = &name_slice[..end];
+    }
+    save_path.join(format!("{prefix}{name_slice}{suffix}"))
+}
+
 impl JobRecord {
     fn total_segment_count(&self) -> usize {
         self.file_states.iter().map(|f| f.total_segments).sum()
@@ -325,10 +356,11 @@ impl JobRecord {
         let save_path = &self.info.save_path;
         self.file_states
             .iter()
-            .filter_map(|fs| {
+            .enumerate()
+            .filter_map(|(file_idx, fs)| {
                 fs.sanitized_name.as_ref().map(|name| {
                     let final_path = save_path.join(name);
-                    let part_path = save_path.join(format!("{name}.part"));
+                    let part_path = part_file_path(save_path, &self.info.id, file_idx, name);
                     (part_path, final_path)
                 })
             })
@@ -406,9 +438,7 @@ impl TransferBackend for UsenetEngine {
                 message: "usenet backend only accepts NZB sources".into(),
             });
         };
-        let xml = std::str::from_utf8(&raw)
-            .map_err(|_| MonarrError::Parse("NZB payload is not valid UTF-8".into()))?;
-        let doc = parse_nzb(xml)?;
+        let doc = parse_nzb_bytes(&raw)?;
         let id = hex::encode(&Sha256::digest(&raw)[..20]);
 
         {
@@ -823,7 +853,7 @@ async fn execute_download_job(
                 )
             };
 
-            let part_path = save_path.join(format!("{expected_name}.part"));
+            let part_path = part_file_path(&save_path, job_id, file_idx, &expected_name);
             let final_path = save_path.join(&expected_name);
 
             write_segment_at_offset(&part_path, offset, &decoded.data, need_truncate).await?;
@@ -1531,7 +1561,8 @@ mod tests {
             .unwrap();
         let paused = engine.get_transfer(&added.id).await.unwrap().unwrap();
         assert_eq!(paused.state, TransferState::Paused);
-        assert!(dir.path().join("lifecycle.bin.part").exists());
+        assert!(part_file_path(dir.path(), &added.id, 0, "lifecycle.bin").exists());
+        assert!(!dir.path().join("lifecycle.bin.part").exists());
 
         allow_p2.store(true, Ordering::SeqCst);
         engine
@@ -1684,6 +1715,193 @@ mod tests {
             tokio::fs::read(dir.path().join("capped.bin")).await.unwrap(),
             data
         );
+
+        mod_cancel.cancel();
+        stop.cancel();
+        let _ = mod_handle.await;
+    }
+
+    #[test]
+    fn parses_non_utf8_latin1_nzb_without_panicking_or_corrupting_bytes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?>\n\
+              <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+                <file poster=\"Jos\xe9@example.com\" subject=\"Caf\xe9 \xdcber \xf1.mkv (1/1)\">\n\
+                  <groups><group>alt.binaries.test</group></groups>\n\
+                  <segments><segment bytes=\"42\" number=\"1\">seg1@latin1</segment></segments>\n\
+                </file>\n\
+              </nzb>",
+        );
+        let doc = parse_nzb_bytes(&raw).unwrap();
+        assert_eq!(doc.files.len(), 1);
+        assert_eq!(doc.files[0].poster, "José@example.com");
+        assert_eq!(doc.files[0].subject, "Café Über ñ.mkv (1/1)");
+        assert!(!doc.files[0].subject.contains('\u{FFFD}'));
+        assert_eq!(doc.total_bytes, 42);
+    }
+
+    #[tokio::test]
+    async fn namespaces_part_files_across_concurrent_jobs_and_duplicate_filenames() {
+        let dir = tempdir().unwrap();
+        let p_a1 = make_yenc_part("shared.bin", 8, 1, 2, 1, b"AAAA");
+        let p_a2 = make_yenc_part("shared.bin", 8, 2, 2, 5, b"BBBB");
+        let p_b1 = make_yenc_part("shared.bin", 4, 1, 1, 1, b"CCCC");
+
+        // Job A writes part 1 and pauses before part 2; Job B uses the exact same yEnc name
+        // `shared.bin` in the same download_dir and must use a distinct .part file.
+        let part_a = part_file_path(dir.path(), "job_alpha_0123456789abcdef", 0, "shared.bin");
+        let part_b = part_file_path(dir.path(), "job_beta__0123456789abcdef", 0, "shared.bin");
+        let part_a_file1 = part_file_path(dir.path(), "job_alpha_0123456789abcdef", 1, "shared.bin");
+        assert_ne!(part_a, part_b);
+        assert_ne!(part_a, part_a_file1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let allow_a2 = Arc::new(AtomicBool::new(false));
+        let stop = CancellationToken::new();
+
+        {
+            let allow_a2 = Arc::clone(&allow_a2);
+            let stop_srv = stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = stop_srv.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((socket, _)) = accepted else { break };
+                    let p_a1 = p_a1.clone();
+                    let p_a2 = p_a2.clone();
+                    let p_b1 = p_b1.clone();
+                    let allow = Arc::clone(&allow_a2);
+                    let conn_stop = stop_srv.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        loop {
+                            let line = tokio::select! {
+                                _ = conn_stop.cancelled() => break,
+                                res = lines.next_line() => match res {
+                                    Ok(Some(l)) => l,
+                                    _ => break,
+                                }
+                            };
+                            if let Some(rest) = line.strip_prefix("BODY ") {
+                                let key = rest.trim().trim_start_matches('<').trim_end_matches('>');
+                                let payload = match key {
+                                    "a1@test" => Some(&p_a1),
+                                    "b1@test" => Some(&p_b1),
+                                    "a2@test" => {
+                                        while !allow.load(Ordering::SeqCst) {
+                                            if conn_stop.is_cancelled() {
+                                                return;
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                        }
+                                        Some(&p_a2)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(body) = payload {
+                                    let _ = w.write_all(format!("222 0 <{key}>\r\n").as_bytes()).await;
+                                    let _ = w.write_all(body).await;
+                                    let _ = w.write_all(b".\r\n").await;
+                                } else {
+                                    let _ = w.write_all(b"430 Missing\r\n").await;
+                                }
+                            } else if line.eq_ignore_ascii_case("QUIT") {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        let cfg = UsenetConfig {
+            servers: vec![NntpServerConfig {
+                name: "primary".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 2,
+                priority: 0,
+            }],
+            download_dir: dir.path().to_path_buf(),
+            verify_par2: false,
+        };
+
+        let engine = UsenetEngine::new(cfg);
+        let mod_cancel = CancellationToken::new();
+        let eng_run = engine.clone();
+        let run_tok = mod_cancel.clone();
+        let mod_handle = tokio::spawn(async move { eng_run.run(run_tok).await });
+
+        let nzb_a = make_nzb("Duplicate Subject A", &[(1, 4, "a1@test"), (2, 4, "a2@test")]);
+        let added_a = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb_a),
+                save_path: None,
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if engine.get_transfer(&added_a.id).await.unwrap().unwrap().downloaded_bytes >= 4 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        engine
+            .control_transfer(&added_a.id, TransferAction::Pause, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+
+        let a_part = part_file_path(dir.path(), &added_a.id, 0, "shared.bin");
+        assert!(a_part.exists());
+
+        // Now run Job B with the same yEnc filename `shared.bin` in the exact same dir;
+        // Job B's .part file never overwrites or truncates Job A's .part file.
+        let nzb_b = make_nzb("Duplicate Subject A", &[(1, 4, "b1@test")]);
+        let added_b = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb_b),
+                save_path: Some(dir.path().to_path_buf()),
+                category: None,
+                tags: Vec::new(),
+                paused: false,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+        let _ = wait_for_state(&engine, &added_b.id, TransferState::Completed).await;
+
+        // Job A's partial file must still exist and hold A's bytes untouched!
+        assert!(a_part.exists());
+        assert_eq!(&tokio::fs::read(&a_part).await.unwrap()[..4], b"AAAA");
+
+        allow_a2.store(true, Ordering::SeqCst);
+        engine
+            .control_transfer(&added_a.id, TransferAction::Resume, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        let done_a = wait_for_state(&engine, &added_a.id, TransferState::Completed).await;
+        assert_eq!(done_a.downloaded_bytes, 8);
+        assert_eq!(tokio::fs::read(dir.path().join("shared.bin")).await.unwrap(), b"AAAABBBB");
 
         mod_cancel.cancel();
         stop.cancel();

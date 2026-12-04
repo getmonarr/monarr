@@ -1,8 +1,57 @@
 use monarr_core::{MonarrError, Result};
+use std::borrow::Cow;
 use std::path::{Component, Path};
 
 /// Maximum decoded yEnc segment size (8 MiB), matching the NNTP segment read cap.
 pub const MAX_YENC_DECODED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Decode raw bytes as UTF-8 when valid, falling back to lossless ISO-8859-1 (Latin-1)
+/// byte-to-Unicode scalar mapping (`0x00..=0xFF` -> `U+0000..=U+00FF`) so non-UTF-8
+/// Usenet headers and filenames never panic or get corrupted to U+FFFD replacement chars.
+pub(crate) fn decode_utf8_or_latin1(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(bytes.iter().map(|&b| b as char).collect()),
+    }
+}
+
+fn parse_strict_u64(v: &str) -> std::result::Result<u64, ()> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    v.parse::<u64>().map_err(|_| ())
+}
+
+fn parse_strict_u32(v: &str) -> std::result::Result<u32, ()> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    v.parse::<u32>().map_err(|_| ())
+}
+
+fn parse_strict_hex_u32(v: &str) -> std::result::Result<u32, ()> {
+    let trimmed = v.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(());
+    }
+    u32::from_str_radix(trimmed, 16).map_err(|_| ())
+}
+
+fn find_key_at_whitespace(text: &str, key_eq: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(key_eq) {
+        let idx = search_from + rel;
+        if idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            return Some(idx);
+        }
+        search_from = idx + 1;
+    }
+    None
+}
 
 /// Compile-time IEEE 802.3 CRC32 lookup table (reflected polynomial `0xEDB88320`).
 const CRC32_TABLE: [u32; 256] = {
@@ -124,7 +173,7 @@ struct YPartHeader {
 
 #[derive(Debug, Default)]
 struct YEndFooter {
-    size: Option<u64>,
+    size: u64,
     part: Option<u32>,
     pcrc32: Option<u32>,
     crc32: Option<u32>,
@@ -132,17 +181,50 @@ struct YEndFooter {
 
 fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
     let rest = line
+        .trim_ascii_end()
         .strip_prefix(b"=ybegin ")
         .ok_or_else(|| MonarrError::Parse("missing =ybegin prefix".into()))?;
-    let text = std::str::from_utf8(rest)
-        .map_err(|_| MonarrError::Parse("=ybegin header is not valid UTF-8".into()))?;
+    let text_cow = decode_utf8_or_latin1(rest);
+    let text = text_cow.trim();
 
-    let (params_str, raw_name) = if let Some(after) = text.strip_prefix("name=") {
+    let (before_name, after_name) = if let Some(after) = text.strip_prefix("name=") {
         ("", after)
-    } else if let Some(pos) = text.find(" name=") {
-        (&text[..pos], &text[pos + " name=".len()..])
+    } else if let Some(pos) = find_key_at_whitespace(text, "name=") {
+        (&text[..pos], &text[pos + "name=".len()..])
     } else {
         return Err(MonarrError::Parse("=ybegin header missing name=".into()));
+    };
+
+    // Support both standard yEnc (`name=` at end with spaces in filename) and unordered keys
+    // (`=ybegin name=foo.bin size=10 line=128`) as well as optional quoted `name="..."`.
+    let (raw_name, trailing_tokens): (&str, Vec<&str>) = if let Some(quoted_rest) = after_name.strip_prefix('"') {
+        if let Some(end_quote) = quoted_rest.find('"') {
+            let name_part = &quoted_rest[..end_quote];
+            let rem = quoted_rest[end_quote + 1..].trim();
+            (name_part, rem.split_ascii_whitespace().collect())
+        } else {
+            (after_name, Vec::new())
+        }
+    } else {
+        let mut name_slice = after_name.trim_end();
+        let mut trailing = Vec::new();
+        loop {
+            let trimmed = name_slice.trim_end();
+            let Some(last_ws) = trimmed.rfind(|c: char| c.is_ascii_whitespace()) else {
+                break;
+            };
+            let candidate = &trimmed[last_ws + 1..];
+            if let Some((k, _)) = candidate.split_once('=') {
+                if matches!(k, "line" | "size" | "part" | "total") {
+                    trailing.push(candidate);
+                    name_slice = &trimmed[..last_ws];
+                    continue;
+                }
+            }
+            break;
+        }
+        trailing.reverse();
+        (name_slice, trailing)
     };
 
     let name = sanitize_filename(raw_name)?;
@@ -151,40 +233,71 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
     let mut part = None;
     let mut total = None;
 
-    for token in params_str.split_ascii_whitespace() {
+    for token in before_name
+        .split_ascii_whitespace()
+        .chain(trailing_tokens.into_iter())
+    {
         let Some((k, v)) = token.split_once('=') else {
             continue;
         };
         match k {
             "line" => {
-                line_length = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| MonarrError::Parse("invalid =ybegin line=".into()))?,
-                );
+                if line_length.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ybegin line=".into()));
+                }
+                let val = parse_strict_u64(v)
+                    .map_err(|_| MonarrError::Parse("invalid =ybegin line=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=ybegin line= must be > 0".into()));
+                }
+                line_length = Some(val);
             }
             "size" => {
-                size = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| MonarrError::Parse("invalid =ybegin size=".into()))?,
-                );
+                if size.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ybegin size=".into()));
+                }
+                let val = parse_strict_u64(v)
+                    .map_err(|_| MonarrError::Parse("invalid =ybegin size=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=ybegin size= must be > 0".into()));
+                }
+                size = Some(val);
             }
             "part" => {
-                part = Some(
-                    v.parse::<u32>()
-                        .map_err(|_| MonarrError::Parse("invalid =ybegin part=".into()))?,
-                );
+                if part.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ybegin part=".into()));
+                }
+                let val = parse_strict_u32(v)
+                    .map_err(|_| MonarrError::Parse("invalid =ybegin part=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=ybegin part= must be > 0".into()));
+                }
+                part = Some(val);
             }
             "total" => {
-                total = Some(
-                    v.parse::<u32>()
-                        .map_err(|_| MonarrError::Parse("invalid =ybegin total=".into()))?,
-                );
+                if total.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ybegin total=".into()));
+                }
+                let val = parse_strict_u32(v)
+                    .map_err(|_| MonarrError::Parse("invalid =ybegin total=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=ybegin total= must be > 0".into()));
+                }
+                total = Some(val);
             }
             _ => {}
         }
     }
 
     let size = size.ok_or_else(|| MonarrError::Parse("=ybegin header missing size=".into()))?;
+    if let (Some(p), Some(t)) = (part, total) {
+        if p > t {
+            return Err(MonarrError::Parse(format!(
+                "=ybegin part={p} exceeds total={t}"
+            )));
+        }
+    }
+
     Ok(YBeginHeader {
         line_length,
         size,
@@ -196,10 +309,10 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
 
 fn parse_ypart(line: &[u8]) -> Result<YPartHeader> {
     let rest = line
+        .trim_ascii_end()
         .strip_prefix(b"=ypart ")
         .ok_or_else(|| MonarrError::Parse("missing =ypart prefix".into()))?;
-    let text = std::str::from_utf8(rest)
-        .map_err(|_| MonarrError::Parse("=ypart header is not valid UTF-8".into()))?;
+    let text = decode_utf8_or_latin1(rest);
 
     let mut begin = None;
     let mut end = None;
@@ -209,14 +322,20 @@ fn parse_ypart(line: &[u8]) -> Result<YPartHeader> {
         };
         match k {
             "begin" => {
+                if begin.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ypart begin=".into()));
+                }
                 begin = Some(
-                    v.parse::<u64>()
+                    parse_strict_u64(v)
                         .map_err(|_| MonarrError::Parse("invalid =ypart begin=".into()))?,
                 );
             }
             "end" => {
+                if end.is_some() {
+                    return Err(MonarrError::Parse("duplicate =ypart end=".into()));
+                }
                 end = Some(
-                    v.parse::<u64>()
+                    parse_strict_u64(v)
                         .map_err(|_| MonarrError::Parse("invalid =ypart end=".into()))?,
                 );
             }
@@ -231,50 +350,84 @@ fn parse_ypart(line: &[u8]) -> Result<YPartHeader> {
             "invalid =ypart range begin={begin} end={end}"
         )));
     }
+    let part_len = end
+        .checked_sub(begin)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| MonarrError::Parse("=ypart range arithmetic overflow".into()))?;
+    if part_len > MAX_YENC_DECODED_BYTES as u64 {
+        return Err(MonarrError::Parse(format!(
+            "yEnc part size {part_len} exceeds {MAX_YENC_DECODED_BYTES} byte limit"
+        )));
+    }
     Ok(YPartHeader { begin, end })
 }
 
 fn parse_yend(line: &[u8]) -> Result<YEndFooter> {
     let rest = line
+        .trim_ascii_end()
         .strip_prefix(b"=yend ")
         .ok_or_else(|| MonarrError::Parse("missing =yend prefix".into()))?;
-    let text = std::str::from_utf8(rest)
-        .map_err(|_| MonarrError::Parse("=yend footer is not valid UTF-8".into()))?;
+    let text = decode_utf8_or_latin1(rest);
 
-    let mut footer = YEndFooter::default();
+    let mut size = None;
+    let mut part = None;
+    let mut pcrc32 = None;
+    let mut crc32 = None;
     for token in text.split_ascii_whitespace() {
         let Some((k, v)) = token.split_once('=') else {
             continue;
         };
         match k {
             "size" => {
-                footer.size = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| MonarrError::Parse("invalid =yend size=".into()))?,
-                );
+                if size.is_some() {
+                    return Err(MonarrError::Parse("duplicate =yend size=".into()));
+                }
+                let val = parse_strict_u64(v)
+                    .map_err(|_| MonarrError::Parse("invalid =yend size=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=yend size= must be > 0".into()));
+                }
+                size = Some(val);
             }
             "part" => {
-                footer.part = Some(
-                    v.parse::<u32>()
-                        .map_err(|_| MonarrError::Parse("invalid =yend part=".into()))?,
-                );
+                if part.is_some() {
+                    return Err(MonarrError::Parse("duplicate =yend part=".into()));
+                }
+                let val = parse_strict_u32(v)
+                    .map_err(|_| MonarrError::Parse("invalid =yend part=".into()))?;
+                if val == 0 {
+                    return Err(MonarrError::Parse("=yend part= must be > 0".into()));
+                }
+                part = Some(val);
             }
             "pcrc32" => {
-                footer.pcrc32 = Some(
-                    u32::from_str_radix(v.trim(), 16)
+                if pcrc32.is_some() {
+                    return Err(MonarrError::Parse("duplicate =yend pcrc32=".into()));
+                }
+                pcrc32 = Some(
+                    parse_strict_hex_u32(v)
                         .map_err(|_| MonarrError::Parse("invalid =yend pcrc32=".into()))?,
                 );
             }
             "crc32" => {
-                footer.crc32 = Some(
-                    u32::from_str_radix(v.trim(), 16)
+                if crc32.is_some() {
+                    return Err(MonarrError::Parse("duplicate =yend crc32=".into()));
+                }
+                crc32 = Some(
+                    parse_strict_hex_u32(v)
                         .map_err(|_| MonarrError::Parse("invalid =yend crc32=".into()))?,
                 );
             }
             _ => {}
         }
     }
-    Ok(footer)
+    let size = size.ok_or_else(|| MonarrError::Parse("=yend footer missing size=".into()))?;
+    Ok(YEndFooter {
+        size,
+        part,
+        pcrc32,
+        crc32,
+    })
 }
 
 /// Decode a yEnc v1.3 payload (`=ybegin` .. `=yend`), verifying size, filename, and CRC32.
@@ -308,44 +461,56 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<YencSegment> {
         } else {
             line
         };
+        let header_line = line.trim_ascii_end();
 
         if begin_hdr.is_none() {
-            if line.starts_with(b"=ybegin ") {
-                let hdr = parse_ybegin(line)?;
+            if header_line.starts_with(b"=ybegin ") || header_line == b"=ybegin" {
+                let hdr = parse_ybegin(header_line)?;
                 let cap = hdr.size.min(MAX_YENC_DECODED_BYTES as u64) as usize;
                 out.reserve(cap);
                 begin_hdr = Some(hdr);
+            } else if header_line.starts_with(b"=ypart ")
+                || header_line == b"=ypart"
+                || header_line.starts_with(b"=yend ")
+                || header_line == b"=yend"
+            {
+                return Err(MonarrError::Parse(
+                    "yEnc =ypart or =yend encountered before =ybegin".into(),
+                ));
             }
             continue;
         }
 
-        if line.starts_with(b"=ypart ") {
+        if header_line.starts_with(b"=ypart ") || header_line == b"=ypart" {
             if part_hdr.is_some() {
                 return Err(MonarrError::Parse("duplicate =ypart header".into()));
             }
-            let part = parse_ypart(line)?;
-            let expected_len = part.end - part.begin + 1;
-            if expected_len > MAX_YENC_DECODED_BYTES as u64 {
-                return Err(MonarrError::Parse(format!(
-                    "yEnc part size {expected_len} exceeds {MAX_YENC_DECODED_BYTES} byte limit"
-                )));
+            let part = parse_ypart(header_line)?;
+            if let Some(ref b_hdr) = begin_hdr {
+                if part.end > b_hdr.size {
+                    return Err(MonarrError::Parse(format!(
+                        "yEnc =ypart end={} exceeds =ybegin size={}",
+                        part.end, b_hdr.size
+                    )));
+                }
             }
+            let expected_len = part
+                .end
+                .checked_sub(part.begin)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| MonarrError::Parse("=ypart range arithmetic overflow".into()))?;
             out.reserve((expected_len as usize).saturating_sub(out.capacity()));
             part_hdr = Some(part);
             continue;
         }
 
-        if line.starts_with(b"=yend ") || line == b"=yend" {
+        if header_line.starts_with(b"=yend ") || header_line == b"=yend" {
             if escape {
                 return Err(MonarrError::Parse(
                     "dangling yEnc escape '=' before =yend".into(),
                 ));
             }
-            end_footer = Some(if line == b"=yend" {
-                YEndFooter::default()
-            } else {
-                parse_yend(line)?
-            });
+            end_footer = Some(parse_yend(header_line)?);
             break;
         }
 
@@ -371,18 +536,29 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<YencSegment> {
     let footer = end_footer
         .ok_or_else(|| MonarrError::Parse("yEnc payload missing =yend footer".into()))?;
 
-    let decoded_len = out.len() as u64;
-    if let Some(expected_end_size) = footer.size {
-        if decoded_len != expected_end_size {
+    if let (Some(bp), Some(fp)) = (begin_hdr.part, footer.part) {
+        if bp != fp {
             return Err(MonarrError::Parse(format!(
-                "yEnc decoded size {decoded_len} does not match =yend size={expected_end_size}"
+                "yEnc part mismatch: =ybegin part={bp} vs =yend part={fp}"
             )));
         }
     }
 
+    let decoded_len = out.len() as u64;
+    if decoded_len != footer.size {
+        return Err(MonarrError::Parse(format!(
+            "yEnc decoded size {decoded_len} does not match =yend size={}",
+            footer.size
+        )));
+    }
+
     let is_multipart = part_hdr.is_some() || begin_hdr.part.is_some();
     if let Some(ref part) = part_hdr {
-        let part_len = part.end - part.begin + 1;
+        let part_len = part
+            .end
+            .checked_sub(part.begin)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| MonarrError::Parse("=ypart range arithmetic overflow".into()))?;
         if decoded_len != part_len {
             return Err(MonarrError::Parse(format!(
                 "yEnc decoded part length {decoded_len} does not match =ypart range ({part_len})"
@@ -587,5 +763,70 @@ mod tests {
             sanitize_filename("My Movie (2024) [1080p].mkv").unwrap(),
             "My Movie (2024) [1080p].mkv"
         );
+    }
+
+    #[test]
+    fn decodes_latin1_headers_without_corrupting_iso8859_1_bytes() {
+        let payload = b"Hi";
+        let crc = crc32(payload);
+        // Raw ISO-8859-1 bytes: 0xE9 ('é'), 0xFC ('ü'), 0xF1 ('ñ')
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"=ybegin line=128 size=2 name=Caf\xe9 \xfcber\xf1.bin\r\n");
+        raw.extend_from_slice(b"r\x93\r\n");
+        raw.extend_from_slice(format!("=yend size=2 crc32={crc:08x}\r\n").as_bytes());
+
+        let seg = decode_yenc_segment(&raw).unwrap();
+        assert_eq!(seg.name, "Café überñ.bin");
+        assert!(!seg.name.contains('\u{FFFD}'));
+        assert_eq!(seg.data, payload);
+
+        // Traversal with Latin-1 bytes is still rejected by sanitize_filename
+        let mut bad_raw = Vec::new();
+        bad_raw.extend_from_slice(b"=ybegin line=128 size=2 name=../Caf\xe9.bin\r\n");
+        bad_raw.extend_from_slice(b"r\x93\r\n");
+        bad_raw.extend_from_slice(format!("=yend size=2 crc32={crc:08x}\r\n").as_bytes());
+        assert!(decode_yenc_segment(&bad_raw).is_err());
+    }
+
+    #[test]
+    fn handles_unordered_keys_trailing_whitespace_missing_zero_sizes_and_overflow() {
+        let payload = b"Hi";
+        let crc = crc32(payload);
+
+        // Unordered =ybegin / =ypart / =yend keys + trailing whitespace
+        let mut unordered = Vec::new();
+        unordered.extend_from_slice(
+            b"=ybegin name=My Unordered File.bin part=1 total=1 size=2 line=128   \t \r\n",
+        );
+        unordered.extend_from_slice(b"=ypart end=2 begin=1   \r\n");
+        unordered.extend_from_slice(b"r\x93\r\n");
+        unordered.extend_from_slice(
+            format!("=yend pcrc32={crc:08x} part=1 size=2   \r\n").as_bytes(),
+        );
+        let seg = decode_yenc_segment(&unordered).unwrap();
+        assert_eq!(seg.name, "My Unordered File.bin");
+        assert_eq!(seg.part, Some(1));
+        assert_eq!(seg.total_parts, Some(1));
+        assert_eq!(seg.begin, Some(1));
+        assert_eq!(seg.end, Some(2));
+        assert_eq!(seg.data, payload);
+
+        // Reject missing/zero sizes and overflow ranges
+        for bad_yenc in [
+            b"=ybegin line=128 size=0 name=zero.bin\r\nr\x93\r\n=yend size=2\r\n".as_slice(),
+            b"=ybegin line=128 name=nosize.bin\r\nr\x93\r\n=yend size=2\r\n".as_slice(),
+            b"=ybegin line=128 size=2 name=noendsize.bin\r\nr\x93\r\n=yend\r\n".as_slice(),
+            b"=ybegin line=128 size=2 name=zeroend.bin\r\nr\x93\r\n=yend size=0\r\n".as_slice(),
+            b"=ybegin line=0 size=2 name=zeroline.bin\r\nr\x93\r\n=yend size=2\r\n".as_slice(),
+            b"=ybegin part=2 total=1 line=128 size=2 name=badpart.bin\r\n=ypart begin=1 end=2\r\nr\x93\r\n=yend size=2 part=2\r\n".as_slice(),
+            b"=ybegin part=1 total=1 line=128 size=18446744073709551615 name=overflow.bin\r\n=ypart begin=1 end=18446744073709551615\r\nr\x93\r\n=yend size=2 part=1\r\n".as_slice(),
+            b"=ypart begin=1 end=2\r\n=ybegin line=128 size=2 name=order.bin\r\nr\x93\r\n=yend size=2\r\n".as_slice(),
+        ] {
+            assert!(
+                decode_yenc_segment(bad_yenc).is_err(),
+                "expected yEnc error for {:?}",
+                String::from_utf8_lossy(bad_yenc)
+            );
+        }
     }
 }

@@ -46,28 +46,16 @@ impl McpServer {
                     .ok_or_else(|| MonarrError::Parse("missing 'patch' object".into()))?;
                 let fingerprint = format!("config_patch:{patch}");
                 self.check_read_only(name, "config_patch").await?;
-                if self.cfg.require_explicit_confirm_for_destructive {
-                    let provided = args.get("confirm_token").and_then(|v| v.as_str());
-                    if let Err(token) = self.check_or_issue_confirm(&fingerprint, provided) {
-                        self.audit(
-                            name,
-                            "config_patch",
-                            true,
-                            false,
-                            "confirmation_required",
-                            &fingerprint,
-                        )
-                        .await;
-                        return Ok(json!({
-                            "confirmation_required": true,
-                            "dry_run": true,
-                            "confirm_token": token,
-                            "expires_in_secs": 300,
-                            "tool": name,
-                            "planned_action": fingerprint,
-                            "message": "Re-invoke with confirm_token to execute this config patch."
-                        }));
-                    }
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &fingerprint,
+                        &args,
+                        "Re-invoke with confirm_token to execute this config patch.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
                 }
                 match self.control.patch_config(patch).await {
                     Ok(v) => {
@@ -190,29 +178,17 @@ impl McpServer {
                 let action_desc = format!("{action_s}:{hash}:{policy:?}");
                 self.check_read_only(name, &action_desc).await?;
 
-                if action == TransferAction::Remove
-                    && self.cfg.require_explicit_confirm_for_destructive
-                {
-                    let provided = args.get("confirm_token").and_then(|v| v.as_str());
-                    if let Err(token) = self.check_or_issue_confirm(&action_desc, provided) {
-                        self.audit(
+                if action == TransferAction::Remove {
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
                             name,
                             &action_desc,
-                            true,
-                            false,
-                            "confirmation_required",
-                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to remove this transfer.",
                         )
-                        .await;
-                        return Ok(json!({
-                            "confirmation_required": true,
-                            "dry_run": true,
-                            "confirm_token": token,
-                            "expires_in_secs": 300,
-                            "tool": name,
-                            "planned_action": action_desc,
-                            "message": "Re-invoke with confirm_token to remove this transfer."
-                        }));
+                        .await?
+                    {
+                        return Ok(preview);
                     }
                 }
 
@@ -456,28 +432,16 @@ impl McpServer {
                 let action_desc = format!("prune:dry_run={dry_run}:policy={policy:?}");
                 if !dry_run {
                     self.check_read_only(name, &action_desc).await?;
-                    if self.cfg.require_explicit_confirm_for_destructive {
-                        let provided = args.get("confirm_token").and_then(|v| v.as_str());
-                        if let Err(token) = self.check_or_issue_confirm(&action_desc, provided) {
-                            self.audit(
-                                name,
-                                &action_desc,
-                                true,
-                                false,
-                                "confirmation_required",
-                                &action_desc,
-                            )
-                            .await;
-                            return Ok(json!({
-                                "confirmation_required": true,
-                                "dry_run": true,
-                                "confirm_token": token,
-                                "expires_in_secs": 300,
-                                "tool": name,
-                                "planned_action": action_desc,
-                                "message": "Re-invoke with confirm_token to execute live guardian prune."
-                            }));
-                        }
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live guardian prune.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
                     }
                 }
                 match self.control.guardian_prune(Some(dry_run), policy).await {
@@ -610,28 +574,16 @@ impl McpServer {
                 );
                 if !dry_run {
                     self.check_read_only(name, &action_desc).await?;
-                    if self.cfg.require_explicit_confirm_for_destructive {
-                        let provided = args.get("confirm_token").and_then(|v| v.as_str());
-                        if let Err(token) = self.check_or_issue_confirm(&action_desc, provided) {
-                            self.audit(
-                                name,
-                                &action_desc,
-                                true,
-                                false,
-                                "confirmation_required",
-                                &action_desc,
-                            )
-                            .await;
-                            return Ok(json!({
-                                "confirmation_required": true,
-                                "dry_run": true,
-                                "confirm_token": token,
-                                "expires_in_secs": 300,
-                                "tool": name,
-                                "planned_action": action_desc,
-                                "message": "Re-invoke with confirm_token to execute live Plex scan."
-                            }));
-                        }
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live Plex scan.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
                     }
                 }
                 let res = self
