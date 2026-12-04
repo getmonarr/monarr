@@ -271,6 +271,14 @@ pub trait ControlPlane: Send + Sync {
     async fn movie_detail(&self, _item_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-movies".into()))
     }
+    async fn movie_update(
+        &self,
+        _item_id: &str,
+        _monitored: Option<bool>,
+        _quality_profile_id: Option<i64>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+    }
     async fn movie_collections_list(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-movies".into()))
     }
@@ -477,6 +485,14 @@ pub trait ControlPlane: Send + Sync {
     async fn sonarr_compat_series_update(&self, _id: u64, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }
+    async fn sonarr_compat_series_delete(
+        &self,
+        _id: u64,
+        _delete_files: bool,
+        _add_import_exclusion: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
     async fn sonarr_compat_episodes(
         &self,
         _series_id: Option<u64>,
@@ -496,6 +512,9 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }
+    async fn sonarr_compat_episode_file_delete(&self, _file_id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+    }
     async fn sonarr_compat_root_folders(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }
@@ -508,9 +527,21 @@ pub trait ControlPlane: Send + Sync {
     async fn sonarr_compat_tag_create(&self, _label: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
     }
+    async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
+        let _ = domain;
+        self.sonarr_compat_tags().await
+    }
     async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
         let _ = domain;
         self.sonarr_compat_tag_create(label).await
+    }
+    async fn arr_compat_tag_update(&self, domain: &str, _id: u64, _label: &str) -> Result<Value> {
+        let _ = domain;
+        Err(MonarrError::ModuleUnavailable("media".into()))
+    }
+    async fn arr_compat_tag_delete(&self, domain: &str, _id: u64) -> Result<Value> {
+        let _ = domain;
+        Err(MonarrError::ModuleUnavailable("media".into()))
     }
     async fn sonarr_compat_command(&self, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-tv".into()))
