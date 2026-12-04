@@ -1,0 +1,719 @@
+use crate::store;
+use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_clients::{is_strict_whitelist_tracker_domain, TransferRouter};
+use monarr_core::config::CrossSeedConfig;
+use monarr_core::{
+    CrossSeedLinkType, CrossSeedMatchMode, InodeRecord, MonarrError, Result, TransferBackend,
+    TransferFilePriority,
+};
+use monarr_db::Database;
+use monarr_scoring::{normalize_search_title, parse_release};
+use monarr_storage::StorageEngine;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest as Sha1Digest, Sha1};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerSource {
+    #[default]
+    Manual,
+    Complete,
+    Announce,
+    Rss,
+    Search,
+    Webhook,
+    Upload,
+}
+
+impl TriggerSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Complete => "complete",
+            Self::Announce => "announce",
+            Self::Rss => "rss",
+            Self::Search => "search",
+            Self::Webhook => "webhook",
+            Self::Upload => "upload",
+        }
+    }
+}
+
+pub fn link_type_as_str(lt: CrossSeedLinkType) -> &'static str {
+    match lt {
+        CrossSeedLinkType::HardlinkStrict => "hardlink_strict",
+        CrossSeedLinkType::Reflink => "reflink",
+        CrossSeedLinkType::Symlink => "symlink",
+    }
+}
+
+pub fn match_mode_as_str(mm: CrossSeedMatchMode) -> &'static str {
+    match mm {
+        CrossSeedMatchMode::Strict => "strict",
+        CrossSeedMatchMode::Flexible => "flexible",
+        CrossSeedMatchMode::Partial => "partial",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkSafetyRootDiagnostic {
+    pub root: PathBuf,
+    pub exists: bool,
+    pub dev_id: Option<u64>,
+    pub same_filesystem: bool,
+    pub hardlink_safe: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkSafetyDiagnostics {
+    pub link_dir: PathBuf,
+    pub link_dir_exists: bool,
+    pub link_dir_dev_id: Option<u64>,
+    pub link_type: CrossSeedLinkType,
+    pub reflink_supported: Option<bool>,
+    pub all_hardlink_safe: bool,
+    pub roots: Vec<LinkSafetyRootDiagnostic>,
+    pub warnings: Vec<String>,
+}
+
+/// Inspect `link_dir` vs configured download/media roots to surface cross-filesystem (`EXDEV`)
+/// risks before an operator disables `dry_run`.
+pub fn diagnose_link_safety(
+    link_dir: &Path,
+    candidate_roots: &[PathBuf],
+    link_type: CrossSeedLinkType,
+) -> LinkSafetyDiagnostics {
+    let link_dir_exists = link_dir.exists();
+    let link_dir_dev_id = StorageEngine::inspect_file(existing_ancestor(link_dir))
+        .ok()
+        .map(|id| id.dev);
+
+    let reflink_supported = probe_reflink_support(link_dir);
+    let mut roots = Vec::with_capacity(candidate_roots.len());
+    let mut warnings = Vec::new();
+    let mut all_hardlink_safe = true;
+
+    for root in candidate_roots {
+        let exists = root.exists();
+        let dev_id = StorageEngine::inspect_file(existing_ancestor(root))
+            .ok()
+            .map(|id| id.dev);
+        let same_fs = StorageEngine::same_filesystem(root, link_dir).unwrap_or(false);
+        let hardlink_safe = same_fs;
+        if !same_fs {
+            all_hardlink_safe = false;
+        }
+        let note = if same_fs {
+            "same filesystem (hardlink safe)".to_string()
+        } else {
+            let msg = format!(
+                "cross-filesystem boundary (root dev={dev_id:?}, link_dir dev={link_dir_dev_id:?}): HardlinkStrict/Reflink will fail closed with EXDEV; configure same-FS link_dir or explicit link_type='symlink'"
+            );
+            warnings.push(format!("{}: {msg}", root.display()));
+            msg
+        };
+        roots.push(LinkSafetyRootDiagnostic {
+            root: root.clone(),
+            exists,
+            dev_id,
+            same_filesystem: same_fs,
+            hardlink_safe,
+            note,
+        });
+    }
+
+    if link_type == CrossSeedLinkType::Reflink && reflink_supported == Some(false) {
+        warnings.push(format!(
+            "link_type='reflink' configured, but '{}' does not support copy-on-write reflinks",
+            link_dir.display()
+        ));
+    }
+
+    LinkSafetyDiagnostics {
+        link_dir: link_dir.to_path_buf(),
+        link_dir_exists,
+        link_dir_dev_id,
+        link_type,
+        reflink_supported,
+        all_hardlink_safe,
+        roots,
+        warnings,
+    }
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut cur = path;
+    while !cur.exists() {
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => return Path::new("/"),
+        }
+    }
+    cur
+}
+
+fn probe_reflink_support(link_dir: &Path) -> Option<bool> {
+    if !link_dir.exists() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let src = link_dir.join(format!(".monarr-reflink-probe-src-{stamp}"));
+    let dst = link_dir.join(format!(".monarr-reflink-probe-dst-{stamp}"));
+    if std::fs::write(&src, b"probe").is_err() {
+        return None;
+    }
+    let res = StorageEngine::link_file_strict(&src, &dst, CrossSeedLinkType::Reflink).is_ok();
+    let _ = std::fs::remove_file(&dst);
+    let _ = std::fs::remove_file(&src);
+    Some(res)
+}
+
+#[derive(Debug, Clone)]
+pub struct PreFetchCandidate<'a> {
+    pub info_hash: Option<&'a str>,
+    pub title: &'a str,
+    pub tracker_domain: Option<&'a str>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreFetchDecision {
+    pub should_fetch: bool,
+    pub reason: String,
+}
+
+/// Fast local pre-fetch filter executed BEFORE spending private-tracker download quota
+/// on announce / RSS / search candidates.
+pub async fn should_fetch_candidate(
+    db: &Database,
+    transfers: &TransferRouter,
+    cfg: &CrossSeedConfig,
+    candidate: &PreFetchCandidate<'_>,
+) -> Result<PreFetchDecision> {
+    if let Some(raw_ih) = candidate.info_hash {
+        let ih = raw_ih.trim().to_ascii_lowercase();
+        if !ih.is_empty() {
+            if let Ok(Some(existing)) = transfers.get_transfer(&ih).await {
+                let same_tracker = match (
+                    existing.tracker_domain.as_deref(),
+                    candidate.tracker_domain,
+                ) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                };
+                if same_tracker || cfg.separate_client_backend_name.is_none() {
+                    return Ok(PreFetchDecision {
+                        should_fetch: false,
+                        reason: format!(
+                            "pre-fetch skip: infohash '{}' already loaded on '{}'",
+                            ih, existing.backend
+                        ),
+                    });
+                }
+            }
+            if let Some(tracker) = candidate.tracker_domain {
+                if is_strict_whitelist_tracker_domain(tracker)
+                    && db
+                        .has_been_snatched(tracker, Some(&ih), None)
+                        .await
+                        .unwrap_or(false)
+                {
+                    return Ok(PreFetchDecision {
+                        should_fetch: false,
+                        reason: format!(
+                            "pre-fetch skip: infohash '{ih}' already snatched on strict tracker '{tracker}'"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    if candidate.size_bytes == 0 {
+        return Ok(PreFetchDecision {
+            should_fetch: true,
+            reason: "candidate omitted size_bytes; allowing fetch".into(),
+        });
+    }
+
+    let (min_sz, max_sz) = match cfg.match_mode {
+        CrossSeedMatchMode::Strict => (candidate.size_bytes, candidate.size_bytes),
+        CrossSeedMatchMode::Flexible | CrossSeedMatchMode::Partial => (
+            candidate.size_bytes.saturating_sub(cfg.max_size_diff_bytes),
+            candidate.size_bytes.saturating_add(cfg.max_size_diff_bytes),
+        ),
+    };
+
+    let size_hits = store::find_inodes_by_size_range(db, min_sz, max_sz, 32).await?;
+    if !size_hits.is_empty() {
+        return Ok(PreFetchDecision {
+            should_fetch: true,
+            reason: format!("pre-fetch hit: {} inode size candidate(s)", size_hits.len()),
+        });
+    }
+
+    // Multi-file season packs have aggregate size_bytes > any single local file inode;
+    // fall back to checking active completed transfers by normalized release title & season.
+    let parsed_cand = parse_release(candidate.title);
+    let cand_norm = normalize_search_title(&parsed_cand.clean_title);
+    if !cand_norm.is_empty() {
+        if let Ok(active) = transfers.list_transfers().await {
+            for t in active {
+                if t.progress < 0.99 {
+                    continue;
+                }
+                let parsed_tx = parse_release(&t.name);
+                let tx_norm = normalize_search_title(&parsed_tx.clean_title);
+                if tx_norm == cand_norm
+                    && (parsed_cand.season.is_none()
+                        || parsed_tx.season.is_none()
+                        || parsed_cand.season == parsed_tx.season)
+                {
+                    return Ok(PreFetchDecision {
+                        should_fetch: true,
+                        reason: format!(
+                            "pre-fetch hit: release title '{}' matches active transfer '{}'",
+                            candidate.title, t.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(PreFetchDecision {
+        should_fetch: false,
+        reason: format!(
+            "pre-fetch skip: no local inode within [{min_sz}, {max_sz}] bytes or matching active transfer"
+        ),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchedFilePlan {
+    pub matched_paths: Vec<Option<PathBuf>>,
+    pub alternate_plans: Vec<Vec<Option<PathBuf>>>,
+    pub matched_files: usize,
+    pub total_files: usize,
+    pub matched_bytes: u64,
+    pub missing_bytes: u64,
+    pub skipped_indices: Vec<usize>,
+    pub source_hash_opt: Option<String>,
+    pub primary_source_path: Option<PathBuf>,
+}
+
+const MAX_CANDIDATES_PER_FILE: usize = 4;
+const MAX_ALTERNATE_PLANS: usize = 8;
+
+fn is_media_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("mkv" | "mp4" | "m4v" | "avi" | "ts" | "m2ts" | "iso" | "flac" | "mp3")
+    )
+}
+
+fn score_candidate(
+    expected_rel: &Path,
+    rec: &InodeRecord,
+    anchor_dirs: &HashSet<PathBuf>,
+) -> i32 {
+    let mut score = 0i32;
+    let exp_name = expected_rel
+        .file_name()
+        .map(|f| f.to_string_lossy().to_ascii_lowercase());
+    let rec_name = rec
+        .path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_ascii_lowercase());
+    if let (Some(en), Some(rn)) = (exp_name.as_deref(), rec_name.as_deref()) {
+        if en == rn {
+            score += 100;
+        }
+        let exp_stem = expected_rel
+            .file_stem()
+            .map(|s| normalize_search_title(&s.to_string_lossy()))
+            .unwrap_or_default();
+        let rec_stem = rec
+            .path
+            .file_stem()
+            .map(|s| normalize_search_title(&s.to_string_lossy()))
+            .unwrap_or_default();
+        if !exp_stem.is_empty() && exp_stem == rec_stem {
+            score += 20;
+        }
+    }
+    if let Some(parent) = rec.path.parent() {
+        if anchor_dirs.contains(parent) {
+            score += 50;
+        }
+    }
+    if rec.nlink > 1 {
+        score += 10;
+    }
+    score
+}
+
+fn ranked_candidates_for_file(
+    expected_rel: &Path,
+    candidates: &[InodeRecord],
+    anchor_dirs: &HashSet<PathBuf>,
+    require_exact_name: bool,
+) -> Vec<InodeRecord> {
+    let exp_name = expected_rel
+        .file_name()
+        .map(|f| f.to_string_lossy().to_ascii_lowercase());
+    let mut filtered: Vec<(i32, &InodeRecord)> = candidates
+        .iter()
+        .filter(|c| {
+            if !require_exact_name {
+                return true;
+            }
+            match (&exp_name, c.path.file_name()) {
+                (Some(en), Some(rn)) => rn.to_string_lossy().eq_ignore_ascii_case(en),
+                _ => false,
+            }
+        })
+        .map(|c| (score_candidate(expected_rel, c, anchor_dirs), c))
+        .collect();
+    filtered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    filtered
+        .into_iter()
+        .take(MAX_CANDIDATES_PER_FILE)
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
+/// Match torrent files against `candidates_by_size` respecting `CrossSeedMatchMode`,
+/// co-located directory preference, and alternate candidate generation for collision retries.
+pub fn match_torrent_files(
+    meta: &TorrentMetainfo,
+    candidates_by_size: &HashMap<u64, Vec<InodeRecord>>,
+    cfg: &CrossSeedConfig,
+) -> std::result::Result<MatchedFilePlan, String> {
+    let total_files = meta.files.len();
+    let allow_missing = match cfg.match_mode {
+        CrossSeedMatchMode::Strict => false,
+        CrossSeedMatchMode::Flexible => cfg.allow_partial_match,
+        CrossSeedMatchMode::Partial => true,
+    };
+    let require_exact_name = cfg.match_mode == CrossSeedMatchMode::Strict;
+
+    // Two-pass co-location anchoring: anchor unique/media files first to learn parent dirs,
+    // then score all files preferring siblings in the same parent directory.
+    let mut anchor_dirs: HashSet<PathBuf> = HashSet::new();
+    for mf in &meta.files {
+        let cands = candidates_by_size
+            .get(&mf.length)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if cands.len() == 1 || is_media_extension(&mf.relative_path) {
+            let ranked = ranked_candidates_for_file(
+                &mf.relative_path,
+                cands,
+                &anchor_dirs,
+                require_exact_name,
+            );
+            if let Some(best) = ranked.first() {
+                if let Some(parent) = best.path.parent() {
+                    anchor_dirs.insert(parent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let mut per_file_ranked: Vec<Vec<InodeRecord>> = Vec::with_capacity(total_files);
+    let mut matched_paths: Vec<Option<PathBuf>> = Vec::with_capacity(total_files);
+    let mut skipped_indices = Vec::new();
+    let mut matched_files = 0usize;
+    let mut matched_bytes = 0u64;
+    let mut missing_bytes = 0u64;
+    let mut source_hash_opt: Option<String> = None;
+    let mut primary_source_path: Option<PathBuf> = None;
+
+    for (idx, mf) in meta.files.iter().enumerate() {
+        let cands = candidates_by_size
+            .get(&mf.length)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ranked =
+            ranked_candidates_for_file(&mf.relative_path, cands, &anchor_dirs, require_exact_name);
+        if let Some(best) = ranked.first() {
+            if let Some(parent) = best.path.parent() {
+                anchor_dirs.insert(parent.to_path_buf());
+            }
+            if source_hash_opt.is_none() {
+                source_hash_opt = best.source_transfer_hash.clone();
+            }
+            if primary_source_path.is_none() || is_media_extension(&best.path) {
+                primary_source_path = Some(best.path.clone());
+            }
+            matched_paths.push(Some(best.path.clone()));
+            matched_files += 1;
+            matched_bytes = matched_bytes.saturating_add(mf.length);
+        } else if allow_missing
+            && missing_bytes.saturating_add(mf.length) <= cfg.max_size_diff_bytes
+        {
+            missing_bytes = missing_bytes.saturating_add(mf.length);
+            matched_paths.push(None);
+            skipped_indices.push(idx);
+        } else {
+            return Err(format!(
+                "no local file matching '{}' ({} bytes)",
+                mf.relative_path.display(),
+                mf.length
+            ));
+        }
+        per_file_ranked.push(ranked);
+    }
+
+    if matched_files == 0 {
+        return Err("no local files matched candidate torrent".into());
+    }
+
+    // Build bounded alternate plans when files have multiple same-size candidates.
+    let mut alternate_plans = Vec::new();
+    for (file_idx, ranked) in per_file_ranked.iter().enumerate() {
+        if ranked.len() <= 1 {
+            continue;
+        }
+        for alt in ranked.iter().skip(1) {
+            if alternate_plans.len() >= MAX_ALTERNATE_PLANS {
+                break;
+            }
+            let mut variant = matched_paths.clone();
+            variant[file_idx] = Some(alt.path.clone());
+            alternate_plans.push(variant);
+        }
+        if alternate_plans.len() >= MAX_ALTERNATE_PLANS {
+            break;
+        }
+    }
+
+    Ok(MatchedFilePlan {
+        matched_paths,
+        alternate_plans,
+        matched_files,
+        total_files,
+        matched_bytes,
+        missing_bytes,
+        skipped_indices,
+        source_hash_opt,
+        primary_source_path,
+    })
+}
+
+/// Verify all pieces whose byte ranges fall strictly within matched (`Some`) files,
+/// caching open `File` handles per `file_idx` so each physical file is opened at most once.
+/// Returns `(verified_pieces, checked_pieces, file_open_count)`.
+pub fn verify_partial_pieces_with_stats(
+    meta: &TorrentMetainfo,
+    matched_paths: &[Option<PathBuf>],
+) -> Result<(usize, usize, usize)> {
+    if meta.files.len() != matched_paths.len() || meta.pieces_v1.is_empty() {
+        return Ok((0, 0, 0));
+    }
+
+    let mut spans = Vec::with_capacity(meta.files.len());
+    let mut cursor = 0u64;
+    for (mf, path_opt) in meta.files.iter().zip(matched_paths.iter()) {
+        if let Some(p) = path_opt {
+            let fs_meta = std::fs::metadata(p)?;
+            if fs_meta.len() != mf.length {
+                return Ok((0, 1, 0));
+            }
+        }
+        let end = cursor.saturating_add(mf.length);
+        spans.push((cursor, end, path_opt.as_ref()));
+        cursor = end;
+    }
+
+    let mut open_files: Vec<Option<File>> = (0..meta.files.len()).map(|_| None).collect();
+    let mut open_count = 0usize;
+    let mut ok = 0usize;
+    let mut checked = 0usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = Sha1::new();
+
+    for (piece_idx, expected_hash) in meta.pieces_v1.iter().enumerate() {
+        let p_start = (piece_idx as u64).saturating_mul(meta.piece_length);
+        let p_end = ((piece_idx as u64).saturating_add(1))
+            .saturating_mul(meta.piece_length)
+            .min(meta.total_size);
+        if p_start >= p_end {
+            continue;
+        }
+
+        // Check without allocating per piece if all overlapping files are present.
+        let mut any_overlap = false;
+        let mut has_missing = false;
+        for (f_start, f_end, path_opt) in &spans {
+            if *f_end > p_start && *f_start < p_end {
+                any_overlap = true;
+                if path_opt.is_none() {
+                    has_missing = true;
+                    break;
+                }
+            } else if *f_start >= p_end {
+                break;
+            }
+        }
+        if !any_overlap || has_missing {
+            continue;
+        }
+
+        hasher.reset();
+        for (file_idx, (f_start, f_end, path_opt)) in spans.iter().enumerate() {
+            if *f_end <= p_start {
+                continue;
+            }
+            if *f_start >= p_end {
+                break;
+            }
+            let Some(path) = path_opt else {
+                continue;
+            };
+            if open_files[file_idx].is_none() {
+                open_files[file_idx] = Some(File::open(path)?);
+                open_count += 1;
+            }
+            let f = open_files[file_idx]
+                .as_mut()
+                .ok_or_else(|| MonarrError::Internal("cached file handle missing".into()))?;
+            let o_start = p_start.max(*f_start);
+            let o_end = p_end.min(*f_end);
+            f.seek(SeekFrom::Start(o_start - *f_start))?;
+            let mut remaining = usize::try_from(o_end - o_start).unwrap_or(0);
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                f.read_exact(&mut buf[..to_read])?;
+                hasher.update(&buf[..to_read]);
+                remaining -= to_read;
+            }
+        }
+
+        checked += 1;
+        let digest = hasher.finalize_reset();
+        if digest.as_slice() == expected_hash {
+            ok += 1;
+        }
+    }
+
+    Ok((ok, checked, open_count))
+}
+
+pub fn verify_partial_pieces(
+    meta: &TorrentMetainfo,
+    matched_paths: &[Option<PathBuf>],
+) -> Result<(usize, usize)> {
+    let (ok, checked, _) = verify_partial_pieces_with_stats(meta, matched_paths)?;
+    Ok((ok, checked))
+}
+
+/// Build `initial_file_priorities` mapping every missing (`None`) file index to
+/// `TransferFilePriority::DoNotDownload` (skip), preventing qBittorrent/NativeBt from
+/// preallocating or downloading missing sidecars.
+pub fn build_partial_file_priorities(
+    matched_paths: &[Option<PathBuf>],
+) -> BTreeMap<usize, TransferFilePriority> {
+    let mut map = BTreeMap::new();
+    for (idx, p) in matched_paths.iter().enumerate() {
+        if p.is_none() {
+            map.insert(idx, TransferFilePriority::DoNotDownload);
+        }
+    }
+    map
+}
+
+/// Link matched files into `link_root` using `StorageEngine::link_file_strict` with
+/// pre-flight cross-device (`EXDEV`) refusal and atomic rollback on any mid-link error.
+pub fn link_matched_files(
+    link_root: &Path,
+    matched_paths: &[Option<PathBuf>],
+    target_paths: &[(PathBuf, u64)],
+    link_type: CrossSeedLinkType,
+) -> Result<Vec<PathBuf>> {
+    if matched_paths.len() != target_paths.len() {
+        return Err(MonarrError::Storage(format!(
+            "matched path count ({}) != target path count ({})",
+            matched_paths.len(),
+            target_paths.len()
+        )));
+    }
+
+    let root_existed = link_root.exists();
+    if matches!(
+        link_type,
+        CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
+    ) {
+        for src in matched_paths.iter().flatten() {
+            if !StorageEngine::same_filesystem(src, link_root)? {
+                return Err(MonarrError::Storage(format!(
+                    "cross-filesystem {} refused (EXDEV guard): '{}' and '{}' are on different mounts — configure same-FS link_dir or explicit link_type='symlink'",
+                    link_type_as_str(link_type),
+                    src.display(),
+                    link_root.display()
+                )));
+            }
+        }
+    }
+
+    let mut created: Vec<PathBuf> = Vec::with_capacity(matched_paths.len());
+    for (src_opt, (dest, _)) in matched_paths.iter().zip(target_paths.iter()) {
+        let Some(src) = src_opt else {
+            continue;
+        };
+        if let Err(err) = StorageEngine::link_file_strict(src, dest, link_type) {
+            rollback_links(&created, link_root, !root_existed);
+            return Err(err);
+        }
+        created.push(dest.clone());
+    }
+    Ok(created)
+}
+
+fn rollback_links(created: &[PathBuf], link_root: &Path, remove_root: bool) {
+    for dest in created.iter().rev() {
+        let _ = std::fs::remove_file(dest);
+        let mut cur = dest.parent();
+        while let Some(dir) = cur {
+            if dir == link_root {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    if remove_root && link_root.exists() {
+        let _ = std::fs::remove_dir_all(link_root);
+    }
+}
+
+pub fn resolve_crossseed_category(
+    cfg: &CrossSeedConfig,
+    source_category: Option<&str>,
+) -> String {
+    if let (Some(src_cat), Some(suffix)) = (
+        source_category.map(str::trim).filter(|s| !s.is_empty()),
+        cfg.category_suffix.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if src_cat.ends_with(suffix) {
+            return src_cat.to_string();
+        }
+        return format!("{src_cat}{suffix}");
+    }
+    cfg.category.clone()
+}
