@@ -1082,7 +1082,8 @@ pub fn all_tool_definitions() -> Value {
                     "chosen_observation_id": { "type": "string" },
                     "source_title_id": { "type": "string" },
                     "target_title_id": { "type": "string" },
-                    "reasoning": { "type": "string" }
+                    "reasoning": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }
@@ -1132,7 +1133,8 @@ pub fn all_tool_definitions() -> Value {
                     "muddlemail_url": { "type": "string" },
                     "muddlemail_mcp_url": { "type": "string" },
                     "muddlemail_domain": { "type": "string" },
-                    "muddlemail_provision_token": { "type": "string" }
+                    "muddlemail_provision_token": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }),
@@ -1152,7 +1154,8 @@ pub fn all_tool_definitions() -> Value {
                     "password": { "type": "string" },
                     "is_agent": { "type": "boolean" },
                     "notify_to": { "type": "array", "items": { "type": "string" } },
-                    "notify_on_events": { "type": "boolean" }
+                    "notify_on_events": { "type": "boolean" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }),
@@ -1170,7 +1173,8 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "to": { "type": "array", "items": { "type": "string" } },
                     "subject": { "type": "string" },
-                    "body": { "type": "string" }
+                    "body": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }),
@@ -1264,7 +1268,8 @@ pub fn all_tool_definitions() -> Value {
                     "url": { "type": "string" },
                     "title": { "type": "string" },
                     "quality": { "type": "string" },
-                    "channel_id": { "type": "string" }
+                    "channel_id": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }),

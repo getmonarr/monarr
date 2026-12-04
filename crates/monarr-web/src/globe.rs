@@ -266,6 +266,23 @@ fn peer_composite_key(p: &GlobePeerView) -> String {
     format!("{}:{}", p.torrent_hash, p.peer_token)
 }
 
+fn globe_snapshot_summary_hash(snap: &monarr_core::GlobeSnapshot) -> u64 {
+    let bytes = serde_json::to_vec(&(
+        &snap.home,
+        &snap.stats,
+        snap.active_backend,
+        &snap.backends,
+        &snap.torrents,
+    ))
+    .unwrap_or_default();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 async fn handle_globe_ws(
     mut socket: WebSocket,
     st: WebAppState,
@@ -284,6 +301,9 @@ async fn handle_globe_ws(
     }
 
     let mut prev_peers: HashMap<String, GlobePeerView> = HashMap::new();
+    let mut prev_summary_hash: Option<u64> = None;
+    let mut consecutive_errors: u32 = 0;
+    let mut next_retry_at: Option<tokio::time::Instant> = None;
     let mut send_full_snapshot = true;
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -291,6 +311,8 @@ async fn handle_globe_ws(
     loop {
         if send_full_snapshot {
             send_full_snapshot = false;
+            consecutive_errors = 0;
+            next_retry_at = None;
             match cache
                 .get_globe_snapshot(&st, active_hash.as_deref(), active_backend.as_deref())
                 .await
@@ -300,6 +322,7 @@ async fn handle_globe_ws(
                     for p in &cached.snapshot.peers {
                         prev_peers.insert(peer_composite_key(p), p.clone());
                     }
+                    prev_summary_hash = Some(globe_snapshot_summary_hash(&cached.snapshot));
                     let mut frame = Vec::with_capacity(28 + cached.raw_json.len());
                     frame.extend_from_slice(br#"{"type":"snapshot","data":"#);
                     frame.extend_from_slice(&cached.raw_json);
@@ -311,6 +334,9 @@ async fn handle_globe_ws(
                     }
                 }
                 Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_ms = (tick_ms.saturating_mul(1u64 << consecutive_errors.min(4))).min(10_000);
+                    next_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(backoff_ms));
                     let err_msg = json!({
                         "type": "error",
                         "error": e.to_string(),
@@ -326,8 +352,28 @@ async fn handle_globe_ws(
 
         tokio::select! {
             _ = interval.tick() => {
-                let Ok(cached) = cache.get_globe_snapshot(&st, active_hash.as_deref(), active_backend.as_deref()).await else {
+                if next_retry_at.is_some_and(|t| tokio::time::Instant::now() < t) {
                     continue;
+                }
+                let cached = match cache.get_globe_snapshot(&st, active_hash.as_deref(), active_backend.as_deref()).await {
+                    Ok(c) => {
+                        consecutive_errors = 0;
+                        next_retry_at = None;
+                        c
+                    }
+                    Err(e) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let backoff_ms = (tick_ms.saturating_mul(1u64 << consecutive_errors.min(4))).min(10_000);
+                        next_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(backoff_ms));
+                        let err_msg = json!({
+                            "type": "error",
+                            "error": e.to_string(),
+                        });
+                        if !send_ws_with_timeout(&mut socket, Message::Text(err_msg.to_string().into())).await {
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 let snap = &cached.snapshot;
                 let mut cur_keys = HashSet::with_capacity(snap.peers.len());
@@ -351,6 +397,15 @@ async fn handle_globe_ws(
                     .collect();
 
                 prev_peers = next_map;
+                let summary_hash = globe_snapshot_summary_hash(snap);
+                if upsert.is_empty()
+                    && remove.is_empty()
+                    && snap.pulses.is_empty()
+                    && prev_summary_hash == Some(summary_hash)
+                {
+                    continue;
+                }
+                prev_summary_hash = Some(summary_hash);
 
                 let delta = json!({
                     "type": "delta",
@@ -858,5 +913,59 @@ mod tests {
         assert!(Arc::ptr_eq(&s1.snapshot, &s2.snapshot));
         assert_eq!(s1.raw_json, raw);
         assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn globe_snapshot_summary_hash_ignores_captured_at_and_detects_changes() {
+        let base = GlobeSnapshot {
+            captured_at: chrono::Utc::now(),
+            home: GlobeHomeAnchor {
+                lat: 40.71,
+                lon: -74.01,
+                label: "New York".into(),
+                configured: true,
+            },
+            atlas: GlobeAtlasStatus {
+                city_loaded: false,
+                city_path: None,
+                city_db_type: None,
+                city_build_epoch: None,
+                asn_loaded: false,
+                asn_path: None,
+                attribution: String::new(),
+                fallback_mode: "none".into(),
+            },
+            stats: GlobeStats {
+                total_peers: 1,
+                mapped_peers: 1,
+                private_peers: 0,
+                unmapped_peers: 0,
+                candidate_peers: 0,
+                feeding_us_peers: 1,
+                we_feed_peers: 0,
+                bidirectional_peers: 0,
+                total_dl_bps: 1000,
+                total_ul_bps: 0,
+                active_torrents: 1,
+            },
+            active_backend: None,
+            backends: Vec::new(),
+            torrents: Vec::new(),
+            peers: Vec::new(),
+            pulses: Vec::new(),
+        };
+        let mut same = base.clone();
+        same.captured_at = base.captured_at + chrono::Duration::seconds(10);
+        assert_eq!(
+            globe_snapshot_summary_hash(&base),
+            globe_snapshot_summary_hash(&same)
+        );
+
+        let mut changed = base.clone();
+        changed.stats.total_dl_bps = 2000;
+        assert_ne!(
+            globe_snapshot_summary_hash(&base),
+            globe_snapshot_summary_hash(&changed)
+        );
     }
 }

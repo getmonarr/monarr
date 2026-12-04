@@ -39,6 +39,16 @@ pub struct McpServer {
     confirm_tokens: Arc<Mutex<HashMap<String, PendingConfirm>>>,
 }
 
+fn map_monarr_err_to_jsonrpc(e: MonarrError) -> (i64, String) {
+    let code = match &e {
+        MonarrError::Parse(_) | MonarrError::Config(_) => -32602,
+        MonarrError::NotFound(_) => -32002,
+        MonarrError::Policy(_) => -32003,
+        _ => -32603,
+    };
+    (code, e.to_string())
+}
+
 impl McpServer {
     pub fn new(control: Arc<dyn ControlPlane>) -> Self {
         Self {
@@ -91,7 +101,7 @@ impl McpServer {
         }
         let id_val = id.unwrap_or(Value::Null);
 
-        let response = match method {
+        let response: std::result::Result<Value, (i64, String)> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
@@ -110,57 +120,86 @@ impl McpServer {
             })),
             "resources/list" => Ok(resources::resources_list()),
             "resources/read" => {
-                let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                resources::read_resource(&self.control, uri).await
+                let uri_opt = params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match uri_opt {
+                    None => Err((-32602, "invalid params: missing 'uri'".to_string())),
+                    Some(uri) => resources::read_resource(&self.control, uri)
+                        .await
+                        .map_err(map_monarr_err_to_jsonrpc),
+                }
             }
             "prompts/list" => Ok(prompts::prompts_list()),
             "prompts/get" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                prompts::get_prompt(name, &args)
-            }
-            "tools/call" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match self.dispatch_tool(name, args).await {
-                    Ok(result_val) => {
-                        let pretty = serde_json::to_string_pretty(&result_val).unwrap_or_default();
-                        let text = if result_val
-                            .get("untrusted_external_data")
-                            .and_then(|v| v.as_bool())
-                            == Some(true)
-                        {
-                            format!("{UNTRUSTED_TEXT_BANNER}{pretty}")
-                        } else {
-                            pretty
+                let name_opt = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match name_opt {
+                    None => Err((-32602, "invalid params: missing 'name'".to_string())),
+                    Some(name) => {
+                        let args = match params.get("arguments") {
+                            None | Some(Value::Null) => Ok(json!({})),
+                            Some(v) if v.is_object() => Ok(v.clone()),
+                            Some(_) => Err((-32602, "invalid params: 'arguments' must be an object".to_string())),
                         };
-                        Ok(json!({
-                            "content": [{
-                                "type": "text",
-                                "text": text
-                            }],
-                            "structuredContent": result_val,
-                            "isError": false
-                        }))
+                        match args {
+                            Ok(a) => prompts::get_prompt(name, &a).map_err(map_monarr_err_to_jsonrpc),
+                            Err(e) => Err(e),
+                        }
                     }
-                    Err(e) => Ok(json!({
-                        "content": [{
-                            "type": "text",
-                            "text": format!("error: {e}")
-                        }],
-                        "isError": true
-                    })),
                 }
             }
-            other => Err(MonarrError::NotFound(format!(
-                "unsupported MCP method '{other}'"
-            ))),
+            "tools/call" => {
+                let name_opt = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let args_res = match params.get("arguments") {
+                    None | Some(Value::Null) => Ok(json!({})),
+                    Some(v) if v.is_object() => Ok(v.clone()),
+                    Some(_) => Err((-32602, "invalid params: 'arguments' must be an object".to_string())),
+                };
+                match (name_opt, args_res) {
+                    (None, _) => Err((-32602, "invalid params: missing tool 'name'".to_string())),
+                    (Some(_), Err(e)) => Err(e),
+                    (Some(name), Ok(args)) => match self.dispatch_tool(name, args).await {
+                        Ok(result_val) => {
+                            let pretty = serde_json::to_string_pretty(&result_val).unwrap_or_default();
+                            let text = if result_val
+                                .get("untrusted_external_data")
+                                .and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                format!("{UNTRUSTED_TEXT_BANNER}{pretty}")
+                            } else {
+                                pretty
+                            };
+                            Ok(json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": text
+                                }],
+                                "structuredContent": result_val,
+                                "isError": false
+                            }))
+                        }
+                        Err(e) => Ok(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": format!("error: {e}")
+                            }],
+                            "isError": true
+                        })),
+                    },
+                }
+            }
+            other => Err((-32601, format!("method not found: '{other}'"))),
         };
 
         match response {
@@ -169,12 +208,12 @@ impl McpServer {
                 "id": id_val,
                 "result": result
             })),
-            Err(e) => Some(json!({
+            Err((code, message)) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
                 "error": {
-                    "code": -32601,
-                    "message": e.to_string()
+                    "code": code,
+                    "message": message
                 }
             })),
         }
@@ -726,6 +765,10 @@ mod tests {
             Ok(
                 json!({ "provisioned": true, "address": body.get("address").cloned().unwrap_or(json!("monarr@getmonarr.com")) }),
             )
+        }
+        async fn horizon_resolve_conflict(&self, conflict_id: &str, req: Value) -> Result<Value> {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "resolved": true, "conflict_id": conflict_id, "decision": req.get("decision").cloned().unwrap_or(Value::Null) }))
         }
         async fn secrets_list(&self) -> Result<Value> {
             Ok(json!({
@@ -1913,5 +1956,150 @@ mod tests {
         let wrapped = mcp.fence_payload(json!(["item\u{202E}1"]));
         assert_eq!(wrapped["untrusted_external_data"], true);
         assert_eq!(wrapped["data"][0], "item1");
+    }
+
+    #[tokio::test]
+    async fn mcp_maps_jsonrpc_error_codes_and_guards_new_tools_with_confirm_token() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl,
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db,
+        );
+
+        // -32601 method not found
+        let unk_method = mcp
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":601,"method":"unknown/op"}))
+            .await
+            .unwrap();
+        assert_eq!(unk_method["error"]["code"], -32601);
+
+        // -32602 invalid params
+        let missing_uri = mcp
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":602,"method":"resources/read","params":{}}))
+            .await
+            .unwrap();
+        assert_eq!(missing_uri["error"]["code"], -32602);
+
+        let bad_args = mcp
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":603,"method":"tools/call","params":{"name":"monarr_status","arguments":"not-an-object"}}))
+            .await
+            .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        // -32002 resource not found
+        let missing_res = mcp
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":604,"method":"resources/read","params":{"uri":"monarr://nope"}}))
+            .await
+            .unwrap();
+        assert_eq!(missing_res["error"]["code"], -32002);
+
+        // -32003 policy / forbidden
+        struct PolicyDenyControl;
+        #[async_trait]
+        impl ControlPlane for PolicyDenyControl {
+            async fn status_json(&self) -> Result<Value> {
+                Err(MonarrError::Policy("policy blocked".into()))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                _id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::Policy("policy blocked".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Err(MonarrError::Policy("policy blocked".into()))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Err(MonarrError::Policy("policy blocked".into()))
+            }
+        }
+        let policy_mcp = McpServer::new(Arc::new(PolicyDenyControl));
+        let policy_err = policy_mcp
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":605,"method":"resources/read","params":{"uri":"monarr://status"}}))
+            .await
+            .unwrap();
+        assert_eq!(policy_err["error"]["code"], -32003);
+
+        // Confirm token required on all 5 tools: preview -> invalid rejected -> valid token executes
+        for (idx, (tool, base_args)) in [
+            (
+                "monarr_email_configure",
+                json!({ "mode": "imap_pop", "smtp_host": "smtp.test" }),
+            ),
+            (
+                "monarr_email_provision_muddlemail",
+                json!({ "muddlemail_url": "https://mail.test", "address": "a@b.test" }),
+            ),
+            (
+                "monarr_email_send",
+                json!({ "to": ["a@b.test"], "subject": "hi", "body": "hello" }),
+            ),
+            (
+                "monarr_horizon_resolve",
+                json!({ "conflict_id": "c-1", "decision": "dismiss" }),
+            ),
+            (
+                "monarr_youtube_grab",
+                json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prev = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 700 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": base_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview");
+            assert_eq!(
+                prev["result"]["structuredContent"]["confirmation_required"], true,
+                "{tool} confirmation_required"
+            );
+            let tok = prev["result"]["structuredContent"]["confirm_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let mut with_bad = base_args.clone();
+            with_bad["confirm_token"] = json!("wrong-tok");
+            let bad = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 800 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": with_bad }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(bad["result"]["isError"], true, "{tool} bad token");
+
+            let mut with_tok = base_args;
+            with_tok["confirm_token"] = json!(tok);
+            let exec = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 900 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": with_tok }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(exec["result"]["isError"], false, "{tool} exec: {exec}");
+        }
     }
 }

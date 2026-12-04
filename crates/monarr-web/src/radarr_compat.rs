@@ -2,8 +2,9 @@
 //! when `web.enable_radarr_compat = true`.
 
 use crate::arr_compat::{
-    self, check_arr_auth, derive_authentication_mode, derive_url_base, parse_csv_u64,
-    unauth_response, ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery,
+    self, check_arr_auth, derive_authentication_mode, derive_url_base, normalize_paging,
+    paginate_arr_response, parse_csv_u64, unauth_response, ApiKeyQuery, ArrCompatDomain,
+    ManualImportQuery, PagingQuery, QueueDetailsQuery,
 };
 use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache};
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
@@ -62,7 +63,25 @@ struct CalendarQuery {
 pub fn router() -> Router<WebAppState> {
     Router::new()
         .route("/api", get(api_versions))
+        .route("/api/system/status", get(system_status))
         .route("/api/v3/system/status", get(system_status))
+        .route("/api/v3/system/backup", get(system_backup_list))
+        .route(
+            "/api/v3/config/naming",
+            get(config_naming_get).put(config_naming_put),
+        )
+        .route("/api/v3/config/host", get(config_host_get))
+        .route(
+            "/api/v3/config/mediamanagement",
+            get(config_mediamanagement_get),
+        )
+        .route(
+            "/api/v3/config/mediaManagement",
+            get(config_mediamanagement_get),
+        )
+        .route("/api/v3/downloadclient", get(download_clients_list))
+        .route("/api/v3/downloadClient", get(download_clients_list))
+        .route("/api/v3/notification", get(notifications_list))
         .route("/api/v3/rootfolder", get(root_folders))
         .route("/api/v3/rootFolder", get(root_folders))
         .route("/api/v3/qualityprofile", get(quality_profiles))
@@ -110,6 +129,8 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v3/command/{id}", get(command_get))
         .route("/api/v3/release/push", post(release_push))
         .route("/api/v3/queue", get(queue_list))
+        .route("/api/v3/queue/details", get(queue_details))
+        .route("/api/v3/queue/grab/{id}", post(queue_grab))
         .route("/api/v3/queue/status", get(queue_status))
         .route("/api/v3/history", get(history_list))
         .route("/api/v3/wanted/missing", get(wanted_missing))
@@ -594,16 +615,94 @@ async fn release_push(
 
 async fn queue_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
-    Query(q): Query<ApiKeyQuery>,
+    Query(q): Query<PagingQuery>,
 ) -> Response {
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.radarr_compat_queue().await {
-        Ok(v) => Json(v).into_response(),
+    let (page, page_size) = normalize_paging(&q, 20);
+    match cache.get_radarr_queue(&st).await {
+        Ok(v) => Json(paginate_arr_response((*v).clone(), page, page_size)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
+}
+
+async fn queue_details(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<QueueDetailsQuery>,
+) -> Response {
+    arr_compat::queue_details_list(st, &cache, DOMAIN, headers, q).await
+}
+
+async fn queue_grab(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::queue_grab_by_id(st, &cache, DOMAIN, headers, id, q).await
+}
+
+async fn config_naming_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::config_naming_get(st, DOMAIN, headers, q).await
+}
+
+async fn config_naming_put(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    arr_compat::config_naming_put(st, DOMAIN, headers, q, body).await
+}
+
+async fn config_host_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+}
+
+async fn config_mediamanagement_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::config_mediamanagement_get(st, DOMAIN, headers, q).await
+}
+
+async fn download_clients_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::download_clients_list(st, DOMAIN, headers, q).await
+}
+
+async fn notifications_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::notifications_list(st, DOMAIN, headers, q).await
+}
+
+async fn system_backup_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiKeyQuery>,
+) -> Response {
+    arr_compat::system_backup_list(st, DOMAIN, headers, q).await
 }
 
 async fn queue_status(
@@ -623,12 +722,10 @@ async fn history_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .radarr_compat_history(q.page_size.unwrap_or(50))
-        .await
-    {
-        Ok(v) => Json(v).into_response(),
+    let (page, page_size) = normalize_paging(&q, 50);
+    let fetch_limit = page.saturating_mul(page_size).min(5000);
+    match st.control.radarr_compat_history(fetch_limit).await {
+        Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -641,12 +738,10 @@ async fn wanted_missing(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .radarr_compat_wanted(false, q.page_size.unwrap_or(50))
-        .await
-    {
-        Ok(v) => Json(v).into_response(),
+    let (page, page_size) = normalize_paging(&q, 50);
+    let fetch_limit = page.saturating_mul(page_size).min(5000);
+    match st.control.radarr_compat_wanted(false, fetch_limit).await {
+        Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -659,12 +754,10 @@ async fn wanted_cutoff(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .radarr_compat_wanted(true, q.page_size.unwrap_or(50))
-        .await
-    {
-        Ok(v) => Json(v).into_response(),
+    let (page, page_size) = normalize_paging(&q, 50);
+    let fetch_limit = page.saturating_mul(page_size).min(5000);
+    match st.control.radarr_compat_wanted(true, fetch_limit).await {
+        Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }

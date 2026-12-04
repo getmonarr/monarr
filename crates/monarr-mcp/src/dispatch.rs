@@ -1090,13 +1090,28 @@ impl McpServer {
                     .get("conflict_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'conflict_id'".into()))?;
-                self.check_read_only(name, &format!("horizon_resolve:{cid}"))
-                    .await?;
+                let decision = args
+                    .get("decision")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("resolve");
+                let action_desc = format!("horizon_resolve:{cid}:{decision}");
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to resolve this Horizon conflict.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self
                     .control
                     .horizon_resolve_conflict(cid, args.clone())
                     .await?;
-                self.audit(name, "horizon_resolve", false, true, "ok", cid)
+                self.audit(name, &action_desc, false, true, "ok", cid)
                     .await;
                 Ok(res)
             }
@@ -1104,19 +1119,55 @@ impl McpServer {
             "monarr_racer_status" => self.control.racer_status().await,
             "monarr_tv_release_metrics" => self.control.tv_release_metrics().await,
             "monarr_email_configure" => {
-                self.check_read_only(name, "email_configure").await?;
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("custom");
+                let host = args
+                    .get("smtp_host")
+                    .or_else(|| args.get("imap_host"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let action_desc = format!("email_configure:{mode}:{host}");
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to save email configuration.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self.control.email_configure(args).await?;
-                self.audit(name, "email_configure", false, true, "ok", "configured")
+                self.audit(name, &action_desc, false, true, "ok", "configured")
                     .await;
                 Ok(res)
             }
             "monarr_email_provision_muddlemail" => {
-                self.check_read_only(name, "email_provision_muddlemail")
-                    .await?;
+                let addr = args
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let action_desc = format!("email_provision_muddlemail:{addr}");
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to provision MuddleMail account.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self.control.email_provision_muddlemail(args).await?;
                 self.audit(
                     name,
-                    "email_provision_muddlemail",
+                    &action_desc,
                     false,
                     true,
                     "ok",
@@ -1127,9 +1178,37 @@ impl McpServer {
             }
             "monarr_email_test" => self.control.email_test().await,
             "monarr_email_send" => {
-                self.check_read_only(name, "email_send").await?;
+                let to_desc = args
+                    .get("to")
+                    .map(|v| match v {
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        Value::String(s) => s.clone(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+                let subj = args
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let action_desc = format!("email_send:{to_desc}:{subj}");
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to send outbound email.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self.control.email_send(args).await?;
-                self.audit(name, "email_send", false, true, "ok", "sent")
+                self.audit(name, &action_desc, false, true, "ok", "sent")
                     .await;
                 Ok(res)
             }
@@ -1193,10 +1272,27 @@ impl McpServer {
                 Ok(res)
             }
             "monarr_youtube_grab" => {
-                self.check_read_only(name, "youtube_grab").await?;
+                let target = args
+                    .get("video_id")
+                    .or_else(|| args.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let action_desc = format!("youtube_grab:{target}");
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to queue YouTube video download.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let mut res = self.control.youtube_video_grab(args).await?;
                 monarr_core::secret::redact_json_secrets(&mut res);
-                self.audit(name, "youtube_grab", false, true, "ok", "queued")
+                self.audit(name, &action_desc, false, true, "ok", "queued")
                     .await;
                 Ok(res)
             }
