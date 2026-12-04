@@ -792,24 +792,45 @@ impl NativeBtEngine {
             .await
             .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
+        const ASYNC_VERIFY_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
         let piece_map = Arc::new(PieceMap::from_metainfo(&meta, &save_path));
         let file_paths = meta.resolved_file_paths(&save_path);
         let paths_to_check: Vec<std::path::PathBuf> =
             file_paths.iter().map(|(p, _)| p.clone()).collect();
-        let (any_file_exists, all_files_exist) = tokio::task::spawn_blocking(move || {
-            let any = paths_to_check.iter().any(|p| p.exists());
-            let all = paths_to_check.iter().all(|p| p.exists());
-            (any, all)
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let (any_file_exists, all_files_exist, existing_bytes) =
+            tokio::task::spawn_blocking(move || {
+                let mut any = false;
+                let mut all = true;
+                let mut total_existing = 0u64;
+                for p in &paths_to_check {
+                    match std::fs::metadata(p) {
+                        Ok(m) => {
+                            any = true;
+                            total_existing = total_existing.saturating_add(m.len());
+                        }
+                        Err(_) => {
+                            all = false;
+                        }
+                    }
+                }
+                (any, all, total_existing)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
         if !meta.files.is_empty() && !all_files_exist {
             if let Err(e) = self.disk.preallocate_files(Arc::clone(&piece_map)).await {
                 warn!(error = %e, "file preallocation failed (continuing with sparse writes)");
             }
         }
 
-        let bitfield = if !any_file_exists {
+        let needs_verify = any_file_exists
+            && !(req.skip_hash_check && all_files_exist)
+            && !meta.pieces_v1.is_empty();
+        let defer_verify =
+            needs_verify && seed_stats.is_none() && existing_bytes > ASYNC_VERIFY_THRESHOLD_BYTES;
+
+        let bitfield = if !any_file_exists || defer_verify {
             Bitfield::new(meta.pieces_v1.len())
         } else if req.skip_hash_check && all_files_exist {
             Bitfield::full(meta.pieces_v1.len())
@@ -818,11 +839,19 @@ impl NativeBtEngine {
         } else {
             self.disk.verify_bitfield(Arc::clone(&piece_map)).await?
         };
-        let pre_verified =
-            meta.total_size > 0 && bitfield.is_complete() && !meta.pieces_v1.is_empty();
-        let verified_bytes = piece_map.verified_bytes(&bitfield);
+        let pre_verified = !defer_verify
+            && meta.total_size > 0
+            && bitfield.is_complete()
+            && !meta.pieces_v1.is_empty();
+        let verified_bytes = if defer_verify {
+            0
+        } else {
+            piece_map.verified_bytes(&bitfield)
+        };
 
-        let state = if req.paused {
+        let state = if defer_verify {
+            TransferState::Checking
+        } else if req.paused {
             TransferState::Paused
         } else if pre_verified {
             TransferState::Seeding
@@ -883,6 +912,7 @@ impl NativeBtEngine {
             entry.set_raw_info_from_torrent_bytes(raw);
         }
 
+        let verify_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.entries.write().await;
             if guard.contains_key(&hash) {
@@ -901,7 +931,7 @@ impl NativeBtEngine {
         tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
             .await
             .map_err(|e| MonarrError::Internal(e.to_string()))??;
-        if !req.paused {
+        if !defer_verify && !req.paused {
             self.coordinator.start_swarm(Arc::clone(&entry)).await;
             let resume_dir = self.cfg.resume_dir.clone();
             let snapshot = entry.to_compact_state();
@@ -916,6 +946,74 @@ impl NativeBtEngine {
             backend: TransferBackendKind::NativeBt,
             at: Utc::now(),
         });
+        if defer_verify {
+            let start_after_check = !req.paused;
+            let entry_bg = Arc::clone(&entry);
+            let disk = self.disk.clone();
+            let coordinator = self.coordinator.clone();
+            let db = self.db.clone();
+            let resume_dir = self.cfg.resume_dir.clone();
+            tokio::spawn(async move {
+                if entry_bg.lifecycle_epoch.load(Ordering::Acquire) != verify_epoch {
+                    return;
+                }
+                let bf = match disk.verify_bitfield(Arc::clone(&entry_bg.piece_map)).await {
+                    Ok(bf) => bf,
+                    Err(e) => {
+                        warn!(
+                            info_hash = %entry_bg.metainfo.info_hash_v1_hex,
+                            error = %e,
+                            "background initial hash check failed"
+                        );
+                        Bitfield::new(entry_bg.metainfo.pieces_v1.len())
+                    }
+                };
+                if entry_bg.lifecycle_epoch.load(Ordering::Acquire) != verify_epoch {
+                    return;
+                }
+                let verified_bytes = entry_bg.piece_map.verified_bytes(&bf);
+                let complete = entry_bg.metainfo.total_size > 0
+                    && bf.is_complete()
+                    && !entry_bg.metainfo.pieces_v1.is_empty();
+                if let Ok(mut pk) = entry_bg.picker.lock() {
+                    *pk = piece_picker::PiecePicker::new(bf, &entry_bg.piece_map);
+                    entry_bg
+                        .downloaded_bytes
+                        .store(verified_bytes, Ordering::Release);
+                }
+                if complete {
+                    if let Ok(mut c) = entry_bg.completed_at.lock() {
+                        if c.is_none() {
+                            *c = Some(Utc::now());
+                        }
+                    }
+                    if let Ok(mut tr) = entry_bg.tracker.lock() {
+                        tr.completed_sent = true;
+                    }
+                }
+                if entry_bg.lifecycle_epoch.load(Ordering::Acquire) != verify_epoch {
+                    return;
+                }
+                if let Ok(mut st) = entry_bg.state.lock() {
+                    *st = if !start_after_check {
+                        TransferState::Paused
+                    } else if complete {
+                        TransferState::Seeding
+                    } else {
+                        TransferState::Downloading
+                    };
+                }
+                if start_after_check {
+                    coordinator.start_swarm(Arc::clone(&entry_bg)).await;
+                }
+                let snapshot = entry_bg.to_compact_state();
+                let _ = tokio::task::spawn_blocking(move || {
+                    save_compact_state(&resume_dir, &snapshot)
+                })
+                .await;
+                let _ = db.upsert_transfer(&Self::to_transfer_info(&entry_bg)).await;
+            });
+        }
         Ok(info)
     }
 }

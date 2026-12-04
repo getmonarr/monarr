@@ -873,6 +873,7 @@ impl DiskIoEngine {
                 return Ok(bf);
             }
             let mut buf = vec![0u8; 64 * 1024];
+            let mut open_files: HashMap<PathBuf, Option<File>> = HashMap::new();
             for idx in 0..map.piece_count {
                 let piece_idx = idx as u32;
                 let Some(piece_sz) = map.piece_size(piece_idx) else {
@@ -889,7 +890,13 @@ impl DiskIoEngine {
                 let mut hasher = Sha1::new();
                 let mut ok = true;
                 for slice in slices {
-                    let Ok(mut f) = File::open(&slice.path) else {
+                    if !open_files.contains_key(&slice.path) {
+                        if open_files.len() >= 64 {
+                            open_files.clear();
+                        }
+                        open_files.insert(slice.path.clone(), File::open(&slice.path).ok());
+                    }
+                    let Some(Some(f)) = open_files.get_mut(&slice.path) else {
                         ok = false;
                         break;
                     };
