@@ -1122,7 +1122,44 @@ impl McpServer {
                 Ok(res)
             }
             "monarr_email_status" => self.control.email_status().await,
-            "monarr_racer_status" => self.control.racer_status().await,
+            "monarr_racer_status" => {
+                let include_defs = args
+                    .get("include_definitions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let include_announces = args
+                    .get("include_announces")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let mut status = self.control.racer_status().await?;
+                let defs = if include_defs {
+                    self.control.racer_definitions().await.ok()
+                } else {
+                    None
+                };
+                let announces = if include_announces {
+                    let query = json!({
+                        "tracker_key": args.get("tracker_key").cloned().unwrap_or(Value::Null),
+                        "decision": args.get("decision").cloned().unwrap_or(Value::Null),
+                        "filter_id": args.get("filter_id").cloned().unwrap_or(Value::Null),
+                        "q": args.get("q").cloned().unwrap_or(Value::Null),
+                        "limit": args.get("limit").cloned().unwrap_or_else(|| json!(25)),
+                        "offset": args.get("offset").cloned().unwrap_or_else(|| json!(0)),
+                    });
+                    self.control.racer_query_announces(query).await.ok()
+                } else {
+                    None
+                };
+                if let Some(obj) = status.as_object_mut() {
+                    if let Some(d) = defs {
+                        obj.insert("definitions".into(), d);
+                    }
+                    if let Some(a) = announces {
+                        obj.insert("recent_announces".into(), a);
+                    }
+                }
+                Ok(self.fence_payload(status))
+            }
             "monarr_tv_release_metrics" => self.control.tv_release_metrics().await,
             "monarr_email_configure" => {
                 let mode = args
@@ -1302,7 +1339,1299 @@ impl McpServer {
                     .await;
                 Ok(res)
             }
+            // ---- Stage 3E Parity Read-Only Query Tools ----
+            "monarr_library_wall" => {
+                let kind = parse_opt_media_kind(&args, "kind")?.unwrap_or(MediaKind::Tv);
+                let res = self.control.list_catalog_wall_items(kind).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_delete_preview" => {
+                let item_id = req_str_any(&args, &["item_id", "id"])?;
+                let res = self.control.catalog_delete_preview(item_id).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_import_lists" => {
+                let kind = parse_opt_media_kind(&args, "kind")?;
+                let res = self.control.list_import_lists(kind).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_indexer_telemetry" => {
+                let res = self.control.indexer_telemetry_summary().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_crossseed_status" => {
+                let status = self.control.crossseed_status().await?;
+                let filter = json!({
+                    "tracker": args.get("tracker").cloned().unwrap_or(Value::Null),
+                    "injected": args.get("injected").cloned().unwrap_or(Value::Null),
+                    "partial_only": args.get("partial_only").cloned().unwrap_or(Value::Null),
+                    "trigger_source": args.get("trigger_source").cloned().unwrap_or(Value::Null),
+                    "q": args.get("q").cloned().unwrap_or(Value::Null),
+                    "limit": args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50),
+                    "offset": args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0),
+                });
+                let matches = self.control.crossseed_matches(filter).await.ok();
+                let link_safety = self.control.crossseed_diagnose_links().await.ok();
+                Ok(self.fence_payload(json!({
+                    "status": status,
+                    "matches": matches,
+                    "link_safety": link_safety,
+                })))
+            }
+            "monarr_guardian_rules" => {
+                let res = self.control.guardian_rules_list().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_guardian_orphans" => {
+                let res = self.control.guardian_scan_orphans().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_cleanuperr_history" => {
+                let limit = opt_usize(&args, "limit", 50);
+                let res = self.control.cleanuperr_history(limit).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_subtitles_profiles" => {
+                let profiles = self.control.subtitles_list_profiles().await?;
+                let item_tracks = match opt_str(&args, "item_id") {
+                    Some(id) => self.control.subtitles_item_tracks(id).await.ok(),
+                    None => None,
+                };
+                let history_limit = opt_usize(&args, "history_limit", 25);
+                let history = self.control.subtitles_history(history_limit).await.ok();
+                Ok(self.fence_payload(json!({
+                    "profiles": profiles,
+                    "item_tracks": item_tracks,
+                    "history": history,
+                })))
+            }
+            "monarr_postprocess_jobs" => {
+                let status = opt_str(&args, "status");
+                let limit = opt_usize(&args, "limit", 50);
+                let res = self.control.postprocess_list_jobs(status, limit).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_issues_list" => {
+                let mut filter = serde_json::Map::new();
+                for k in ["status", "issue_type", "catalog_item_id", "reported_by_user_id", "limit"]
+                {
+                    if let Some(v) = args.get(k) {
+                        if !v.is_null() {
+                            filter.insert(k.into(), v.clone());
+                        }
+                    }
+                }
+                let res = self.control.seerr_list_issues(Value::Object(filter)).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_bt_categories_tags" => {
+                let categories = self.control.bt_list_categories().await?;
+                let tags = self.control.bt_list_tags().await?;
+                Ok(self.fence_payload(json!({
+                    "categories": categories,
+                    "tags": tags,
+                })))
+            }
+            "monarr_collections_rules" => {
+                let res = self.control.kometa_list_rules().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_collections_overlay_status" => {
+                let res = self.control.kometa_overlay_status().await?;
+                Ok(self.fence_payload(res))
+            }
+            // ---- Stage 3E Parity Mutating / Action Tools ----
+            "monarr_delete_catalog_item" => {
+                let item_id = req_str_any(&args, &["item_id", "id"])?.to_string();
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if dry_run {
+                    let prev = self.control.catalog_delete_preview(&item_id).await?;
+                    self.audit(
+                        name,
+                        &format!("delete_preview:{item_id}"),
+                        true,
+                        false,
+                        "ok",
+                        &item_id,
+                    )
+                    .await;
+                    return Ok(self.fence_payload(json!({
+                        "dry_run": true,
+                        "item_id": item_id,
+                        "delete_preview": prev,
+                    })));
+                }
+                let delete_files = opt_bool(&args, "delete_files", false);
+                let delete_empty_folder = opt_bool(&args, "delete_empty_folder", false);
+                let remove_transfers = opt_bool(&args, "remove_transfers", false);
+                let add_import_exclusion = opt_bool(&args, "add_import_exclusion", false);
+                let force_delete_protected = opt_bool(&args, "force_delete_protected", false);
+                let action_desc = format!(
+                    "delete_catalog_item:{item_id}:files={delete_files}:empty_dir={delete_empty_folder}:transfers={remove_transfers}:excl={add_import_exclusion}:force={force_delete_protected}"
+                );
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(mut preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to delete this catalog item.",
+                    )
+                    .await?
+                {
+                    if let Ok(prev) = self.control.catalog_delete_preview(&item_id).await {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("delete_preview".into(), self.fence_payload(prev));
+                        }
+                    }
+                    return Ok(preview);
+                }
+                let opts = json!({
+                    "delete_files": delete_files,
+                    "delete_empty_folder": delete_empty_folder,
+                    "remove_transfers": remove_transfers,
+                    "add_import_exclusion": add_import_exclusion,
+                    "force_delete_protected": force_delete_protected,
+                });
+                let res = self.control.delete_catalog_item(&item_id, opts).await;
+                self.audit_and_fence(name, &action_desc, false, true, &item_id, res)
+                    .await
+            }
+            "monarr_import_recyclarr_yaml" => {
+                let yaml = req_str(&args, "yaml")?;
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let digest = fnv1a64_hex(yaml.as_bytes());
+                let action_desc =
+                    format!("import_recyclarr_yaml:dry_run={dry_run}:len={}:hash={digest}", yaml.len());
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to import Recyclarr YAML policies.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.import_recyclarr_yaml(yaml, dry_run).await;
+                self.audit_and_fence(
+                    name,
+                    &action_desc,
+                    dry_run,
+                    !dry_run,
+                    &digest,
+                    res,
+                )
+                .await
+            }
+            "monarr_crossseed_search" => {
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let force_ignore_recent = opt_bool(&args, "force_ignore_recent", false);
+                let limit = args.get("limit").and_then(|v| v.as_u64());
+                let (mode_val, mode_label) = match args.get("mode") {
+                    Some(Value::Object(obj)) => {
+                        let m = obj
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("custom");
+                        (Value::Object(obj.clone()), m.to_string())
+                    }
+                    _ => {
+                        let mode_str = opt_str(&args, "mode").unwrap_or("all_due");
+                        match mode_str {
+                            "all_due" => (json!({ "mode": "all_due" }), "all_due".to_string()),
+                            "transfer" => {
+                                let ih = req_str(&args, "info_hash")?;
+                                (
+                                    json!({ "mode": "transfer", "info_hash": ih }),
+                                    format!("transfer:{ih}"),
+                                )
+                            }
+                            "data_dir" => {
+                                let p = req_str(&args, "path")?;
+                                (
+                                    json!({ "mode": "data_dir", "path": p }),
+                                    format!("data_dir:{p}"),
+                                )
+                            }
+                            other => {
+                                return Err(MonarrError::Parse(format!(
+                                    "invalid crossseed search mode '{other}' (expected all_due|transfer|data_dir)"
+                                )));
+                            }
+                        }
+                    }
+                };
+                let action_desc =
+                    format!("crossseed_search:{mode_label}:dry_run={dry_run}:force={force_ignore_recent}");
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to run live Cross-Seed search scan.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let req = json!({
+                    "mode": mode_val,
+                    "dry_run": dry_run,
+                    "force_ignore_recent": force_ignore_recent,
+                    "limit": limit,
+                });
+                let res = self.control.crossseed_search_scan(req).await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, &mode_label, res)
+                    .await
+            }
+            "monarr_crossseed_plan_season_pack" => {
+                let info_hash = opt_str(&args, "info_hash");
+                let torrent_b64 = opt_str(&args, "torrent_base64");
+                if info_hash.is_none() && torrent_b64.is_none() {
+                    return Err(MonarrError::Parse(
+                        "provide 'info_hash' or 'torrent_base64'".into(),
+                    ));
+                }
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let target_desc = if let Some(ih) = info_hash {
+                    format!("ih:{ih}")
+                } else {
+                    let b64 = torrent_b64.unwrap_or_default();
+                    format!("b64:{}", fnv1a64_hex(b64.as_bytes()))
+                };
+                let action_desc =
+                    format!("crossseed_plan_season_pack:{target_desc}:dry_run={dry_run}");
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to apply Cross-Seed season-pack migration.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let req = json!({
+                    "info_hash": info_hash,
+                    "torrent_base64": torrent_b64,
+                    "dry_run": dry_run,
+                });
+                let res = self.control.crossseed_plan_season_pack(req).await;
+                self.audit_and_fence(
+                    name,
+                    &action_desc,
+                    dry_run,
+                    !dry_run,
+                    &target_desc,
+                    res,
+                )
+                .await
+            }
+            "monarr_guardian_run_automation" => {
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let action_desc = format!("guardian_run_automation:dry_run={dry_run}");
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live Guardian transfer automation.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.guardian_run_automation(Some(dry_run)).await;
+                self.audit_and_fence(
+                    name,
+                    &action_desc,
+                    dry_run,
+                    !dry_run,
+                    "guardian_automation",
+                    res,
+                )
+                .await
+            }
+            "monarr_cleanuperr_execute" => {
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let action_desc = format!("cleanuperr_execute:dry_run={dry_run}");
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live Cleanuperr queue hygiene.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.cleanuperr_execute(Some(dry_run)).await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, "cleanuperr", res)
+                    .await
+            }
+            "monarr_subtitles_search" => {
+                let item_id = req_str(&args, "item_id")?.to_string();
+                let file_id = opt_str(&args, "file_id").map(ToOwned::to_owned);
+                let action_desc = format!(
+                    "subtitles_search:{item_id}:{}",
+                    file_id.as_deref().unwrap_or("*")
+                );
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to search external subtitle providers.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self
+                    .control
+                    .subtitles_search_item(&item_id, file_id.as_deref())
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &item_id, res)
+                    .await
+            }
+            "monarr_subtitles_sync" => {
+                let video_path = req_str(&args, "video_path")?.to_string();
+                let sidecar_path = req_str(&args, "sidecar_path")?.to_string();
+                let action_desc = format!(
+                    "subtitles_sync:{}:{}",
+                    fnv1a64_hex(video_path.as_bytes()),
+                    fnv1a64_hex(sidecar_path.as_bytes())
+                );
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to synchronize sidecar subtitle timing.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self
+                    .control
+                    .subtitles_sync(json!({
+                        "video_path": video_path,
+                        "sidecar_path": sidecar_path,
+                    }))
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &sidecar_path, res)
+                    .await
+            }
+            "monarr_postprocess_retry" => {
+                let job_id = req_str_any(&args, &["job_id", "id"])?.to_string();
+                let action_desc = format!("postprocess_retry:{job_id}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to retry this post-processing job.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.postprocess_retry_job(&job_id).await;
+                self.audit_and_fence(name, &action_desc, false, true, &job_id, res)
+                    .await
+            }
+            "monarr_request_approve_rich" => {
+                let req_id = req_str_any(&args, &["request_id", "id"])?.to_string();
+                let quality_profile = opt_str(&args, "quality_profile");
+                let root_path = opt_str(&args, "root_path");
+                let override_exclusion = opt_bool(&args, "override_exclusion", false);
+                let action_desc = format!(
+                    "request_approve_rich:{req_id}:profile={}:override={override_exclusion}",
+                    quality_profile.unwrap_or("default")
+                );
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to approve this media request.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let opts = json!({
+                    "approved_by": opt_str(&args, "approved_by").unwrap_or("mcp"),
+                    "quality_profile": quality_profile,
+                    "root_path": root_path,
+                    "override_exclusion": override_exclusion,
+                });
+                let res = self.control.seerr_approve_request_rich(&req_id, opts).await;
+                self.audit_and_fence(name, &action_desc, false, true, &req_id, res)
+                    .await
+            }
+            "monarr_issue_report" => {
+                let kind_str = req_str(&args, "kind")?;
+                let kind = MediaKind::parse(kind_str)
+                    .ok_or_else(|| MonarrError::Parse(format!("invalid kind '{kind_str}'")))?;
+                let title = req_str(&args, "title")?.to_string();
+                let raw_type = req_str(&args, "issue_type")?;
+                let issue_type = match raw_type.to_ascii_lowercase().as_str() {
+                    "video" => "video",
+                    "audio" => "audio",
+                    "subtitle" | "subtitles" => "subtitle",
+                    "other" => "other",
+                    other => {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid issue_type '{other}' (expected video|audio|subtitle|other)"
+                        )));
+                    }
+                };
+                let message = req_str(&args, "message")?.to_string();
+                let action_desc = format!(
+                    "issue_report:{}:{issue_type}:{}",
+                    kind.as_str(),
+                    fnv1a64_hex(title.as_bytes())
+                );
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to create this media issue.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let req = json!({
+                    "catalog_item_id": opt_str(&args, "catalog_item_id"),
+                    "kind": kind.as_str(),
+                    "title": title,
+                    "tmdb_id": args.get("tmdb_id").and_then(|v| v.as_u64()),
+                    "season_number": args.get("season_number").and_then(|v| v.as_i64()),
+                    "episode_number": args.get("episode_number").and_then(|v| v.as_i64()),
+                    "issue_type": issue_type,
+                    "message": message,
+                    "reported_by_user_id": opt_str(&args, "reported_by_user_id"),
+                    "reported_by_name": opt_str(&args, "reported_by_name").unwrap_or("mcp"),
+                });
+                let res = self.control.seerr_report_issue(req).await;
+                self.audit_and_fence(name, &action_desc, false, true, &title, res)
+                    .await
+            }
+            "monarr_issue_resolve" => {
+                let issue_id = req_str_any(&args, &["issue_id", "id"])?.to_string();
+                let resolved_by = opt_str(&args, "resolved_by").unwrap_or("mcp").to_string();
+                let action_desc = format!("issue_resolve:{issue_id}:{resolved_by}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to resolve this media issue.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self
+                    .control
+                    .seerr_resolve_issue(&issue_id, &resolved_by)
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &issue_id, res)
+                    .await
+            }
+            "monarr_collections_sync" => {
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let rule_ids: Option<Vec<String>> =
+                    args.get("rule_ids").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    });
+                let section_key = opt_str(&args, "section_key").map(ToOwned::to_owned);
+                let force_during_streams = opt_bool(&args, "force_during_streams", false);
+                let rules_desc = rule_ids
+                    .as_ref()
+                    .map(|r| r.join(","))
+                    .unwrap_or_else(|| "ALL".into());
+                let action_desc = format!(
+                    "collections_sync:dry_run={dry_run}:section={}:rules={rules_desc}",
+                    section_key.as_deref().unwrap_or("ALL")
+                );
+                if dry_run {
+                    let res = if section_key.is_none() && !force_during_streams {
+                        self.control.kometa_dry_run(rule_ids).await
+                    } else {
+                        self.control
+                            .kometa_sync_plex(json!({
+                                "dry_run": true,
+                                "rule_ids": rule_ids,
+                                "section_key": section_key,
+                                "force_during_streams": force_during_streams,
+                            }))
+                            .await
+                    };
+                    return self
+                        .audit_and_fence(name, &action_desc, true, false, &rules_desc, res)
+                        .await;
+                }
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to sync Kometa collections to Plex.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self
+                    .control
+                    .kometa_sync_plex(json!({
+                        "dry_run": false,
+                        "rule_ids": rule_ids,
+                        "section_key": section_key,
+                        "force_during_streams": force_during_streams,
+                    }))
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &rules_desc, res)
+                    .await
+            }
+            "monarr_collections_overlay_apply" => {
+                let dry_run = opt_bool(&args, "dry_run", true);
+                let item_id = opt_str(&args, "item_id").map(ToOwned::to_owned);
+                let rating_key = opt_str(&args, "rating_key").map(ToOwned::to_owned);
+                let target = item_id
+                    .as_deref()
+                    .or(rating_key.as_deref())
+                    .unwrap_or("ALL");
+                let action_desc = format!("collections_overlay_apply:{target}:dry_run={dry_run}");
+                if !dry_run {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to render and upload Plex poster overlays.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let mut req = json!({ "dry_run": dry_run });
+                if let Some(obj) = req.as_object_mut() {
+                    if let Some(ref id) = item_id {
+                        obj.insert("item_id".into(), json!(id));
+                    }
+                    if let Some(ref rk) = rating_key {
+                        obj.insert("rating_key".into(), json!(rk));
+                    }
+                    if let Some(style) = args.get("style").filter(|v| v.is_object()) {
+                        obj.insert("style".into(), style.clone());
+                    }
+                }
+                let res = self.control.kometa_overlay_apply(req).await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, target, res)
+                    .await
+            }
+            "monarr_collections_overlay_reset" => {
+                let item_id = opt_str(&args, "item_id").map(ToOwned::to_owned);
+                let target = item_id.as_deref().unwrap_or("ALL").to_string();
+                let action_desc = format!("collections_overlay_reset:{target}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to revert Plex poster overlays back to clean originals.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.kometa_overlay_reset(item_id.as_deref()).await;
+                self.audit_and_fence(name, &action_desc, false, true, &target, res)
+                    .await
+            }
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
+    }
+
+    async fn guard_live_mutation(
+        &self,
+        tool: &str,
+        action_desc: &str,
+        args: &Value,
+        confirm_msg: &str,
+    ) -> Result<Option<Value>> {
+        self.check_read_only(tool, action_desc).await?;
+        self.enforce_confirm_or_preview(tool, action_desc, args, confirm_msg)
+            .await
+    }
+
+    async fn audit_and_fence(
+        &self,
+        tool: &str,
+        action_desc: &str,
+        dry_run: bool,
+        confirmed: bool,
+        detail: &str,
+        res: Result<Value>,
+    ) -> Result<Value> {
+        match res {
+            Ok(val) => {
+                self.audit(tool, action_desc, dry_run, confirmed, "ok", detail)
+                    .await;
+                Ok(self.fence_payload(val))
+            }
+            Err(e) => {
+                let safe_err = monarr_core::secret::redact_embedded_urls(&e.to_string());
+                self.audit(tool, action_desc, dry_run, confirmed, "error", &safe_err)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    opt_str(args, key).ok_or_else(|| MonarrError::Parse(format!("missing '{key}'")))
+}
+
+fn req_str_any<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str> {
+    for key in keys {
+        if let Some(s) = opt_str(args, key) {
+            return Ok(s);
+        }
+    }
+    Err(MonarrError::Parse(format!(
+        "missing '{}'",
+        keys.first().copied().unwrap_or("argument")
+    )))
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn opt_usize(args: &Value, key: &str, default: usize) -> usize {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(default)
+}
+
+fn parse_opt_media_kind(args: &Value, key: &str) -> Result<Option<MediaKind>> {
+    match opt_str(args, key) {
+        Some(raw) => MediaKind::parse(raw)
+            .map(Some)
+            .ok_or_else(|| MonarrError::Parse(format!("invalid {key} '{raw}'"))),
+        None => Ok(None),
+    }
+}
+
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::tools::toolset_for_tool;
+    use async_trait::async_trait;
+    use monarr_core::config::McpConfig;
+    use monarr_core::{ModuleDescriptor, ModuleId, MonarrConfig};
+    use monarr_db::Database;
+    use monarr_kernel::ControlPlane;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct ParityControl {
+        live_mutations: AtomicUsize,
+        dry_runs: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ControlPlane for ParityControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: monarr_core::ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            MonarrConfig::default().to_redacted_json()
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        // Read-only parity implementations
+        async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
+            Ok(json!({ "kind": kind.as_str(), "count": 1, "items": [{ "id": "tv-1", "title": "Show\u{202E} One" }] }))
+        }
+        async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "item_id": id, "files": [{ "path": "/media/show.mkv", "nlink": 2, "hnr_locked": true, "safe_to_delete": false }] }))
+        }
+        async fn delete_catalog_item(&self, id: &str, opts: Value) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "deleted": true, "item_id": id, "opts": opts }))
+        }
+        async fn list_import_lists(&self, kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!({ "kind": kind.map(|k| k.as_str()), "items": [{ "id": "il-1", "name": "Trakt" }] }))
+        }
+        async fn indexer_telemetry_summary(&self) -> Result<Value> {
+            Ok(json!({ "total_queries": 42, "indexers": [] }))
+        }
+        async fn import_recyclarr_yaml(&self, yaml: &str, dry_run: bool) -> Result<Value> {
+            if dry_run {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "dry_run": dry_run, "bytes": yaml.len(), "profiles_imported": 1 }))
+        }
+        async fn racer_status(&self) -> Result<Value> {
+            Ok(json!({ "listen_only": true, "networks_connected": 2 }))
+        }
+        async fn racer_definitions(&self) -> Result<Value> {
+            Ok(json!({ "count": 1, "definitions": [{ "id": "btn" }] }))
+        }
+        async fn racer_query_announces(&self, query: Value) -> Result<Value> {
+            Ok(json!({ "count": 1, "query": query, "announces": [{ "title": "Show.S01E01\u{0007}" }] }))
+        }
+        async fn crossseed_status(&self) -> Result<Value> {
+            Ok(json!({ "enabled": true }))
+        }
+        async fn crossseed_matches(&self, filter: Value) -> Result<Value> {
+            Ok(json!({ "total": 1, "filter": filter, "matches": [] }))
+        }
+        async fn crossseed_diagnose_links(&self) -> Result<Value> {
+            Ok(json!({ "same_fs": true }))
+        }
+        async fn crossseed_search_scan(&self, req: Value) -> Result<Value> {
+            if req.get("dry_run").and_then(Value::as_bool) == Some(false) {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "scanned": true, "req": req }))
+        }
+        async fn crossseed_plan_season_pack(&self, req: Value) -> Result<Value> {
+            if req.get("dry_run").and_then(Value::as_bool) == Some(false) {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "planned": true, "req": req }))
+        }
+        async fn guardian_rules_list(&self) -> Result<Value> {
+            Ok(json!({ "tracker_rules": [], "share_limit_rules": [], "automation_rules": [] }))
+        }
+        async fn guardian_scan_orphans(&self) -> Result<Value> {
+            Ok(json!({ "orphans": [] }))
+        }
+        async fn guardian_run_automation(&self, dry_run: Option<bool>) -> Result<Value> {
+            let dry = dry_run.unwrap_or(true);
+            if dry {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "dry_run": dry, "updated": 0 }))
+        }
+        async fn cleanuperr_history(&self, limit: usize) -> Result<Value> {
+            Ok(json!({ "limit": limit, "items": [] }))
+        }
+        async fn cleanuperr_execute(&self, dry_run: Option<bool>) -> Result<Value> {
+            let dry = dry_run.unwrap_or(true);
+            if dry {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "dry_run": dry, "actions": [] }))
+        }
+        async fn subtitles_list_profiles(&self) -> Result<Value> {
+            Ok(json!({ "count": 1, "profiles": [{ "id": "en-default" }] }))
+        }
+        async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
+            Ok(json!({ "item_id": item_id, "files": [] }))
+        }
+        async fn subtitles_history(&self, limit: usize) -> Result<Value> {
+            Ok(json!({ "limit": limit, "items": [] }))
+        }
+        async fn subtitles_search_item(&self, item_id: &str, file_id: Option<&str>) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "item_id": item_id, "file_id": file_id, "candidates": [] }))
+        }
+        async fn subtitles_sync(&self, req: Value) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "synced": true, "req": req }))
+        }
+        async fn postprocess_list_jobs(&self, status: Option<&str>, limit: usize) -> Result<Value> {
+            Ok(json!({ "status": status, "limit": limit, "jobs": [] }))
+        }
+        async fn postprocess_retry_job(&self, id: &str) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "id": id, "status": "queued" }))
+        }
+        async fn list_requests(&self) -> Result<Value> {
+            Ok(json!({ "requests": [] }))
+        }
+        async fn seerr_approve_request_rich(&self, id: &str, opts: Value) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "id": id, "approved": true, "opts": opts }))
+        }
+        async fn seerr_list_issues(&self, filter: Value) -> Result<Value> {
+            Ok(json!({ "filter": filter, "issues": [] }))
+        }
+        async fn seerr_report_issue(&self, req: Value) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "id": "iss-1", "req": req }))
+        }
+        async fn seerr_resolve_issue(&self, issue_id: &str, resolved_by: &str) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "id": issue_id, "resolved_by": resolved_by, "status": "resolved" }))
+        }
+        async fn bt_list_categories(&self) -> Result<Value> {
+            Ok(json!({ "count": 1, "categories": [{ "name": "tv-sonarr" }] }))
+        }
+        async fn bt_list_tags(&self) -> Result<Value> {
+            Ok(json!({ "count": 1, "tags": [{ "name": "cross-seed" }] }))
+        }
+        async fn kometa_list_rules(&self) -> Result<Value> {
+            Ok(json!({ "count": 1, "rules": [{ "id": "r-1" }] }))
+        }
+        async fn kometa_dry_run(&self, rule_ids: Option<Vec<String>>) -> Result<Value> {
+            self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "dry_run": true, "rule_ids": rule_ids }))
+        }
+        async fn kometa_sync_plex(&self, req: Value) -> Result<Value> {
+            if req.get("dry_run").and_then(Value::as_bool) == Some(false) {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "synced": true, "req": req }))
+        }
+        async fn kometa_overlay_status(&self) -> Result<Value> {
+            Ok(json!({ "total": 2, "applied_count": 1 }))
+        }
+        async fn kometa_overlay_apply(&self, req: Value) -> Result<Value> {
+            if req.get("dry_run").and_then(Value::as_bool) == Some(false) {
+                self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.dry_runs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "applied": true, "req": req }))
+        }
+        async fn kometa_overlay_reset(&self, item_id: Option<&str>) -> Result<Value> {
+            self.live_mutations.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "reverted": 1, "item_id": item_id }))
+        }
+    }
+
+    #[test]
+    fn parity_tool_schemas_annotations_and_toolsets_are_valid() {
+        let defs = McpServer::tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions must be array");
+        assert_eq!(arr.len(), 129);
+
+        let mut seen = HashSet::new();
+        for t in arr {
+            let name = t["name"].as_str().expect("tool name");
+            assert!(seen.insert(name.to_string()), "duplicate tool '{name}'");
+            assert!(
+                t["description"].as_str().is_some_and(|d| !d.trim().is_empty()),
+                "empty description on '{name}'"
+            );
+            let schema = &t["inputSchema"];
+            assert_eq!(schema["type"], "object", "invalid inputSchema type on {name}");
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("missing properties object on {name}"));
+            if let Some(req) = schema.get("required").and_then(Value::as_array) {
+                for r in req {
+                    let key = r.as_str().expect("required key string");
+                    assert!(
+                        props.contains_key(key),
+                        "required property '{key}' missing from properties on {name}"
+                    );
+                }
+            }
+            assert!(
+                t["annotations"].is_object(),
+                "missing annotations on {name}"
+            );
+        }
+
+        for ro in [
+            "monarr_library_wall",
+            "monarr_delete_preview",
+            "monarr_import_lists",
+            "monarr_indexer_telemetry",
+            "monarr_racer_status",
+            "monarr_crossseed_status",
+            "monarr_guardian_rules",
+            "monarr_guardian_orphans",
+            "monarr_cleanuperr_history",
+            "monarr_subtitles_profiles",
+            "monarr_postprocess_jobs",
+            "monarr_requests_list",
+            "monarr_issues_list",
+            "monarr_bt_categories_tags",
+            "monarr_collections_rules",
+            "monarr_collections_overlay_status",
+        ] {
+            let tool = arr.iter().find(|t| t["name"] == ro).expect(ro);
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{ro}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{ro}");
+        }
+
+        for mutating in [
+            "monarr_delete_catalog_item",
+            "monarr_import_recyclarr_yaml",
+            "monarr_crossseed_search",
+            "monarr_crossseed_plan_season_pack",
+            "monarr_guardian_run_automation",
+            "monarr_cleanuperr_execute",
+            "monarr_subtitles_search",
+            "monarr_subtitles_sync",
+            "monarr_postprocess_retry",
+            "monarr_request_approve_rich",
+            "monarr_issue_report",
+            "monarr_issue_resolve",
+            "monarr_collections_sync",
+            "monarr_collections_overlay_apply",
+            "monarr_collections_overlay_reset",
+        ] {
+            let tool = arr.iter().find(|t| t["name"] == mutating).expect(mutating);
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{mutating}");
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("confirm_token"),
+                "missing confirm_token schema on {mutating}"
+            );
+        }
+
+        assert_eq!(toolset_for_tool("monarr_library_wall"), "media");
+        assert_eq!(toolset_for_tool("monarr_delete_catalog_item"), "media");
+        assert_eq!(toolset_for_tool("monarr_subtitles_profiles"), "media");
+        assert_eq!(toolset_for_tool("monarr_postprocess_jobs"), "media");
+        assert_eq!(toolset_for_tool("monarr_crossseed_status"), "guardian");
+        assert_eq!(toolset_for_tool("monarr_cleanuperr_history"), "guardian");
+        assert_eq!(toolset_for_tool("monarr_bt_categories_tags"), "bt");
+        assert_eq!(toolset_for_tool("monarr_collections_rules"), "ecosystem");
+    }
+
+    #[tokio::test]
+    async fn parity_read_tools_and_dry_runs_succeed_in_read_only_mode_and_fence() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: true,
+                fence_untrusted_data: true,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db,
+        );
+
+        let read_calls = [
+            ("monarr_library_wall", json!({ "kind": "movie" })),
+            ("monarr_delete_preview", json!({ "item_id": "tv-1" })),
+            ("monarr_import_lists", json!({ "kind": "tv" })),
+            ("monarr_indexer_telemetry", json!({})),
+            ("monarr_racer_status", json!({ "limit": 10 })),
+            ("monarr_crossseed_status", json!({ "tracker": "btn" })),
+            ("monarr_guardian_rules", json!({})),
+            ("monarr_guardian_orphans", json!({})),
+            ("monarr_cleanuperr_history", json!({ "limit": 20 })),
+            ("monarr_subtitles_profiles", json!({ "item_id": "tv-1" })),
+            ("monarr_postprocess_jobs", json!({ "status": "failed" })),
+            ("monarr_requests_list", json!({})),
+            ("monarr_issues_list", json!({ "status": "open", "issue_type": "subtitle" })),
+            ("monarr_bt_categories_tags", json!({})),
+            ("monarr_collections_rules", json!({})),
+            ("monarr_collections_overlay_status", json!({})),
+        ];
+
+        for (idx, (tool, args)) in read_calls.into_iter().enumerate() {
+            let resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{tool} failed: {resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["untrusted_external_data"], true,
+                "{tool} must be fenced"
+            );
+        }
+
+        // Verify enriched composite responses
+        let racer = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1100, "method": "tools/call",
+                "params": { "name": "monarr_racer_status", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        let racer_sc = &racer["result"]["structuredContent"];
+        assert!(racer_sc["definitions"].is_object());
+        assert!(racer_sc["recent_announces"].is_object());
+        assert!(!racer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains('\u{0007}'));
+
+        let xseed = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1101, "method": "tools/call",
+                "params": { "name": "monarr_crossseed_status", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(xseed["result"]["structuredContent"]["link_safety"]["same_fs"], true);
+
+        // Dry-run defaults also succeed in read_only mode without live mutations
+        for (idx, (tool, args)) in [
+            ("monarr_delete_catalog_item", json!({ "item_id": "tv-1", "dry_run": true })),
+            ("monarr_import_recyclarr_yaml", json!({ "yaml": "sonarr: {}" })),
+            ("monarr_crossseed_search", json!({ "mode": "all_due" })),
+            ("monarr_crossseed_plan_season_pack", json!({ "info_hash": "abcd1234" })),
+            ("monarr_guardian_run_automation", json!({})),
+            ("monarr_cleanuperr_execute", json!({})),
+            ("monarr_collections_sync", json!({})),
+            ("monarr_collections_overlay_apply", json!({ "item_id": "tv-1" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1200 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{tool} dry_run failed: {resp}");
+        }
+        assert_eq!(ctrl.live_mutations.load(Ordering::SeqCst), 0);
+        assert_eq!(ctrl.dry_runs.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn parity_mutating_tools_enforce_readonly_and_two_phase_confirmation() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+
+        let mutating_cases: Vec<(&str, Value)> = vec![
+            ("monarr_delete_catalog_item", json!({ "item_id": "tv-1", "delete_files": true })),
+            ("monarr_import_recyclarr_yaml", json!({ "yaml": "sonarr: {}", "dry_run": false })),
+            ("monarr_crossseed_search", json!({ "mode": "transfer", "info_hash": "abcd1234", "dry_run": false })),
+            ("monarr_crossseed_plan_season_pack", json!({ "info_hash": "abcd1234", "dry_run": false })),
+            ("monarr_guardian_run_automation", json!({ "dry_run": false })),
+            ("monarr_cleanuperr_execute", json!({ "dry_run": false })),
+            ("monarr_subtitles_search", json!({ "item_id": "tv-1" })),
+            ("monarr_subtitles_sync", json!({ "video_path": "/v.mkv", "sidecar_path": "/v.en.srt" })),
+            ("monarr_postprocess_retry", json!({ "job_id": "job-1" })),
+            ("monarr_request_approve_rich", json!({ "request_id": "req-1", "quality_profile": "uhd" })),
+            ("monarr_issue_report", json!({ "kind": "movie", "title": "Arrival", "issue_type": "audio", "message": "out of sync" })),
+            ("monarr_issue_resolve", json!({ "issue_id": "iss-1" })),
+            ("monarr_collections_sync", json!({ "dry_run": false })),
+            ("monarr_collections_overlay_apply", json!({ "item_id": "tv-1", "dry_run": false })),
+            ("monarr_collections_overlay_reset", json!({ "item_id": "tv-1" })),
+        ];
+
+        // 1. Read-only server rejects all live mutations
+        let ro_mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: true,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        for (idx, (tool, args)) in mutating_cases.iter().enumerate() {
+            let denied = ro_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 2000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(denied["result"]["isError"], true, "{tool} must fail in read_only");
+        }
+        assert_eq!(ctrl.live_mutations.load(Ordering::SeqCst), 0);
+
+        // 2. Read-write server with explicit confirmation enforces preview -> token -> single-use exec
+        let rw_mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+
+        for (idx, (tool, base_args)) in mutating_cases.iter().enumerate() {
+            // Phase 1: missing token -> confirmation_required preview
+            let prev = rw_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 3000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": base_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview failed: {prev}");
+            assert_eq!(
+                prev["result"]["structuredContent"]["confirmation_required"], true,
+                "{tool} must require confirmation"
+            );
+            if *tool == "monarr_delete_catalog_item" {
+                assert_eq!(
+                    prev["result"]["structuredContent"]["delete_preview"]["item_id"], "tv-1"
+                );
+            }
+            let tok = prev["result"]["structuredContent"]["confirm_token"]
+                .as_str()
+                .expect("confirm_token")
+                .to_string();
+            assert_eq!(ctrl.live_mutations.load(Ordering::SeqCst), idx);
+
+            // Bad token must be rejected
+            let mut bad_args = base_args.clone();
+            bad_args["confirm_token"] = json!("invalid-token");
+            let bad = rw_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 4000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": bad_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(bad["result"]["isError"], true, "{tool} accepted invalid token");
+
+            // Phase 2: valid token -> executes once
+            let mut exec_args = base_args.clone();
+            exec_args["confirm_token"] = json!(tok.clone());
+            let exec = rw_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 5000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": exec_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(exec["result"]["isError"], false, "{tool} exec failed: {exec}");
+            assert_eq!(ctrl.live_mutations.load(Ordering::SeqCst), idx + 1);
+
+            // Replay same token -> rejected
+            let replay = rw_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 6000 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": exec_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(replay["result"]["isError"], true, "{tool} allowed token replay");
+            assert_eq!(ctrl.live_mutations.load(Ordering::SeqCst), idx + 1);
+        }
+
+        // Cross-argument binding check for monarr_delete_catalog_item
+        let del_prev = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 7000,
+                "method": "tools/call",
+                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": false } }
+            }))
+            .await
+            .unwrap();
+        let del_tok = del_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap();
+        let escalated = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 7001,
+                "method": "tools/call",
+                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": true, "confirm_token": del_tok } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            escalated["result"]["isError"], true,
+            "token for delete_files=false must not authorize delete_files=true"
+        );
     }
 }

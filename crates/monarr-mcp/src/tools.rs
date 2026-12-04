@@ -28,10 +28,11 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     }
     if name.starts_with("monarr_guardian_")
         || name.starts_with("monarr_secret")
+        || name.starts_with("monarr_crossseed_")
+        || name.starts_with("monarr_cleanuperr_")
         || matches!(
             name,
             "monarr_btn_intel"
-                | "monarr_crossseed_btn_hashes"
                 | "monarr_retention_evaluate"
                 | "monarr_racer_status"
         )
@@ -66,6 +67,8 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
         || name.starts_with("monarr_artwork_")
         || name.starts_with("monarr_tv_")
         || name.starts_with("monarr_indexer")
+        || name.starts_with("monarr_subtitles_")
+        || name.starts_with("monarr_postprocess_")
         || matches!(
             name,
             "monarr_search"
@@ -75,6 +78,9 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
                 | "monarr_wanted_list"
                 | "monarr_rename_preview"
                 | "monarr_profiles_list"
+                | "monarr_delete_preview"
+                | "monarr_delete_catalog_item"
+                | "monarr_import_lists"
         )
     {
         return "media";
@@ -90,11 +96,18 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_config_get"
             | "monarr_indexer_list"
             | "monarr_indexer_test"
+            | "monarr_indexer_telemetry"
             | "monarr_search"
             | "monarr_transfers_list"
             | "monarr_library_list"
+            | "monarr_library_wall"
+            | "monarr_delete_preview"
+            | "monarr_import_lists"
             | "monarr_scoring_explain"
             | "monarr_guardian_audit"
+            | "monarr_guardian_rules"
+            | "monarr_guardian_orphans"
+            | "monarr_cleanuperr_history"
             | "monarr_diagnose_transfer"
             | "monarr_mediaserver_status"
             | "monarr_plex_status"
@@ -104,6 +117,7 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_secret_request"
             | "monarr_btn_intel"
             | "monarr_crossseed_btn_hashes"
+            | "monarr_crossseed_status"
             | "monarr_arr_discover"
             | "monarr_indexers_sync"
             | "monarr_library_discover"
@@ -115,12 +129,16 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_bt_telemetry_windows"
             | "monarr_bt_diagnose"
             | "monarr_bt_dials_get"
+            | "monarr_bt_categories_tags"
             | "monarr_ecosystem_overview"
             | "monarr_item_provenance"
             | "monarr_integrity_scan"
             | "monarr_collections_list"
+            | "monarr_collections_rules"
+            | "monarr_collections_overlay_status"
             | "monarr_policy_bundles"
             | "monarr_requests_list"
+            | "monarr_issues_list"
             | "monarr_telemetry_summary"
             | "monarr_invites_list"
             | "monarr_livetv_channels"
@@ -132,6 +150,8 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_blocklist_list"
             | "monarr_rename_preview"
             | "monarr_profiles_list"
+            | "monarr_subtitles_profiles"
+            | "monarr_postprocess_jobs"
             | "monarr_horizon_status"
             | "monarr_horizon_recent"
             | "monarr_horizon_premieres"
@@ -152,6 +172,9 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_guardian_prune"
             | "monarr_retention_evaluate"
             | "monarr_transfer_blocklist"
+            | "monarr_delete_catalog_item"
+            | "monarr_cleanuperr_execute"
+            | "monarr_collections_overlay_reset"
     );
     let idempotent = read_only
         || matches!(
@@ -166,6 +189,13 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_tv_monitor"
                 | "monarr_email_configure"
                 | "monarr_youtube_channel_select"
+                | "monarr_import_recyclarr_yaml"
+                | "monarr_guardian_run_automation"
+                | "monarr_subtitles_sync"
+                | "monarr_issue_resolve"
+                | "monarr_collections_sync"
+                | "monarr_collections_overlay_apply"
+                | "monarr_collections_overlay_reset"
         );
     let open_world = matches!(
         name,
@@ -174,10 +204,16 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_transfer_add"
             | "monarr_btn_intel"
             | "monarr_crossseed_btn_hashes"
+            | "monarr_crossseed_search"
             | "monarr_metadata_lookup"
             | "monarr_metadata_refresh"
             | "monarr_artwork_candidates"
             | "monarr_interactive_search"
+            | "monarr_subtitles_search"
+            | "monarr_request_approve_rich"
+            | "monarr_collections_sync"
+            | "monarr_collections_overlay_apply"
+            | "monarr_collections_overlay_reset"
             | "monarr_horizon_sync"
             | "monarr_horizon_curate"
             | "monarr_email_provision_muddlemail"
@@ -1098,8 +1134,20 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_racer_status",
-            "description": "Inspect listen-only IRC racer status, connected networks, invite caps, and recent announces (read-only).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Inspect IRC racer status, connected networks, tracker definitions, invite caps, and recent announces (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_definitions": { "type": "boolean", "default": true },
+                    "include_announces": { "type": "boolean", "default": true },
+                    "tracker_key": { "type": "string" },
+                    "decision": { "type": "string" },
+                    "filter_id": { "type": "string" },
+                    "q": { "type": "string" },
+                    "limit": { "type": "integer", "default": 25 },
+                    "offset": { "type": "integer", "default": 0 }
+                }
+            }
         }),
         json!({
             "name": "monarr_tv_release_metrics",
@@ -1269,6 +1317,347 @@ pub fn all_tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "quality": { "type": "string" },
                     "channel_id": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        // ---- Stage 3E Parity Read-Only Query Tools ----
+        json!({
+            "name": "monarr_library_wall",
+            "description": "List visual catalog wall items (posters, status, sizes, ratings, genres) for a given media kind (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"],
+                        "default": "tv"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_delete_preview",
+            "description": "Preview the deletion impact for a catalog item (tracked media files, hardlink nlink counts, HnR locks, and safe-to-delete verdicts) without modifying anything.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id"],
+                "properties": {
+                    "item_id": { "type": "string", "description": "Catalog item ID to inspect" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_import_lists",
+            "description": "List configured Sonarr/Radarr import lists (optionally filtered by media kind).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"]
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_indexer_telemetry",
+            "description": "Inspect Prowlarr-parity indexer telemetry summary (queries, grabs, latency, failure rates, and circuit-breaker health).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_crossseed_status",
+            "description": "Inspect native Cross-Seed status, match history, search cursors, and same-filesystem hardlink safety diagnostics (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tracker": { "type": "string" },
+                    "injected": { "type": "boolean" },
+                    "partial_only": { "type": "boolean" },
+                    "trigger_source": { "type": "string" },
+                    "q": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50 },
+                    "offset": { "type": "integer", "default": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_guardian_rules",
+            "description": "List configured Guardian tracker rules, share-limit rules, and transfer automation/tagging rules (read-only).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_guardian_orphans",
+            "description": "Scan configured scan roots for orphan media/download files and RecycleBin staged entries with nlink verification (read-only).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_cleanuperr_history",
+            "description": "Inspect recent Cleanuperr queue hygiene executions and audit log entries (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_subtitles_profiles",
+            "description": "List Bazarr-parity subtitle language profiles, recent subtitle history, and optional per-item subtitle tracks/sidecars (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string", "description": "Optional catalog item ID to inspect tracks and sidecars for" },
+                    "history_limit": { "type": "integer", "default": 25 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_postprocess_jobs",
+            "description": "List PostProcess worker pool jobs (subtitles, overlays, transcode) optionally filtered by status (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"] },
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_issues_list",
+            "description": "List Seerr-parity media issues optionally filtered by status, issue_type, catalog_item_id, or reporter (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["open", "resolved"] },
+                    "issue_type": { "type": "string", "enum": ["video", "audio", "subtitle", "other"] },
+                    "catalog_item_id": { "type": "string" },
+                    "reported_by_user_id": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_bt_categories_tags",
+            "description": "List native BitTorrent / qBittorrent categories (with save/download paths) and tags (read-only).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_collections_rules",
+            "description": "List Kometa-parity smart collection and overlay rules (read-only).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_collections_overlay_status",
+            "description": "Inspect Kometa poster overlay status, applied counts, and cached clean originals disk usage (read-only).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        // ---- Stage 3E Parity Mutating / Action Tools (Two-Phase Confirm) ----
+        json!({
+            "name": "monarr_delete_catalog_item",
+            "description": "Delete a catalog item (honoring nlink > 1 hardlink and HnR safety gates). Supports dry_run=true preview and requires confirm_token for live deletion.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id"],
+                "properties": {
+                    "item_id": { "type": "string", "description": "Catalog item ID to delete" },
+                    "delete_files": { "type": "boolean", "default": false },
+                    "delete_empty_folder": { "type": "boolean", "default": false },
+                    "remove_transfers": { "type": "boolean", "default": false },
+                    "add_import_exclusion": { "type": "boolean", "default": false },
+                    "force_delete_protected": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Set true to only return catalog_delete_preview without deleting" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_import_recyclarr_yaml",
+            "description": "Parse and import a Recyclarr YAML configuration into Monarr quality profiles and custom formats. Defaults to dry_run=true; pass dry_run=false with confirm_token to apply.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["yaml"],
+                "properties": {
+                    "yaml": { "type": "string", "description": "Recyclarr YAML document" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_crossseed_search",
+            "description": "Run a proactive Cross-Seed search scan across all due targets, a specific transfer info_hash, or a data directory. Defaults to dry_run=true; pass dry_run=false with confirm_token to inject matches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["all_due", "transfer", "data_dir"], "default": "all_due" },
+                    "info_hash": { "type": "string", "description": "Required when mode='transfer'" },
+                    "path": { "type": "string", "description": "Required when mode='data_dir'" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "force_ignore_recent": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_crossseed_plan_season_pack",
+            "description": "Evaluate or apply a Cross-Seed season-pack migration plan for an existing transfer or .torrent payload. Defaults to dry_run=true; pass dry_run=false with confirm_token to apply.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "info_hash": { "type": "string" },
+                    "torrent_base64": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_guardian_run_automation",
+            "description": "Run Guardian transfer automation rules (noHL, tracker tags, category mapping, share limits). Defaults to dry_run=true; pass dry_run=false with confirm_token to apply.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_cleanuperr_execute",
+            "description": "Execute Cleanuperr queue hygiene actions (stalled/malware/unregistered quarantine, removal, blocklist) honoring HnR locks. Defaults to dry_run=true; pass dry_run=false with confirm_token to execute.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_subtitles_search",
+            "description": "Search external subtitle providers (OpenSubtitles, Subdl, Podnapisi) for a catalog item. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id"],
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "file_id": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_subtitles_sync",
+            "description": "Synchronize a sidecar subtitle file against its video audio track using alass/ffmpeg. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["video_path", "sidecar_path"],
+                "properties": {
+                    "video_path": { "type": "string" },
+                    "sidecar_path": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_postprocess_retry",
+            "description": "Retry a failed or cancelled PostProcess worker job by ID. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_request_approve_rich",
+            "description": "Approve a Seerr media request with optional quality profile, root path, and exclusion override. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "approved_by": { "type": "string" },
+                    "quality_profile": { "type": "string" },
+                    "root_path": { "type": "string" },
+                    "override_exclusion": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_issue_report",
+            "description": "Report a new Seerr media issue (video, audio, subtitle, or other). Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "title", "issue_type", "message"],
+                "properties": {
+                    "catalog_item_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
+                    "title": { "type": "string" },
+                    "tmdb_id": { "type": "integer" },
+                    "season_number": { "type": "integer" },
+                    "episode_number": { "type": "integer" },
+                    "issue_type": { "type": "string", "enum": ["video", "audio", "subtitle", "other"] },
+                    "message": { "type": "string" },
+                    "reported_by_user_id": { "type": "string" },
+                    "reported_by_name": { "type": "string", "default": "mcp" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_issue_resolve",
+            "description": "Resolve an open Seerr media issue by ID. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["issue_id"],
+                "properties": {
+                    "issue_id": { "type": "string" },
+                    "resolved_by": { "type": "string", "default": "mcp" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_collections_sync",
+            "description": "Evaluate Kometa collection dry-run diff or sync smart collections to Plex. Defaults to dry_run=true; pass dry_run=false with confirm_token to mutate Plex collections.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": true },
+                    "rule_ids": { "type": "array", "items": { "type": "string" } },
+                    "section_key": { "type": "string" },
+                    "force_during_streams": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_collections_overlay_apply",
+            "description": "Render and apply Kometa poster badge overlays (resolution, HDR/DV, Atmos, ratings) to Plex items. Defaults to dry_run=true; pass dry_run=false with confirm_token to upload.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "rating_key": { "type": "string" },
+                    "style": { "type": "object" },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_collections_overlay_reset",
+            "description": "Revert Plex poster overlays back to clean cached originals for one item or all applied items. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string", "description": "Optional catalog item ID or Plex rating key; omit to reset all applied overlays" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
