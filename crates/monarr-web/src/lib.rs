@@ -6142,7 +6142,7 @@ async fn api_youtube_queue_run(
 async fn mcp_http_handler(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Json(req): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !st.cfg.enable_mcp_http {
         return json_err(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
@@ -6165,7 +6165,7 @@ async fn mcp_http_handler(
     } else if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match mcp.handle_jsonrpc(req).await {
+    match mcp.handle_jsonrpc_bytes(&body).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -7665,6 +7665,7 @@ mod tests {
 
         // Authenticated MCP-over-HTTP call works.
         let r_mcp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7689,6 +7690,26 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert!(val["result"]["tools"].as_array().unwrap().len() >= 15);
+
+        // Malformed JSON over HTTP /mcp returns JSON-RPC -32700 Parse error.
+        let r_bad_json = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{invalid json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_json.status(), StatusCode::OK);
+        let bad_body = axum::body::to_bytes(r_bad_json.into_body(), 65536)
+            .await
+            .unwrap();
+        let bad_val: Value = serde_json::from_slice(&bad_body).unwrap();
+        assert_eq!(bad_val["error"]["code"], json!(-32700));
     }
 
     async fn send_ws_upgrade_status(
