@@ -6,6 +6,7 @@ pub mod youtube;
 
 pub use globe::GlobeFlowDeltaRow;
 pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRow};
+pub use rusqlite;
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
