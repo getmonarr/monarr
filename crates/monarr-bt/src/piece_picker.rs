@@ -285,7 +285,7 @@ impl PiecePicker {
                 .clamp(32, cap)
                 .max(self.max_in_flight_pieces.min(cap))
         } else {
-            let per_swarm_mem = (mem_bytes / active_dl).max(8 * 1024 * 1024);
+            let per_swarm_mem = (mem_bytes / active_dl).max(4 * 1024 * 1024);
             (per_swarm_mem / self.piece_length_hint.max(16_384)).clamp(4, cap)
         }
     }
@@ -660,8 +660,9 @@ impl PiecePicker {
             if slow_in_late_tail && self.in_flight.len() >= effective_max_in_flight / 2 {
                 break;
             }
+            let burst_headroom = (effective_max_in_flight / 4).clamp(4, 32);
             let hard_in_flight_limit = if !peer_has_any_req {
-                effective_max_in_flight + 32
+                effective_max_in_flight + burst_headroom
             } else {
                 effective_max_in_flight
             };
@@ -752,8 +753,9 @@ impl PiecePicker {
                 if out.len() >= effective_max_count {
                     break;
                 }
+                let burst_headroom = (effective_max_in_flight / 4).clamp(4, 32);
                 let cur_limit = if !peer_has_any_req {
-                    effective_max_in_flight + 32
+                    effective_max_in_flight + burst_headroom
                 } else {
                     effective_max_in_flight
                 };
@@ -2094,7 +2096,7 @@ mod tests {
         picker.set_active_downloading_swarms(Arc::clone(&active_dl));
         assert!(
             picker.effective_max_in_flight() >= 32,
-            "multi-swarm scaling preserves >= 8 MiB floor per swarm"
+            "multi-swarm scaling preserves >= 4 MiB floor per swarm"
         );
 
         let full = Bitfield::full(n);

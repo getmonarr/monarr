@@ -405,35 +405,11 @@ impl NativeBtEngine {
             }
             let total_bytes = entry.metainfo.total_size;
             let total_pieces = entry.metainfo.pieces_v1.len();
-            let downloaded_bytes = entry.downloaded_bytes.load(Ordering::Relaxed);
             let uploaded_bytes = entry.uploaded_bytes.load(Ordering::Relaxed);
 
-            let (
-                verified_bytes,
-                pieces_verified,
-                in_flight_pieces,
-                duplicate_blocks,
-                duplicate_block_bytes,
-                request_timeouts,
-                endgame_cancels,
-            ) = if let Ok(pk) = entry.picker.lock() {
-                (
-                    pk.verified_bytes(),
-                    pk.have().count_ones(),
-                    pk.in_flight_count(),
-                    pk.duplicate_blocks,
-                    pk.duplicate_block_bytes,
-                    pk.request_timeouts,
-                    pk.endgame_cancels,
-                )
-            } else {
-                (0, 0, 0, 0, 0, 0, 0)
-            };
-
-            let connected_peers = entry.peers.lock().map(|g| g.len()).unwrap_or(0);
-            connected_peers_total = connected_peers_total.saturating_add(connected_peers);
-            let candidate_peers = entry.peer_candidates.lock().map(|g| g.len()).unwrap_or(0);
-
+            // Snapshot tracker BEFORE picker so tracker.session_downloaded never exceeds
+            // picker.verified_bytes across concurrent finish_piece_write commits, and read
+            // downloaded_bytes under picker.lock() so downloaded_bytes == verified_bytes.
             let (
                 session_key,
                 session_started,
@@ -461,6 +437,43 @@ impl NativeBtEngine {
             } else {
                 (String::new(), false, false, 0, 0, 0, 0, 0, 0, Vec::new())
             };
+
+            let (
+                downloaded_bytes,
+                verified_bytes,
+                pieces_verified,
+                in_flight_pieces,
+                duplicate_blocks,
+                duplicate_block_bytes,
+                request_timeouts,
+                endgame_cancels,
+            ) = if let Ok(pk) = entry.picker.lock() {
+                (
+                    entry.downloaded_bytes.load(Ordering::Acquire),
+                    pk.verified_bytes(),
+                    pk.have().count_ones(),
+                    pk.in_flight_count(),
+                    pk.duplicate_blocks,
+                    pk.duplicate_block_bytes,
+                    pk.request_timeouts,
+                    pk.endgame_cancels,
+                )
+            } else {
+                (
+                    entry.downloaded_bytes.load(Ordering::Acquire),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+
+            let connected_peers = entry.peers.lock().map(|g| g.len()).unwrap_or(0);
+            connected_peers_total = connected_peers_total.saturating_add(connected_peers);
+            let candidate_peers = entry.peer_candidates.lock().map(|g| g.len()).unwrap_or(0);
 
             if check_strict_whitelist_interlock(
                 &entry.metainfo,
@@ -1290,10 +1303,10 @@ impl TransferBackend for NativeBtEngine {
                     let complete = entry.metainfo.total_size > 0 && bf.is_complete();
                     if let Ok(mut pk) = entry.picker.lock() {
                         *pk = piece_picker::PiecePicker::new(bf, &entry.piece_map);
+                        entry
+                            .downloaded_bytes
+                            .store(verified_bytes, Ordering::Release);
                     }
-                    entry
-                        .downloaded_bytes
-                        .store(verified_bytes, Ordering::Relaxed);
                     if complete {
                         if let Ok(mut c) = entry.completed_at.lock() {
                             if c.is_none() {
@@ -1349,8 +1362,19 @@ impl TransferBackend for NativeBtEngine {
                 let disk = self.disk.clone();
                 let storage = self.storage.clone();
                 let resume_dir = self.cfg.resume_dir.clone();
+                let files_deleted = Arc::clone(&removed.files_deleted);
                 tokio::spawn(async move {
                     if delete_policy != DeletePolicy::TorrentOnly {
+                        // Seal delete gate inside spawn_blocking so any active disk write for this
+                        // torrent finishes first and queued/future writes skip file creation.
+                        let gate_ref = Arc::clone(&files_deleted);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut g) = gate_ref.write() {
+                                *g = true;
+                            }
+                        })
+                        .await;
+                        disk.invalidate_torrent(&removed.metainfo.info_hash_v1, &resolved_paths);
                         for path in &resolved_paths {
                             let _ = storage.delete_with_policy(path, delete_policy, false).await;
                         }
@@ -1880,5 +1904,90 @@ mod tests {
             stopped_count, 1,
             "expected exactly 1 stopped announce, got {events:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn telemetry_snapshot_never_observes_downloaded_mismatch_during_concurrent_commits() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let num_pieces = 64usize;
+        let piece_len = 16_384usize;
+        let mut pieces_blob = Vec::with_capacity(num_pieces * 20);
+        for i in 0..num_pieces {
+            pieces_blob.extend_from_slice(&Sha1::digest([i as u8; 16_384]));
+        }
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"snap-race.bin".to_vec()),
+        );
+        info.insert(
+            b"length".to_vec(),
+            BencodeValue::Int((num_pieces * piece_len) as i64),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_blob));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            download_dir: dl_dir.clone(),
+            resume_dir: dir.path().join("resume"),
+            ..Default::default()
+        };
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(torrent_bytes),
+                save_path: Some(dl_dir),
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+            })
+            .await
+            .unwrap();
+
+        let entry = {
+            let guard = engine.entries.read().await;
+            Arc::clone(guard.get(&added.info_hash).unwrap())
+        };
+
+        let writer = tokio::task::spawn_blocking(move || {
+            for p_idx in 0..num_pieces as u32 {
+                {
+                    let mut pk = entry.picker.lock().unwrap();
+                    pk.commit_verified_piece(p_idx);
+                    let verified_bytes = pk.verified_bytes();
+                    entry
+                        .downloaded_bytes
+                        .store(verified_bytes, Ordering::Release);
+                }
+                if let Ok(mut tr) = entry.tracker.lock() {
+                    tr.record_downloaded(piece_len as u64);
+                }
+            }
+        });
+
+        while !writer.is_finished() {
+            let snap = engine.telemetry_snapshot().await;
+            assert!(
+                snap.compliance_audit.downloaded_matches_verified_only,
+                "snapshot tear observed: {:?}",
+                snap.compliance_audit.violations
+            );
+            tokio::task::yield_now().await;
+        }
+        writer.await.unwrap();
+        let final_snap = engine.telemetry_snapshot().await;
+        assert!(final_snap.compliance_audit.overall_compliant);
+        assert!(final_snap.compliance_audit.violations.is_empty());
     }
 }

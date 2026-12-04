@@ -737,12 +737,35 @@ impl DiskIoEngine {
 
     pub async fn write_verified_piece_pooled(
         &self,
-        _info_hash: [u8; 20],
+        info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
         buf_pool: Option<Arc<PieceBufferPool>>,
     ) -> Result<()> {
+        self.write_verified_piece_guarded(info_hash, map, piece, data, buf_pool, None)
+            .await
+    }
+
+    pub async fn write_verified_piece_guarded(
+        &self,
+        _info_hash: [u8; 20],
+        map: Arc<PieceMap>,
+        piece: u32,
+        data: Vec<u8>,
+        buf_pool: Option<Arc<PieceBufferPool>>,
+        delete_gate: Option<Arc<std::sync::RwLock<bool>>>,
+    ) -> Result<()> {
+        if delete_gate
+            .as_ref()
+            .and_then(|g| g.read().ok())
+            .is_some_and(|v| *v)
+        {
+            if let Some(bp) = buf_pool {
+                bp.release(data);
+            }
+            return Ok(());
+        }
         let expected_len = map
             .piece_size(piece)
             .ok_or_else(|| MonarrError::Storage(format!("invalid piece index {piece}")))?;
@@ -781,6 +804,17 @@ impl DiskIoEngine {
             });
         }
 
+        if delete_gate
+            .as_ref()
+            .and_then(|g| g.read().ok())
+            .is_some_and(|v| *v)
+        {
+            if let Some(bp) = buf_pool {
+                bp.release(data);
+            }
+            return Ok(());
+        }
+
         let _worker_permit = self
             .write_worker_sem
             .clone()
@@ -788,9 +822,28 @@ impl DiskIoEngine {
             .await
             .map_err(|e| MonarrError::Internal(format!("write worker semaphore closed: {e}")))?;
 
+        if delete_gate
+            .as_ref()
+            .and_then(|g| g.read().ok())
+            .is_some_and(|v| *v)
+        {
+            if let Some(bp) = buf_pool {
+                bp.release(data);
+            }
+            return Ok(());
+        }
+
         let pool = Arc::clone(&self.pool);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let del_read = delete_gate.as_ref().and_then(|g| g.read().ok());
+            if del_read.as_deref().copied() == Some(true) {
+                drop(del_read);
+                if let Some(bp) = buf_pool {
+                    bp.release(data);
+                }
+                return Ok(());
+            }
             let res = (|| -> Result<()> {
                 let global_offset = (piece as u64) * map.piece_length;
                 let slices = map.map_range(global_offset, data.len())?;
@@ -803,6 +856,7 @@ impl DiskIoEngine {
                 }
                 Ok(())
             })();
+            drop(del_read);
             if let Some(bp) = buf_pool {
                 bp.release(data);
             }
@@ -1116,5 +1170,31 @@ mod tests {
             std::fs::read(dir.path().join("Test.Release/extras/sub.srt")).unwrap(),
             &data[131_072..]
         );
+    }
+
+    #[tokio::test]
+    async fn write_verified_piece_guarded_skips_disk_when_delete_gate_set() {
+        let dir = tempdir().unwrap();
+        let data: Vec<u8> = (0..262_144usize).map(|i| (i % 241) as u8).collect();
+        let meta = make_multifile_metainfo(&data[..131_072], &data[131_072..], 262_144);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(1024 * 1024);
+        let pool = Arc::new(PieceBufferPool::with_byte_cap(4, 1024 * 1024));
+        let delete_gate = Arc::new(std::sync::RwLock::new(true));
+
+        disk.write_verified_piece_guarded(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            0,
+            data,
+            Some(Arc::clone(&pool)),
+            Some(delete_gate),
+        )
+        .await
+        .unwrap();
+
+        assert!(!dir.path().join("Test.Release/disc1.mkv").exists());
+        assert!(!dir.path().join("Test.Release/extras/sub.srt").exists());
+        assert_eq!(pool.len(), 1);
     }
 }

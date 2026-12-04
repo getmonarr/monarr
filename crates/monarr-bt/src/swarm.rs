@@ -341,6 +341,7 @@ pub struct TorrentRuntimeEntry {
     pub last_dead_sweep_at: Mutex<Option<Instant>>,
     pub dial_notify: Arc<Notify>,
     pub piece_buf_pool: Arc<PieceBufferPool>,
+    pub files_deleted: Arc<std::sync::RwLock<bool>>,
     pub lifecycle_epoch: AtomicU64,
     pub announce_lock: Arc<tokio::sync::Mutex<()>>,
     pub pending_stop_cancel: Mutex<Option<CancellationToken>>,
@@ -401,7 +402,8 @@ impl TorrentRuntimeEntry {
             last_hillclimb_at: Mutex::new(None),
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
-            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(16, 4 * 1024 * 1024)),
+            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(8, 2 * 1024 * 1024)),
+            files_deleted: Arc::new(std::sync::RwLock::new(false)),
             lifecycle_epoch: AtomicU64::new(0),
             announce_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_stop_cancel: Mutex::new(None),
@@ -3087,12 +3089,13 @@ impl SwarmCoordinator {
                                     let _permit = permit;
                                     let res = coord
                                         .disk
-                                        .write_verified_piece_pooled(
+                                        .write_verified_piece_guarded(
                                             ent.metainfo.info_hash_v1,
                                             Arc::clone(&ent.piece_map),
                                             p_idx,
                                             data,
                                             Some(Arc::clone(&ent.piece_buf_pool)),
+                                            Some(Arc::clone(&ent.files_deleted)),
                                         )
                                         .await;
                                     drop(_permit);
@@ -3171,16 +3174,17 @@ impl SwarmCoordinator {
                     }
                     return;
                 }
-                let (verified_bytes, now_complete) = {
+                let now_complete = {
                     let Ok(mut pk) = entry.picker.lock() else {
                         return;
                     };
                     pk.commit_verified_piece(p_idx);
-                    (pk.verified_bytes(), pk.is_complete())
+                    let verified_bytes = pk.verified_bytes();
+                    entry
+                        .downloaded_bytes
+                        .store(verified_bytes, Ordering::Release);
+                    pk.is_complete()
                 };
-                entry
-                    .downloaded_bytes
-                    .store(verified_bytes, Ordering::Relaxed);
                 if let Ok(mut tr) = entry.tracker.lock() {
                     tr.record_downloaded(piece_bytes);
                 }
@@ -3211,7 +3215,14 @@ impl SwarmCoordinator {
                         }
                         let resume_dir = self.cfg.resume_dir.clone();
                         let snapshot = entry.to_compact_state();
+                        let del_gate = Arc::clone(&entry.files_deleted);
                         tokio::task::spawn_blocking(move || {
+                            let Ok(g) = del_gate.read() else {
+                                return;
+                            };
+                            if *g {
+                                return;
+                            }
                             let _ = save_compact_state(&resume_dir, &snapshot);
                         });
                     }
