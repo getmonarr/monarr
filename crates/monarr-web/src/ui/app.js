@@ -416,16 +416,64 @@
   const num = Number(n ?? 0);
   return Number.isFinite(num) ? num.toLocaleString() : '0';
  }
- function stripHtmlTags(raw) {
+ function cleanMarkupText(raw) {
   if (raw == null) return '';
-  const s = String(raw);
-  if (!/[<&]/.test(s)) return s;
-  try {
-   const doc = new DOMParser().parseFromString(s, 'text/html');
-   const txt = (doc && doc.body && doc.body.textContent) || '';
-   if (txt) return txt.replace(/\s+/g, ' ').trim();
-  } catch (_) {}
-  return s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  let s = String(raw);
+  for (let pass = 0; pass < 2; pass++) {
+   if (/<[^>]*>/.test(s)) {
+    s = s.replace(/<[^>]*>/g, ' ');
+   }
+   if (/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/i.test(s)) {
+    try {
+     const doc = new DOMParser().parseFromString(s, 'text/html');
+     const decoded = doc && doc.body && doc.body.textContent;
+     if (decoded != null && decoded !== s) {
+      s = decoded;
+      continue;
+     }
+    } catch (_) {}
+   }
+   break;
+  }
+  if (/<[^>]*>/.test(s)) {
+   s = s.replace(/<[^>]*>/g, ' ');
+  }
+  // Strip malformed tag fragments when upstream already stripped '<' and '>'
+  s = s
+   .replace(/\/font\b/gi, ' ')
+   .replace(/\/(?:b|i|u|span|strong|em)\b/g, ' ')
+   .replace(/\bb?font(?:\s+(?:color|size|face)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))+\s*/gi, ' ')
+   .replace(/\bbfont\b\s*/gi, ' ');
+  return s.replace(/\s+/g, ' ').trim();
+ }
+ function stripHtmlTags(raw) {
+  return cleanMarkupText(raw);
+ }
+ function cleanTitleDisplay(rawTitle) {
+  let t = cleanMarkupText(rawTitle || '');
+  t = t.replace(/(\(\d{4}\))(?:\s*\1)+\s*$/g, '$1').trim();
+  return t;
+ }
+ function formatTitleWithYear(rawTitle, year) {
+  const t = cleanTitleDisplay(rawTitle || '');
+  const y = year != null && String(year).trim() !== '' ? String(year).trim() : '';
+  if (!t) return y ? `(${y})` : '';
+  if (!y || /\(\d{4}\)\s*$/.test(t)) return t;
+  return `${t} (${y})`;
+ }
+ function stripInlineCodeTicks(str) {
+  if (str == null) return '';
+  return String(str).replace(/`([^`]+)`/g, '$1');
+ }
+ function syncLayoutMetrics() {
+  const root = document.documentElement;
+  if (!root) return;
+  const hdr = document.querySelector('.arr-header');
+  const nag = document.getElementById('tv-nag-banner');
+  const topH = hdr ? Math.max(48, Math.round(hdr.getBoundingClientRect().height || 54)) : 54;
+  const nagH = (nag && !nag.classList.contains('hidden')) ? Math.max(0, Math.round(nag.getBoundingClientRect().height || 0)) : 0;
+  root.style.setProperty('--topbar-h', `${topH}px`);
+  root.style.setProperty('--nag-h', `${nagH}px`);
  }
  function isMachineIdLike(val) {
   return /^[a-f0-9]{32,48}$/i.test(String(val || '').trim());
@@ -824,7 +872,9 @@
   state.unlocked = false;
   closeAllModals();
   document.getElementById('app-shell').classList.add('hidden');
-  document.getElementById('auth-gate').classList.remove('hidden');
+  const gate = document.getElementById('auth-gate');
+  gate.classList.remove('hidden');
+  gate.removeAttribute('aria-hidden');
   const errEl = document.getElementById('gate-error');
   if (errMsg) {
    errEl.textContent = errMsg;
@@ -836,10 +886,13 @@
  }
  function showApp() {
   state.unlocked = true;
-  document.getElementById('auth-gate').classList.add('hidden');
+  const gate = document.getElementById('auth-gate');
+  gate.classList.add('hidden');
+  gate.setAttribute('aria-hidden', 'true');
   document.getElementById('app-shell').classList.remove('hidden');
   const lockBtn = document.getElementById('lock-btn');
   if (lockBtn) lockBtn.classList.toggle('hidden', !getStoredToken());
+  syncLayoutMetrics();
  }
  async function attemptUnlock(token, remember) {
   await withBusyButton('gate-unlock-btn', 'Unlocking...', async () => {
@@ -850,9 +903,13 @@
     applyStatusHeader(status);
     showApp();
     connectWs();
-    const h = String(window.location.hash || '').replace(/^#/, '');
+    const h = String(window.location.hash || '').replace(/^#\/?/, '').trim();
     if (h) routeFromHash(h, status);
-    else loadOverview({ initialStatus: status, syncBadges: true });
+    else {
+     loadOverview({ initialStatus: status, syncBadges: true });
+     syncNavTree(true);
+    }
+    syncLayoutMetrics();
     refreshTvNagBanner();
    } catch (e) {
     setStoredToken('', false);
@@ -1089,7 +1146,9 @@
   const cb = document.getElementById('client-badges');
   if (!cb) return;
   const items = (clients || []).map(c => {
-   const lbl = `${c.client_name || c.backend} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
+   const rawName = String(c.client_name || c.backend || '').trim();
+   const shortName = /^qbittorrent$/i.test(rawName) ? 'qBit' : rawName;
+   const lbl = `${shortName} ${c.app_version || ''}${c.read_only ? ' (RO)' : ''}`.trim();
    const b = String(c.backend || '').trim().toLowerCase();
    const bkey = b === 'monarr_bt' || b === 'monarr-bt' || b === 'native_bt' || b === 'native-bt'
     ? 'native_bt'
@@ -1325,9 +1384,9 @@
   }
   return TAB_GROUPS[state.activeTab] || null;
  }
- function syncNavTree() {
+ function syncNavTree(forceExpandOwner = false) {
   const ownerGroup = activeNavGroup();
-  if (ownerGroup && state._lastNavGroup !== ownerGroup) {
+  if (ownerGroup && (forceExpandOwner || state._lastNavGroup !== ownerGroup)) {
    state.navExpanded[ownerGroup] = true;
    state._lastNavGroup = ownerGroup;
   }
@@ -1403,9 +1462,10 @@
   } catch (_) {}
  }
  function routeFromHash(rawHash, initialStatus = null) {
-  const h = String(rawHash || '').replace(/^#/, '').trim();
+  const h = String(rawHash || '').replace(/^#\/?/, '').replace(/\/+$/, '').trim().toLowerCase();
   if (!h) {
-   window.showTab('overview');
+   window.showTab('overview', { initialStatus });
+   syncNavTree(true);
    return;
   }
   state._inPopstate = true;
@@ -1428,6 +1488,7 @@
   } finally {
    state._inPopstate = false;
   }
+  syncNavTree(true);
  }
  window.showWantedSub = (sub) => {
   if (!WANTED_SUB_TITLES[sub]) sub = 'missing';
@@ -1520,8 +1581,9 @@
   }
   const target = document.getElementById('tab-' + tab);
   if (target) target.classList.remove('hidden');
-  syncNavTree();
+  syncNavTree(true);
   attachHelpBubbles();
+  syncLayoutMetrics();
   const title = tab === 'wanted'
    ? (WANTED_SUB_TITLES[state.wanted.sub] || TAB_TITLES.wanted)
    : (resolvedSystemSub === 'vault' ? 'Secrets Vault' : (TAB_TITLES[tab] || tab));
@@ -2917,13 +2979,15 @@
   }
  }
  function buildPosterMedia(title, year, eyebrow, monitored, posterUrl, seedText, cls = 'media-poster', watchedCount = 0) {
+  const cleanTitle = cleanTitleDisplay(title);
+  const cleanEyebrow = cleanMarkupText(eyebrow);
   const box = el('div', { class: cls, style: `background:${bannerGradient(seedText)};` });
   const safeUrl = safePosterUrl(posterUrl);
   if (safeUrl) {
    const img = el('img', {
     class: 'media-poster-img',
     src: safeUrl,
-    alt: title || 'Poster',
+    alt: cleanTitle || 'Poster',
     loading: 'lazy',
     onerror: () => img.remove(),
    });
@@ -2942,12 +3006,12 @@
    );
    box.appendChild(
     el('div', {},
-     eyebrow ? el('div', { class: 'media-poster-eyebrow', text: eyebrow }) : null,
-     el('div', { class: 'media-poster-title', text: title })
+     cleanEyebrow ? el('div', { class: 'media-poster-eyebrow', text: cleanEyebrow }) : null,
+     el('div', { class: 'media-poster-title', text: cleanTitle })
     )
    );
   } else {
-   box.appendChild(el('span', { text: title || '-' }));
+   box.appendChild(el('span', { text: cleanTitle || '-' }));
   }
   return box;
  }
@@ -3035,16 +3099,29 @@
   const box = document.getElementById('tv-container');
   const pager = document.getElementById('tv-pager');
   try {
-   const url = `/api/v1/library?kind=tv&offset=${state.tv.offset}&limit=${state.tv.limit}` +
+   const needFullSet = state.tv.view === 'table' || Boolean(state.tv.monitored);
+   const url = `/api/v1/library?kind=tv` +
+    (needFullSet ? '' : `&offset=${state.tv.offset}&limit=${state.tv.limit}`) +
     (state.tv.q ? '&q=' + encodeURIComponent(state.tv.q) : '');
    const d = await apiJson(url, { abortKey: 'view:tv' });
    let items = d.items || [];
    if (state.tv.monitored === 'true') items = items.filter(i => i.monitored);
    if (state.tv.monitored === 'false') items = items.filter(i => !i.monitored);
-   state.tv.total = d.total ?? items.length;
+   const totalCount = needFullSet ? items.length : (d.total ?? items.length);
+   state.tv.total = totalCount;
+   if (state.tv.offset >= totalCount && totalCount > 0) state.tv.offset = 0;
+   let displayItems = items;
+   if (state.tv.view === 'table') {
+    const sortedAll = sortMediaItems(items, 'tv', state.tv.sortKey || 'title', state.tv.sortDir || 'asc');
+    state.tv.fullItems = items;
+    displayItems = sortedAll.slice(state.tv.offset, state.tv.offset + state.tv.limit);
+   } else if (needFullSet) {
+    state.tv.fullItems = items;
+    displayItems = items.slice(state.tv.offset, state.tv.offset + state.tv.limit);
+   }
    document.getElementById('tv-summary').textContent = `TV Series · ${fmtCount(state.tv.total)} tracked`;
    loadMetadataCoverageBadge('tv');
-   if (items.length === 0) {
+   if (displayItems.length === 0) {
     const hasFilter = Boolean(state.tv.q || state.tv.monitored);
     box.replaceChildren(
      el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
@@ -3067,16 +3144,16 @@
     );
    } else if (state.tv.view === 'grid') {
     box.replaceChildren(
-     el('div', { class: 'media-grid' }, ...items.map(renderTvCard)),
+     el('div', { class: 'media-grid' }, ...displayItems.map(renderTvCard)),
      renderMediaLegend('tv')
     );
    } else if (state.tv.view === 'overview') {
     box.replaceChildren(
-     renderTvOverview(items),
+     renderTvOverview(displayItems),
      renderMediaLegend('tv')
     );
    } else {
-    box.replaceChildren(renderMediaTable(items, 'tv'));
+    box.replaceChildren(renderMediaTable(displayItems, 'tv', items));
    }
    renderPager(pager, state.tv.offset, state.tv.limit, state.tv.total, (off) => {
     state.tv.offset = off;
@@ -3090,14 +3167,17 @@
   const total = m.episode_count ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((have / total) * 100)) : 0;
   const tone = tvStatusTone(item);
-  const eyebrow = [m.network, m.certification].filter(Boolean).join(' · ') || 'TV Series';
+  const title = cleanTitleDisplay(item.title);
+  const network = cleanMarkupText(m.network);
+  const cert = cleanMarkupText(m.certification);
+  const eyebrow = [network, cert].filter(Boolean).join(' · ') || 'TV Series';
   return makeKeyboardActivatable(el('article', { class: 'media-card', onclick: () => openItemDrawer('tv', item.id) },
-   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
+   buildPosterMedia(title, item.year, eyebrow, item.monitored, m.poster_url, title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: `width:${pct}%;` })
    ),
    el('div', { class: 'media-body' },
-    el('div', { class: 'media-title trunc', text: item.title }),
+    el('div', { class: 'media-title trunc', text: title }),
     el('div', { class: 'media-meta-line' },
      solidPill(`${have} / ${total}`, tone),
      el('span', { class: 'trunc', text: item.quality_profile || 'default' })
@@ -3111,20 +3191,24 @@
    const have = m.episode_file_count ?? 0;
    const total = m.episode_count ?? 0;
    const tone = tvStatusTone(item);
+   const title = cleanTitleDisplay(item.title);
+   const showYear = Boolean(item.year && !/\(\d{4}\)\s*$/.test(title));
+   const network = cleanMarkupText(m.network);
+   const overview = cleanMarkupText(m.overview);
    return makeKeyboardActivatable(el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('tv', item.id) },
-    buildPosterMedia(item.title, item.year, m.network, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
+    buildPosterMedia(title, item.year, network, item.monitored, m.poster_url, title || item.id, 'arr-mini-poster'),
     el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
      el('div', { class: 'row' },
       el('div', { class: 'flex', style: 'min-width:0;' },
        svgIcon(item.monitored ? 'bookmarkOn' : 'bookmarkOff', 14),
-       el('strong', { style: 'font-size:15px;', text: item.title }),
-       item.year ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
+       el('strong', { style: 'font-size:15px;', text: title }),
+       showYear ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
       ),
       solidPill(`${have} / ${total} Episodes`, tone)
      ),
-     m.overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: m.overview }) : null,
+     overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: overview }) : null,
      el('div', { class: 'flex', style: 'margin-top:auto;' },
-      m.network ? pill(m.network, 'muted') : null,
+      network ? pill(network, 'muted') : null,
       pill(item.quality_profile || 'default', 'info'),
       m.series_status ? pill(m.series_status, 'muted') : null,
       pill(fmtBytes(m.size_on_disk), 'muted')
@@ -3288,15 +3372,25 @@
    return;
   }
   try {
-   const url = `/api/v1/library?kind=movie&offset=${state.movies.offset}&limit=${state.movies.limit}` +
+   const isTable = state.movies.view === 'table';
+   const url = `/api/v1/library?kind=movie` +
+    (isTable ? '' : `&offset=${state.movies.offset}&limit=${state.movies.limit}`) +
     (state.movies.q ? '&q=' + encodeURIComponent(state.movies.q) : '') +
     (state.movies.status ? '&availability=' + encodeURIComponent(state.movies.status) : '');
    const d = await apiJson(url, { abortKey: 'view:movies' });
    const items = d.items || [];
-   state.movies.total = d.total ?? items.length;
+   const totalCount = isTable ? items.length : (d.total ?? items.length);
+   state.movies.total = totalCount;
+   if (state.movies.offset >= totalCount && totalCount > 0) state.movies.offset = 0;
+   let displayItems = items;
+   if (isTable) {
+    const sortedAll = sortMediaItems(items, 'movie', state.movies.sortKey || 'title', state.movies.sortDir || 'asc');
+    state.movies.fullItems = items;
+    displayItems = sortedAll.slice(state.movies.offset, state.movies.offset + state.movies.limit);
+   }
    document.getElementById('movies-summary').textContent = `Movies · ${fmtCount(state.movies.total)} tracked films`;
    loadMetadataCoverageBadge('movie');
-   if (items.length === 0) {
+   if (displayItems.length === 0) {
     const hasFilter = Boolean(state.movies.q || state.movies.status);
     box.replaceChildren(
      el('div', { class: 'empty-state view-stack', style: 'gap:10px;align-items:center;' },
@@ -3318,16 +3412,16 @@
     );
    } else if (state.movies.view === 'grid') {
     box.replaceChildren(
-     el('div', { class: 'media-grid' }, ...items.map(renderMovieCard)),
+     el('div', { class: 'media-grid' }, ...displayItems.map(renderMovieCard)),
      renderMediaLegend('movie')
     );
    } else if (state.movies.view === 'overview') {
     box.replaceChildren(
-     renderMovieOverview(items),
+     renderMovieOverview(displayItems),
      renderMediaLegend('movie')
     );
    } else {
-    box.replaceChildren(renderMediaTable(items, 'movie'));
+    box.replaceChildren(renderMediaTable(displayItems, 'movie', items));
    }
    renderPager(pager, state.movies.offset, state.movies.limit, state.movies.total, (off) => {
     state.movies.offset = off;
@@ -3341,14 +3435,17 @@
   const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
   const tone = movieStatusTone(availState);
   const statusText = movieStatusText(item, availState);
-  const eyebrow = m.studio || m.collection_title || 'Movie';
+  const title = cleanTitleDisplay(item.title);
+  const studio = cleanMarkupText(m.studio);
+  const coll = cleanMarkupText(m.collection_title);
+  const eyebrow = studio || coll || 'Movie';
   return makeKeyboardActivatable(el('article', { class: 'media-card', onclick: () => openItemDrawer('movie', item.id) },
-   buildPosterMedia(item.title, item.year, eyebrow, item.monitored, m.poster_url, item.title || item.id, 'media-poster', item.plex?.view_count || 0),
+   buildPosterMedia(title, item.year, eyebrow, item.monitored, m.poster_url, title || item.id, 'media-poster', item.plex?.view_count || 0),
    el('div', { class: 'poster-progress' },
     el('div', { class: `poster-progress-fill ${tone}`, style: 'width:100%;' })
    ),
    el('div', { class: 'media-body' },
-    el('div', { class: 'media-title trunc', text: item.title }),
+    el('div', { class: 'media-title trunc', text: title }),
     el('div', { class: 'media-meta-line' },
      solidPill(statusText, tone),
      el('span', { class: 'trunc', text: item.quality_profile || 'default' })
@@ -3363,22 +3460,27 @@
    const availState = item.availability_state || (onDisk ? 'on_disk' : (item.monitored ? 'missing_released' : 'unmonitored'));
    const tone = movieStatusTone(availState);
    const statusText = movieStatusText(item, availState);
+   const title = cleanTitleDisplay(item.title);
+   const showYear = Boolean(item.year && !/\(\d{4}\)\s*$/.test(title));
+   const studio = cleanMarkupText(m.studio);
+   const overview = cleanMarkupText(m.overview);
+   const coll = cleanMarkupText(m.collection_title);
    return makeKeyboardActivatable(el('article', { class: 'arr-overview-row', onclick: () => openItemDrawer('movie', item.id) },
-    buildPosterMedia(item.title, item.year, m.studio, item.monitored, m.poster_url, item.title || item.id, 'arr-mini-poster'),
+    buildPosterMedia(title, item.year, studio, item.monitored, m.poster_url, title || item.id, 'arr-mini-poster'),
     el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;' },
      el('div', { class: 'row' },
       el('div', { class: 'flex', style: 'min-width:0;' },
        svgIcon(item.monitored ? 'bookmarkOn' : 'bookmarkOff', 14),
-       el('strong', { style: 'font-size:15px;', text: item.title }),
-       item.year ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
+       el('strong', { style: 'font-size:15px;', text: title }),
+       showYear ? el('span', { class: 'small muted', text: `(${item.year})` }) : null
       ),
       solidPill(statusText, tone)
      ),
-     m.overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: m.overview }) : null,
+     overview ? el('div', { class: 'small muted', style: 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;', text: overview }) : null,
      el('div', { class: 'flex', style: 'margin-top:auto;' },
-      m.studio ? pill(m.studio, 'muted') : null,
+      studio ? pill(studio, 'muted') : null,
       pill(item.quality_profile || 'default', 'info'),
-      m.collection_title ? pill(m.collection_title, 'violet') : null,
+      coll ? pill(coll, 'violet') : null,
       pill(fmtBytes(m.size_on_disk), 'muted')
      )
     )
@@ -3392,11 +3494,11 @@
    const mb = b.metadata_json || {};
    let cmp = 0;
    if (sortKey === 'title') {
-    cmp = String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
+    cmp = cleanTitleDisplay(a.title || '').localeCompare(cleanTitleDisplay(b.title || ''), undefined, { sensitivity: 'base' });
    } else if (sortKey === 'network') {
-    const va = kind === 'tv' ? (ma.network || '') : (ma.studio || '');
-    const vb = kind === 'tv' ? (mb.network || '') : (mb.studio || '');
-    cmp = String(va).localeCompare(String(vb), undefined, { sensitivity: 'base' });
+    const va = cleanMarkupText(kind === 'tv' ? (ma.network || '') : (ma.studio || ''));
+    const vb = cleanMarkupText(kind === 'tv' ? (mb.network || '') : (mb.studio || ''));
+    cmp = va.localeCompare(vb, undefined, { sensitivity: 'base' });
    } else if (sortKey === 'profile') {
     cmp = String(a.quality_profile || 'default').localeCompare(String(b.quality_profile || 'default'), undefined, { sensitivity: 'base' });
    } else if (sortKey === 'status') {
@@ -3412,14 +3514,17 @@
    } else if (sortKey === 'size') {
     cmp = Number(ma.size_on_disk || 0) - Number(mb.size_on_disk || 0);
    }
-   return cmp !== 0 ? cmp * mult : String(a.title || '').localeCompare(String(b.title || '')) * mult;
+   return cmp !== 0 ? cmp * mult : cleanTitleDisplay(a.title || '').localeCompare(cleanTitleDisplay(b.title || '')) * mult;
   });
  }
- function renderMediaTable(items, kind) {
+ function renderMediaTable(items, kind, fullDataset = null) {
   const bucket = kind === 'tv' ? state.tv : state.movies;
   const sortKey = bucket.sortKey || 'title';
   const sortDir = bucket.sortDir || 'asc';
-  const sorted = sortMediaItems(items, kind, sortKey, sortDir);
+  const dataset = Array.isArray(fullDataset) ? fullDataset : (Array.isArray(bucket.fullItems) ? bucket.fullItems : items);
+  const pageItems = Array.isArray(fullDataset)
+   ? items
+   : sortMediaItems(dataset, kind, sortKey, sortDir).slice(bucket.offset || 0, (bucket.offset || 0) + (bucket.limit || 48));
   const cols = [
    { key: 'title', label: 'Title' },
    { key: 'network', label: kind === 'tv' ? 'Network' : 'Studio' },
@@ -3433,8 +3538,19 @@
     bucket.sortKey = key;
     bucket.sortDir = key === 'size' || key === 'status' ? 'desc' : 'asc';
    }
+   bucket.offset = 0;
+   const fullSorted = sortMediaItems(dataset, kind, bucket.sortKey, bucket.sortDir);
+   const nextSlice = fullSorted.slice(0, bucket.limit || 48);
    const container = document.getElementById(kind === 'tv' ? 'tv-container' : 'movies-container');
-   if (container) container.replaceChildren(renderMediaTable(items, kind));
+   if (container) container.replaceChildren(renderMediaTable(nextSlice, kind, dataset));
+   const pager = document.getElementById(kind === 'tv' ? 'tv-pager' : 'movies-pager');
+   if (pager) {
+    renderPager(pager, 0, bucket.limit || 48, dataset.length, (off) => {
+     bucket.offset = off;
+     if (kind === 'tv') loadTv();
+     else loadMovies();
+    });
+   }
   };
   return el('div', { class: 'table-wrap' },
    el('table', {},
@@ -3453,9 +3569,12 @@
       );
      })
     )),
-    el('tbody', {}, ...sorted.map(it => {
+    el('tbody', {}, ...pageItems.map(it => {
      const m = it.metadata_json || {};
      const availState = it.availability_state || (it.status === 'available' ? 'on_disk' : (it.monitored ? 'missing_released' : 'unmonitored'));
+     const title = cleanTitleDisplay(it.title);
+     const showYear = Boolean(it.year && !/\(\d{4}\)\s*$/.test(title));
+     const netOrStudio = cleanMarkupText(kind === 'tv' ? m.network : m.studio);
      const statusCell = kind === 'tv'
       ? el('td', {}, solidPill(`${m.episode_file_count ?? 0} / ${m.episode_count ?? 0}`, tvStatusTone(it)))
       : el('td', {},
@@ -3469,10 +3588,10 @@
      return makeKeyboardActivatable(el('tr', { class: 'clickable', onclick: () => openItemDrawer(kind, it.id) },
       el('td', {}, svgIcon(it.monitored ? 'bookmarkOn' : 'bookmarkOff', 14)),
       el('td', {},
-       el('strong', { text: it.title }),
-       it.year ? el('span', { class: 'small muted', text: ` (${it.year})` }) : null
+       el('strong', { text: title }),
+       showYear ? el('span', { class: 'small muted', text: ` (${it.year})` }) : null
       ),
-      el('td', { class: 'small soft', text: (kind === 'tv' ? m.network : m.studio) || '-' }),
+      el('td', { class: 'small soft', text: netOrStudio || '-' }),
       el('td', {}, pill(it.quality_profile || 'default', 'muted')),
       statusCell,
       el('td', { class: 'mono', text: fmtBytes(m.size_on_disk) })
@@ -3521,7 +3640,7 @@
    state.drawer.data = data;
    const item = data.item || {};
    const meta = (kind === 'tv' ? data.series_meta : data.movie_meta) || {};
-   document.getElementById('drawer-title').textContent = `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}`;
+   document.getElementById('drawer-title').textContent = formatTitleWithYear(item.title || itemId, item.year);
    document.getElementById('drawer-subtitle').textContent = [
     kind === 'tv' ? meta.series_type : meta.studio,
     meta.network || meta.collection_title,
@@ -3663,21 +3782,23 @@
    const seasons = data.seasons || [];
    const heroPoster = buildPosterMedia(item.title || itemId, item.year, sm.network, item.monitored, sm.poster_url, item.title || itemId, 'arr-hero-poster');
    const heroFanart = safePosterUrl(sm.fanart_url || item.metadata_json?.fanart_url);
+   const tvNet = cleanMarkupText(sm.network);
+   const tvOverview = cleanMarkupText(sm.overview);
    const hero = el('div', { class: 'arr-hero' + (heroFanart ? ' has-fanart' : ''), style: `background:${bannerGradient(item.title || itemId)};` },
     heroPoster,
     el('div', { style: 'flex:1;min-width:0;' },
      el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;flex-wrap:wrap;' },
-      el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
+      el('h3', { class: 'arr-hero-title', text: formatTitleWithYear(item.title || itemId, item.year) }),
       solidPill(sm.series_status || 'continuing', String(sm.series_status || '').toLowerCase() === 'ended' ? 'ok' : 'info')
      ),
      el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap;' },
-      sm.network ? solidPill(sm.network, 'muted') : null,
+      tvNet ? solidPill(tvNet, 'muted') : null,
       solidPill(item.quality_profile || 'default', 'muted'),
       solidPill(`${st.episode_file_count ?? 0}/${st.episode_count ?? 0} Episodes`, (st.episode_file_count ?? 0) >= (st.episode_count ?? 0) ? 'ok' : 'bad'),
       solidPill(fmtBytes(st.total_size_bytes), 'muted'),
       ...(data.tags || []).map(t => solidPill('#' + t, 'violet'))
      ),
-     sm.overview ? el('p', { class: 'arr-hero-overview', text: sm.overview }) : null,
+     tvOverview ? el('p', { class: 'arr-hero-overview', text: tvOverview }) : null,
      el('div', { class: 'flex', style: 'gap:6px;margin-top:8px;flex-wrap:wrap;' },
       el('button', { type: 'button', class: 'btn sm', onclick: () => window.openArtworkPickerModal(itemId, item.title || itemId) }, 'Change Artwork'),
       el('button', { type: 'button', class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''), onclick: (ev) => withBusyButton(ev.currentTarget, 'Refreshing...', () => window.refreshSingleMetadataFromUi(itemId)) }, 'Refresh Metadata')
@@ -3803,19 +3924,30 @@
   const monChk = el('input', { type: 'checkbox', checked: monDraft, disabled: state.mutationsLocked });
   monChk.addEventListener('change', () => { monDraft = Boolean(monChk.checked); });
   const profOpts = [];
-  const seenProf = new Set();
+  const seenProfIds = new Set();
+  const seenProfNames = new Set();
   for (const p of movieProfiles) {
-   const pid = String(p.id || p.name || '').trim();
-   if (!pid || seenProf.has(pid)) continue;
-   seenProf.add(pid);
-   profOpts.push({ id: pid, label: p.name || pid });
+   const pid = String(p.id ?? p.name ?? '').trim();
+   const label = String(p.name || pid).trim();
+   const normName = label.toLowerCase();
+   if (!pid || seenProfIds.has(pid) || (normName && seenProfNames.has(normName))) continue;
+   seenProfIds.add(pid);
+   if (normName) seenProfNames.add(normName);
+   profOpts.push({ id: pid, label });
   }
-  const curProf = String(item.quality_profile_id || item.quality_profile || 'default');
-  if (curProf && !seenProf.has(curProf)) {
-   profOpts.unshift({ id: curProf, label: item.quality_profile || curProf });
+  const curProfId = String(item.quality_profile_id || item.quality_profile || 'default').trim();
+  const curProfLabel = String(item.quality_profile || curProfId).trim();
+  const curProfNorm = curProfLabel.toLowerCase();
+  if (curProfId && !seenProfIds.has(curProfId) && (!curProfNorm || !seenProfNames.has(curProfNorm))) {
+   profOpts.unshift({ id: curProfId, label: curProfLabel });
   }
+  const hasIdMatch = profOpts.some(p => p.id === curProfId);
   const profSel = el('select', { disabled: state.mutationsLocked, style: 'min-width:170px;' },
-   ...profOpts.map(p => el('option', { value: p.id, selected: p.id === curProf || p.label === item.quality_profile, text: p.label }))
+   ...profOpts.map(p => el('option', {
+    value: p.id,
+    selected: hasIdMatch ? p.id === curProfId : (Boolean(curProfNorm) && p.label.trim().toLowerCase() === curProfNorm),
+    text: p.label,
+   }))
   );
   const stages = [
    { key: 'announced', label: 'Announced', date: null, reached: true },
@@ -3825,21 +3957,24 @@
   ];
   const movieHeroPoster = buildPosterMedia(item.title || itemId, item.year, mm.studio, item.monitored, mm.poster_url, item.title || itemId, 'arr-hero-poster');
   const movieHeroFanart = safePosterUrl(mm.fanart_url || item.metadata_json?.fanart_url);
+  const mvStudio = cleanMarkupText(mm.studio);
+  const mvColl = cleanMarkupText(mm.collection_title);
+  const mvOverview = cleanMarkupText(mm.overview);
   const movieHero = el('div', { class: 'arr-hero' + (movieHeroFanart ? ' has-fanart' : ''), style: `background:${bannerGradient(item.title || itemId)};` },
    movieHeroPoster,
    el('div', { style: 'flex:1;min-width:0;' },
     el('div', { class: 'flex', style: 'gap:8px;margin-bottom:8px;flex-wrap:wrap;' },
-     el('h3', { class: 'arr-hero-title', text: `${item.title || itemId}${item.year ? ' (' + item.year + ')' : ''}` }),
+     el('h3', { class: 'arr-hero-title', text: formatTitleWithYear(item.title || itemId, item.year) }),
      solidPill(data.available_now ? 'Availability Met' : 'Waiting Window', data.available_now ? 'ok' : 'warn')
     ),
     el('div', { class: 'flex', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap;' },
-     mm.studio ? solidPill(mm.studio, 'muted') : null,
+     mvStudio ? solidPill(mvStudio, 'muted') : null,
      solidPill(item.quality_profile || 'default', 'muted'),
      solidPill('MinAvail: ' + (mm.minimum_availability || 'released'), 'info'),
-     mm.collection_title ? solidPill(mm.collection_title, 'violet') : null,
+     mvColl ? solidPill(mvColl, 'violet') : null,
      ...(data.tags || []).map(t => solidPill('#' + t, 'muted'))
     ),
-    mm.overview ? el('p', { class: 'arr-hero-overview', text: mm.overview }) : null,
+    mvOverview ? el('p', { class: 'arr-hero-overview', text: mvOverview }) : null,
     el('div', { class: 'flex', style: 'gap:6px;margin-top:8px;flex-wrap:wrap;' },
      el('button', { class: 'btn sm', onclick: () => window.openArtworkPickerModal(itemId, item.title || itemId) }, 'Change Artwork'),
      el('button', { class: 'btn sm' + (state.mutationsLocked ? ' btn-locked' : ''), onclick: () => window.refreshSingleMetadataFromUi(itemId) }, 'Refresh Metadata')
@@ -4128,16 +4263,16 @@
    tone = 'bad';
    rail = 'cal-rail-missing';
   }
-  const primaryTitle = stripHtmlTags(kind === 'tv'
-   ? (item.series_title || item.title || 'Untitled Series')
-   : `${item.title || 'Untitled Film'}${item.year ? ' (' + item.year + ')' : ''}`);
+  const primaryTitle = kind === 'tv'
+   ? cleanTitleDisplay(item.series_title || item.title || 'Untitled Series')
+   : formatTitleWithYear(item.title || 'Untitled Film', item.year);
   const rawSecondary = kind === 'tv'
    ? (item.series_title && item.title && item.title !== item.series_title ? item.title : '')
-   : [badgeText, item.certification].filter(Boolean).join(' · ');
-  const secondaryTitle = stripHtmlTags(rawSecondary);
+   : [badgeText, cleanMarkupText(item.certification)].filter(Boolean).join(' · ');
+  const secondaryTitle = cleanMarkupText(rawSecondary);
   const airTimeLocal = extractAirTimeLocal(item);
   const metaParts = [
-   stripHtmlTags(item.network || item.studio || ''),
+   cleanMarkupText(item.network || item.studio || item.distributor || ''),
    airTimeLocal,
    item.runtime ? `${item.runtime}m` : null,
    item.quality_profile,
@@ -5925,7 +6060,7 @@
      el('div', { class: 'cal-card-title', text: meta.primaryTitle }),
      meta.secondaryTitle ? el('div', { class: 'cal-card-sub', text: meta.secondaryTitle }) : null,
      renderCalendarFlags(meta, 3),
-     opts.showOverview && raw.overview ? el('div', { class: 'small muted', text: stripHtmlTags(raw.overview) }) : null,
+     opts.showOverview && raw.overview ? el('div', { class: 'small muted', text: cleanMarkupText(raw.overview) }) : null,
      breakdown ? el('div', { class: 'cal-heat-breakdown', text: breakdown }) : null
     ),
     pill(meta.label, meta.tone)
@@ -6478,7 +6613,7 @@
   return el('div', {
    class: 'horizon-backdrop-fallback',
    style: `background:${bannerGradient(card.title || card.title_id || 'horizon')};`,
-   text: card.network || (card.kind === 'movie' ? 'Movie' : 'TV Series'),
+   text: cleanMarkupText(card.network || card.studio || card.distributor) || (card.kind === 'movie' ? 'Movie' : 'TV Series'),
   });
  }
  function renderHorizonCard(card) {
@@ -6525,8 +6660,8 @@
    rightBadges.appendChild(pill(`${Number(card.popularity_users).toLocaleString()} users`, 'warn'));
   }
   backdropEl.appendChild(el('div', { class: 'horizon-badges-top' }, leftBadges, rightBadges));
-  const titleLine = stripHtmlTags(`${card.title || 'Untitled'}${card.year ? ' (' + card.year + ')' : ''}`);
-  const subLine = stripHtmlTags([card.network, card.genre, card.show_type].filter(Boolean).join(' // '));
+  const titleLine = formatTitleWithYear(card.title || 'Untitled', card.year);
+  const subLine = cleanMarkupText([card.network || card.studio || card.distributor, card.genre, card.show_type].filter(Boolean).join(' // '));
   backdropEl.appendChild(
    el('div', { class: 'horizon-backdrop-overlay' },
     el('strong', { style: 'color:#fff;font-size:14.5px;line-height:1.25;', text: titleLine }),
@@ -6536,7 +6671,7 @@
   const epTag = card.kind === 'tv' && card.season != null && card.episode != null
    ? `S${String(card.season).padStart(2, '0')}E${String(card.episode).padStart(2, '0')}`
    : null;
-  const schedText = stripHtmlTags(card.air_schedule
+  const schedText = cleanMarkupText(card.air_schedule
    || (card.release_time_utc
     ? `${fmtDate(card.release_time_utc)}${epTag ? ' \u2022 ' + epTag : ''}${card.episode_title ? ' \u2014 ' + card.episode_title : ''}`
     : 'Schedule TBA'));
@@ -6553,7 +6688,7 @@
   if (card.primary_source) {
    chips.appendChild(pill(`${card.primary_source} (${card.source_count || 1}x)`, (card.confidence || 0) >= 0.85 ? 'ok' : 'warn'));
   }
-  const cleanOverview = stripHtmlTags(card.overview || '');
+  const cleanOverview = cleanMarkupText(card.overview || '');
   const synEl = cleanOverview
    ? el('div', {
      class: 'horizon-syn',
@@ -6732,7 +6867,7 @@
        el('div', { class: 'row', style: 'padding:6px 8px;background:var(--panel);border-radius:6px;' },
         el('div', { class: 'flex', style: 'gap:8px;' },
          pill(cand.kind, 'muted'),
-         el('span', { text: `${cand.title}${cand.year ? ' (' + cand.year + ')' : ''}` }),
+         el('span', { text: formatTitleWithYear(cand.title, cand.year) }),
          el('span', { class: 'mono small muted', text: cand.id })
         ),
         cand.id !== c.title_id ? el('button', {
@@ -6922,8 +7057,8 @@
        )),
        el('tbody', {}, ...items.map(it => {
         const ttl = it.kind === 'tv'
-         ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
-         : `${it.title || '-'} (${it.year || '-'})`;
+         ? `${cleanTitleDisplay(it.series_title || '-')} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${cleanMarkupText(it.episode_title || it.title || '')}`
+         : formatTitleWithYear(it.title || '-', it.year);
         const relIso = it.air_date || it.release_date || it.in_cinemas;
         const relDateStr = fmtDate(relIso);
         const relCountdown = fmtRelative(relIso);
@@ -6966,16 +7101,18 @@
        )),
        el('tbody', {}, ...items.map(it => {
         const ttl = it.kind === 'tv'
-         ? `${it.series_title || '-'} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${it.episode_title || it.title || ''}`
-         : `${it.title || '-'} (${it.year || '-'})`;
+         ? `${cleanTitleDisplay(it.series_title || '-')} · S${String(it.season ?? 0).padStart(2, '0')}E${String(it.episode ?? 0).padStart(2, '0')} — ${cleanMarkupText(it.episode_title || it.title || '')}`
+         : formatTitleWithYear(it.title || '-', it.year);
         const rawIso = it.air_date || it.air_date_utc || it.release_date;
         const airVal = fmtDate(rawIso);
         const relAge = airVal !== '-' ? `${fmtRelative(rawIso)} · ${airVal}` : (it.status || '-');
-        const statusCell = (sub === 'cutoff' && it.current_quality)
+        const statusCell = sub === 'cutoff'
          ? el('td', {},
            el('div', { class: 'flex' },
-            pill(it.current_quality, 'warn'),
-            el('span', { class: 'mono small muted', text: airVal !== '-' ? airVal : '' })
+            it.current_quality
+             ? pill(it.current_quality, 'warn')
+             : pill('Cutoff unmet (No file)', 'muted'),
+            airVal !== '-' ? el('span', { class: 'mono small muted', text: airVal }) : null
            )
           )
          : el('td', { class: 'mono small muted', text: relAge });
@@ -7494,7 +7631,7 @@
       class: 'clickable',
       onclick: () => t.info_hash && window.openTransferInspector(t.info_hash),
      },
-      el('td', { style: 'max-width:420px;' },
+      el('td', { class: 'name-col' },
        el('div', { class: 'trunc', style: 'font-weight:500;', text: t.name || t.info_hash }),
        el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
         el('span', { class: 'small muted trunc', text: `${t.tracker_domain || t.backend || '-'} · ${(t.info_hash || '').slice(0, 12)}` }),
@@ -7920,6 +8057,23 @@
   } catch (_) {}
  };
  // ---- HNR GUARDIAN ----
+ const GUARDIAN_CLASS_LABELS = {
+  all: 'All',
+  protected_hn_r: 'Protected: HnR',
+  protected_hnr: 'Protected: HnR',
+  protected_hardlink: 'Protected: Hardlink',
+  hardlink_protected: 'Protected: Hardlink',
+  protected_bonus: 'Protected: Bonus',
+  protected_tag: 'Protected: Tag',
+  eligible_prune: 'Eligible Prune',
+  unregistered: 'Unregistered',
+ };
+ function formatGuardianClassLabel(cls) {
+  const raw = String(cls || '').trim();
+  if (!raw) return '-';
+  if (GUARDIAN_CLASS_LABELS[raw]) return GUARDIAN_CLASS_LABELS[raw];
+  return raw.replace(/_/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase());
+ }
  async function loadGuardian() {
   try {
    const [d, stRep] = await Promise.all([
@@ -7970,7 +8124,8 @@
    document.getElementById('guardian-chips').replaceChildren(...chips.map(c =>
     el('button', {
      class: 'chip' + (state.guardian.filter === c ? ' active' : ''),
-     text: c === 'all' ? `All (${state.guardian.entries.length})` : `${c} (${byCls[c]})`,
+     'data-gcls': c,
+     text: c === 'all' ? `All (${state.guardian.entries.length})` : `${formatGuardianClassLabel(c)} (${byCls[c]})`,
      onclick: () => { state.guardian.filter = c; state.guardian.offset = 0; renderGuardianTable(); },
     })
    ));
@@ -7981,7 +8136,7 @@
  window.renderGuardianTable = () => {
   const q = (document.getElementById('guard-search')?.value || '').trim().toLowerCase();
   document.querySelectorAll('#guardian-chips .chip').forEach(c => {
-   c.classList.toggle('active', c.textContent.startsWith(state.guardian.filter === 'all' ? 'All (' : state.guardian.filter + ' ('));
+   c.classList.toggle('active', c.dataset.gcls === state.guardian.filter);
   });
   const filtered = state.guardian.entries.filter(e =>
    (state.guardian.filter === 'all' || e.classification === state.guardian.filter) &&
@@ -8014,7 +8169,7 @@
     return el('tr', {},
      el('td', { style: 'max-width:340px;' }, el('div', { class: 'trunc', text: e.name || e.info_hash })),
      el('td', { class: 'small soft', text: e.tracker_domain || '-' }),
-     el('td', {}, pill(e.classification || '-', clsTone)),
+     el('td', {}, pill(formatGuardianClassLabel(e.classification), clsTone)),
      el('td', { class: 'mono small', text: `${Number(e.seed_time_hours || 0).toFixed(1)}h · r:${Number(e.ratio || 0).toFixed(2)}` }),
      el('td', { class: 'mono', text: `nlink:${e.shared_hardlinks ?? '?'}` }),
      el('td', { class: 'small soft', text: `${e.recommended_action || '-'} — ${e.reason || '-'}` })
@@ -9550,11 +9705,11 @@
    el('div', { class: 'tmdb-stage-head' },
     el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
      el('span', { class: 'tmdb-stage-badge', text: guide.done ? '✓' : '1' }),
-     el('strong', { class: 'small', text: `Where to Get It: ${guide.where}` })
+     el('strong', { class: 'small', text: `Where to Get It: ${stripInlineCodeTicks(guide.where)}` })
     ),
     statusBadgeNode
    ),
-   el('ol', { class: 'tmdb-steps-list' }, ...(guide.steps || []).map(st => el('li', { text: st }))),
+   el('ol', { class: 'tmdb-steps-list' }, ...(guide.steps || []).map(st => el('li', { text: stripInlineCodeTicks(st) }))),
    (guide.links && guide.links.length) || guide.action
     ? el('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap;' },
        ...(guide.links || []).map(lnk => el('a', {
@@ -9572,7 +9727,7 @@
        }) : null
       )
     : null,
-   guide.warning ? el('div', { class: 'tmdb-warn-box', text: guide.warning }) : null
+   guide.warning ? el('div', { class: 'tmdb-warn-box', text: stripInlineCodeTicks(guide.warning) }) : null
   );
 
   const stage2 = (guide.copyValues && guide.copyValues.length)
@@ -9618,7 +9773,7 @@
   }
   if (fmtEl) {
    fmtEl.className = 'small muted';
-   fmtEl.textContent = guide.formatHelp || '';
+   fmtEl.textContent = stripInlineCodeTicks(guide.formatHelp || '');
   }
 
   if (wtBox) {
@@ -9640,7 +9795,7 @@
        ? pill(`Companion ${companionKey}: ${companionEntry.configured ? 'Configured' : 'Needed'}`, companionEntry.configured ? 'ok' : 'warn')
        : pill('Zero-Restart Hot-Wire', 'ok')
      ),
-     el('div', { class: 'small muted', text: guide.wires || '' }),
+     el('div', { class: 'small muted', text: stripInlineCodeTicks(guide.wires || '') }),
      companionEntry
       ? el('div', { class: 'flex', style: 'gap:8px;align-items:center;flex-wrap:wrap;' },
          el('button', {
@@ -9687,7 +9842,7 @@
       ),
       pill('Zero-Restart Hot-Wire', 'ok')
      ),
-     el('div', { class: 'small muted', text: bundle.wires || '' })
+     el('div', { class: 'small muted', text: stripInlineCodeTicks(bundle.wires || '') })
     )
    );
   }
@@ -9725,7 +9880,7 @@
 
   document.getElementById('vault-modal-title').textContent = (allReqDone ? 'Rotate: ' : 'Guided Setup: ') + bundle.title;
   document.getElementById('vault-modal-key').textContent = bundle.fields.map(f => f.key).join(' + ');
-  document.getElementById('vault-modal-hint').textContent = bundle.description || '';
+  document.getElementById('vault-modal-hint').textContent = stripInlineCodeTicks(bundle.description || '');
   document.getElementById('vault-modal-result').textContent = '';
 
   const oauthBox = document.getElementById('vault-modal-oauth-box');
@@ -9817,7 +9972,7 @@
 
   document.getElementById('vault-modal-title').textContent = (entry.configured ? 'Rotate: ' : 'Guided Setup: ') + (entry.label || entry.key);
   document.getElementById('vault-modal-key').textContent = entry.key;
-  document.getElementById('vault-modal-hint').textContent = entry.setup_hint || '';
+  document.getElementById('vault-modal-hint').textContent = stripInlineCodeTicks(entry.setup_hint || '');
   const valEl = document.getElementById('vault-modal-value');
   valEl.value = '';
   document.getElementById('vault-modal-label').value = entry.label || '';
@@ -10563,7 +10718,7 @@
      id: bundle.id,
      group: bundle.group,
      title: bundle.title,
-     description: bundle.description,
+     description: stripInlineCodeTicks(bundle.description || ''),
      bundle,
      fieldEntries,
      configuredAny: anyDone,
@@ -10576,30 +10731,37 @@
    } else {
     consumed.add(entry.key);
     const testable = isVaultKeyTestable(entry);
+    const plexSt = state.plex.status || onbState?.status?.plex || onbState?.plexStatus || null;
+    const plexReady = entry.key === 'plex.token' && Boolean(plexSt?.configured || plexSt?.signed_in || plexSt?.connected);
+    const isConfigured = Boolean(entry.configured) || plexReady;
+    const rawDesc = entry.description || entry.setup_hint || '';
     cards.push({
      kind: 'single',
      id: entry.key,
      group: vaultGroupForKey(entry.key),
      title: entry.label || entry.key,
-     description: entry.description || '',
+     description: stripInlineCodeTicks(rawDesc),
+     setupHint: stripInlineCodeTicks(entry.setup_hint || ''),
      entry,
-     configuredAny: Boolean(entry.configured),
-     ready: Boolean(entry.configured),
+     configuredAny: isConfigured,
+     ready: isConfigured,
      verifyKey: testable ? entry.key : null,
      testable,
      statusTone: (() => {
-      if (entry.key === 'plex.token' && state.plex.status?.configured) {
-       if (state.plex.status?.health?.state === 'connected') return 'ok';
-       if (state.plex.status?.health?.state === 'auth_failed') return 'bad';
+      if (entry.key === 'plex.token' && plexReady) {
+       if (plexSt?.health?.state === 'auth_failed') return 'bad';
+       return 'ok';
       }
       return entry.configured ? 'ok' : 'warn';
      })(),
      statusText: (() => {
-      if (entry.key === 'plex.token' && state.plex.status?.configured) {
-       if (state.plex.status?.health?.state === 'connected') return `Signed In ${entry.hint || ''}`.trim();
-       if (state.plex.status?.health?.state === 'auth_failed') return 'Auth Failed — Re-sign in';
+      if (entry.key === 'plex.token' && plexReady) {
+       if (plexSt?.health?.state === 'auth_failed') return 'Auth Failed — Re-sign in';
+       if (plexSt?.health?.state === 'connected' || plexSt?.signed_in || plexSt?.connected) {
+        return `Signed In ${entry.hint || ''}`.trim();
+       }
       }
-      return entry.configured ? (`Set ${entry.hint || ''}`).trim() : 'Not set';
+      return isConfigured ? (`Set ${entry.hint || ''}`).trim() : 'Not set';
      })(),
     });
    }
@@ -10646,7 +10808,7 @@
   }
 
   if (card.description) {
-   topChildren.push(el('div', { class: 'small muted', text: card.description }));
+   topChildren.push(el('div', { class: 'small muted', text: stripInlineCodeTicks(card.description) }));
   }
 
   if (testRes) {
@@ -10975,13 +11137,21 @@
   }
   if (vaultCard) vaultCard.classList.toggle('section-focus-ring', isVault);
   if (compatCard) compatCard.classList.toggle('section-focus-ring', !isVault);
-  const [cfgRes, secRes, btnRes] = await Promise.allSettled([
+  const [cfgRes, secRes, btnRes, plexRes] = await Promise.allSettled([
    apiJson('/api/v1/config'),
    apiJson('/api/v1/secrets'),
    apiJson('/api/v1/guardian/btn-account'),
+   state.plex.status ? Promise.resolve(state.plex.status) : apiGetDeduped('/api/v1/plex/status'),
   ]);
+  if (plexRes.status === 'fulfilled' && plexRes.value) {
+   state.plex.status = plexRes.value;
+  }
   if (cfgRes.status === 'fulfilled') {
-   document.getElementById('config-out').textContent = JSON.stringify(cfgRes.value, null, 2);
+   document.getElementById('config-out').textContent = JSON.stringify(
+    cfgRes.value,
+    (k, v) => (typeof v === 'number' && !Number.isInteger(v) ? Number(v.toFixed(4)) : v),
+    2
+   );
    renderArrCompatConfig(cfgRes.value, secRes.status === 'fulfilled' ? secRes.value : []);
   }
   if (secRes.status === 'fulfilled') renderVaultSecrets(secRes.value);
@@ -11449,7 +11619,7 @@
    if (c.in_library) addBtn.disabled = true;
    confirmPanel.replaceChildren(
     el('div', { class: 'row' },
-     el('strong', { text: `${c.title}${c.year ? ' (' + c.year + ')' : ''}` }),
+     el('strong', { text: formatTitleWithYear(c.title, c.year) }),
      pill(String(c.provider || '').toUpperCase(), 'info')
     ),
     el('div', { class: 'flex', style: 'gap:8px;align-items:center;' },
@@ -11496,8 +11666,8 @@
       safe ? el('img', { class: 'lookup-thumb', src: safe, alt: c.title || '' }) : el('div', { class: 'lookup-thumb' }),
       el('div', { class: 'lookup-meta' },
        el('div', { class: 'flex', style: 'gap:6px;flex-wrap:wrap;' },
-        el('strong', { text: c.title || '' }),
-        c.year ? el('span', { class: 'small muted', text: `(${c.year})` }) : null,
+        el('strong', { text: cleanTitleDisplay(c.title || '') }),
+        (c.year && !/\(\d{4}\)\s*$/.test(cleanTitleDisplay(c.title || ''))) ? el('span', { class: 'small muted', text: `(${c.year})` }) : null,
         c.network_or_studio ? pill(c.network_or_studio, 'muted') : null,
         c.in_library ? pill('In Library', 'ok') : pill(String(c.provider || '').toUpperCase(), 'info')
        ),
@@ -11598,7 +11768,7 @@
     ]);
     mediaHits = (d.items || []).map(it => ({
      badge: it.kind === 'tv' ? 'TV' : 'Movie',
-     label: `${it.title}${it.year ? ' (' + it.year + ')' : ''}`,
+     label: formatTitleWithYear(it.title, it.year),
      run: () => openItemDrawer(it.kind === 'tv' ? 'tv' : 'movie', it.id),
     }));
     const ytHits = (ytD?.items || []).map(ch => ({
@@ -11758,6 +11928,7 @@
  window.dismissTvBannerSession = () => {
   try { sessionStorage.setItem(TV_BANNER_DISMISS_KEY, '1'); } catch (_) {}
   document.getElementById('tv-nag-banner')?.classList.add('hidden');
+  syncLayoutMetrics();
  };
  async function refreshTvNagBanner() {
   try {
@@ -11775,6 +11946,7 @@
    try { dismissed = sessionStorage.getItem(TV_BANNER_DISMISS_KEY) === '1'; } catch (_) {}
    if (alerts.length === 0 || dismissed) {
     banner.classList.add('hidden');
+    syncLayoutMetrics();
     return;
    }
    const head = alerts[0];
@@ -11790,6 +11962,7 @@
     if (validPr) prLink.href = head.action_url;
    }
    banner.classList.remove('hidden');
+   syncLayoutMetrics();
   } catch (_) {}
  }
  function renderHelpStatic(meta) {
@@ -14541,6 +14714,7 @@
   }
  });
  window.addEventListener('resize', () => {
+  syncLayoutMetrics();
   const pop = document.getElementById('modules-popover');
   if (pop && !pop.classList.contains('hidden')) positionModulesPopover();
  });
@@ -14636,9 +14810,13 @@
     applyStatusHeader(s);
     showApp();
     connectWs();
-    const h = String(window.location.hash || '').replace(/^#/, '');
+    const h = String(window.location.hash || '').replace(/^#\/?/, '').trim();
     if (h) routeFromHash(h, s);
-    else loadOverview({ initialStatus: s, syncBadges: true });
+    else {
+     loadOverview({ initialStatus: s, syncBadges: true });
+     syncNavTree(true);
+    }
+    syncLayoutMetrics();
     refreshTvNagBanner();
     setInterval(refreshTvNagBanner, 30000);
     return;
@@ -15163,8 +15341,10 @@
     )),
     el('tbody', {}, ...rows.slice(0, 100).map(r => {
      const scanPath = r.scan_path || r.file_path || '';
+     const rTitle = cleanTitleDisplay(r.title || '-');
+     const rShowYear = Boolean(r.year && !/\(\d{4}\)\s*$/.test(rTitle));
      return el('tr', {},
-      el('td', {}, el('strong', { text: r.title || '-' }), r.year ? el('span', { class: 'small muted', text: ` (${r.year})` }) : null),
+      el('td', {}, el('strong', { text: rTitle }), rShowYear ? el('span', { class: 'small muted', text: ` (${r.year})` }) : null),
       el('td', { class: 'mono small trunc', text: r.reason || scanPath || '-' }),
       el('td', {}, scanPath ? el('button', { type: 'button', class: 'btn sm', onclick: (ev) => withBusyButton(ev.currentTarget, 'Scanning...', () => scanPlexFolder(scanPath, r.section_key || null)), text: 'Scan Folder' }) : el('span', { class: 'muted', text: '-' }))
      );
