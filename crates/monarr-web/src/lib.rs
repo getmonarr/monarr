@@ -1,4 +1,5 @@
 pub mod arr_compat;
+mod assets;
 pub mod auth;
 pub mod globe;
 pub mod parity_routes;
@@ -37,10 +38,14 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+#[cfg(test)]
 const UI_INDEX_HTML: &str = include_str!("ui/index.html");
+#[cfg(test)]
 const UI_APP_CSS: &str = include_str!("ui/app.css");
+#[cfg(test)]
 const UI_APP_JS: &str = include_str!("ui/app.js");
 
+#[cfg(test)]
 static RENDERED_DASHBOARD_HTML: LazyLock<String> = LazyLock::new(|| {
     UI_INDEX_HTML
         .replace("/*__MONARR_CSS__*/", UI_APP_CSS)
@@ -2178,6 +2183,29 @@ fn transfer_state_str(s: TransferState) -> &'static str {
     }
 }
 
+const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return resp;
+    }
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(CONTENT_SECURITY_POLICY_VALUE));
+    resp
+}
+
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
     let web_tel = Arc::new(WebTelemetryState::with_runtime(
         state.events.clone(),
@@ -2714,6 +2742,7 @@ fn build_router_with_telemetry(
             tel_state,
             web_telemetry_middleware,
         ))
+        .layer(middleware::from_fn(security_headers_middleware))
 }
 
 async fn api_web_telemetry(
@@ -2834,15 +2863,17 @@ async fn favicon_svg() -> Response {
         .into_response()
 }
 
-async fn index_html(State(st): State<WebAppState>) -> impl IntoResponse {
+async fn index_html(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !st.cfg.enable_ui {
         return (StatusCode::NOT_FOUND, Html("UI disabled".to_string())).into_response();
     }
-    (
-        [(header::CACHE_CONTROL, "no-cache")],
-        Html(RENDERED_DASHBOARD_HTML.as_str()),
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::DASHBOARD_HTML_GZ,
+        "text/html; charset=utf-8",
+        assets::DASHBOARD_HTML_ETAG,
+        "no-cache",
     )
-        .into_response()
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -15577,6 +15608,115 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn precompressed_assets_and_security_headers_work() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                enable_ui: true,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // 1. /healthz sets strict security headers.
+        let hz = app
+            .clone()
+            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+        assert_eq!(
+            hz.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            hz.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            hz.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let csp = hz
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+
+        // 2. Dashboard / serves pre-compressed gzip when Accept-Encoding: gzip, plus ETag + security headers.
+        let gz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::ACCEPT_ENCODING, "gzip, deflate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag = gz_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, assets::DASHBOARD_HTML_ETAG);
+
+        // 3. If-None-Match returns 304 Not Modified with empty body.
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Identity fallback without Accept-Encoding decodes cleanly.
+        let plain_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/globe.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = axum::body::to_bytes(plain_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), globe::UI_GLOBE_JS.as_bytes());
     }
 }
 

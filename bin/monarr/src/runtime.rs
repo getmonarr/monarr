@@ -10562,7 +10562,7 @@ impl ControlPlane for MonarrRuntime {
                 "provide 'torrent_base64' or 'info_hash'".into(),
             ));
         };
-        let meta = monarr_bt::metainfo::TorrentMetainfo::from_bytes(&raw_bytes)?;
+        let meta = monarr_crossseed::TorrentMetainfo::from_bytes(&raw_bytes)?;
         let plan = self
             .crossseed
             .evaluate_season_pack_migration(&meta, dry_run)

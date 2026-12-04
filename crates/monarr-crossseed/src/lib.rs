@@ -4,6 +4,8 @@ pub mod season_pack;
 pub mod store;
 pub mod webhook;
 
+pub use monarr_bt::metainfo::TorrentMetainfo;
+
 pub use matcher::{
     build_partial_file_priorities, diagnose_link_safety, link_matched_files, match_torrent_files,
     resolve_crossseed_category, should_fetch_candidate, verify_partial_pieces,
@@ -37,7 +39,7 @@ pub use webhook::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use monarr_bt::merkle::compute_piece_merkle_root;
-use monarr_bt::metainfo::{TorrentMetainfo, TorrentVersion};
+use monarr_bt::metainfo::TorrentVersion;
 use monarr_clients::{is_strict_whitelist_tracker_domain, TransferRouter};
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
