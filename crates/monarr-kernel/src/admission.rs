@@ -21,6 +21,8 @@ pub enum AdmissionKind {
     DiskProbe,
     Argon2Kdf,
     PolicySync,
+    InodeWalk,
+    DbMaintenance,
 }
 
 impl AdmissionKind {
@@ -32,7 +34,9 @@ impl AdmissionKind {
             | Self::ImageDecode
             | Self::DiskProbe
             | Self::Argon2Kdf
-            | Self::PolicySync => AdmissionTier::Medium,
+            | Self::PolicySync
+            | Self::InodeWalk
+            | Self::DbMaintenance => AdmissionTier::Medium,
         }
     }
 }
@@ -47,6 +51,8 @@ pub struct AdmissionSnapshot {
     pub image_decode_available: usize,
     pub subtitle_transcode_available: usize,
     pub disk_probe_available: usize,
+    pub inode_walk_available: usize,
+    pub db_maintenance_available: usize,
 }
 
 #[derive(Debug)]
@@ -72,6 +78,8 @@ struct SharedAdmissionInner {
     image_decode: Arc<Semaphore>,
     subtitle_transcode: Arc<Semaphore>,
     disk_probe: Arc<Semaphore>,
+    inode_walk: Arc<Semaphore>,
+    db_maintenance: Arc<Semaphore>,
 }
 
 impl SharedAdmissionController {
@@ -88,6 +96,8 @@ impl SharedAdmissionController {
                 image_decode: Arc::new(Semaphore::new(medium_permits)),
                 subtitle_transcode: Arc::new(Semaphore::new(1)),
                 disk_probe: Arc::new(Semaphore::new(2)),
+                inode_walk: Arc::new(Semaphore::new(1)),
+                db_maintenance: Arc::new(Semaphore::new(1)),
             }),
         }
     }
@@ -200,6 +210,8 @@ impl SharedAdmissionController {
             image_decode_available: self.inner.image_decode.available_permits(),
             subtitle_transcode_available: self.inner.subtitle_transcode.available_permits(),
             disk_probe_available: self.inner.disk_probe.available_permits(),
+            inode_walk_available: self.inner.inode_walk.available_permits(),
+            db_maintenance_available: self.inner.db_maintenance.available_permits(),
         }
     }
 
@@ -213,6 +225,8 @@ impl SharedAdmissionController {
                 Some(Arc::clone(&self.inner.subtitle_transcode))
             }
             AdmissionKind::DiskProbe => Some(Arc::clone(&self.inner.disk_probe)),
+            AdmissionKind::InodeWalk => Some(Arc::clone(&self.inner.inode_walk)),
+            AdmissionKind::DbMaintenance => Some(Arc::clone(&self.inner.db_maintenance)),
             AdmissionKind::Ytdlp | AdmissionKind::Argon2Kdf | AdmissionKind::PolicySync => None,
         }
     }

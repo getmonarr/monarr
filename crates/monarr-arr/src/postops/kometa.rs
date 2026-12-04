@@ -4075,6 +4075,22 @@ pub mod overlays {
                     .map(Arc::new),
             };
 
+            // On memory-constrained 256 MiB hosts, offload image decode/composite to a short-lived
+            // `monarr worker-render-overlay` subprocess so the kernel reclaims 100% of burst arenas on exit.
+            let use_subprocess = monarr_kernel::ContainerMemoryBudget::detect().constrained_256m
+                && std::env::var("MONARR_OVERLAY_SUBPROCESS").ok().as_deref() != Some("0");
+            if use_subprocess {
+                let req = OverlayWorkerRequest::from_parts(
+                    &source_bytes,
+                    signals.clone(),
+                    style.clone(),
+                    font_bytes.as_deref().map(Vec::as_slice),
+                );
+                if let Ok(rendered) = render_overlay_in_subprocess(&req).await {
+                    return Ok(rendered);
+                }
+            }
+
             tokio::task::spawn_blocking(move || {
                 render_poster_blocking(&source_bytes, &signals, &style, font_bytes.as_deref().map(Vec::as_slice))
             })
@@ -4317,6 +4333,129 @@ pub mod overlays {
             clear_kometa_overlay_applied(db, rating_key).await?;
             Ok(true)
         }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct OverlayWorkerRequest {
+        pub source_b64: String,
+        pub signals: OverlaySignals,
+        pub style: OverlayStyleConfig,
+        pub font_b64: Option<String>,
+    }
+
+    impl OverlayWorkerRequest {
+        pub fn from_parts(
+            source_bytes: &[u8],
+            signals: OverlaySignals,
+            style: OverlayStyleConfig,
+            font_bytes: Option<&[u8]>,
+        ) -> Self {
+            use base64::Engine as _;
+            let eng = base64::engine::general_purpose::STANDARD;
+            Self {
+                source_b64: eng.encode(source_bytes),
+                signals,
+                style,
+                font_b64: font_bytes.map(|b| eng.encode(b)),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct OverlayWorkerResponse {
+        pub ok: bool,
+        pub jpeg_b64: Option<String>,
+        pub error: Option<String>,
+    }
+
+    pub fn render_overlay_via_request(req: &OverlayWorkerRequest) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        let eng = base64::engine::general_purpose::STANDARD;
+        let source_bytes = eng
+            .decode(&req.source_b64)
+            .map_err(|e| MonarrError::Parse(format!("invalid source_b64: {e}")))?;
+        let font_bytes = match &req.font_b64 {
+            Some(f) => Some(
+                eng.decode(f)
+                    .map_err(|e| MonarrError::Parse(format!("invalid font_b64: {e}")))?,
+            ),
+            None => None,
+        };
+        render_poster_blocking(
+            &source_bytes,
+            &req.signals,
+            &req.style,
+            font_bytes.as_deref(),
+        )
+    }
+
+    /// Blocking stdio worker entrypoint for `monarr worker-render-overlay`.
+    pub fn run_overlay_worker_stdio() -> Result<()> {
+        use base64::Engine as _;
+        use std::io::{Read as _, Write as _};
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        let resp = match serde_json::from_str::<OverlayWorkerRequest>(&input)
+            .map_err(|e| MonarrError::Parse(format!("invalid overlay worker JSON: {e}")))
+            .and_then(|req| render_overlay_via_request(&req))
+        {
+            Ok(jpeg) => OverlayWorkerResponse {
+                ok: true,
+                jpeg_b64: Some(base64::engine::general_purpose::STANDARD.encode(jpeg)),
+                error: None,
+            },
+            Err(e) => OverlayWorkerResponse {
+                ok: false,
+                jpeg_b64: None,
+                error: Some(e.to_string()),
+            },
+        };
+        let encoded = serde_json::to_vec(&resp)
+            .map_err(|e| MonarrError::Internal(format!("overlay response encode failed: {e}")))?;
+        let mut out = std::io::stdout();
+        out.write_all(&encoded)?;
+        out.flush()?;
+        Ok(())
+    }
+
+    async fn render_overlay_in_subprocess(req: &OverlayWorkerRequest) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        use tokio::io::AsyncWriteExt as _;
+        let exe = std::env::current_exe()?;
+        let payload = serde_json::to_vec(req)
+            .map_err(|e| MonarrError::Internal(format!("overlay req serialize failed: {e}")))?;
+        let mut child = tokio::process::Command::new(exe)
+            .arg("worker-render-overlay")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload).await?;
+            drop(stdin);
+        }
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            return Err(MonarrError::Internal(format!(
+                "worker-render-overlay exited with status {}",
+                output.status
+            )));
+        }
+        let parsed: OverlayWorkerResponse = serde_json::from_slice(&output.stdout)
+            .map_err(|e| MonarrError::Parse(format!("worker-render-overlay output invalid: {e}")))?;
+        if !parsed.ok {
+            return Err(MonarrError::Parse(
+                parsed
+                    .error
+                    .unwrap_or_else(|| "overlay worker failed".into()),
+            ));
+        }
+        let b64 = parsed
+            .jpeg_b64
+            .ok_or_else(|| MonarrError::Internal("overlay worker missing jpeg_b64".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| MonarrError::Parse(format!("invalid worker jpeg_b64: {e}")))
     }
 
     pub fn render_poster_blocking(
@@ -6881,9 +7020,14 @@ collections:
         let huge_png = make_test_png(2600, 3800);
         let sig = OverlaySignals::from_item_and_mediainfo(&item, Some(&details));
         let err = compositor
-            .render_poster(huge_png, sig, style)
+            .render_poster(huge_png, sig.clone(), style.clone())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("12 MiB cap") || err.to_string().contains("decode failed"));
+
+        // 5. OverlayWorkerRequest JSON round-trip renders valid JPEG identically.
+        let req = OverlayWorkerRequest::from_parts(&make_test_png(800, 1200), sig, style, None);
+        let jpeg_out = render_overlay_via_request(&req).unwrap();
+        assert_eq!(validate_image_magic(&jpeg_out), Some("image/jpeg"));
     }
 }

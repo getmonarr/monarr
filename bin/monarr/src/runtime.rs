@@ -1610,6 +1610,52 @@ impl MonarrRuntime {
             heartbeat_cancel,
         );
 
+        // Staggered DB & TelemetryDb maintenance coordinated via unified jittered scheduler.
+        {
+            let scheduler = monarr_kernel::PeriodicScheduler::new(
+                runtime.registry.clone(),
+                runtime.admission.clone(),
+                runtime.root_cancel.child_token(),
+            );
+            let maint_db = runtime.db.clone();
+            let maint_tel = runtime.telemetry_db.clone();
+            let retain_days = cfg.globe.history_hourly_retention_days.max(1) as i64;
+            let maint_cadence = if runtime.memory_budget.constrained_256m {
+                std::time::Duration::from_secs(4 * 3600)
+            } else {
+                std::time::Duration::from_secs(6 * 3600)
+            };
+            scheduler.spawn_job(
+                monarr_kernel::PeriodicJobSpec {
+                    name: "db_telemetry_maintenance",
+                    module_id: None,
+                    cadence: maint_cadence,
+                    initial_delay: std::time::Duration::from_secs(30),
+                    jitter_pct: 10,
+                    admission: Some(monarr_kernel::AdmissionKind::DbMaintenance),
+                },
+                move || {
+                    let maint_db = maint_db.clone();
+                    let maint_tel = maint_tel.clone();
+                    async move {
+                        let _ = maint_tel.flush().await;
+                        if let Err(err) = maint_tel.prune_older_than(retain_days).await {
+                            warn!(error = %err, "periodic telemetry_db prune failed");
+                        }
+                        if let Err(err) = maint_db
+                            .with_conn(|c| {
+                                c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                                    .map_err(|e| MonarrError::Database(e.to_string()))
+                            })
+                            .await
+                        {
+                            warn!(error = %err, "periodic passive WAL checkpoint failed");
+                        }
+                    }
+                },
+            );
+        }
+
         // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
         let email_cfg_handle = Arc::clone(&runtime.config);
         let email_db = runtime.db.clone();
@@ -3850,6 +3896,10 @@ impl ControlPlane for MonarrRuntime {
         } else {
             requested_roots
         };
+        let _inode_permit = self
+            .admission
+            .acquire(monarr_kernel::AdmissionKind::InodeWalk)
+            .await?;
         let rep = self
             .storage
             .scan_roots(&roots, compute_fingerprints)

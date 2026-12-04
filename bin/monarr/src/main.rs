@@ -205,6 +205,9 @@ enum Commands {
         #[command(subcommand)]
         action: GuardianCommands,
     },
+    /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
+    #[command(hide = true)]
+    WorkerRenderOverlay,
 }
 
 #[derive(Subcommand)]
@@ -573,6 +576,17 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::WorkerRenderOverlay => {
+            #[cfg(feature = "collections")]
+            {
+                monarr_arr::postops::kometa::overlays::run_overlay_worker_stdio()?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "collections"))]
+            {
+                anyhow::bail!("worker-render-overlay requires 'collections' feature");
+            }
+        }
         Commands::InitConfig { output, force } => {
             if output.exists() && !force {
                 anyhow::bail!(
