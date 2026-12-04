@@ -145,16 +145,15 @@ pub async fn import_from_arr(
                 let Some(title) = r.get("title").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let external_id = r
+                let imdb_id = r
                     .get("imdbId")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        r.get("tmdbId")
-                            .and_then(|v| v.as_u64())
-                            .map(|id| format!("tmdb:{id}"))
-                    });
+                    .map(ToOwned::to_owned);
+                let tmdb_id = r.get("tmdbId").and_then(|v| v.as_u64()).filter(|&v| v > 0);
+                let external_id = imdb_id
+                    .clone()
+                    .or_else(|| tmdb_id.map(|id| format!("tmdb:{id}")));
                 let release_date = r
                     .get("digitalRelease")
                     .or_else(|| r.get("inCinemas"))
@@ -162,7 +161,99 @@ pub async fn import_from_arr(
                     .and_then(|v| v.as_str())
                     .map(|s| s.chars().take(10).collect::<String>());
                 let has_file = r.get("hasFile").and_then(|v| v.as_bool()).unwrap_or(false);
+                let monitored = r.get("monitored").and_then(|v| v.as_bool()).unwrap_or(true);
                 let (poster_url, fanart_url) = crate::extract_arr_artwork_urls(&r);
+                let min_avail_raw = r
+                    .get("minimumAvailability")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("released");
+                let min_avail_norm = match min_avail_raw
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace(['-', '_'], "")
+                    .as_str()
+                {
+                    "tba" => "tba",
+                    "announced" => "announced",
+                    "incinemas" => "in_cinemas",
+                    _ => "released",
+                };
+                let runtime = r.get("runtime").and_then(|v| v.as_u64()).unwrap_or(0);
+                let studio = r
+                    .get("studio")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let studios: Vec<String> = studio.iter().cloned().collect();
+                let genres: Vec<String> = r
+                    .get("genres")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|g| g.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let collection_tmdb_id = r.pointer("/collection/tmdbId").and_then(|v| v.as_u64());
+                let collection_title = r
+                    .pointer("/collection/title")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let orig_lang = r
+                    .pointer("/originalLanguage/name")
+                    .or_else(|| r.get("originalLanguage"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let root_folder_path = r
+                    .get("rootFolderPath")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let quality_profile = r
+                    .get("qualityProfileName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string();
+
+                let mut meta = json!({
+                    "imported_from": "radarr",
+                    "tmdb_id": tmdb_id,
+                    "imdb_id": imdb_id,
+                    "original_title": r.get("originalTitle").and_then(|v| v.as_str()),
+                    "movie_status": r.get("status").and_then(|v| v.as_str()).unwrap_or("released"),
+                    "minimum_availability": min_avail_norm,
+                    "minimumAvailability": min_avail_raw,
+                    "in_cinemas": r.get("inCinemas").and_then(|v| v.as_str()),
+                    "digital_release": r.get("digitalRelease").and_then(|v| v.as_str()),
+                    "physical_release": r.get("physicalRelease").and_then(|v| v.as_str()),
+                    "release_date": release_date,
+                    "runtime": runtime,
+                    "runtime_mins": runtime,
+                    "certification": r.get("certification").and_then(|v| v.as_str()),
+                    "studio": studio,
+                    "studios": studios,
+                    "overview": r.get("overview").and_then(|v| v.as_str()),
+                    "genres": genres,
+                    "collection_tmdb_id": collection_tmdb_id,
+                    "collection_title": collection_title,
+                    "original_language": orig_lang,
+                    "poster_url": poster_url,
+                    "fanart_url": fanart_url,
+                    "root_folder_path": root_folder_path,
+                });
+                if let Some(alt) = r.get("alternateTitles").and_then(|v| v.as_array()) {
+                    let alts: Vec<String> = alt
+                        .iter()
+                        .filter_map(|a| a.get("title").and_then(|t| t.as_str()))
+                        .map(ToOwned::to_owned)
+                        .take(12)
+                        .collect();
+                    if !alts.is_empty() {
+                        meta["alternative_titles"] = json!(alts);
+                    }
+                }
                 items.push(CatalogItem {
                     id: Uuid::new_v4().to_string(),
                     kind: MediaKind::Movie,
@@ -172,16 +263,18 @@ pub async fn import_from_arr(
                         .and_then(|v| v.as_u64())
                         .and_then(|y| u16::try_from(y).ok()),
                     external_id,
-                    monitored: r.get("monitored").and_then(|v| v.as_bool()).unwrap_or(true),
-                    quality_profile: "default".into(),
+                    monitored,
+                    quality_profile,
                     root_path: PathBuf::from(r.get("path").and_then(|v| v.as_str()).unwrap_or("")),
-                    status: if has_file { "available" } else { "wanted" }.into(),
-                    metadata_json: json!({
-                        "imported_from": "radarr",
-                        "release_date": release_date,
-                        "poster_url": poster_url,
-                        "fanart_url": fanart_url,
-                    }),
+                    status: if has_file {
+                        "available"
+                    } else if monitored {
+                        "wanted"
+                    } else {
+                        "unmonitored"
+                    }
+                    .into(),
+                    metadata_json: meta,
                     created_at: now,
                     updated_at: now,
                 });
@@ -265,11 +358,20 @@ mod tests {
                     Json(json!([{
                         "title": "Arrival",
                         "year": 2016,
+                        "tmdbId": 329865,
                         "imdbId": "tt2543164",
                         "monitored": true,
                         "path": "/data/movies/Arrival (2016)",
+                        "rootFolderPath": "/data/movies",
+                        "minimumAvailability": "inCinemas",
+                        "inCinemas": "2016-11-11T00:00:00Z",
                         "hasFile": false,
                         "digitalRelease": "2017-01-31T00:00:00Z",
+                        "runtime": 116,
+                        "certification": "PG-13",
+                        "studio": "Paramount Pictures",
+                        "originalLanguage": { "name": "English" },
+                        "collection": { "tmdbId": 422837, "title": "Sci-Fi Collection" },
                         "images": [{ "coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/arrival-poster.jpg" }]
                     }]))
                 }),
@@ -314,6 +416,11 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].title, "Arrival");
         assert_eq!(stored[0].metadata_json["release_date"], "2017-01-31");
+        assert_eq!(stored[0].metadata_json["minimum_availability"], "in_cinemas");
+        assert_eq!(stored[0].metadata_json["minimumAvailability"], "inCinemas");
+        assert_eq!(stored[0].metadata_json["collection_tmdb_id"], 422837);
+        assert_eq!(stored[0].metadata_json["certification"], "PG-13");
+        assert_eq!(stored[0].metadata_json["runtime_mins"], 116);
         assert_eq!(
             stored[0].metadata_json["poster_url"],
             "https://image.tmdb.org/t/p/original/arrival-poster.jpg"
