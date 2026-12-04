@@ -12,7 +12,7 @@
 <div class="auth-head">
 <span class="brand-mark" data-ico="brand" data-ico-size="24"></span>
 <div>
-<h1>MONARR</h1>
+<div class="auth-title">MONARR</div>
 <div class="small muted">Unified Media, Acquisition &amp; HnR Control Plane</div>
 </div>
 </div>
@@ -47,7 +47,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </button>
 </div>
 <div class="topbar-left">
-<button class="cmd-trigger" type="button" onclick="openCmdPalette()">
+<button class="cmd-trigger" type="button" onclick="openCmdPalette()" aria-label="Search series, movies, transfers or view">
 <span class="cmd-trigger-label">
 <span data-ico="search" data-ico-size="13"></span>
 <span class="trunc">Search series, movies, transfers or view...</span>
@@ -175,7 +175,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </aside>
 <div class="main-col">
 <div id="tv-nag-banner" class="tv-nag-banner hidden" role="alert">
-<div class="flex" style="min-width:0;gap:8px;flex:1;">
+<div class="flex tv-nag-main" style="min-width:0;gap:8px;flex:1;">
 <span class="pill solid-warn">TV Migration Pending — Review &amp; Unlock When Ready</span>
 <strong id="tv-nag-title" class="trunc">Action needed</strong>
 <span id="tv-nag-message" class="small soft trunc"></span>
@@ -678,7 +678,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 </div>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Name &amp; Tracker</th><th>State</th><th>Progress</th><th>Size</th><th>Ratio / Seed</th><th>Category / Tags</th></tr></thead>
+<thead><tr><th class="name-col">Name &amp; Tracker</th><th>State</th><th>Progress</th><th>Size</th><th>Ratio / Seed</th><th>Category / Tags</th></tr></thead>
 <tbody id="transfers-body"></tbody>
 </table>
 </div>
