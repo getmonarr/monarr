@@ -289,13 +289,47 @@ impl MediaManager {
         let mut grabbed = Vec::new();
         let mut skipped = Vec::new();
 
-        for item in &monitored {
-            let meta = RadarrMovieMeta::from_catalog_item(item);
-            let files = self
+        let (
+            mut files_by_item,
+            mut details_by_item,
+            mut tags_by_item,
+            movie_profiles,
+            movie_qdefs,
+        ) = if monitored.is_empty() {
+            (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+            for f in self.db.list_media_files(None).await.unwrap_or_default() {
+                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+            }
+            let d_map = self
                 .db
-                .list_media_files(Some(item.id.clone()))
+                .list_all_media_file_details()
                 .await
                 .unwrap_or_default();
+            let t_map = self.db.list_all_item_tags().await.unwrap_or_default();
+            let profs = self
+                .db
+                .list_quality_profiles(Some(MediaKind::Movie))
+                .await
+                .unwrap_or_default();
+            let qdefs = self
+                .db
+                .list_quality_definitions(MediaKind::Movie)
+                .await
+                .unwrap_or_default();
+            (f_map, d_map, t_map, profs, qdefs)
+        };
+
+        for item in &monitored {
+            let meta = RadarrMovieMeta::from_catalog_item(item);
+            let files = files_by_item.remove(&item.id).unwrap_or_default();
             if files.is_empty() && !RadarrDomain::is_movie_available(&meta, 0, now) {
                 skipped.push(json!({
                     "catalog_item_id": item.id,
@@ -325,15 +359,14 @@ impl MediaManager {
             }
             matched_movies += 1;
 
-            let file_details = self
-                .db
-                .list_media_file_details_for_item(&item.id)
-                .await
-                .unwrap_or_default();
-            let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
-            let profile = self
-                .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-                .await;
+            let file_details = details_by_item.remove(&item.id).unwrap_or_default();
+            let item_tags = tags_by_item.remove(&item.id).unwrap_or_default();
+            let profile = Self::resolve_arr_quality_profile_from_rows(
+                MediaKind::Movie,
+                &item.quality_profile,
+                &movie_profiles,
+                &movie_qdefs,
+            );
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
             let existing_disk = files.first().map(|f| {
@@ -1285,27 +1318,48 @@ impl MediaManager {
         Ok(command_row_to_arr_json(&row))
     }
 
+    fn arr_tag_prefixes(domain: &str) -> (&'static str, &'static str) {
+        if domain.eq_ignore_ascii_case("radarr") {
+            ("radarr:", "sonarr:")
+        } else {
+            ("sonarr:", "radarr:")
+        }
+    }
+
+    fn tag_compat_id(tag_id: &str, prefix: &str) -> u64 {
+        tag_id
+            .strip_prefix(prefix)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| deterministic_compat_id(tag_id, 100))
+    }
+
+    pub async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
+        let (prefix, other_prefix) = Self::arr_tag_prefixes(domain);
+        let tags = self.db.list_tags().await?;
+        let arr: Vec<Value> = tags
+            .into_iter()
+            .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
+            .map(|t| {
+                let tid = Self::tag_compat_id(&t.id, prefix);
+                json!({ "id": tid, "label": t.label })
+            })
+            .collect();
+        Ok(Value::Array(arr))
+    }
+
     pub async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
         let trimmed = label.trim();
         if trimmed.is_empty() {
             return Err(MonarrError::Parse("empty tag label".into()));
         }
-        let prefix = if domain == "radarr" {
-            "radarr:"
-        } else {
-            "sonarr:"
-        };
+        let (prefix, other_prefix) = Self::arr_tag_prefixes(domain);
         let existing = self.db.list_tags().await?;
         if let Some(found) = existing
             .iter()
-            .filter(|t| t.id.starts_with(prefix) || (prefix == "sonarr:" && !t.id.starts_with("radarr:")))
+            .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
             .find(|t| t.label.eq_ignore_ascii_case(trimmed))
         {
-            let tid = found
-                .id
-                .strip_prefix(prefix)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_else(|| deterministic_compat_id(&found.id, 100));
+            let tid = Self::tag_compat_id(&found.id, prefix);
             return Ok(json!({ "id": tid, "label": found.label }));
         }
         let next_num = existing
@@ -1317,6 +1371,52 @@ impl MediaManager {
         let id = format!("{prefix}{next_num}");
         self.db.upsert_tag(&id, trimmed).await?;
         Ok(json!({ "id": next_num, "label": trimmed }))
+    }
+
+    pub async fn arr_compat_tag_update(&self, domain: &str, id: u64, label: &str) -> Result<Value> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("empty tag label".into()));
+        }
+        let (prefix, other_prefix) = Self::arr_tag_prefixes(domain);
+        let existing = self.db.list_tags().await?;
+        let found = existing
+            .iter()
+            .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
+            .find(|t| {
+                Self::tag_compat_id(&t.id, prefix) == id
+                    || t.id == id.to_string()
+                    || t.id == format!("{prefix}{id}")
+            })
+            .ok_or_else(|| MonarrError::NotFound(format!("{domain} tag {id} not found")))?;
+        let updated = self
+            .db
+            .rename_tag(&found.id, trimmed)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("{domain} tag {id} not found")))?;
+        Ok(json!({
+            "id": Self::tag_compat_id(&updated.id, prefix),
+            "label": updated.label,
+        }))
+    }
+
+    pub async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
+        let (prefix, other_prefix) = Self::arr_tag_prefixes(domain);
+        let existing = self.db.list_tags().await?;
+        let found = existing
+            .iter()
+            .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
+            .find(|t| {
+                Self::tag_compat_id(&t.id, prefix) == id
+                    || t.id == id.to_string()
+                    || t.id == format!("{prefix}{id}")
+            })
+            .ok_or_else(|| MonarrError::NotFound(format!("{domain} tag {id} not found")))?;
+        let deleted = self.db.delete_tag(&found.id).await?;
+        if deleted == 0 {
+            return Err(MonarrError::NotFound(format!("{domain} tag {id} not found")));
+        }
+        Ok(json!({ "deleted": true, "id": id, "tag_id": found.id }))
     }
 
     pub async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
@@ -1404,24 +1504,22 @@ impl MediaManager {
     }
 
     #[cfg(feature = "movies")]
-    async fn radarr_movie_file_to_json(
-        &self,
+    fn radarr_movie_file_preferred_id(mf: &MediaFileEntry) -> u64 {
+        mf.id
+            .strip_prefix("radarr:mf:")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| deterministic_compat_id(&mf.id, 100_000_000))
+    }
+
+    #[cfg(feature = "movies")]
+    fn radarr_movie_file_to_json_with_id(
+        fid: u64,
         movie_cid: u64,
         mf: &MediaFileEntry,
         det: Option<&MediaFileDetailsRow>,
         profile: &ArrQualityProfile,
     ) -> Value {
-        let pref = mf
-            .id
-            .strip_prefix("radarr:mf:")
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or_else(|| deterministic_compat_id(&mf.id, 100_000_000));
-        let fid = self
-            .db
-            .get_or_assign_compat_id("radarr", "file", &mf.id, Some(pref))
-            .await
-            .unwrap_or(pref);
         let parsed = parse_movie_title(&mf.path.to_string_lossy());
         let qm: QualityModel = det
             .and_then(|d| serde_json::from_value(d.quality_json.clone()).ok())
@@ -1456,14 +1554,18 @@ impl MediaManager {
     }
 
     #[cfg(feature = "movies")]
-    async fn catalog_item_to_radarr_json(
+    #[allow(clippy::too_many_arguments)]
+    fn catalog_item_to_radarr_json_with_data(
         &self,
+        cid: u64,
         item: &CatalogItem,
         profiles: &[monarr_db::QualityProfileRow],
+        qdefs: &[QualityDefinitionRow],
+        default_root: &str,
         files: &[MediaFileEntry],
         details: &[MediaFileDetailsRow],
+        file_compat_ids: Option<&HashMap<String, u64>>,
     ) -> Value {
-        let cid = self.radarr_movie_compat_id(item).await;
         let meta = RadarrMovieMeta::from_catalog_item(item);
         let qp_id = profiles
             .iter()
@@ -1471,7 +1573,6 @@ impl MediaManager {
             .find(|(_, p)| p.name.eq_ignore_ascii_case(&item.quality_profile))
             .map(|(idx, p)| compat_quality_profile_id(&p.id, "radarr:", idx))
             .unwrap_or(100);
-        let default_root = self.media_cfg().movie_root.to_string_lossy().to_string();
         let root_folder_path = item
             .metadata_json
             .get("root_folder_path")
@@ -1482,7 +1583,7 @@ impl MediaManager {
                 item.root_path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or(default_root)
+                    .unwrap_or_else(|| default_root.to_string())
             });
 
         let mut images = Vec::new();
@@ -1496,15 +1597,19 @@ impl MediaManager {
 
         let active_file = files.first();
         let size_on_disk: u64 = files.iter().map(|f| f.size_bytes).sum();
-        let resolved_qp = self
-            .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-            .await;
-        let movie_file_json = if let Some(mf) = active_file {
+        let resolved_qp = Self::resolve_arr_quality_profile_from_rows(
+            MediaKind::Movie,
+            &item.quality_profile,
+            profiles,
+            qdefs,
+        );
+        let movie_file_json = active_file.map(|mf| {
             let det = details.iter().find(|d| d.media_file_id == mf.id);
-            Some(self.radarr_movie_file_to_json(cid, mf, det, &resolved_qp).await)
-        } else {
-            None
-        };
+            let fid = file_compat_ids
+                .and_then(|m| m.get(&mf.id).copied())
+                .unwrap_or_else(|| Self::radarr_movie_file_preferred_id(mf));
+            Self::radarr_movie_file_to_json_with_id(fid, cid, mf, det, &resolved_qp)
+        });
         let folder_name = item
             .root_path
             .file_name()
@@ -1573,6 +1678,43 @@ impl MediaManager {
             });
         }
         out
+    }
+
+    #[cfg(feature = "movies")]
+    async fn catalog_item_to_radarr_json(
+        &self,
+        item: &CatalogItem,
+        profiles: &[monarr_db::QualityProfileRow],
+        files: &[MediaFileEntry],
+        details: &[MediaFileDetailsRow],
+    ) -> Value {
+        let cid = self.radarr_movie_compat_id(item).await;
+        let qdefs = self
+            .db
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
+        let default_root = self.media_cfg().movie_root.to_string_lossy().to_string();
+        let mut file_compat_ids = HashMap::new();
+        if let Some(mf) = files.first() {
+            let pref = Self::radarr_movie_file_preferred_id(mf);
+            let fid = self
+                .db
+                .get_or_assign_compat_id("radarr", "file", &mf.id, Some(pref))
+                .await
+                .unwrap_or(pref);
+            file_compat_ids.insert(mf.id.clone(), fid);
+        }
+        self.catalog_item_to_radarr_json_with_data(
+            cid,
+            item,
+            profiles,
+            &qdefs,
+            &default_root,
+            files,
+            details,
+            Some(&file_compat_ids),
+        )
     }
 
     #[cfg(feature = "movies")]
@@ -1701,7 +1843,23 @@ impl MediaManager {
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
         let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
+        let filtered: Vec<CatalogItem> = items
+            .into_iter()
+            .filter(|it| match tmdb_id {
+                Some(tid) => RadarrMovieMeta::from_catalog_item(it).tmdb_id == Some(tid),
+                None => true,
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
+        let qdefs = self
+            .db
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
         let all_files = self.db.list_media_files(None).await.unwrap_or_default();
         let mut files_by_item: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
         for f in all_files {
@@ -1710,28 +1868,60 @@ impl MediaManager {
                 .or_default()
                 .push(f);
         }
+        let details_by_item = self
+            .db
+            .list_all_media_file_details()
+            .await
+            .unwrap_or_default();
 
-        let mut out = Vec::new();
-        for it in items {
-            let meta = RadarrMovieMeta::from_catalog_item(&it);
-            if let Some(tid) = tmdb_id {
-                if meta.tmdb_id != Some(tid) {
-                    continue;
-                }
-            }
+        let item_compat_entries: Vec<(String, Option<u64>)> = filtered
+            .iter()
+            .map(|it| (it.id.clone(), Some(radarr_compat_movie_id_preferred(it))))
+            .collect();
+        let item_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "item", &item_compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let file_compat_entries: Vec<(String, Option<u64>)> = filtered
+            .iter()
+            .filter_map(|it| files_by_item.get(&it.id).and_then(|fs| fs.first()))
+            .map(|mf| {
+                (
+                    mf.id.clone(),
+                    Some(Self::radarr_movie_file_preferred_id(mf)),
+                )
+            })
+            .collect();
+        let file_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "file", &file_compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let default_root = self.media_cfg().movie_root.to_string_lossy().to_string();
+        let mut out = Vec::with_capacity(filtered.len());
+        for it in &filtered {
+            let cid = item_compat_ids
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| radarr_compat_movie_id_preferred(it));
             let item_files = files_by_item.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
-            let details = if item_files.is_empty() {
-                Vec::new()
-            } else {
-                self.db
-                    .list_media_file_details_for_item(&it.id)
-                    .await
-                    .unwrap_or_default()
-            };
-            out.push(
-                self.catalog_item_to_radarr_json(&it, &profiles, item_files, &details)
-                    .await,
-            );
+            let details = details_by_item
+                .get(&it.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            out.push(self.catalog_item_to_radarr_json_with_data(
+                cid,
+                it,
+                &profiles,
+                &qdefs,
+                &default_root,
+                item_files,
+                details,
+                Some(&file_compat_ids),
+            ));
         }
         Ok(Value::Array(out))
     }
@@ -2050,37 +2240,106 @@ impl MediaManager {
             Some(mid) => vec![self.resolve_radarr_movie_item(mid).await?],
             None => self.db.list_catalog_items(Some(MediaKind::Movie)).await?,
         };
-        let mut out = Vec::new();
-        for it in items {
-            let mcid = self.radarr_movie_compat_id(&it).await;
-            let files = self
+        if items.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+
+        let item_compat_entries: Vec<(String, Option<u64>)> = items
+            .iter()
+            .map(|it| (it.id.clone(), Some(radarr_compat_movie_id_preferred(it))))
+            .collect();
+        let item_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "item", &item_compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
+        let qdefs = self
+            .db
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
+
+        let (mut files_by_item, mut details_by_item) = if movie_id.is_some() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+            for f in self.db.list_media_files(None).await.unwrap_or_default() {
+                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+            }
+            let d_map = self
                 .db
-                .list_media_files(Some(it.id.clone()))
+                .list_all_media_file_details()
                 .await
                 .unwrap_or_default();
+            (f_map, d_map)
+        };
+
+        let mut per_item_data: Vec<(CatalogItem, u64, Vec<MediaFileEntry>, Vec<MediaFileDetailsRow>)> =
+            Vec::with_capacity(items.len());
+        let mut file_compat_entries: Vec<(String, Option<u64>)> = Vec::new();
+        for it in items {
+            let mcid = item_compat_ids
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| radarr_compat_movie_id_preferred(&it));
+            let files = if movie_id.is_some() {
+                self.db
+                    .list_media_files(Some(it.id.clone()))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                files_by_item.remove(&it.id).unwrap_or_default()
+            };
             if files.is_empty() {
                 continue;
             }
-            let details = self
-                .db
-                .list_media_file_details_for_item(&it.id)
-                .await
-                .unwrap_or_default();
-            let profile = self
-                .resolve_arr_quality_profile(MediaKind::Movie, &it.quality_profile)
-                .await;
+            let details = if movie_id.is_some() {
+                self.db
+                    .list_media_file_details_for_item(&it.id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                details_by_item.remove(&it.id).unwrap_or_default()
+            };
+            for mf in &files {
+                file_compat_entries.push((
+                    mf.id.clone(),
+                    Some(Self::radarr_movie_file_preferred_id(mf)),
+                ));
+            }
+            per_item_data.push((it, mcid, files, details));
+        }
+
+        let file_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "file", &file_compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for (it, mcid, files, details) in per_item_data {
+            let profile = Self::resolve_arr_quality_profile_from_rows(
+                MediaKind::Movie,
+                &it.quality_profile,
+                &profiles,
+                &qdefs,
+            );
             for mf in files {
+                let fid = file_compat_ids
+                    .get(&mf.id)
+                    .copied()
+                    .unwrap_or_else(|| Self::radarr_movie_file_preferred_id(&mf));
                 let det = details.iter().find(|d| d.media_file_id == mf.id);
-                let dto = self
-                    .radarr_movie_file_to_json(mcid, &mf, det, &profile)
-                    .await;
-                let fid = dto.get("id").and_then(Value::as_u64).unwrap_or(0);
                 if let Some(ref wanted) = file_ids {
                     if !wanted.contains(&fid) {
                         continue;
                     }
                 }
-                out.push(dto);
+                out.push(Self::radarr_movie_file_to_json_with_id(
+                    fid, mcid, &mf, det, &profile,
+                ));
             }
         }
         Ok(Value::Array(out))
@@ -3447,6 +3706,133 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(readd_err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn movie_update_and_domain_tags_crud_work() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("Library/movies"),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            id: "radarr:4".into(),
+            name: "Ultra-HD".into(),
+            kind: MediaKind::Movie,
+            source_app: Some("radarr".into()),
+            profile_json: json!({ "id": 4, "name": "Ultra-HD" }),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:100".into(),
+            kind: MediaKind::Movie,
+            title: "Blade Runner".into(),
+            year: Some(1982),
+            external_id: Some("tmdb:78".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: dir.path().join("Library/movies/Blade Runner (1982)"),
+            status: "wanted".into(),
+            metadata_json: json!({ "tmdb_id": 78 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:200".into(),
+            kind: MediaKind::Tv,
+            title: "Some Show".into(),
+            year: Some(2020),
+            external_id: Some("tvdb:200".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: dir.path().join("Library/tv/Some Show"),
+            status: "wanted".into(),
+            metadata_json: json!({ "tvdb_id": 200 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // movie_update updates monitored + quality_profile_id
+        let updated = mgr
+            .movie_update("radarr:100", Some(false), Some(4))
+            .await
+            .unwrap();
+        assert_eq!(updated["item"]["monitored"], false);
+        assert_eq!(updated["item"]["status"], "unmonitored");
+        assert_eq!(updated["item"]["quality_profile"], "Ultra-HD");
+
+        // movie_update returns 404 NotFound for missing or non-movie items
+        assert!(matches!(
+            mgr.movie_update("radarr:missing", Some(true), None).await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.movie_update("sonarr:200", Some(true), None).await,
+            Err(MonarrError::NotFound(_))
+        ));
+
+        // Domain-aware tags CRUD
+        let rad_tag = mgr.arr_compat_tag_create("radarr", "hdr").await.unwrap();
+        let rad_id = rad_tag["id"].as_u64().unwrap();
+        let son_tag = mgr.arr_compat_tag_create("sonarr", "anime").await.unwrap();
+        let son_id = son_tag["id"].as_u64().unwrap();
+
+        let rad_tags = mgr.arr_compat_tags("radarr").await.unwrap();
+        assert_eq!(rad_tags.as_array().unwrap().len(), 1);
+        assert_eq!(rad_tags[0]["label"], "hdr");
+
+        let son_tags = mgr.arr_compat_tags("sonarr").await.unwrap();
+        assert_eq!(son_tags.as_array().unwrap().len(), 1);
+        assert_eq!(son_tags[0]["label"], "anime");
+
+        // Rename preserves ID and isolates domain
+        let renamed = mgr
+            .arr_compat_tag_update("radarr", rad_id, "dolby-vision")
+            .await
+            .unwrap();
+        assert_eq!(renamed["id"], rad_id);
+        assert_eq!(renamed["label"], "dolby-vision");
+
+        // Updating/deleting wrong domain or missing ID returns 404
+        assert!(matches!(
+            mgr.arr_compat_tag_update("sonarr", 9999, "x").await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.arr_compat_tag_delete("radarr", 9999).await,
+            Err(MonarrError::NotFound(_))
+        ));
+
+        let del = mgr.arr_compat_tag_delete("radarr", rad_id).await.unwrap();
+        assert_eq!(del["deleted"], true);
+        assert!(mgr.arr_compat_tags("radarr").await.unwrap().as_array().unwrap().is_empty());
+        assert_eq!(
+            mgr.arr_compat_tags("sonarr").await.unwrap()[0]["id"],
+            son_id
+        );
     }
 }
 

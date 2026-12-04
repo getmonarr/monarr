@@ -64,31 +64,41 @@ pub struct InteractiveSearchReport {
 }
 
 impl MediaManager {
+    pub fn resolve_arr_quality_profile_from_rows(
+        kind: MediaKind,
+        profile_name: &str,
+        profiles: &[QualityProfileRow],
+        def_rows: &[QualityDefinitionRow],
+    ) -> ArrQualityProfile {
+        let target = profile_name.trim().to_ascii_lowercase();
+        let mut qp = if let Some(row) = profiles
+            .iter()
+            .find(|p| p.name.to_ascii_lowercase() == target || p.id.to_ascii_lowercase() == target)
+        {
+            serde_json::from_value::<ArrQualityProfile>(row.profile_json.clone())
+                .unwrap_or_else(|_| ArrQualityProfile::preset(profile_name, kind))
+        } else {
+            ArrQualityProfile::preset(profile_name, kind)
+        };
+        if !def_rows.is_empty() {
+            let defs: Vec<QualityDefinition> = def_rows
+                .iter()
+                .cloned()
+                .map(|r| quality_def_row_to_scoring(r, kind))
+                .collect();
+            qp.apply_quality_definitions(&defs);
+        }
+        qp
+    }
+
     pub async fn resolve_arr_quality_profile(
         &self,
         kind: MediaKind,
         profile_name: &str,
     ) -> ArrQualityProfile {
-        let mut qp = if let Ok(Some(row)) = self
-            .db
-            .get_quality_profile_by_name(kind, profile_name)
-            .await
-        {
-            serde_json::from_value::<ArrQualityProfile>(row.profile_json)
-                .unwrap_or_else(|_| ArrQualityProfile::preset(profile_name, kind))
-        } else {
-            ArrQualityProfile::preset(profile_name, kind)
-        };
-        if let Ok(def_rows) = self.db.list_quality_definitions(kind).await {
-            if !def_rows.is_empty() {
-                let defs: Vec<QualityDefinition> = def_rows
-                    .into_iter()
-                    .map(|r| quality_def_row_to_scoring(r, kind))
-                    .collect();
-                qp.apply_quality_definitions(&defs);
-            }
-        }
-        qp
+        let profiles = self.db.list_quality_profiles(Some(kind)).await.unwrap_or_default();
+        let def_rows = self.db.list_quality_definitions(kind).await.unwrap_or_default();
+        Self::resolve_arr_quality_profile_from_rows(kind, profile_name, &profiles, &def_rows)
     }
 
     pub async fn load_custom_formats_for(&self, kind: MediaKind) -> Vec<CustomFormat> {
@@ -676,6 +686,69 @@ impl MediaManager {
             "files": files,
             "file_details": details,
         }))
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn movie_update(
+        &self,
+        item_id: &str,
+        monitored: Option<bool>,
+        quality_profile_id: Option<i64>,
+    ) -> Result<Value> {
+        self.ensure_domain_mutation_allowed(MediaKind::Movie, "movie_update")?;
+        let mut item = self
+            .db
+            .get_catalog_item(item_id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("movie '{item_id}' not found")))?;
+        if item.kind != MediaKind::Movie {
+            return Err(MonarrError::NotFound(format!(
+                "movie '{item_id}' not found"
+            )));
+        }
+        let mut changed = false;
+        if let Some(mon) = monitored {
+            if item.monitored != mon {
+                item.monitored = mon;
+                if !mon && item.status == "wanted" {
+                    item.status = "unmonitored".to_string();
+                } else if mon && item.status == "unmonitored" {
+                    item.status = "wanted".to_string();
+                }
+                changed = true;
+            }
+        }
+        if let Some(qp_id) = quality_profile_id {
+            if qp_id <= 0 {
+                return Err(MonarrError::Parse(format!(
+                    "invalid quality_profile_id: {qp_id}"
+                )));
+            }
+            let target_pid = qp_id as u64;
+            let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
+            let matched = profiles
+                .iter()
+                .enumerate()
+                .find(|(idx, p)| {
+                    crate::domain_automation::compat_quality_profile_id(&p.id, "radarr:", *idx)
+                        == target_pid
+                        || p.id == target_pid.to_string()
+                        || p.profile_json.get("id").and_then(Value::as_u64) == Some(target_pid)
+                })
+                .map(|(_, p)| p)
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("movie quality profile {qp_id} not found"))
+                })?;
+            if item.quality_profile != matched.name {
+                item.quality_profile = matched.name.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            item.updated_at = Utc::now();
+            self.db.upsert_catalog_item(&item).await?;
+        }
+        self.movie_detail(item_id).await
     }
 
     fn sort_wanted_records(records: &mut [Value]) {
@@ -1364,23 +1437,24 @@ impl MediaManager {
         blocklist: &Value,
     ) -> Result<()> {
         let now = Utc::now();
-        for (id_num, label) in tag_map {
-            self.db
-                .upsert_tag(&format!("{}:{id_num}", src.id), label)
-                .await?;
-        }
+        let tags_batch: Vec<(String, String)> = tag_map
+            .iter()
+            .map(|(id_num, label)| (format!("{}:{id_num}", src.id), label.clone()))
+            .collect();
+        self.db.upsert_tags_batch(&tags_batch).await?;
 
         if let Some(arr) = quality_definitions.as_array() {
-            for qd_val in arr {
-                if let Some(row) = parse_quality_definition_v3(qd_val, kind, now) {
-                    self.db.upsert_quality_definition(&row).await?;
-                }
-            }
+            let qd_batch: Vec<QualityDefinitionRow> = arr
+                .iter()
+                .filter_map(|qd_val| parse_quality_definition_v3(qd_val, kind, now))
+                .collect();
+            self.db.upsert_quality_definitions_batch(&qd_batch).await?;
         }
 
         let mut cf_name_map: HashMap<u64, String> = HashMap::new();
         let is_movie = kind == MediaKind::Movie;
         if let Some(arr) = custom_formats.as_array() {
+            let mut cf_batch = Vec::with_capacity(arr.len());
             for cf_val in arr {
                 if let (Some(id), Some(name)) = (
                     cf_val.get("id").and_then(Value::as_u64),
@@ -1390,72 +1464,74 @@ impl MediaManager {
                 }
                 if let Some(cf) = CustomFormat::from_arr_or_trash_json(cf_val, is_movie) {
                     let id = format!("{}:{}", src.id, cf.id);
-                    self.db
-                        .upsert_custom_format(&CustomFormatRow {
-                            id,
-                            name: cf.name,
-                            kind,
-                            include_when_renaming: cf.include_when_renaming,
-                            specs_json: serde_json::to_value(&cf.specifications)
-                                .unwrap_or_default(),
-                            updated_at: now,
-                        })
-                        .await?;
+                    cf_batch.push(CustomFormatRow {
+                        id,
+                        name: cf.name,
+                        kind,
+                        include_when_renaming: cf.include_when_renaming,
+                        specs_json: serde_json::to_value(&cf.specifications).unwrap_or_default(),
+                        updated_at: now,
+                    });
                 }
             }
+            self.db.upsert_custom_formats_batch(&cf_batch).await?;
         }
 
         if let Some(arr) = quality_profiles.as_array() {
-            for qp_val in arr {
-                if let Some(qp) =
-                    ArrQualityProfile::from_arr_v3_json(qp_val, kind, &cf_name_map, &src.id)
-                {
-                    self.db
-                        .upsert_quality_profile(&QualityProfileRow {
+            let qp_batch: Vec<QualityProfileRow> = arr
+                .iter()
+                .filter_map(|qp_val| {
+                    ArrQualityProfile::from_arr_v3_json(qp_val, kind, &cf_name_map, &src.id).map(
+                        |qp| QualityProfileRow {
                             id: qp.id.clone(),
                             name: qp.name.clone(),
                             kind,
                             source_app: Some(src.id.clone()),
                             profile_json: serde_json::to_value(&qp).unwrap_or_default(),
                             updated_at: now,
-                        })
-                        .await?;
-                }
-            }
+                        },
+                    )
+                })
+                .collect();
+            self.db.upsert_quality_profiles_batch(&qp_batch).await?;
         }
 
         if let Some(arr) = delay_profiles.as_array() {
-            for dp_val in arr {
-                if let Some(dp) = DelayProfile::from_arr_v3_json(dp_val, kind, tag_map, &src.id) {
-                    self.db
-                        .upsert_delay_profile(&DelayProfileRow {
+            let dp_batch: Vec<DelayProfileRow> = arr
+                .iter()
+                .filter_map(|dp_val| {
+                    DelayProfile::from_arr_v3_json(dp_val, kind, tag_map, &src.id).map(|dp| {
+                        DelayProfileRow {
                             id: dp.id.clone(),
                             name: dp.name.clone(),
                             kind,
                             order_index: dp.order,
                             profile_json: serde_json::to_value(&dp).unwrap_or_default(),
                             updated_at: now,
-                        })
-                        .await?;
-                }
-            }
+                        }
+                    })
+                })
+                .collect();
+            self.db.upsert_delay_profiles_batch(&dp_batch).await?;
         }
 
         if let Some(arr) = release_profiles.as_array() {
-            for rp_val in arr {
-                if let Some(rp) = ReleaseProfile::from_arr_v3_json(rp_val, kind, tag_map, &src.id) {
-                    self.db
-                        .upsert_release_profile(&ReleaseProfileRow {
+            let rp_batch: Vec<ReleaseProfileRow> = arr
+                .iter()
+                .filter_map(|rp_val| {
+                    ReleaseProfile::from_arr_v3_json(rp_val, kind, tag_map, &src.id).map(|rp| {
+                        ReleaseProfileRow {
                             id: rp.id.clone(),
                             name: rp.name.clone(),
                             kind,
                             enabled: rp.enabled,
                             profile_json: serde_json::to_value(&rp).unwrap_or_default(),
                             updated_at: now,
-                        })
-                        .await?;
-                }
-            }
+                        }
+                    })
+                })
+                .collect();
+            self.db.upsert_release_profiles_batch(&rp_batch).await?;
         }
 
         if naming_cfg.is_object() {
@@ -1477,6 +1553,7 @@ impl MediaManager {
             .and_then(Value::as_array)
             .or_else(|| blocklist.as_array())
         {
+            let mut bl_batch = Vec::with_capacity(records.len());
             for rec in records {
                 let Some(title) = rec.get("sourceTitle").and_then(Value::as_str) else {
                     continue;
@@ -1486,37 +1563,36 @@ impl MediaManager {
                     .and_then(Value::as_u64)
                     .map(|n| format!("{}:bl:{n}", src.id))
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                self.db
-                    .insert_blocklist_entry(&BlocklistEntryRow {
-                        id: bl_id,
-                        catalog_item_id: None,
-                        node_ids: Vec::new(),
-                        source_title: title.to_string(),
-                        info_hash: None,
-                        protocol: rec
-                            .get("protocol")
-                            .and_then(Value::as_str)
-                            .unwrap_or("torrent")
-                            .to_ascii_lowercase(),
-                        indexer: rec
-                            .get("indexer")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        quality_json: rec.get("quality").cloned().unwrap_or_default(),
-                        languages_json: rec.get("languages").cloned().unwrap_or_default(),
-                        message: rec
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        created_at: rec
-                            .get("date")
-                            .and_then(Value::as_str)
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or(now),
-                    })
-                    .await?;
+                bl_batch.push(BlocklistEntryRow {
+                    id: bl_id,
+                    catalog_item_id: None,
+                    node_ids: Vec::new(),
+                    source_title: title.to_string(),
+                    info_hash: None,
+                    protocol: rec
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("torrent")
+                        .to_ascii_lowercase(),
+                    indexer: rec
+                        .get("indexer")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    quality_json: rec.get("quality").cloned().unwrap_or_default(),
+                    languages_json: rec.get("languages").cloned().unwrap_or_default(),
+                    message: rec
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    created_at: rec
+                        .get("date")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or(now),
+                });
             }
+            self.db.insert_blocklist_entries_batch(&bl_batch).await?;
         }
         Ok(())
     }
@@ -1530,10 +1606,12 @@ impl MediaManager {
         synced_items: &[CatalogItem],
     ) -> Result<()> {
         let now = Utc::now();
+        let mut all_ext_refs = Vec::new();
+        let mut all_item_tags = Vec::new();
+
         for (row, item) in series_rows.iter().zip(synced_items.iter()) {
-            let mut ext_refs = Vec::new();
             if let Some(tvdb) = row.get("tvdbId").and_then(Value::as_u64) {
-                ext_refs.push(ExternalIdRef {
+                all_ext_refs.push(ExternalIdRef {
                     catalog_item_id: item.id.clone(),
                     scheme: ExternalIdScheme::Tvdb,
                     value: tvdb.to_string(),
@@ -1544,14 +1622,14 @@ impl MediaManager {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                ext_refs.push(ExternalIdRef {
+                all_ext_refs.push(ExternalIdRef {
                     catalog_item_id: item.id.clone(),
                     scheme: ExternalIdScheme::Imdb,
                     value: imdb.to_string(),
                 });
             }
             if let Some(tmdb) = row.get("tmdbId").and_then(Value::as_u64).filter(|&v| v > 0) {
-                ext_refs.push(ExternalIdRef {
+                all_ext_refs.push(ExternalIdRef {
                     catalog_item_id: item.id.clone(),
                     scheme: ExternalIdScheme::Tmdb,
                     value: tmdb.to_string(),
@@ -1562,26 +1640,37 @@ impl MediaManager {
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
             {
-                ext_refs.push(ExternalIdRef {
+                all_ext_refs.push(ExternalIdRef {
                     catalog_item_id: item.id.clone(),
                     scheme: ExternalIdScheme::TvMaze,
                     value: maze.to_string(),
                 });
             }
-            for er in ext_refs {
-                self.db.upsert_external_id(&er).await?;
-            }
-
             if let Some(tag_ids) = row.get("tags").and_then(Value::as_array) {
                 let labels: Vec<String> = tag_ids
                     .iter()
                     .filter_map(|t| t.as_u64().and_then(|id| tag_map.get(&id).cloned()))
                     .collect();
                 if !labels.is_empty() {
-                    self.db.set_item_tags(&item.id, &labels).await?;
+                    all_item_tags.push((item.id.clone(), labels));
                 }
             }
+        }
+        self.db.upsert_external_ids_batch(&all_ext_refs).await?;
+        self.db.set_items_tags_batch(&all_item_tags).await?;
 
+        let tv_profiles = self
+            .db
+            .list_quality_profiles(Some(MediaKind::Tv))
+            .await
+            .unwrap_or_default();
+        let tv_qdefs = self
+            .db
+            .list_quality_definitions(MediaKind::Tv)
+            .await
+            .unwrap_or_default();
+
+        for (row, item) in series_rows.iter().zip(synced_items.iter()) {
             let arr_series_id = match row.get("id").and_then(Value::as_u64) {
                 Some(id) if id > 0 => id,
                 _ => continue,
@@ -1634,12 +1723,18 @@ impl MediaManager {
             }
 
             // Index episode files first so episodes can link to them
-            let arr_profile = self
-                .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-                .await;
+            let arr_profile = Self::resolve_arr_quality_profile_from_rows(
+                MediaKind::Tv,
+                &item.quality_profile,
+                &tv_profiles,
+                &tv_qdefs,
+            );
             let mut ep_file_map: HashMap<u64, String> = HashMap::new();
             let mut file_quality_map: HashMap<String, (QualityModel, i32)> = HashMap::new();
+            let mut pending_details: HashMap<String, MediaFileDetailsRow> = HashMap::new();
             if let Some(files_arr) = epfiles_val.as_array() {
+                let mut mf_entries = Vec::with_capacity(files_arr.len());
+                let mut mf_meta = Vec::with_capacity(files_arr.len());
                 for ef in files_arr {
                     let Some(ef_id) = ef.get("id").and_then(Value::as_u64) else {
                         continue;
@@ -1686,57 +1781,53 @@ impl MediaManager {
                         .and_then(Value::as_i64)
                         .unwrap_or(0) as i32;
                     let sz = ef.get("size").and_then(Value::as_u64).unwrap_or(0);
-                    let persisted_mf_id = match self
-                        .db
-                        .insert_media_file(&MediaFileEntry {
-                            id: mf_id.clone(),
-                            catalog_item_id: item.id.clone(),
-                            path: fpath,
-                            size_bytes: sz,
-                            dev: 0,
-                            ino: 0,
-                            quality_label: qname,
-                            score: cf_score,
-                            source_info_hash: None,
-                            imported_at: now,
-                        })
-                        .await
-                    {
-                        Ok(id) => id,
-                        Err(_) => continue,
+                    mf_entries.push(MediaFileEntry {
+                        id: mf_id.clone(),
+                        catalog_item_id: item.id.clone(),
+                        path: fpath,
+                        size_bytes: sz,
+                        dev: 0,
+                        ino: 0,
+                        quality_label: qname,
+                        score: cf_score,
+                        source_info_hash: None,
+                        imported_at: now,
+                    });
+                    let det = MediaFileDetailsRow {
+                        media_file_id: mf_id.clone(),
+                        node_ids: Vec::new(),
+                        quality_json: serde_json::to_value(&qm).unwrap_or_default(),
+                        custom_formats_json: ef
+                            .get("customFormats")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
+                        release_group: ef
+                            .get("releaseGroup")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        scene_name: ef
+                            .get("sceneName")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        edition: None,
+                        languages_json: ef.get("languages").cloned().unwrap_or_else(|| json!([])),
+                        original_file_path: ef
+                            .get("originalFilePath")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        updated_at: now,
                     };
-                    ep_file_map.insert(ef_id, persisted_mf_id.clone());
-                    file_quality_map.insert(persisted_mf_id.clone(), (qm.clone(), cf_score));
-                    let _ = self
-                        .db
-                        .upsert_media_file_details(&MediaFileDetailsRow {
-                            media_file_id: persisted_mf_id,
-                            node_ids: Vec::new(),
-                            quality_json: serde_json::to_value(&qm).unwrap_or_default(),
-                            custom_formats_json: ef
-                                .get("customFormats")
-                                .cloned()
-                                .unwrap_or_else(|| json!([])),
-                            release_group: ef
-                                .get("releaseGroup")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            scene_name: ef
-                                .get("sceneName")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            edition: None,
-                            languages_json: ef
-                                .get("languages")
-                                .cloned()
-                                .unwrap_or_else(|| json!([])),
-                            original_file_path: ef
-                                .get("originalFilePath")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            updated_at: now,
-                        })
-                        .await;
+                    mf_meta.push((ef_id, mf_id, qm, cf_score, det));
+                }
+                if let Ok(persisted_map) = self.db.insert_media_files_batch(&mf_entries).await {
+                    for (ef_id, req_mf_id, qm, cf_score, mut det) in mf_meta {
+                        if let Some(persisted_mf_id) = persisted_map.get(&req_mf_id) {
+                            ep_file_map.insert(ef_id, persisted_mf_id.clone());
+                            file_quality_map.insert(persisted_mf_id.clone(), (qm, cf_score));
+                            det.media_file_id = persisted_mf_id.clone();
+                            pending_details.insert(persisted_mf_id.clone(), det);
+                        }
+                    }
                 }
             }
 
@@ -1813,13 +1904,18 @@ impl MediaManager {
             }
             self.db.upsert_catalog_nodes_batch(&node_batch).await?;
 
-            // Backfill linked node_ids on each MediaFileDetailsRow
             for (mf_id, nids) in file_to_nodes {
-                if let Ok(Some(mut det)) = self.db.get_media_file_details(&mf_id).await {
+                if let Some(det) = pending_details.get_mut(&mf_id) {
                     det.node_ids = nids;
-                    det.updated_at = now;
-                    let _ = self.db.upsert_media_file_details(&det).await;
                 }
+            }
+            if !pending_details.is_empty() {
+                let details_batch: Vec<MediaFileDetailsRow> =
+                    pending_details.into_values().collect();
+                let _ = self
+                    .db
+                    .upsert_media_file_details_batch(&details_batch)
+                    .await;
             }
         }
         Ok(())
@@ -1835,28 +1931,29 @@ impl MediaManager {
         synced_items: &[CatalogItem],
     ) -> Result<()> {
         let now = Utc::now();
+        let mut ext_refs = Vec::new();
+        let mut items_tags = Vec::new();
+        let mut mf_entries = Vec::new();
+        let mut pending_details = Vec::new();
+
         for (row, item) in movie_rows.iter().zip(synced_items.iter()) {
             if let Some(tmdb) = row.get("tmdbId").and_then(Value::as_u64) {
-                self.db
-                    .upsert_external_id(&ExternalIdRef {
-                        catalog_item_id: item.id.clone(),
-                        scheme: ExternalIdScheme::Tmdb,
-                        value: tmdb.to_string(),
-                    })
-                    .await?;
+                ext_refs.push(ExternalIdRef {
+                    catalog_item_id: item.id.clone(),
+                    scheme: ExternalIdScheme::Tmdb,
+                    value: tmdb.to_string(),
+                });
             }
             if let Some(imdb) = row
                 .get("imdbId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                self.db
-                    .upsert_external_id(&ExternalIdRef {
-                        catalog_item_id: item.id.clone(),
-                        scheme: ExternalIdScheme::Imdb,
-                        value: imdb.to_string(),
-                    })
-                    .await?;
+                ext_refs.push(ExternalIdRef {
+                    catalog_item_id: item.id.clone(),
+                    scheme: ExternalIdScheme::Imdb,
+                    value: imdb.to_string(),
+                });
             }
             if let Some(tag_ids) = row.get("tags").and_then(Value::as_array) {
                 let labels: Vec<String> = tag_ids
@@ -1864,7 +1961,7 @@ impl MediaManager {
                     .filter_map(|t| t.as_u64().and_then(|id| tag_map.get(&id).cloned()))
                     .collect();
                 if !labels.is_empty() {
-                    self.db.set_item_tags(&item.id, &labels).await?;
+                    items_tags.push((item.id.clone(), labels));
                 }
             }
             if let Some(mf) = row.get("movieFile").filter(|v| v.is_object()) {
@@ -1906,29 +2003,25 @@ impl MediaManager {
                     quality: ArrQuality::from_radarr_id(qid),
                     revision: qrev,
                 };
-                if let Ok(persisted_mf_id) = self
-                    .db
-                    .insert_media_file(&MediaFileEntry {
-                        id: mf_id.clone(),
-                        catalog_item_id: item.id.clone(),
-                        path: fpath,
-                        size_bytes: mf.get("size").and_then(Value::as_u64).unwrap_or(0),
-                        dev: 0,
-                        ino: 0,
-                        quality_label: qname,
-                        score: mf
-                            .get("customFormatScore")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0) as i32,
-                        source_info_hash: None,
-                        imported_at: now,
-                    })
-                    .await
-                {
-                    let _ = self
-                        .db
-                        .upsert_media_file_details(&MediaFileDetailsRow {
-                            media_file_id: persisted_mf_id,
+                mf_entries.push(MediaFileEntry {
+                    id: mf_id.clone(),
+                    catalog_item_id: item.id.clone(),
+                    path: fpath,
+                    size_bytes: mf.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    dev: 0,
+                    ino: 0,
+                    quality_label: qname,
+                    score: mf
+                        .get("customFormatScore")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as i32,
+                    source_info_hash: None,
+                    imported_at: now,
+                });
+                pending_details.push((
+                    mf_id.clone(),
+                    MediaFileDetailsRow {
+                        media_file_id: mf_id,
                         node_ids: Vec::new(),
                         quality_json: serde_json::to_value(&qm).unwrap_or_default(),
                         custom_formats_json: mf
@@ -1954,9 +2047,28 @@ impl MediaManager {
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned),
                         updated_at: now,
+                    },
+                ));
+            }
+        }
+
+        self.db.upsert_external_ids_batch(&ext_refs).await?;
+        self.db.set_items_tags_batch(&items_tags).await?;
+        if !mf_entries.is_empty() {
+            if let Ok(persisted_map) = self.db.insert_media_files_batch(&mf_entries).await {
+                let details_batch: Vec<MediaFileDetailsRow> = pending_details
+                    .into_iter()
+                    .filter_map(|(req_id, mut det)| {
+                        persisted_map.get(&req_id).map(|pid| {
+                            det.media_file_id = pid.clone();
+                            det
+                        })
                     })
+                    .collect();
+                let _ = self
+                    .db
+                    .upsert_media_file_details_batch(&details_batch)
                     .await;
-                }
             }
         }
 
@@ -1964,6 +2076,7 @@ impl MediaManager {
             .arr_get_optional_array(&format!("{base}/api/v3/collection"), api_key)
             .await;
         if let Some(cols) = collections.as_array() {
+            let mut col_batch = Vec::with_capacity(cols.len());
             for c in cols {
                 let Some(tmdb_id) = c.get("tmdbId").and_then(Value::as_u64) else {
                     continue;
@@ -1971,33 +2084,32 @@ impl MediaManager {
                 let Some(title) = c.get("title").and_then(Value::as_str) else {
                     continue;
                 };
-                let _ = self
-                    .db
-                    .upsert_movie_collection(&MovieCollectionRow {
-                        id: format!("{}:col:{tmdb_id}", src.id),
-                        tmdb_id,
-                        title: title.to_string(),
-                        monitored: c.get("monitored").and_then(Value::as_bool).unwrap_or(false),
-                        quality_profile: "default".into(),
-                        root_path: c
-                            .get("rootFolderPath")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        overview: c
-                            .get("overview")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        updated_at: now,
-                    })
-                    .await;
+                col_batch.push(MovieCollectionRow {
+                    id: format!("{}:col:{tmdb_id}", src.id),
+                    tmdb_id,
+                    title: title.to_string(),
+                    monitored: c.get("monitored").and_then(Value::as_bool).unwrap_or(false),
+                    quality_profile: "default".into(),
+                    root_path: c
+                        .get("rootFolderPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    overview: c
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    updated_at: now,
+                });
             }
+            let _ = self.db.upsert_movie_collections_batch(&col_batch).await;
         }
 
         let exclusions = self
             .arr_get_optional_array(&format!("{base}/api/v3/exclusions"), api_key)
             .await;
         if let Some(exs) = exclusions.as_array() {
+            let mut ex_batch = Vec::with_capacity(exs.len());
             for ex in exs {
                 let Some(tmdb) = ex.get("tmdbId").and_then(Value::as_u64) else {
                     continue;
@@ -2007,21 +2119,19 @@ impl MediaManager {
                     .and_then(Value::as_str)
                     .unwrap_or("Excluded Movie")
                     .to_string();
-                let _ = self
-                    .db
-                    .upsert_import_exclusion(&ImportExclusionRow {
-                        id: format!("{}:ex:{tmdb}", src.id),
-                        kind: MediaKind::Movie,
-                        external_id: tmdb.to_string(),
-                        title,
-                        year: ex
-                            .get("movieYear")
-                            .and_then(Value::as_u64)
-                            .and_then(|y| u16::try_from(y).ok()),
-                        created_at: now,
-                    })
-                    .await;
+                ex_batch.push(ImportExclusionRow {
+                    id: format!("{}:ex:{tmdb}", src.id),
+                    kind: MediaKind::Movie,
+                    external_id: tmdb.to_string(),
+                    title,
+                    year: ex
+                        .get("movieYear")
+                        .and_then(Value::as_u64)
+                        .and_then(|y| u16::try_from(y).ok()),
+                    created_at: now,
+                });
             }
+            let _ = self.db.upsert_import_exclusions_batch(&ex_batch).await;
         }
         Ok(())
     }

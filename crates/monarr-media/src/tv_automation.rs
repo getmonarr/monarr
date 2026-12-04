@@ -1,5 +1,5 @@
 use crate::sonarr_radarr::InteractiveSearchRequest;
-use crate::MediaManager;
+use crate::{build_safety_verdict, MediaManager};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "tv")]
 use monarr_arr::domains::sonarr::{SeriesStatus, SonarrDomain, SonarrSeriesMeta};
@@ -8,11 +8,12 @@ use monarr_core::{
     MonarrError, NodeStatus, ReleaseCandidate, Result, SearchQuery, TransferBackend,
     TransferBinding, TransferBindingState,
 };
-use monarr_db::{MediaFileDetailsRow, MediaFileEntry};
+use monarr_db::{ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry};
 use monarr_scoring::{
     canonical_title_matches, normalize_search_title, parse_episode_title, CustomFormat,
     DelayProfile, QualityModel, ReleaseProfile,
 };
+use monarr_storage::StorageEngine;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -679,29 +680,69 @@ impl MediaManager {
         let mut grabbed = Vec::new();
         let mut cycle_grabbed_nodes: HashSet<String> = HashSet::new();
 
+        let (
+            mut nodes_by_item,
+            mut files_by_item,
+            mut details_by_item,
+            mut tags_by_item,
+            tv_profiles,
+            tv_qdefs,
+        ) = if cands_by_item.is_empty() {
+            (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
+            for n in self
+                .db
+                .list_catalog_nodes_for_kind(MediaKind::Tv)
+                .await
+                .unwrap_or_default()
+            {
+                n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
+            }
+            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+            for f in self.db.list_media_files(None).await.unwrap_or_default() {
+                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+            }
+            let d_map = self
+                .db
+                .list_all_media_file_details()
+                .await
+                .unwrap_or_default();
+            let t_map = self.db.list_all_item_tags().await.unwrap_or_default();
+            let profs = self
+                .db
+                .list_quality_profiles(Some(MediaKind::Tv))
+                .await
+                .unwrap_or_default();
+            let qdefs = self
+                .db
+                .list_quality_definitions(MediaKind::Tv)
+                .await
+                .unwrap_or_default();
+            (n_map, f_map, d_map, t_map, profs, qdefs)
+        };
+
         for item in &monitored_items {
             let Some(item_cands) = cands_by_item.get(&item.id) else {
                 continue;
             };
-            let nodes = self
-                .db
-                .list_catalog_nodes(&item.id)
-                .await
-                .unwrap_or_default();
-            let files = self
-                .db
-                .list_media_files(Some(item.id.clone()))
-                .await
-                .unwrap_or_default();
-            let file_details = self
-                .db
-                .list_media_file_details_for_item(&item.id)
-                .await
-                .unwrap_or_default();
-            let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
-            let profile = self
-                .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-                .await;
+            let nodes = nodes_by_item.remove(&item.id).unwrap_or_default();
+            let files = files_by_item.remove(&item.id).unwrap_or_default();
+            let file_details = details_by_item.remove(&item.id).unwrap_or_default();
+            let item_tags = tags_by_item.remove(&item.id).unwrap_or_default();
+            let profile = Self::resolve_arr_quality_profile_from_rows(
+                MediaKind::Tv,
+                &item.quality_profile,
+                &tv_profiles,
+                &tv_qdefs,
+            );
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
             let meta = SonarrSeriesMeta::from_catalog_item(item);
             let scene_mappings: Vec<_> = meta
@@ -2220,7 +2261,7 @@ impl MediaManager {
                 .push(f);
         }
 
-        let mut out = Vec::new();
+        let mut filtered_items: Vec<&CatalogItem> = Vec::with_capacity(items.len());
         for it in &items {
             let is_raw_fs =
                 it.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem");
@@ -2234,17 +2275,36 @@ impl MediaManager {
                     continue;
                 }
             }
+            filtered_items.push(it);
+        }
+
+        let item_tags_map = if tags_rows.is_empty() || filtered_items.is_empty() {
+            HashMap::new()
+        } else {
+            self.db.list_all_item_tags().await.unwrap_or_default()
+        };
+        let compat_entries: Vec<(String, Option<u64>)> = filtered_items
+            .iter()
+            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
+            .collect();
+        let compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(filtered_items.len());
+        for it in filtered_items {
             let item_nodes = nodes_by_item.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
             let item_files = files_by_item.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
-            let item_tags = if tags_rows.is_empty() {
-                Vec::new()
-            } else {
-                self.db.list_item_tags(&it.id).await.unwrap_or_default()
-            };
+            let item_tags = item_tags_map.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
             let mut dto = self.catalog_item_to_sonarr_json_with_data(
-                it, &profiles, item_nodes, item_files, &tags_rows, &item_tags,
+                it, &profiles, item_nodes, item_files, &tags_rows, item_tags,
             );
-            let cid = self.sonarr_series_id_for(it).await;
+            let cid = compat_ids
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| sonarr_compat_series_id(it));
             dto["id"] = json!(cid);
             out.push(dto);
         }
@@ -2510,6 +2570,80 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_series_delete(
+        &self,
+        id: u64,
+        delete_files: bool,
+        add_import_exclusion: bool,
+    ) -> Result<Value> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "sonarr_compat_series_delete")?;
+        let item = self.resolve_sonarr_series_item(id).await?;
+        let meta = SonarrSeriesMeta::from_catalog_item(&item);
+
+        let mut exclusion_added = false;
+        if add_import_exclusion {
+            if let Some(tid) = meta.tvdb_id.filter(|&v| v > 0) {
+                let row = ImportExclusionRow {
+                    id: format!("monarr:ex:tv:{tid}"),
+                    kind: MediaKind::Tv,
+                    external_id: tid.to_string(),
+                    title: item.title.trim().to_string(),
+                    year: item.year,
+                    created_at: Utc::now(),
+                };
+                if self.db.upsert_import_exclusion(&row).await.is_ok() {
+                    exclusion_added = true;
+                }
+            }
+        }
+
+        let mut files_deleted = 0usize;
+        let mut files_preserved = 0usize;
+        if delete_files {
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
+            let bindings = self
+                .db
+                .list_transfer_bindings_for_item(&item.id)
+                .await
+                .unwrap_or_default();
+            for mf in files {
+                let nlink = StorageEngine::inspect_file(&mf.path)
+                    .map(|i| i.nlink)
+                    .unwrap_or(1);
+                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+                    bindings
+                        .iter()
+                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+                });
+                let verdict = build_safety_verdict(nlink, hnr_locked);
+                if verdict.safe_to_delete_file {
+                    if mf.path.exists() {
+                        let _ = std::fs::remove_file(&mf.path);
+                    }
+                    let _ = self.db.delete_media_file(&mf.id).await;
+                    files_deleted += 1;
+                } else {
+                    files_preserved += 1;
+                }
+            }
+        }
+
+        self.db.delete_catalog_item(&item.id).await?;
+        Ok(json!({
+            "deleted": true,
+            "id": id,
+            "catalog_item_id": item.id,
+            "files_deleted": files_deleted,
+            "files_preserved_for_safety": files_preserved,
+            "exclusion_added": exclusion_added,
+        }))
+    }
+
+    #[cfg(feature = "tv")]
     pub async fn sonarr_compat_episodes(
         &self,
         series_id: Option<u64>,
@@ -2522,20 +2656,63 @@ impl MediaManager {
         } else {
             self.db.list_catalog_items(Some(MediaKind::Tv)).await?
         };
+        if target_items.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let all_files = self.db.list_media_files(None).await.unwrap_or_default();
         let files_by_id: HashMap<String, MediaFileEntry> =
             all_files.into_iter().map(|f| (f.id.clone(), f)).collect();
+        let compat_entries: Vec<(String, Option<u64>)> = target_items
+            .iter()
+            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
+            .collect();
+        let compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let (mut nodes_by_item, mut details_by_item) = if series_id.is_some() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
+            for n in self
+                .db
+                .list_catalog_nodes_for_kind(MediaKind::Tv)
+                .await
+                .unwrap_or_default()
+            {
+                n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
+            }
+            let d_map = self
+                .db
+                .list_all_media_file_details()
+                .await
+                .unwrap_or_default();
+            (n_map, d_map)
+        };
 
         let mut out = Vec::new();
         for it in target_items {
-            let sid = self.sonarr_series_id_for(&it).await;
-            let nodes = self.db.list_catalog_nodes(&it.id).await.unwrap_or_default();
-            let details = self
-                .db
-                .list_media_file_details_for_item(&it.id)
-                .await
-                .unwrap_or_default();
+            let sid = compat_ids
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| sonarr_compat_series_id(&it));
+            let (nodes, details) = if series_id.is_some() {
+                (
+                    self.db.list_catalog_nodes(&it.id).await.unwrap_or_default(),
+                    self.db
+                        .list_media_file_details_for_item(&it.id)
+                        .await
+                        .unwrap_or_default(),
+                )
+            } else {
+                (
+                    nodes_by_item.remove(&it.id).unwrap_or_default(),
+                    details_by_item.remove(&it.id).unwrap_or_default(),
+                )
+            };
 
             for n in nodes {
                 if n.node_kind != CatalogNodeKind::Episode {
@@ -2647,24 +2824,75 @@ impl MediaManager {
         } else {
             self.db.list_catalog_items(Some(MediaKind::Tv)).await?
         };
+        if target_items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let compat_entries: Vec<(String, Option<u64>)> = target_items
+            .iter()
+            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
+            .collect();
+        let compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let (mut files_by_item, mut details_by_item, mut nodes_by_item) = if series_id.is_some() {
+            (HashMap::new(), HashMap::new(), HashMap::new())
+        } else {
+            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+            for f in self.db.list_media_files(None).await.unwrap_or_default() {
+                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+            }
+            let d_map = self
+                .db
+                .list_all_media_file_details()
+                .await
+                .unwrap_or_default();
+            let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
+            for n in self
+                .db
+                .list_catalog_nodes_for_kind(MediaKind::Tv)
+                .await
+                .unwrap_or_default()
+            {
+                n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
+            }
+            (f_map, d_map, n_map)
+        };
 
         let mut out = Vec::new();
         for it in target_items {
-            let sid = self.sonarr_series_id_for(&it).await;
-            let files = self
-                .db
-                .list_media_files(Some(it.id.clone()))
-                .await
-                .unwrap_or_default();
+            let sid = compat_ids
+                .get(&it.id)
+                .copied()
+                .unwrap_or_else(|| sonarr_compat_series_id(&it));
+            let files = if series_id.is_some() {
+                self.db
+                    .list_media_files(Some(it.id.clone()))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                files_by_item.remove(&it.id).unwrap_or_default()
+            };
             if files.is_empty() {
                 continue;
             }
-            let details = self
-                .db
-                .list_media_file_details_for_item(&it.id)
-                .await
-                .unwrap_or_default();
-            let nodes = self.db.list_catalog_nodes(&it.id).await.unwrap_or_default();
+            let (details, nodes) = if series_id.is_some() {
+                (
+                    self.db
+                        .list_media_file_details_for_item(&it.id)
+                        .await
+                        .unwrap_or_default(),
+                    self.db.list_catalog_nodes(&it.id).await.unwrap_or_default(),
+                )
+            } else {
+                (
+                    details_by_item.remove(&it.id).unwrap_or_default(),
+                    nodes_by_item.remove(&it.id).unwrap_or_default(),
+                )
+            };
 
             for mf in files {
                 let fid = sonarr_compat_episode_file_id(&mf);
@@ -2691,6 +2919,83 @@ impl MediaManager {
             }
         }
         Ok(out)
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "sonarr_compat_episode_file_delete")?;
+        let resolved_id = self
+            .db
+            .resolve_compat_id("sonarr", "file", file_id)
+            .await?;
+        let tv_items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        let tv_ids: HashSet<String> = tv_items.into_iter().map(|i| i.id).collect();
+        let all_files = self.db.list_media_files(None).await?;
+        let mf = all_files
+            .into_iter()
+            .find(|f| {
+                tv_ids.contains(&f.catalog_item_id)
+                    && (resolved_id.as_deref() == Some(f.id.as_str())
+                        || sonarr_compat_episode_file_id(f) == file_id)
+            })
+            .ok_or_else(|| {
+                MonarrError::NotFound(format!("sonarr episodefile {file_id} not found"))
+            })?;
+
+        let bindings = self
+            .db
+            .list_transfer_bindings_for_item(&mf.catalog_item_id)
+            .await
+            .unwrap_or_default();
+        let nlink = StorageEngine::inspect_file(&mf.path)
+            .map(|i| i.nlink)
+            .unwrap_or(1);
+        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+            bindings
+                .iter()
+                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
+        });
+        let verdict = build_safety_verdict(nlink, hnr_locked);
+        if verdict.safe_to_delete_file {
+            if mf.path.exists() {
+                let _ = std::fs::remove_file(&mf.path);
+            }
+            self.db.delete_media_file(&mf.id).await?;
+            let mut nodes = self
+                .db
+                .list_catalog_nodes(&mf.catalog_item_id)
+                .await
+                .unwrap_or_default();
+            let now = Utc::now();
+            let mut dirty_nodes = Vec::new();
+            for mut n in nodes.drain(..) {
+                if n.node_kind == CatalogNodeKind::Episode
+                    && n.domain_meta.get("episode_file_id").and_then(Value::as_str)
+                        == Some(mf.id.as_str())
+                {
+                    if let Some(obj) = n.domain_meta.as_object_mut() {
+                        obj.remove("episode_file_id");
+                    }
+                    n.status = if n.monitored {
+                        NodeStatus::Wanted
+                    } else {
+                        NodeStatus::Unmonitored
+                    };
+                    n.updated_at = now;
+                    dirty_nodes.push(n);
+                }
+            }
+            if !dirty_nodes.is_empty() {
+                let _ = self.db.upsert_catalog_nodes_batch(&dirty_nodes).await;
+            }
+        } else {
+            self.db.mark_media_file_superseded(&mf.id).await?;
+        }
+        Ok(json!({
+            "deleted": verdict.safe_to_delete_file,
+            "superseded": !verdict.safe_to_delete_file,
+            "id": file_id,
+        }))
     }
 
     #[cfg(feature = "tv")]
@@ -3845,5 +4150,149 @@ mod tests {
             .unwrap();
         assert!(skipped.is_none());
         assert_eq!(backend.transfers.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_series_delete_and_episode_file_delete_respect_safety_and_exclusions() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tv_root = dir.path().join("Library/tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        let show_dir = tv_root.join("Andor");
+        std::fs::create_dir_all(&show_dir).unwrap();
+        let safe_ep_path = show_dir.join("Andor.S01E01.mkv");
+        let hardlinked_ep_path = show_dir.join("Andor.S01E02.mkv");
+        let seed_link_path = dir.path().join("seed_link.mkv");
+        std::fs::write(&safe_ep_path, b"ep1").unwrap();
+        std::fs::write(&hardlinked_ep_path, b"ep2").unwrap();
+        std::fs::hard_link(&hardlinked_ep_path, &seed_link_path).unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:399999".into(),
+            kind: MediaKind::Tv,
+            title: "Andor".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:399999".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: show_dir.clone(),
+            status: "available".into(),
+            metadata_json: json!({ "sonarr_id": 42, "tvdb_id": 399999 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.insert_media_file(&MediaFileEntry {
+            id: "sonarr:ef:701".into(),
+            catalog_item_id: "sonarr:399999".into(),
+            path: safe_ep_path.clone(),
+            size_bytes: 3,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-1080p".into(),
+            score: 0,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "sonarr:ef:702".into(),
+            catalog_item_id: "sonarr:399999".into(),
+            path: hardlinked_ep_path.clone(),
+            size_bytes: 3,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-1080p".into(),
+            score: 0,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.upsert_catalog_node(&CatalogNode {
+            id: "sonarr:399999:s01e01".into(),
+            catalog_item_id: "sonarr:399999".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Kassa".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(10)),
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: json!({ "episode_file_id": "sonarr:ef:701" }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Missing episode file returns 404 NotFound
+        assert!(matches!(
+            mgr.sonarr_compat_episode_file_delete(99999).await,
+            Err(MonarrError::NotFound(_))
+        ));
+
+        // Safe episode file delete removes file on disk and clears node link
+        let del_safe = mgr.sonarr_compat_episode_file_delete(701).await.unwrap();
+        assert_eq!(del_safe["deleted"], true);
+        assert_eq!(del_safe["superseded"], false);
+        assert!(!safe_ep_path.exists());
+        let nodes = db.list_catalog_nodes("sonarr:399999").await.unwrap();
+        assert_eq!(nodes[0].status, NodeStatus::Wanted);
+        assert!(nodes[0].domain_meta.get("episode_file_id").is_none());
+
+        // Hardlinked episode file delete preserves file on disk and marks superseded
+        let del_hl = mgr.sonarr_compat_episode_file_delete(702).await.unwrap();
+        assert_eq!(del_hl["deleted"], false);
+        assert_eq!(del_hl["superseded"], true);
+        assert!(hardlinked_ep_path.exists());
+
+        // Lock policy prevents series delete
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: false,
+            allow_movies_in_shadow: false,
+        });
+        assert!(matches!(
+            mgr.sonarr_compat_series_delete(42, true, false).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Unlock and delete series with delete_files = false & add_import_exclusion = true
+        mgr.set_mutation_policy(monarr_core::config::MutationPolicy::default());
+        let del_series = mgr
+            .sonarr_compat_series_delete(42, false, true)
+            .await
+            .unwrap();
+        assert_eq!(del_series["deleted"], true);
+        assert_eq!(del_series["files_deleted"], 0);
+        assert_eq!(del_series["exclusion_added"], true);
+        assert!(hardlinked_ep_path.exists());
+        assert!(db.get_catalog_item("sonarr:399999").await.unwrap().is_none());
+        assert!(db.is_excluded(MediaKind::Tv, "399999").await.unwrap());
     }
 }

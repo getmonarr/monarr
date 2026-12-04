@@ -10,6 +10,7 @@ use monarr_db::{Database, RetentionQueueRow, RetentionRuleRow};
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -69,21 +70,48 @@ impl RetentionEngine {
         let now = Utc::now();
 
         let items = self.db.list_catalog_items(None).await?;
+        let available_items: Vec<_> = items
+            .into_iter()
+            .filter(|i| i.status == "available")
+            .collect();
+        if available_items.is_empty() {
+            return Ok(RetentionAuditReport {
+                dry_run: effective_dry_run,
+                threshold_days,
+                total_evaluated: 0,
+                eligible_count: 0,
+                blocked_by_safety_count: 0,
+                candidates: Vec::new(),
+            });
+        }
+
+        let all_files = self.db.list_media_files(None).await?;
+        let mut files_by_item: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for f in all_files {
+            files_by_item
+                .entry(f.catalog_item_id)
+                .or_default()
+                .push(f.path);
+        }
+        let latest_watches = self.db.list_latest_watch_events_map().await?;
+        let all_bindings = self.db.list_all_transfer_bindings().await?;
+        let mut bindings_by_item: HashMap<String, Vec<monarr_core::TransferBinding>> =
+            HashMap::new();
+        for b in all_bindings {
+            bindings_by_item
+                .entry(b.catalog_item_id.clone())
+                .or_default()
+                .push(b);
+        }
+
         let mut candidates = Vec::new();
         let mut eligible_count = 0usize;
         let mut blocked_by_safety_count = 0usize;
 
-        for item in items {
-            if item.status != "available" {
-                continue;
-            }
-            let files = self.db.list_media_files(Some(item.id.clone())).await?;
-            let watch_events = self.db.list_watch_events(&item.id).await?;
-            let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
-
-            let last_activity = watch_events
-                .first()
-                .map(|w| w.watched_at)
+        for item in available_items {
+            let last_activity = latest_watches
+                .get(&item.id)
+                .copied()
                 .unwrap_or(item.updated_at);
             let unwatched_days =
                 u32::try_from((now - last_activity).num_days().max(0)).unwrap_or(0);
@@ -91,7 +119,7 @@ impl RetentionEngine {
                 continue;
             }
 
-            let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            let paths = files_by_item.remove(&item.id).unwrap_or_default();
             let max_nlink = tokio::task::spawn_blocking(move || {
                 let mut max_n: u64 = 1;
                 for p in paths {
@@ -104,7 +132,9 @@ impl RetentionEngine {
             })
             .await
             .map_err(|e| MonarrError::Internal(format!("retention stat failed: {e}")))?;
-            let hnr_locked = bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
+            let hnr_locked = bindings_by_item
+                .get(&item.id)
+                .is_some_and(|bs| bs.iter().any(|b| b.hnr_protected && !b.blocklisted));
             let safety = compute_safety_verdict(max_nlink, hnr_locked);
 
             let blocked_by_hnr = cfg.respect_hnr_lock && safety.hnr_locked;
@@ -219,9 +249,9 @@ impl RetentionEngine {
                 verdict_json: json!(&cand.safety),
                 updated_at: now,
             };
-            self.db.upsert_retention_queue_entry(&row).await?;
             queued.push(row);
         }
+        self.db.upsert_retention_queue_batch(&queued).await?;
         Ok(queued)
     }
 
@@ -235,6 +265,24 @@ impl RetentionEngine {
         let mut would_prune = 0usize;
         let mut blocked = 0usize;
         let mut entries = Vec::new();
+        let mut updated_queue_rows = Vec::new();
+
+        let has_due = due_rows.iter().any(|e| e.eligible_at <= now);
+        let (mut files_by_item, bindings_by_item) = if has_due {
+            let all_files = self.db.list_media_files(None).await?;
+            let mut f_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for f in all_files {
+                f_map.entry(f.catalog_item_id).or_default().push(f.path);
+            }
+            let all_bindings = self.db.list_all_transfer_bindings().await?;
+            let mut b_map: HashMap<String, Vec<monarr_core::TransferBinding>> = HashMap::new();
+            for b in all_bindings {
+                b_map.entry(b.catalog_item_id.clone()).or_default().push(b);
+            }
+            (f_map, b_map)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
 
         for mut entry in due_rows {
             if entry.eligible_at > now {
@@ -251,18 +299,14 @@ impl RetentionEngine {
                 .map(|r| r.respect_hardlinks)
                 .unwrap_or(cfg.respect_hardlinks);
 
-            let files = self
-                .db
-                .list_media_files(Some(entry.catalog_item_id.clone()))
-                .await?;
-            let bindings = self
-                .db
-                .list_transfer_bindings_for_item(&entry.catalog_item_id)
-                .await?;
-            let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            let paths = files_by_item
+                .remove(&entry.catalog_item_id)
+                .unwrap_or_default();
+            let file_count = paths.len();
+            let stat_paths = paths.clone();
             let max_nlink = tokio::task::spawn_blocking(move || {
                 let mut max_n: u64 = 1;
-                for p in paths {
+                for p in stat_paths {
                     let nlink = StorageEngine::inspect_file(&p)
                         .map(|id| id.nlink)
                         .unwrap_or(1);
@@ -273,7 +317,9 @@ impl RetentionEngine {
             .await
             .map_err(|e| MonarrError::Internal(format!("retention queue stat failed: {e}")))?;
 
-            let hnr_locked = bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
+            let hnr_locked = bindings_by_item
+                .get(&entry.catalog_item_id)
+                .is_some_and(|bs| bs.iter().any(|b| b.hnr_protected && !b.blocklisted));
             let safety = compute_safety_verdict(max_nlink, hnr_locked);
             let is_unsafe =
                 (respect_hnr && safety.hnr_locked) || (respect_hardlinks && safety.hardlink_count > 1);
@@ -283,7 +329,7 @@ impl RetentionEngine {
             if is_unsafe {
                 blocked += 1;
                 entry.status = "blocked".to_string();
-                self.db.upsert_retention_queue_entry(&entry).await?;
+                updated_queue_rows.push(entry.clone());
                 entries.push(json!({
                     "id": entry.id,
                     "catalog_item_id": entry.catalog_item_id,
@@ -299,15 +345,14 @@ impl RetentionEngine {
                     "id": entry.id,
                     "catalog_item_id": entry.catalog_item_id,
                     "outcome": "would_prune",
-                    "files": files.len(),
+                    "files": file_count,
                 }));
                 continue;
             }
 
-            let rm_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
             let deleted_files = tokio::task::spawn_blocking(move || {
                 let mut removed = 0usize;
-                for p in rm_paths {
+                for p in paths {
                     if p.exists() && std::fs::remove_file(&p).is_ok() {
                         removed += 1;
                     }
@@ -319,7 +364,7 @@ impl RetentionEngine {
 
             pruned += 1;
             entry.status = "pruned".to_string();
-            self.db.upsert_retention_queue_entry(&entry).await?;
+            updated_queue_rows.push(entry.clone());
             entries.push(json!({
                 "id": entry.id,
                 "catalog_item_id": entry.catalog_item_id,
@@ -327,6 +372,10 @@ impl RetentionEngine {
                 "files_removed": deleted_files,
             }));
         }
+
+        self.db
+            .upsert_retention_queue_batch(&updated_queue_rows)
+            .await?;
 
         Ok(json!({
             "evaluated": evaluated,

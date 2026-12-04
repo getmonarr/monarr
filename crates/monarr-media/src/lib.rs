@@ -1211,9 +1211,7 @@ impl MediaManager {
                 &blocklist_val,
             )
             .await?;
-            for item in &synced_items {
-                self.db.upsert_catalog_item(item).await?;
-            }
+            self.db.upsert_catalog_items_batch(&synced_items).await?;
             match src.kind {
                 ArrAppKind::Sonarr => {
                     self.sync_sonarr_series_deep(
@@ -1451,9 +1449,7 @@ impl MediaManager {
         }
 
         if !dry_run {
-            for item in &new_fs_items {
-                self.db.upsert_catalog_item(item).await?;
-            }
+            self.db.upsert_catalog_items_batch(&new_fs_items).await?;
         }
 
         let final_items = if dry_run {
