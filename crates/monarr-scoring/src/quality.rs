@@ -36,6 +36,38 @@ impl QualitySource {
             _ => Self::Unknown,
         }
     }
+
+    pub fn to_arr_id(&self, is_movie: bool) -> u32 {
+        if is_movie {
+            match self {
+                Self::Unknown => 0,
+                Self::Cam => 1,
+                Self::Telesync => 2,
+                Self::Telecine => 3,
+                Self::Workprint => 4,
+                Self::Dvd => 5,
+                Self::Television | Self::TelevisionRaw => 6,
+                Self::Web => 7,
+                Self::WebRip => 8,
+                Self::Bluray | Self::BlurayRaw => 9,
+            }
+        } else {
+            match self {
+                Self::Unknown => 0,
+                Self::Television => 1,
+                Self::TelevisionRaw => 2,
+                Self::Web => 3,
+                Self::WebRip => 4,
+                Self::Dvd => 5,
+                Self::Bluray => 6,
+                Self::BlurayRaw => 7,
+                Self::Workprint => 8,
+                Self::Cam => 9,
+                Self::Telesync => 10,
+                Self::Telecine => 11,
+            }
+        }
+    }
 }
 
 /// Quality modifier matching Radarr v5 `Modifier` and Sonarr v4 modifier semantics.
@@ -59,6 +91,17 @@ impl QualityModifier {
             "brdisk" | "br_disk" => Self::BrDisk,
             "remux" => Self::Remux,
             _ => Self::None,
+        }
+    }
+
+    pub fn to_arr_id(&self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Regional => 1,
+            Self::Screener => 2,
+            Self::RawHd => 3,
+            Self::BrDisk => 4,
+            Self::Remux => 5,
         }
     }
 }
@@ -977,6 +1020,125 @@ impl Language {
             Self::Unknown | Self::Any | Self::Original => "und",
         }
     }
+
+    pub fn to_arr_id(&self) -> i32 {
+        match self {
+            Self::Original => -2,
+            Self::Any => -1,
+            Self::Unknown | Self::Multi => 0,
+            Self::English => 1,
+            Self::French => 2,
+            Self::Spanish => 3,
+            Self::German => 4,
+            Self::Italian => 5,
+            Self::Danish => 6,
+            Self::Dutch => 7,
+            Self::Japanese => 8,
+            Self::Icelandic => 9,
+            Self::Chinese => 10,
+            Self::Russian => 11,
+            Self::Polish => 12,
+            Self::Vietnamese => 13,
+            Self::Swedish => 14,
+            Self::Norwegian => 15,
+            Self::Finnish => 16,
+            Self::Turkish => 17,
+            Self::Portuguese => 18,
+            Self::Flemish => 19,
+            Self::Greek => 20,
+            Self::Korean => 21,
+            Self::Hungarian => 22,
+            Self::Hebrew => 23,
+            Self::Lithuanian => 24,
+            Self::Czech => 25,
+            Self::Hindi => 26,
+            Self::Romanian => 27,
+            Self::Thai => 28,
+            Self::Bulgarian => 29,
+            Self::PortugueseBrazil => 30,
+            Self::Arabic => 31,
+            Self::Ukrainian => 32,
+            Self::Persian => 33,
+            Self::Bengali => 34,
+            Self::Slovak => 35,
+            Self::Latvian => 36,
+            Self::SpanishLatino => 37,
+            Self::Catalan => 38,
+            Self::Croatian => 39,
+            Self::Serbian => 40,
+            Self::Bosnian => 41,
+            Self::Estonian => 42,
+            Self::Tamil => 43,
+            Self::Indonesian => 44,
+            Self::Telugu => 45,
+            Self::Macedonian => 46,
+            Self::Slovenian => 47,
+            Self::Malayalam => 48,
+            Self::Kannada => 49,
+            Self::Albanian => 50,
+            Self::Afrikaans => 51,
+        }
+    }
+
+    pub fn arr_name(&self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Any => "Any",
+            Self::Unknown => "Unknown",
+            Self::English => "English",
+            Self::French => "French",
+            Self::Spanish => "Spanish",
+            Self::German => "German",
+            Self::Italian => "Italian",
+            Self::Danish => "Danish",
+            Self::Dutch => "Dutch",
+            Self::Japanese => "Japanese",
+            Self::Icelandic => "Icelandic",
+            Self::Chinese => "Chinese",
+            Self::Russian => "Russian",
+            Self::Polish => "Polish",
+            Self::Vietnamese => "Vietnamese",
+            Self::Swedish => "Swedish",
+            Self::Norwegian => "Norwegian",
+            Self::Finnish => "Finnish",
+            Self::Turkish => "Turkish",
+            Self::Portuguese => "Portuguese",
+            Self::Flemish => "Flemish",
+            Self::Greek => "Greek",
+            Self::Korean => "Korean",
+            Self::Hungarian => "Hungarian",
+            Self::Hebrew => "Hebrew",
+            Self::Lithuanian => "Lithuanian",
+            Self::Czech => "Czech",
+            Self::Hindi => "Hindi",
+            Self::Romanian => "Romanian",
+            Self::Thai => "Thai",
+            Self::Bulgarian => "Bulgarian",
+            Self::PortugueseBrazil => "Portuguese (Brazil)",
+            Self::Arabic => "Arabic",
+            Self::Ukrainian => "Ukrainian",
+            Self::Persian => "Persian",
+            Self::Bengali => "Bengali",
+            Self::Slovak => "Slovak",
+            Self::Latvian => "Latvian",
+            Self::SpanishLatino => "Spanish (Latino)",
+            Self::Catalan => "Catalan",
+            Self::Croatian => "Croatian",
+            Self::Serbian => "Serbian",
+            Self::Bosnian => "Bosnian",
+            Self::Estonian => "Estonian",
+            Self::Tamil => "Tamil",
+            Self::Indonesian => "Indonesian",
+            Self::Telugu => "Telugu",
+            Self::Macedonian => "Macedonian",
+            Self::Slovenian => "Slovenian",
+            Self::Malayalam => "Malayalam",
+            Self::Kannada => "Kannada",
+            Self::Albanian => "Albanian",
+            Self::Afrikaans => "Afrikaans",
+            Self::Multi => "Multi",
+        }
+    }
 }
 
 /// Bitflags matching `NzbDrone.Core.Parser.Model.IndexerFlags`.
@@ -1072,6 +1234,61 @@ impl IndexerFlags {
                 out |= Self::NUKED;
             }
             out
+        }
+    }
+
+    /// Convert a canonical `IndexerFlags` bitmask back into Radarr or Sonarr v3 numeric flag IDs.
+    pub fn to_arr_flag_id(canonical_flag: u32, is_movie: bool) -> u32 {
+        if is_movie {
+            canonical_flag
+        } else {
+            let mut out = 0u32;
+            if canonical_flag & Self::G_FREELEECH != 0 {
+                out |= 1;
+            }
+            if canonical_flag & Self::G_HALFLEECH != 0 {
+                out |= 2;
+            }
+            if canonical_flag & Self::G_DOUBLE_UPLOAD != 0 {
+                out |= 4;
+            }
+            if canonical_flag & Self::G_INTERNAL != 0 {
+                out |= 8;
+            }
+            if canonical_flag & Self::G_SCENE != 0 {
+                out |= 16;
+            }
+            if canonical_flag & Self::G_FREELEECH_75 != 0 {
+                out |= 32;
+            }
+            if canonical_flag & Self::G_FREELEECH_25 != 0 {
+                out |= 64;
+            }
+            if canonical_flag & Self::NUKED != 0 {
+                out |= 128;
+            }
+            out
+        }
+    }
+
+    pub fn parse_arr_str(s: &str) -> u32 {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', '-', ' '], "")
+            .as_str()
+        {
+            "gfreeleech" | "freeleech" => Self::G_FREELEECH,
+            "ghalfleech" | "halfleech" => Self::G_HALFLEECH,
+            "gdoubleupload" | "doubleupload" => Self::G_DOUBLE_UPLOAD,
+            "ptpgolden" | "golden" => Self::PTP_GOLDEN,
+            "ptpapproved" | "approved" => Self::PTP_APPROVED,
+            "hdbinternal" | "ginternal" | "internal" => Self::G_INTERNAL,
+            "gscene" | "scene" => Self::G_SCENE,
+            "gfreeleech75" | "freeleech75" => Self::G_FREELEECH_75,
+            "gfreeleech25" | "freeleech25" => Self::G_FREELEECH_25,
+            "nuked" => Self::NUKED,
+            _ => 0,
         }
     }
 

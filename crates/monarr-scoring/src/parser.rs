@@ -26,6 +26,31 @@ impl ReleaseType {
             _ => Self::Unknown,
         }
     }
+
+    pub fn to_arr_id(&self) -> i32 {
+        match self {
+            Self::Unknown => 0,
+            Self::SingleEpisode => 1,
+            Self::MultiEpisode => 2,
+            Self::SeasonPack => 3,
+            Self::MultiSeasonPack => 4,
+        }
+    }
+
+    pub fn parse_arr_str(s: &str) -> Self {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', '-', ' '], "")
+            .as_str()
+        {
+            "singleepisode" => Self::SingleEpisode,
+            "multiepisode" => Self::MultiEpisode,
+            "seasonpack" => Self::SeasonPack,
+            "multiseasonpack" => Self::MultiSeasonPack,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// Sonarr-faithful parsed episode information mirroring `ParsedEpisodeInfo`.

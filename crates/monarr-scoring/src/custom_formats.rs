@@ -2,10 +2,12 @@ use crate::parser::ReleaseType;
 use crate::quality::{
     ArrQuality, IndexerFlags, Language, QualityModel, QualityModifier, QualitySource,
 };
-use regex::Regex;
+use monarr_core::MediaKind;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 
 /// Upstream Sonarr v4 & Radarr v5 Custom Format specification kinds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,20 +181,66 @@ fn eval_language_spec(
     }
 }
 
+pub const MAX_REGEX_CACHE_ENTRIES: usize = 512;
+pub const MAX_REGEX_PATTERN_BYTES: usize = 4096;
+pub const MAX_REGEX_COMPILED_SIZE_BYTES: usize = 256 * 1024;
+
 #[derive(Clone)]
 enum CiRegex {
     Standard(Regex),
     Fancy(std::sync::Arc<fancy_regex::Regex>),
 }
 
-static REGEX_CACHE: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashMap<String, Option<CiRegex>>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct BoundedRegexCache {
+    map: HashMap<String, Option<CiRegex>>,
+    order: VecDeque<String>,
+}
 
-fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
-    if let Ok(guard) = REGEX_CACHE.read() {
+impl BoundedRegexCache {
+    fn get(&self, pat: &str) -> Option<&Option<CiRegex>> {
+        self.map.get(pat)
+    }
+
+    fn insert(&mut self, pat: String, compiled: Option<CiRegex>) {
+        if !self.map.contains_key(&pat) {
+            while self.map.len() >= MAX_REGEX_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(pat.clone());
+        }
+        self.map.insert(pat, compiled);
+    }
+}
+
+static REGEX_CACHE: LazyLock<Mutex<BoundedRegexCache>> =
+    LazyLock::new(|| Mutex::new(BoundedRegexCache::default()));
+
+/// Return the current number of cached regex patterns (bounded at `MAX_REGEX_CACHE_ENTRIES`).
+pub fn regex_cache_len() -> usize {
+    REGEX_CACHE.lock().map(|g| g.map.len()).unwrap_or(0)
+}
+
+fn compile_ci_regex_checked(pat: &str) -> Result<CiRegex, String> {
+    if pat.trim().is_empty() {
+        return Err("regex pattern cannot be empty".to_string());
+    }
+    if pat.len() > MAX_REGEX_PATTERN_BYTES {
+        return Err(format!(
+            "regex pattern length {} exceeds {} byte limit",
+            pat.len(),
+            MAX_REGEX_PATTERN_BYTES
+        ));
+    }
+    if let Ok(guard) = REGEX_CACHE.lock() {
         if let Some(cached) = guard.get(pat) {
-            return cached.clone();
+            return cached
+                .clone()
+                .ok_or_else(|| "invalid or oversized regex pattern".to_string());
         }
     }
     let normalized = if pat.starts_with("(?") {
@@ -200,8 +248,14 @@ fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
     } else {
         format!("(?i){pat}")
     };
-    let compiled = Regex::new(&normalized)
-        .or_else(|_| Regex::new(pat))
+    let compiled = RegexBuilder::new(&normalized)
+        .size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+        .build()
+        .or_else(|_| {
+            RegexBuilder::new(pat)
+                .size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+                .build()
+        })
         .map(CiRegex::Standard)
         .ok()
         .or_else(|| {
@@ -210,10 +264,14 @@ fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
                 .map(|r| CiRegex::Fancy(std::sync::Arc::new(r)))
                 .ok()
         });
-    if let Ok(mut guard) = REGEX_CACHE.write() {
+    if let Ok(mut guard) = REGEX_CACHE.lock() {
         guard.insert(pat.to_string(), compiled.clone());
     }
-    compiled
+    compiled.ok_or_else(|| format!("invalid or oversized regex pattern: '{pat}'"))
+}
+
+fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
+    compile_ci_regex_checked(pat).ok()
 }
 
 fn ci_regex_is_match(pat: &str, text: &str) -> bool {
@@ -234,6 +292,45 @@ pub struct CustomFormat {
     pub specifications: Vec<CustomFormatSpecification>,
     #[serde(default)]
     pub default_score: Option<i32>,
+}
+
+fn default_managed_by_user() -> String {
+    "user".to_string()
+}
+
+/// Canonical Custom Format with `0019` TRaSH identity, score sets, and ownership metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalCustomFormat {
+    #[serde(flatten)]
+    pub format: CustomFormat,
+    #[serde(default)]
+    pub trash_id: Option<String>,
+    #[serde(default)]
+    pub trash_scores: BTreeMap<String, i32>,
+    #[serde(default = "default_managed_by_user")]
+    pub managed_by: String,
+}
+
+impl CanonicalCustomFormat {
+    /// Resolve the preferred TRaSH score for `score_set`, falling back to `"default"` then `default_score`.
+    pub fn score_for_set(&self, score_set: Option<&str>) -> Option<i32> {
+        score_set
+            .and_then(|s| self.trash_scores.get(s))
+            .or_else(|| self.trash_scores.get("default"))
+            .copied()
+            .or(self.format.default_score)
+    }
+}
+
+/// Filter matched Custom Formats down to names flagged `include_when_renaming == true`.
+pub fn custom_format_names_for_renaming<'a>(
+    formats: impl IntoIterator<Item = &'a CustomFormat>,
+) -> Vec<String> {
+    formats
+        .into_iter()
+        .filter(|cf| cf.include_when_renaming)
+        .map(|cf| cf.name.clone())
+        .collect()
 }
 
 /// Evaluation input mirroring `CustomFormatInput` across both Sonarr and Radarr.
@@ -277,50 +374,275 @@ impl CustomFormat {
 
     /// Parse a single Custom Format object from Sonarr v3/v4 API, Radarr v3/v5 API, or TRaSH JSON.
     pub fn from_arr_or_trash_json(val: &Value, is_movie: bool) -> Option<Self> {
-        let obj = val.as_object()?;
-        let name = obj.get("name").and_then(Value::as_str)?.trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
-        let id = obj
+        let kind = if is_movie {
+            MediaKind::Movie
+        } else {
+            MediaKind::Tv
+        };
+        Self::from_canonical_or_arr_json(val, kind)
+            .ok()
+            .map(|c| c.format)
+    }
+
+    /// Normalize a canonical Monarr `CustomFormat` OR an ARR v3 / TRaSH Guides Custom Format JSON object.
+    pub fn from_canonical_or_arr_json(
+        val: &Value,
+        kind: MediaKind,
+    ) -> Result<CanonicalCustomFormat, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "custom format JSON must be an object".to_string())?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "custom format missing non-empty 'name'".to_string())?
+            .to_string();
+
+        let trash_id = obj
             .get("trash_id")
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| obj.get("id").and_then(Value::as_u64).map(|n| n.to_string()))
-            .unwrap_or_else(|| name.to_ascii_lowercase().replace(' ', "-"));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let id = obj
+            .get("id")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| v.as_u64().map(|n| format!("arr:{n}")))
+            })
+            .or_else(|| {
+                trash_id
+                    .as_ref()
+                    .map(|tid| format!("trash:{}:{tid}", kind.as_str()))
+            })
+            .unwrap_or_else(|| format!("cf:{}:{}", kind.as_str(), slugify_cf(&name)));
+
         let include_when_renaming = obj
-            .get("includeCustomFormatWhenRenaming")
-            .or_else(|| obj.get("include_when_renaming"))
+            .get("include_when_renaming")
+            .or_else(|| obj.get("includeCustomFormatWhenRenaming"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let default_score = obj
-            .get("score")
-            .and_then(Value::as_i64)
-            .or_else(|| {
-                obj.get("trash_scores")
-                    .and_then(|t| t.get("default"))
-                    .and_then(Value::as_i64)
-            })
-            .and_then(|n| i32::try_from(n).ok());
 
-        let specs_arr = obj.get("specifications").and_then(Value::as_array)?;
-        let mut specifications = Vec::new();
-        for s in specs_arr {
-            if let Some(parsed) = parse_single_spec(s, is_movie) {
-                specifications.push(parsed);
+        let mut trash_scores = BTreeMap::new();
+        if let Some(ts_obj) = obj.get("trash_scores").and_then(Value::as_object) {
+            for (k, v) in ts_obj {
+                if let Some(score) = v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    trash_scores.insert(k.clone(), score);
+                }
             }
         }
+
+        let default_score = obj
+            .get("default_score")
+            .or_else(|| obj.get("score"))
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .or_else(|| trash_scores.get("default").copied());
+
+        let managed_by = obj
+            .get("managed_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if trash_id.is_some() {
+                    "trash".to_string()
+                } else {
+                    "user".to_string()
+                }
+            });
+
+        let specs_val = obj
+            .get("specifications")
+            .or_else(|| obj.get("specs"))
+            .ok_or_else(|| "custom format missing 'specifications' array".to_string())?;
+        let specifications = Self::parse_specifications_canonical_or_arr(specs_val, kind)?;
         if specifications.is_empty() {
-            return None;
+            return Err(format!(
+                "custom format '{name}' must contain at least one valid specification"
+            ));
         }
-        Some(Self {
-            id,
-            name,
-            include_when_renaming,
-            specifications,
-            default_score,
+
+        Ok(CanonicalCustomFormat {
+            format: Self {
+                id,
+                name,
+                include_when_renaming,
+                specifications,
+                default_score,
+            },
+            trash_id,
+            trash_scores,
+            managed_by,
         })
     }
+
+    /// Parse either canonical `Vec<CustomFormatSpecification>` OR ARR/TRaSH `[{implementation, fields}]` JSON.
+    pub fn parse_specifications_canonical_or_arr(
+        val: &Value,
+        kind: MediaKind,
+    ) -> Result<Vec<CustomFormatSpecification>, String> {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "custom format specifications must be a JSON array".to_string())?;
+        if arr.is_empty() {
+            return Err("custom format specifications array cannot be empty".to_string());
+        }
+        let is_movie = kind == MediaKind::Movie;
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if item.get("spec").is_some() {
+                let spec: CustomFormatSpecification = serde_json::from_value(item.clone())
+                    .map_err(|e| format!("invalid canonical specification[{idx}]: {e}"))?;
+                validate_specification(&spec)?;
+                out.push(spec);
+            } else {
+                let spec = parse_single_spec_checked(item, is_movie)
+                    .map_err(|e| format!("invalid ARR/TRaSH specification[{idx}]: {e}"))?;
+                validate_specification(&spec)?;
+                out.push(spec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Serialize this canonical `CustomFormat` into Sonarr v4 / Radarr v5 `/api/v3/customformat` JSON.
+    pub fn to_arr_v3_json(&self, compat_id: u64) -> Value {
+        let kind = if self.id.starts_with("trash:tv:") || self.id.starts_with("sonarr:") {
+            MediaKind::Tv
+        } else {
+            MediaKind::Movie
+        };
+        self.to_arr_v3_json_for_kind(compat_id, kind)
+    }
+
+    /// Serialize this canonical `CustomFormat` into Sonarr v4 / Radarr v5 `/api/v3/customformat` JSON for a specific `MediaKind`.
+    pub fn to_arr_v3_json_for_kind(&self, compat_id: u64, kind: MediaKind) -> Value {
+        let is_movie = kind == MediaKind::Movie;
+        let specs: Vec<Value> = self
+            .specifications
+            .iter()
+            .map(|spec| spec_to_arr_v3_json(spec, is_movie))
+            .collect();
+        json!({
+            "id": compat_id,
+            "name": self.name,
+            "includeCustomFormatWhenRenaming": self.include_when_renaming,
+            "specifications": specs,
+        })
+    }
+}
+
+fn slugify_cf(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "custom".to_string()
+    } else {
+        out
+    }
+}
+
+fn validate_specification(spec: &CustomFormatSpecification) -> Result<(), String> {
+    if spec.name.trim().is_empty() {
+        return Err("specification name cannot be empty".to_string());
+    }
+    match &spec.spec {
+        CustomFormatSpecKind::ReleaseTitle { pattern }
+        | CustomFormatSpecKind::ReleaseGroup { pattern }
+        | CustomFormatSpecKind::Edition { pattern } => {
+            compile_ci_regex_checked(pattern)?;
+        }
+        CustomFormatSpecKind::Size { min_gb, max_gb } => {
+            if !min_gb.is_finite() || !max_gb.is_finite() || *min_gb < 0.0 || *max_gb < 0.0 {
+                return Err("size specification bounds must be finite non-negative numbers".into());
+            }
+            if *max_gb > 0.0 && min_gb > max_gb {
+                return Err(format!("size specification min ({min_gb}) > max ({max_gb})"));
+            }
+        }
+        CustomFormatSpecKind::Year { min, max } => {
+            if min > max {
+                return Err(format!("year specification min ({min}) > max ({max})"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn spec_to_arr_v3_json(spec: &CustomFormatSpecification, is_movie: bool) -> Value {
+    let implementation = spec.spec.type_key();
+    let fields = match &spec.spec {
+        CustomFormatSpecKind::ReleaseTitle { pattern }
+        | CustomFormatSpecKind::ReleaseGroup { pattern }
+        | CustomFormatSpecKind::Edition { pattern } => {
+            vec![json!({ "name": "value", "value": pattern })]
+        }
+        CustomFormatSpecKind::Source { source } => {
+            vec![json!({ "name": "value", "value": source.to_arr_id(is_movie) })]
+        }
+        CustomFormatSpecKind::Resolution { resolution } => {
+            vec![json!({ "name": "value", "value": resolution })]
+        }
+        CustomFormatSpecKind::QualityModifier { modifier } => {
+            vec![json!({ "name": "value", "value": modifier.to_arr_id() })]
+        }
+        CustomFormatSpecKind::Language {
+            language,
+            except_language,
+        } => {
+            vec![
+                json!({ "name": "value", "value": language.to_arr_id() }),
+                json!({ "name": "exceptLanguage", "value": except_language }),
+            ]
+        }
+        CustomFormatSpecKind::IndexerFlag { flag } => {
+            vec![json!({ "name": "value", "value": IndexerFlags::to_arr_flag_id(*flag, is_movie) })]
+        }
+        CustomFormatSpecKind::Size { min_gb, max_gb } => {
+            vec![
+                json!({ "name": "min", "value": min_gb }),
+                json!({ "name": "max", "value": max_gb }),
+            ]
+        }
+        CustomFormatSpecKind::ReleaseType { release_type } => {
+            vec![json!({ "name": "value", "value": release_type.to_arr_id() })]
+        }
+        CustomFormatSpecKind::Year { min, max } => {
+            vec![
+                json!({ "name": "min", "value": min }),
+                json!({ "name": "max", "value": max }),
+            ]
+        }
+    };
+    json!({
+        "name": spec.name,
+        "implementation": implementation,
+        "implementationName": implementation,
+        "negate": spec.negate,
+        "required": spec.required,
+        "fields": fields,
+    })
 }
 
 /// Evaluate all configured `CustomFormat`s against `input`.
@@ -369,11 +691,24 @@ fn value_as_f64(v: Option<&Value>) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
 }
 
-fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecification> {
-    let obj = val.as_object()?;
+fn parse_resolution_value(v: Option<&Value>) -> Option<u32> {
+    if let Some(n) = value_as_u64(v) {
+        return Some(n as u32);
+    }
+    let s = v?.as_str()?.trim().to_ascii_lowercase();
+    let trimmed = s.trim_start_matches('r').trim_end_matches('p');
+    trimmed.parse::<u32>().ok()
+}
+
+fn parse_single_spec_checked(val: &Value, is_movie: bool) -> Result<CustomFormatSpecification, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "specification must be a JSON object".to_string())?;
     let name = obj
         .get("name")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Spec")
         .to_string();
     let impl_name = obj
@@ -392,75 +727,81 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
     let spec = match impl_l.as_str() {
         "releasetitlespecification" | "releasetitle" => {
             let pat = extract_field_value(fields, "value")
-                .and_then(Value::as_str)?
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ReleaseTitleSpecification missing string 'value'".to_string())?
                 .trim()
                 .to_string();
-            compile_ci_regex(&pat)?;
+            compile_ci_regex_checked(&pat)?;
             CustomFormatSpecKind::ReleaseTitle { pattern: pat }
         }
         "releasegroupspecification" | "releasegroup" => {
             let pat = extract_field_value(fields, "value")
-                .and_then(Value::as_str)?
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ReleaseGroupSpecification missing string 'value'".to_string())?
                 .trim()
                 .to_string();
-            compile_ci_regex(&pat)?;
+            compile_ci_regex_checked(&pat)?;
             CustomFormatSpecKind::ReleaseGroup { pattern: pat }
         }
         "editionspecification" | "edition" => {
             let pat = extract_field_value(fields, "value")
-                .and_then(Value::as_str)?
+                .and_then(Value::as_str)
+                .ok_or_else(|| "EditionSpecification missing string 'value'".to_string())?
                 .trim()
                 .to_string();
-            compile_ci_regex(&pat)?;
+            compile_ci_regex_checked(&pat)?;
             CustomFormatSpecKind::Edition { pattern: pat }
         }
         "sourcespecification" | "source" => {
             let v = extract_field_value(fields, "value");
-            let source = if let Some(s) = v.and_then(Value::as_str) {
+            let source = if let Some(n) = value_as_u64(v) {
+                if is_movie {
+                    match n {
+                        0 => QualitySource::Unknown,
+                        1 => QualitySource::Cam,
+                        2 => QualitySource::Telesync,
+                        3 => QualitySource::Telecine,
+                        4 => QualitySource::Workprint,
+                        5 => QualitySource::Dvd,
+                        6 => QualitySource::Television,
+                        7 => QualitySource::Web,
+                        8 => QualitySource::WebRip,
+                        9 => QualitySource::Bluray,
+                        _ => QualitySource::Unknown,
+                    }
+                } else {
+                    match n {
+                        0 => QualitySource::Unknown,
+                        1 => QualitySource::Television,
+                        2 => QualitySource::TelevisionRaw,
+                        3 => QualitySource::Web,
+                        4 => QualitySource::WebRip,
+                        5 => QualitySource::Dvd,
+                        6 => QualitySource::Bluray,
+                        7 => QualitySource::BlurayRaw,
+                        8 => QualitySource::Workprint,
+                        9 => QualitySource::Cam,
+                        10 => QualitySource::Telesync,
+                        11 => QualitySource::Telecine,
+                        _ => QualitySource::Unknown,
+                    }
+                }
+            } else if let Some(s) = v.and_then(Value::as_str) {
                 QualitySource::parse_arr_str(s)
-            } else if is_movie {
-                match value_as_u64(v)? {
-                    0 => QualitySource::Unknown,
-                    1 => QualitySource::Cam,
-                    2 => QualitySource::Telesync,
-                    3 => QualitySource::Telecine,
-                    4 => QualitySource::Workprint,
-                    5 => QualitySource::Dvd,
-                    6 => QualitySource::Television,
-                    7 => QualitySource::Web,
-                    8 => QualitySource::WebRip,
-                    9 => QualitySource::Bluray,
-                    _ => QualitySource::Unknown,
-                }
             } else {
-                match value_as_u64(v)? {
-                    0 => QualitySource::Unknown,
-                    1 => QualitySource::Television,
-                    2 => QualitySource::TelevisionRaw,
-                    3 => QualitySource::Web,
-                    4 => QualitySource::WebRip,
-                    5 => QualitySource::Dvd,
-                    6 => QualitySource::Bluray,
-                    7 => QualitySource::BlurayRaw,
-                    8 => QualitySource::Workprint,
-                    9 => QualitySource::Cam,
-                    10 => QualitySource::Telesync,
-                    11 => QualitySource::Telecine,
-                    _ => QualitySource::Unknown,
-                }
+                return Err("SourceSpecification missing numeric or string 'value'".to_string());
             };
             CustomFormatSpecKind::Source { source }
         }
         "resolutionspecification" | "resolution" => {
-            let res = value_as_u64(extract_field_value(fields, "value"))? as u32;
+            let res = parse_resolution_value(extract_field_value(fields, "value"))
+                .ok_or_else(|| "ResolutionSpecification missing 'value'".to_string())?;
             CustomFormatSpecKind::Resolution { resolution: res }
         }
         "qualitymodifierspecification" | "qualitymodifier" => {
             let v = extract_field_value(fields, "value");
-            let modifier = if let Some(s) = v.and_then(Value::as_str) {
-                QualityModifier::parse_arr_str(s)
-            } else {
-                match value_as_u64(v)? {
+            let modifier = if let Some(n) = value_as_u64(v) {
+                match n {
                     1 => QualityModifier::Regional,
                     2 => QualityModifier::Screener,
                     3 => QualityModifier::RawHd,
@@ -468,6 +809,10 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
                     5 => QualityModifier::Remux,
                     _ => QualityModifier::None,
                 }
+            } else if let Some(s) = v.and_then(Value::as_str) {
+                QualityModifier::parse_arr_str(s)
+            } else {
+                return Err("QualityModifierSpecification missing 'value'".to_string());
             };
             CustomFormatSpecKind::QualityModifier { modifier }
         }
@@ -478,9 +823,10 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
             } else if let Some(s) = v.and_then(Value::as_str) {
                 Language::from_name(s)
             } else {
-                return None;
+                return Err("LanguageSpecification missing 'value'".to_string());
             };
             let except_language = extract_field_value(fields, "exceptLanguage")
+                .or_else(|| extract_field_value(fields, "except_language"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             CustomFormatSpecKind::Language {
@@ -489,8 +835,18 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
             }
         }
         "indexerflagspecification" | "indexerflag" => {
-            let raw_flag = value_as_u64(extract_field_value(fields, "value"))? as u32;
-            let flag = IndexerFlags::from_arr_flag_id(raw_flag, is_movie);
+            let v = extract_field_value(fields, "value");
+            let flag = if let Some(raw_flag) = value_as_u64(v) {
+                IndexerFlags::from_arr_flag_id(raw_flag as u32, is_movie)
+            } else if let Some(s) = v.and_then(Value::as_str) {
+                let parsed = IndexerFlags::parse_arr_str(s);
+                if parsed == 0 {
+                    return Err(format!("unknown IndexerFlagSpecification value '{s}'"));
+                }
+                parsed
+            } else {
+                return Err("IndexerFlagSpecification missing 'value'".to_string());
+            };
             CustomFormatSpecKind::IndexerFlag { flag }
         }
         "sizespecification" | "size" => {
@@ -499,25 +855,35 @@ fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecific
             CustomFormatSpecKind::Size { min_gb, max_gb }
         }
         "releasetypespecification" | "releasetype" => {
-            let id = value_as_i64(extract_field_value(fields, "value"))? as i32;
-            CustomFormatSpecKind::ReleaseType {
-                release_type: ReleaseType::from_arr_id(id),
-            }
+            let v = extract_field_value(fields, "value");
+            let release_type = if let Some(id) = value_as_i64(v) {
+                ReleaseType::from_arr_id(id as i32)
+            } else if let Some(s) = v.and_then(Value::as_str) {
+                ReleaseType::parse_arr_str(s)
+            } else {
+                return Err("ReleaseTypeSpecification missing 'value'".to_string());
+            };
+            CustomFormatSpecKind::ReleaseType { release_type }
         }
         "yearspecification" | "year" => {
             let min = value_as_u64(extract_field_value(fields, "min")).unwrap_or(1900) as u16;
             let max = value_as_u64(extract_field_value(fields, "max")).unwrap_or(2100) as u16;
             CustomFormatSpecKind::Year { min, max }
         }
-        _ => return None,
+        other => return Err(format!("unsupported CF implementation '{other}'")),
     };
 
-    Some(CustomFormatSpecification {
+    Ok(CustomFormatSpecification {
         name,
         negate,
         required,
         spec,
     })
+}
+
+#[allow(dead_code)]
+fn parse_single_spec(val: &Value, is_movie: bool) -> Option<CustomFormatSpecification> {
+    parse_single_spec_checked(val, is_movie).ok()
 }
 
 #[cfg(test)]
@@ -708,5 +1074,111 @@ mod tests {
             languages: Vec::new(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn all_eleven_cf_specs_roundtrip_and_evaluate_negate_required() {
+        let arr_json = json!({
+            "trash_id": "11111111111111111111111111111111",
+            "name": "Comprehensive Movie Spec",
+            "includeCustomFormatWhenRenaming": true,
+            "trash_scores": { "default": 450, "anime": 900 },
+            "specifications": [
+                { "name": "Title", "implementation": "ReleaseTitleSpecification", "negate": false, "required": true, "fields": { "value": "\\bIMAX\\b" } },
+                { "name": "Not CAM", "implementation": "ReleaseTitleSpecification", "negate": true, "required": true, "fields": { "value": "\\bCAM\\b" } },
+                { "name": "Group", "implementation": "ReleaseGroupSpecification", "negate": false, "required": true, "fields": { "value": "^FraMeSToR$" } },
+                { "name": "Edition", "implementation": "EditionSpecification", "negate": false, "required": true, "fields": { "value": "IMAX" } },
+                { "name": "Source Bluray", "implementation": "SourceSpecification", "negate": false, "required": true, "fields": { "value": 9 } },
+                { "name": "Res 2160", "implementation": "ResolutionSpecification", "negate": false, "required": true, "fields": { "value": 2160 } },
+                { "name": "Mod Remux", "implementation": "QualityModifierSpecification", "negate": false, "required": true, "fields": { "value": 5 } },
+                { "name": "Lang English", "implementation": "LanguageSpecification", "negate": false, "required": true, "fields": [{ "name": "value", "value": 1 }, { "name": "exceptLanguage", "value": false }] },
+                { "name": "Flag Freeleech", "implementation": "IndexerFlagSpecification", "negate": false, "required": true, "fields": { "value": 1 } },
+                { "name": "Size 10-80", "implementation": "SizeSpecification", "negate": false, "required": true, "fields": { "min": 10.0, "max": 80.0 } },
+                { "name": "Year 2020-2026", "implementation": "YearSpecification", "negate": false, "required": true, "fields": { "min": 2020, "max": 2026 } },
+                { "name": "ReleaseType Unknown", "implementation": "ReleaseTypeSpecification", "negate": false, "required": true, "fields": { "value": 0 } }
+            ]
+        });
+
+        let ccf = CustomFormat::from_canonical_or_arr_json(&arr_json, MediaKind::Movie).unwrap();
+        assert_eq!(ccf.trash_id.as_deref(), Some("11111111111111111111111111111111"));
+        assert_eq!(ccf.score_for_set(Some("anime")), Some(900));
+        assert_eq!(ccf.score_for_set(None), Some(450));
+        assert_eq!(ccf.format.specifications.len(), 12);
+
+        let v3 = ccf.format.to_arr_v3_json_for_kind(42, MediaKind::Movie);
+        let roundtrip = CustomFormat::from_canonical_or_arr_json(&v3, MediaKind::Movie).unwrap();
+        assert_eq!(roundtrip.format.specifications, ccf.format.specifications);
+        assert!(roundtrip.format.include_when_renaming);
+
+        let good_input = CustomFormatInput {
+            release_title: "Dune.Part.Two.2024.IMAX.2160p.UHD.BluRay.REMUX-FraMeSToR".into(),
+            release_group: Some("FraMeSToR".into()),
+            quality: QualityModel {
+                quality: ArrQuality::Remux2160p,
+                revision: crate::quality::Revision::default(),
+            },
+            edition: Some("IMAX".into()),
+            languages: vec![Language::English],
+            original_language: Some(Language::English),
+            indexer_flags: IndexerFlags::from_bitmask(IndexerFlags::G_FREELEECH),
+            size_bytes: 30 * 1_073_741_824,
+            release_type: ReleaseType::Unknown,
+            year: Some(2024),
+        };
+        assert!(ccf.format.matches(&good_input));
+
+        // Failing size spec (too small) should fail the CF
+        let too_small = CustomFormatInput {
+            size_bytes: 2 * 1_073_741_824,
+            ..good_input.clone()
+        };
+        assert!(!ccf.format.matches(&too_small));
+
+        // Failing year spec should fail the CF
+        let old_year = CustomFormatInput {
+            year: Some(1999),
+            ..good_input
+        };
+        assert!(!ccf.format.matches(&old_year));
+    }
+
+    #[test]
+    fn invalid_regex_oversized_pattern_and_regex_cache_bound_are_enforced() {
+        let bad_regex = json!({
+            "name": "Bad Regex",
+            "specifications": [{
+                "name": "Broken",
+                "implementation": "ReleaseTitleSpecification",
+                "fields": { "value": "[unclosed" }
+            }]
+        });
+        assert!(CustomFormat::from_canonical_or_arr_json(&bad_regex, MediaKind::Movie).is_err());
+
+        let huge_pattern = "a".repeat(MAX_REGEX_PATTERN_BYTES + 1);
+        let too_long = json!({
+            "name": "Too Long",
+            "specifications": [{
+                "name": "Huge",
+                "implementation": "ReleaseTitleSpecification",
+                "fields": { "value": huge_pattern }
+            }]
+        });
+        assert!(CustomFormat::from_canonical_or_arr_json(&too_long, MediaKind::Movie).is_err());
+
+        let bad_size = json!({
+            "name": "Bad Size",
+            "specifications": [{
+                "name": "Inverted",
+                "implementation": "SizeSpecification",
+                "fields": { "min": 50.0, "max": 10.0 }
+            }]
+        });
+        assert!(CustomFormat::from_canonical_or_arr_json(&bad_size, MediaKind::Movie).is_err());
+
+        for i in 0..(MAX_REGEX_CACHE_ENTRIES + 64) {
+            let pat = format!("bounded_pattern_{i}");
+            assert!(ci_regex_is_match(&pat, &format!("release_{pat}_test")));
+        }
+        assert!(regex_cache_len() <= MAX_REGEX_CACHE_ENTRIES);
     }
 }

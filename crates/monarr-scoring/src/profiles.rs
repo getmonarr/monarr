@@ -1,9 +1,10 @@
-use crate::custom_formats::CustomFormat;
+use crate::custom_formats::{CanonicalCustomFormat, CustomFormat};
 use crate::quality::{ArrQuality, Language, QualityDefinition, Revision};
+use crate::QualityProfile as LegacyQualityProfile;
 use monarr_core::MediaKind;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
@@ -189,18 +190,37 @@ impl ArrQualityProfile {
             .cmp(&self.get_index(right, false))
     }
 
+    /// Resolve a single Custom Format's score using canonical lookup precedence:
+    /// `cf.id` -> `cf.trash_id` (explicit or `trash:<kind>:<tid>` suffix) -> `cf.name` -> `cf.default_score` -> `0`.
+    pub fn score_for_custom_format(&self, cf: &CustomFormat, trash_id: Option<&str>) -> i32 {
+        let inferred_tid = cf
+            .id
+            .strip_prefix("trash:movie:")
+            .or_else(|| cf.id.strip_prefix("trash:tv:"))
+            .or(trash_id);
+        self.format_scores
+            .get(&cf.id)
+            .or_else(|| trash_id.and_then(|t| self.format_scores.get(t)))
+            .or_else(|| inferred_tid.and_then(|t| self.format_scores.get(t)))
+            .or_else(|| self.format_scores.get(&cf.name))
+            .copied()
+            .or(cf.default_score)
+            .unwrap_or(0)
+    }
+
     /// Mirrors `QualityProfile.CalculateCustomFormatScore`.
     pub fn calculate_custom_format_score(&self, matched: &[&CustomFormat]) -> i32 {
         matched
             .iter()
-            .map(|cf| {
-                self.format_scores
-                    .get(&cf.id)
-                    .or_else(|| self.format_scores.get(&cf.name))
-                    .copied()
-                    .or(cf.default_score)
-                    .unwrap_or(0)
-            })
+            .map(|cf| self.score_for_custom_format(cf, None))
+            .sum()
+    }
+
+    /// Calculate score for canonical Custom Formats carrying explicit `trash_id`.
+    pub fn calculate_custom_format_score_canonical(&self, matched: &[&CanonicalCustomFormat]) -> i32 {
+        matched
+            .iter()
+            .map(|cf| self.score_for_custom_format(&cf.format, cf.trash_id.as_deref()))
             .sum()
     }
 
@@ -365,6 +385,495 @@ impl ArrQualityProfile {
             source_app: Some(source_app.to_string()),
             quality_definitions: Vec::new(),
         })
+    }
+
+    /// Normalize canonical `ArrQualityProfile`, ARR v3 JSON, legacy `QualityProfile`, or partial UI payloads
+    /// into a validated canonical `ArrQualityProfile`.
+    pub fn from_canonical_or_legacy_json(
+        val: &Value,
+        id: &str,
+        name: &str,
+        kind: MediaKind,
+    ) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "quality profile JSON must be an object".to_string())?;
+
+        let resolved_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name)
+            .to_string();
+        let effective_name = if resolved_name.trim().is_empty() {
+            "default".to_string()
+        } else {
+            resolved_name
+        };
+        let resolved_id = if !id.trim().is_empty() {
+            id.trim().to_string()
+        } else {
+            obj.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("profile:{}:{}", kind.as_str(), effective_name))
+        };
+
+        // 1. Canonical fast path
+        if let Ok(mut qp) = serde_json::from_value::<ArrQualityProfile>(val.clone()) {
+            qp.id = resolved_id;
+            if qp.name.trim().is_empty() {
+                qp.name = effective_name.clone();
+            }
+            qp.kind = kind;
+            if qp.items.is_empty() {
+                qp.items = Self::preset(&qp.name, kind).items;
+            }
+            qp.ensure_valid_cutoff();
+            return Ok(qp);
+        }
+
+        // 2. ARR v3 camelCase shape (only when payload is pure v3, not mixed UI/canonical snake_case or string cutoff)
+        let looks_arr_v3 = obj.contains_key("upgradeAllowed")
+            || obj.contains_key("formatItems")
+            || obj.contains_key("minFormatScore")
+            || obj
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|it| it.pointer("/quality/id").is_some()));
+        let has_canonical_or_ui_fields = obj.contains_key("cutoff_id")
+            || obj.contains_key("min_format_score")
+            || obj.contains_key("format_scores")
+            || obj.contains_key("upgrade_allowed")
+            || obj.get("cutoff").is_some_and(Value::is_string);
+        if looks_arr_v3 && !has_canonical_or_ui_fields {
+            let mut qp = Self::from_arr_v3_json(val, kind, &HashMap::new(), "arr_import")
+                .ok_or_else(|| "invalid ARR v3 quality profile payload".to_string())?;
+            qp.id = resolved_id;
+            qp.name = effective_name;
+            if qp.items.is_empty() {
+                qp.items = Self::preset(&qp.name, kind).items;
+            }
+            qp.ensure_valid_cutoff();
+            return Ok(qp);
+        }
+
+        // 3. Legacy `monarr_scoring::QualityProfile` shape
+        if let Ok(legacy) = serde_json::from_value::<LegacyQualityProfile>(val.clone()) {
+            let mut qp = Self::preset(&effective_name, kind);
+            qp.id = resolved_id;
+            qp.name = effective_name;
+            qp.min_format_score = legacy.min_score;
+            qp.cutoff_format_score = legacy.cutoff_score;
+            qp.min_upgrade_format_score = 1;
+            qp.upgrade_allowed = true;
+            if !legacy.allowed_resolutions.is_empty() {
+                for item in &mut qp.items {
+                    let res_px = item
+                        .quality
+                        .map(|q| q.resolution_px())
+                        .or_else(|| item.items.first().map(|q| q.resolution_px()))
+                        .unwrap_or(0);
+                    item.allowed = legacy.allowed_resolutions.iter().any(|r| {
+                        let target = match r {
+                            crate::Resolution::Unknown => 0,
+                            crate::Resolution::R480p => 480,
+                            crate::Resolution::R576p => 576,
+                            crate::Resolution::R720p => 720,
+                            crate::Resolution::R1080p => 1080,
+                            crate::Resolution::R2160p => 2160,
+                        };
+                        res_px == target
+                    });
+                }
+            }
+            for cf_rule in legacy.custom_formats {
+                qp.format_scores.insert(cf_rule.name, cf_rule.score);
+            }
+            qp.ensure_valid_cutoff();
+            return Ok(qp);
+        }
+
+        // 4. Partial UI / mixed snake_case + camelCase object
+        let mut qp = Self::preset(&effective_name, kind);
+        qp.id = resolved_id;
+        qp.name = effective_name;
+        if let Some(up) = obj
+            .get("upgrade_allowed")
+            .or_else(|| obj.get("upgradeAllowed"))
+            .and_then(Value::as_bool)
+        {
+            qp.upgrade_allowed = up;
+        }
+        if let Some(v) = obj
+            .get("min_format_score")
+            .or_else(|| obj.get("minFormatScore"))
+            .or_else(|| obj.get("min_score"))
+            .and_then(Value::as_i64)
+        {
+            qp.min_format_score = v as i32;
+        }
+        if let Some(v) = obj
+            .get("cutoff_format_score")
+            .or_else(|| obj.get("cutoffFormatScore"))
+            .or_else(|| obj.get("cutoff_score"))
+            .and_then(Value::as_i64)
+        {
+            qp.cutoff_format_score = v as i32;
+        }
+        if let Some(v) = obj
+            .get("min_upgrade_format_score")
+            .or_else(|| obj.get("minUpgradeFormatScore"))
+            .and_then(Value::as_i64)
+        {
+            qp.min_upgrade_format_score = v as i32;
+        }
+        if let Some(scores) = obj
+            .get("format_scores")
+            .or_else(|| obj.get("formatScores"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in scores {
+                if let Some(s) = v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    qp.format_scores.insert(k.clone(), s);
+                }
+            }
+        }
+        if let Some(raw_items) = obj.get("items").and_then(Value::as_array) {
+            if !raw_items.is_empty() {
+                let mut parsed_items = Vec::new();
+                for ri in raw_items {
+                    if let Ok(item) = serde_json::from_value::<QualityProfileItem>(ri.clone()) {
+                        parsed_items.push(item);
+                    }
+                }
+                if !parsed_items.is_empty() {
+                    qp.items = parsed_items;
+                }
+            }
+        }
+        if let Some(cutoff_val) = obj.get("cutoff_id").or_else(|| obj.get("cutoff")) {
+            if let Some(cid) = cutoff_val.as_u64() {
+                qp.cutoff_id = cid as u32;
+            } else if let Some(cname) = cutoff_val.as_str() {
+                if let Some(found) = qp.find_item_id_by_name(cname) {
+                    qp.cutoff_id = found;
+                }
+            }
+        }
+        if let Some(lang_val) = obj.get("language") {
+            if let Some(ls) = lang_val.as_str() {
+                qp.language = Some(Language::from_name(ls));
+            } else if let Some(lid) = lang_val.get("id").and_then(Value::as_i64) {
+                qp.language = Some(Language::from_arr_id(lid as i32));
+            }
+        }
+        qp.source_app = obj
+            .get("source_app")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or(qp.source_app);
+        qp.ensure_valid_cutoff();
+        Ok(qp)
+    }
+
+    fn find_item_id_by_name(&self, name: &str) -> Option<u32> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Ok(num) = needle.parse::<u32>() {
+            return Some(num);
+        }
+        for item in &self.items {
+            if item
+                .name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(needle))
+            {
+                return Some(item.id);
+            }
+            if let Some(q) = item.quality {
+                if q.title().eq_ignore_ascii_case(needle) || ArrQuality::from_name(needle) == q {
+                    return Some(item.id);
+                }
+            }
+            if item.items.iter().any(|q| q.title().eq_ignore_ascii_case(needle)) {
+                return Some(item.id);
+            }
+        }
+        None
+    }
+
+    /// Ensure `cutoff_id` references an existing item/group; otherwise pick the highest allowed item.
+    pub fn ensure_valid_cutoff(&mut self) {
+        let valid = self.cutoff_id > 0 && self.get_cutoff_index().index >= 0;
+        if !valid {
+            self.cutoff_id = self
+                .items
+                .iter()
+                .rev()
+                .find(|it| it.allowed)
+                .or_else(|| self.items.last())
+                .map(|it| it.id)
+                .unwrap_or(0);
+        }
+    }
+
+    /// Serialize canonical `ArrQualityProfile` into Sonarr v4 / Radarr v5 `/api/v3/qualityprofile` JSON,
+    /// properly discriminating quality groups vs singles and hydrating `formatItems`.
+    pub fn to_arr_v3_json(&self, compat_id: u64, cfs: &[(u64, &CustomFormat)]) -> Value {
+        let items: Vec<Value> = self
+            .items
+            .iter()
+            .map(|it| {
+                if it.quality.is_none() || !it.items.is_empty() {
+                    let sub: Vec<Value> = it
+                        .items
+                        .iter()
+                        .map(|q| {
+                            let qid = self.lookup_id(*q);
+                            json!({
+                                "quality": {
+                                    "id": qid,
+                                    "name": q.title(),
+                                    "source": q.source(),
+                                    "resolution": q.resolution_px(),
+                                },
+                                "items": [],
+                                "allowed": it.allowed
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "id": it.id,
+                        "name": it.name.clone().unwrap_or_else(|| format!("Group {}", it.id)),
+                        "items": sub,
+                        "allowed": it.allowed,
+                    })
+                } else {
+                    let q = it.quality.unwrap_or(ArrQuality::Unknown);
+                    let qid = self.lookup_id(q);
+                    json!({
+                        "id": qid,
+                        "quality": {
+                            "id": qid,
+                            "name": q.title(),
+                            "source": q.source(),
+                            "resolution": q.resolution_px(),
+                        },
+                        "items": [],
+                        "allowed": it.allowed,
+                    })
+                }
+            })
+            .collect();
+
+        let format_items: Vec<Value> = cfs
+            .iter()
+            .map(|(cf_compat_id, cf)| {
+                let score = self.score_for_custom_format(cf, None);
+                json!({
+                    "format": cf_compat_id,
+                    "name": cf.name,
+                    "score": score,
+                })
+            })
+            .collect();
+
+        let lang = self.language.unwrap_or(Language::Any);
+        json!({
+            "id": compat_id,
+            "name": self.name,
+            "upgradeAllowed": self.upgrade_allowed,
+            "cutoff": self.cutoff_id,
+            "items": items,
+            "minFormatScore": self.min_format_score,
+            "cutoffFormatScore": self.cutoff_format_score,
+            "minUpgradeFormatScore": self.min_upgrade_format_score,
+            "formatItems": format_items,
+            "language": {
+                "id": lang.to_arr_id(),
+                "name": lang.arr_name(),
+            },
+        })
+    }
+
+    /// Parse a TRaSH Guides `docs/json/{radarr,sonarr}/quality-profiles/*.json` definition.
+    pub fn from_trash_profile_json(
+        val: &Value,
+        kind: MediaKind,
+        cf_by_trash_id: &HashMap<String, &CanonicalCustomFormat>,
+        score_set_override: Option<&str>,
+    ) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "TRaSH quality profile JSON must be an object".to_string())?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "TRaSH quality profile missing 'name'".to_string())?
+            .to_string();
+        let trash_id = obj
+            .get("trash_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id = trash_id
+            .map(|tid| format!("trash:{}:{tid}", kind.as_str()))
+            .unwrap_or_else(|| format!("trash:{}:{}", kind.as_str(), name.to_ascii_lowercase().replace(' ', "-")));
+
+        let score_set = score_set_override
+            .or_else(|| obj.get("trash_score_set").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_movie = kind == MediaKind::Movie;
+        let qid = |q: ArrQuality| -> u32 {
+            if is_movie {
+                q.radarr_id()
+            } else {
+                q.sonarr_id()
+            }
+        };
+
+        let mut items = Vec::new();
+        let mut next_group_id = 1000u32;
+        if let Some(raw_items) = obj.get("items").and_then(Value::as_array) {
+            for ri in raw_items {
+                let item_name = ri
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if item_name.is_empty() {
+                    continue;
+                }
+                let allowed = ri.get("allowed").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(sub_names) = ri.get("items").and_then(Value::as_array) {
+                    let sub_qs: Vec<ArrQuality> = sub_names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ArrQuality::from_name)
+                        .filter(|q| *q != ArrQuality::Unknown)
+                        .collect();
+                    let gid = next_group_id;
+                    next_group_id += 1;
+                    items.push(QualityProfileItem {
+                        id: gid,
+                        name: Some(item_name.to_string()),
+                        quality: None,
+                        items: sub_qs,
+                        allowed,
+                        min_size: None,
+                        max_size: None,
+                        preferred_size: None,
+                    });
+                } else {
+                    let q = ArrQuality::from_name(item_name);
+                    if q != ArrQuality::Unknown || item_name.eq_ignore_ascii_case("unknown") {
+                        items.push(QualityProfileItem {
+                            id: qid(q),
+                            name: Some(q.title().to_string()),
+                            quality: Some(q),
+                            items: Vec::new(),
+                            allowed,
+                            min_size: None,
+                            max_size: None,
+                            preferred_size: None,
+                        });
+                    }
+                }
+            }
+        }
+        // TRaSH profiles list items top-down (highest priority first) or bottom-up;
+        // preserve canonical ArrQualityProfile ordering (lowest -> highest) if needed?
+        // Note: TRaSH JSON quality profiles are ordered highest-first OR lowest-first depending on `quality_sort`;
+        // if first item is Remux-2160p and last is SDTV, reverse so higher index = better quality matching `get_index`.
+        if items.len() >= 2 {
+            let first_res = items
+                .first()
+                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
+                .map(|q| q.resolution_px())
+                .unwrap_or(0);
+            let last_res = items
+                .last()
+                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
+                .map(|q| q.resolution_px())
+                .unwrap_or(0);
+            if first_res > last_res && last_res > 0 {
+                items.reverse();
+            }
+        }
+        if items.is_empty() {
+            items = Self::preset(&name, kind).items;
+        }
+
+        let mut format_scores = BTreeMap::new();
+        if let Some(fitems) = obj.get("formatItems").and_then(Value::as_object) {
+            for (_cf_name, tid_val) in fitems {
+                if let Some(tid) = tid_val.as_str() {
+                    if let Some(cf) = cf_by_trash_id.get(tid) {
+                        let score = cf.score_for_set(score_set).unwrap_or(0);
+                        format_scores.insert(cf.format.id.clone(), score);
+                    } else {
+                        format_scores.insert(format!("trash:{}:{tid}", kind.as_str()), 0);
+                    }
+                }
+            }
+        }
+
+        let language = obj
+            .get("language")
+            .and_then(|lv| {
+                lv.as_str()
+                    .map(Language::from_name)
+                    .or_else(|| lv.get("name").and_then(Value::as_str).map(Language::from_name))
+            })
+            .or(Some(Language::Any));
+
+        let mut qp = Self {
+            id,
+            name,
+            kind,
+            upgrade_allowed: obj
+                .get("upgradeAllowed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            cutoff_id: 0,
+            items,
+            min_format_score: obj
+                .get("minFormatScore")
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32,
+            cutoff_format_score: obj
+                .get("cutoffFormatScore")
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32,
+            min_upgrade_format_score: obj
+                .get("minUpgradeFormatScore")
+                .and_then(Value::as_i64)
+                .unwrap_or(1) as i32,
+            format_scores,
+            language,
+            source_app: Some("TRaSH-Guides".to_string()),
+            quality_definitions: Vec::new(),
+        };
+
+        if let Some(cutoff_str) = obj.get("cutoff").and_then(Value::as_str) {
+            if let Some(cid) = qp.find_item_id_by_name(cutoff_str) {
+                qp.cutoff_id = cid;
+            }
+        } else if let Some(cid) = obj.get("cutoff").and_then(Value::as_u64) {
+            qp.cutoff_id = cid as u32;
+        }
+        qp.ensure_valid_cutoff();
+        Ok(qp)
     }
 
     pub fn preset(name: &str, kind: MediaKind) -> Self {
@@ -777,4 +1286,145 @@ pub fn compare_quality_and_revision(
         return q_cmp;
     }
     left_rev.cmp(&right_rev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::custom_formats::CustomFormatSpecKind;
+
+    #[test]
+    fn canonical_and_legacy_json_normalize_and_roundtrip_arr_v3() {
+        let legacy = json!({
+            "name": "Legacy 1080p",
+            "min_score": 100,
+            "cutoff_score": 1500,
+            "allowed_resolutions": ["r1080p"],
+            "custom_formats": [
+                { "name": "TrueHD ATMOS", "pattern": "truehd", "score": 500, "required": false, "banned": false }
+            ]
+        });
+        let qp = ArrQualityProfile::from_canonical_or_legacy_json(
+            &legacy,
+            "prof-1",
+            "Legacy 1080p",
+            MediaKind::Movie,
+        )
+        .unwrap();
+        assert_eq!(qp.id, "prof-1");
+        assert_eq!(qp.min_format_score, 100);
+        assert_eq!(qp.cutoff_format_score, 1500);
+        assert!(qp.is_quality_allowed(ArrQuality::Bluray1080p));
+        assert!(!qp.is_quality_allowed(ArrQuality::Bluray720p));
+        assert_eq!(qp.format_scores.get("TrueHD ATMOS"), Some(&500));
+
+        // Partial UI payload with string cutoff and camelCase fields
+        let ui_partial = json!({
+            "name": "UI 720p First",
+            "cutoff": "Bluray-720p",
+            "minFormatScore": 50,
+            "cutoffFormatScore": 1200,
+            "minUpgradeFormatScore": 25,
+            "upgradeAllowed": true,
+            "format_scores": { "trash:movie:abc": 750 }
+        });
+        let ui_qp = ArrQualityProfile::from_canonical_or_legacy_json(
+            &ui_partial,
+            "ui-1",
+            "UI 720p First",
+            MediaKind::Movie,
+        )
+        .unwrap();
+        assert_eq!(ui_qp.cutoff_id, ArrQuality::Bluray720p.radarr_id());
+        assert_eq!(ui_qp.min_upgrade_format_score, 25);
+
+        let cf = CustomFormat {
+            id: "trash:movie:abc".into(),
+            name: "DV Boost".into(),
+            include_when_renaming: false,
+            specifications: vec![crate::custom_formats::CustomFormatSpecification {
+                name: "DV".into(),
+                negate: false,
+                required: false,
+                spec: CustomFormatSpecKind::ReleaseTitle {
+                    pattern: "\\bDV\\b".into(),
+                },
+            }],
+            default_score: Some(100),
+        };
+        let v3 = ui_qp.to_arr_v3_json(101, &[(7, &cf)]);
+        assert_eq!(v3["cutoff"], ArrQuality::Bluray720p.radarr_id());
+        assert_eq!(v3["formatItems"][0]["format"], 7);
+        assert_eq!(v3["formatItems"][0]["score"], 750);
+
+        // Verify single items with `name` do NOT become quality groups in v3 JSON!
+        let items = v3["items"].as_array().unwrap();
+        let bluray_item = items
+            .iter()
+            .find(|it| it.pointer("/quality/id").and_then(Value::as_u64) == Some(u64::from(ArrQuality::Bluray720p.radarr_id())))
+            .expect("single Bluray-720p item must retain quality object");
+        assert!(bluray_item["items"].as_array().unwrap().is_empty());
+
+        let group_item = items
+            .iter()
+            .find(|it| it["name"].as_str() == Some("WEB 1080p"))
+            .expect("WEB 1080p group must be preserved");
+        assert_eq!(group_item["items"].as_array().unwrap().len(), 2);
+
+        let reparsed = ArrQualityProfile::from_canonical_or_legacy_json(
+            &v3,
+            "ui-1",
+            "UI 720p First",
+            MediaKind::Movie,
+        )
+        .unwrap();
+        assert_eq!(reparsed.cutoff_id, ui_qp.cutoff_id);
+        assert_eq!(reparsed.min_upgrade_format_score, 25);
+    }
+
+    #[test]
+    fn from_trash_profile_json_resolves_groups_cutoff_and_score_sets() {
+        let cf_json = json!({
+            "trash_id": "cf-tid-1",
+            "name": "TrueHD ATMOS",
+            "trash_scores": { "default": 500, "sqp": 2500 },
+            "specifications": [{
+                "name": "TrueHD",
+                "implementation": "ReleaseTitleSpecification",
+                "fields": { "value": "truehd" }
+            }]
+        });
+        let ccf = CustomFormat::from_canonical_or_arr_json(&cf_json, MediaKind::Movie).unwrap();
+        let mut cf_map = HashMap::new();
+        cf_map.insert("cf-tid-1".to_string(), &ccf);
+
+        let trash_profile = json!({
+            "trash_id": "prof-tid-1",
+            "name": "SQP-1 (1080p)",
+            "upgradeAllowed": true,
+            "cutoff": "WEB 1080p",
+            "minFormatScore": 0,
+            "cutoffFormatScore": 10000,
+            "minUpgradeFormatScore": 1,
+            "trash_score_set": "sqp",
+            "language": "English",
+            "items": [
+                { "name": "Remux-1080p", "allowed": true },
+                { "name": "WEB 1080p", "allowed": true, "items": ["WEBDL-1080p", "WEBRip-1080p"] },
+                { "name": "HDTV-1080p", "allowed": false }
+            ],
+            "formatItems": {
+                "TrueHD ATMOS": "cf-tid-1"
+            }
+        });
+        let qp = ArrQualityProfile::from_trash_profile_json(
+            &trash_profile,
+            MediaKind::Movie,
+            &cf_map,
+            None,
+        )
+        .unwrap();
+        assert_eq!(qp.calculate_custom_format_score(&[&ccf.format]), 2500);
+        assert_eq!(qp.get_cutoff_index().index, 1);
+    }
 }
