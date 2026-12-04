@@ -46,20 +46,19 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 </div>
 <div class="topbar-left">
 <button class="cmd-trigger" type="button" onclick="openCmdPalette()">
-<span style="display:inline-flex;align-items:center;gap:7px;">
+<span class="cmd-trigger-label">
 <span data-ico="search" data-ico-size="13"></span>
-<span>Search series, movies, transfers or view...</span>
+<span class="trunc">Search series, movies, transfers or view...</span>
 </span>
 <kbd>&#8984;K</kbd>
 </button>
 <h1 id="topbar-title" class="topbar-title">System Status</h1>
 </div>
 <div class="topbar-right">
-<div id="client-badges" class="flex"></div>
+<div id="client-badges" class="client-badges"></div>
 <button id="shadow-pill" class="pill warn hidden" type="button" style="cursor:pointer;" onclick="openOnboardingWizard(6)" title="Shadow Read-Only active — click to inspect Safety Locks">Shadow Read-Only</button>
 <div class="modules-pill-wrap">
 <button id="status-pill" class="pill info" type="button" style="cursor:pointer;" aria-haspopup="true" aria-expanded="false" onclick="toggleModulesPopover(event)" title="Click to inspect running and disabled modules">checking...</button>
-<div id="modules-popover" class="modules-popover hidden" role="dialog" aria-label="Module Status"></div>
 </div>
 <button id="onboarding-open-btn" class="header-icon-btn" type="button" onclick="openOnboardingWizard()" title="Open 7-Step Full-Stack Setup Guide &amp; Secrets Vault">Setup Guide</button>
 <div class="ui-scale-ctrl" role="group" aria-label="UI Scale">
@@ -73,6 +72,7 @@ Retrieve token from <span class="mono">monarr.toml</span> (<span class="mono">au
 <button id="refresh-btn" class="header-icon-btn" type="button" onclick="refreshActiveTab(true)">Refresh</button>
 </div>
 </header>
+<div id="modules-popover" class="modules-popover hidden" role="dialog" aria-label="Module Status"></div>
 <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
 <nav class="sb-nav">
 <button class="nav-item nav-item-globe" data-tab="globe" title="Live 3D/2D Swarm Globe" onclick="showTab('globe', this)">
@@ -901,7 +901,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div class="arr-toolbar">
 <div class="tb-group">
 <button class="tb-btn primary" type="button" onclick="openAddIndexerModal()"><span data-ico="plus"></span><span>Add Indexer</span></button>
-<button class="tb-btn" type="button" onclick="syncIndexers()"><span data-ico="sync"></span><span>Sync *arr</span></button>
+<button class="tb-btn" type="button" onclick="syncIndexers(this)"><span data-ico="sync"></span><span>Sync *arr</span></button>
 <button class="tb-btn" type="button" onclick="loadIndexers()"><span data-ico="refresh"></span><span>Refresh</span></button>
 </div>
 <div class="tb-group">
@@ -939,8 +939,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <section id="tab-guardian" class="view-stack hidden" style="gap:0;">
 <div class="arr-toolbar">
 <div class="tb-group">
-<button class="tb-btn" type="button" onclick="scanDiskInodes()"><span data-ico="search"></span><span>Scan Inodes</span></button>
-<button class="tb-btn" type="button" onclick="runGuardianDryPrune()"><span data-ico="shield"></span><span>Dry-Run Prune</span></button>
+<button class="tb-btn" type="button" onclick="scanDiskInodes(this)"><span data-ico="search"></span><span>Scan Inodes</span></button>
+<button class="tb-btn" type="button" onclick="runGuardianDryPrune(this)"><span data-ico="shield"></span><span>Dry-Run Prune</span></button>
 <button class="tb-btn" type="button" onclick="loadGuardian()"><span data-ico="refresh"></span><span>Re-Audit</span></button>
 </div>
 <div class="tb-group">
@@ -972,11 +972,11 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <section id="tab-automation" class="view-stack hidden" style="gap:0;">
 <div class="arr-toolbar">
 <div class="tb-group">
-<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/hunt/run', {dry_run:true}, 'Backlog Hunt (Dry-Run)')"><span data-ico="bolt"></span><span>Backlog Hunt</span></button>
-<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/hygiene/evaluate', {dry_run:true}, 'Queue Hygiene')"><span data-ico="check"></span><span>Hygiene</span></button>
-<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/subtitles/scan', {dry_run:true}, 'Subtitle Scan')"><span data-ico="subs"></span><span>Subtitles</span></button>
-<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/transcode/plan', {dry_run:true}, 'Transcode Plan')"><span data-ico="play"></span><span>Transcode</span></button>
-<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/integrity/scan', {}, 'Integrity Scan')"><span data-ico="shield"></span><span>Integrity</span></button>
+<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/hunt/run', {dry_run:true}, 'Backlog Hunt (Dry-Run)', this)"><span data-ico="bolt"></span><span>Backlog Hunt</span></button>
+<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/hygiene/evaluate', {dry_run:true}, 'Queue Hygiene', this)"><span data-ico="check"></span><span>Hygiene</span></button>
+<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/subtitles/scan', {dry_run:true}, 'Subtitle Scan', this)"><span data-ico="subs"></span><span>Subtitles</span></button>
+<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/transcode/plan', {dry_run:true}, 'Transcode Plan', this)"><span data-ico="play"></span><span>Transcode</span></button>
+<button class="tb-btn" type="button" onclick="runAutoAction('/api/v1/integrity/scan', {}, 'Integrity Scan', this)"><span data-ico="shield"></span><span>Integrity</span></button>
 </div>
 <div class="tb-group">
 <span class="small muted">Huntarr · Cleanuperr · Bazarr · Tdarr · Checkrr · Recyclarr</span>
@@ -990,7 +990,7 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="irc-monitor-pills" class="flex" style="gap:6px;flex-wrap:wrap;"></div>
 </div>
 <div class="flex" style="gap:8px;">
-<button class="btn sm" type="button" onclick="openOnboardingWizard(3)">AI Provider Setup</button>
+<button class="btn sm" type="button" onclick="openOnboardingWizard(5)">AI Provider Setup</button>
 <button class="btn sm" type="button" onclick="loadIrcMonitor()">Refresh</button>
 </div>
 </div>
@@ -1256,8 +1256,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <input id="plex-cfg-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep stored vault token" style="flex:1;" />
 </div>
 <div class="flex" style="gap:8px;justify-content:flex-end;">
-<button class="btn sm" type="button" onclick="testPlexConnection()">Test &amp; Discover Sections</button>
-<button class="btn sm primary" type="button" onclick="savePlexSettings()">Save Settings</button>
+<button class="btn sm" type="button" onclick="testPlexConnection(this)">Test &amp; Discover Sections</button>
+<button class="btn sm primary" type="button" onclick="savePlexSettings(this)">Save Settings</button>
 </div>
 </div>
 <div id="plex-test-preview" class="small" style="margin-top:10px;"></div>
@@ -1530,8 +1530,8 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="idx-form-fields" class="view-stack" style="gap:8px;"></div>
 <div id="idx-form-result" class="small"></div>
 <div class="flex" style="gap:8px;justify-content:flex-end;flex-wrap:wrap;">
-<button class="btn" type="button" onclick="submitNativeIndexer(false)">Save</button>
-<button class="btn primary" type="button" onclick="submitNativeIndexer(true)">Save &amp; Test</button>
+<button class="btn" type="button" onclick="submitNativeIndexer(false, this)">Save</button>
+<button class="btn primary" type="button" onclick="submitNativeIndexer(true, this)">Save &amp; Test</button>
 </div>
 </div>
 </div>
@@ -1576,9 +1576,9 @@ Google Cloud setup (~2 min): Enable <strong>YouTube Data API v3</strong>, create
 <div id="vault-modal-bundle-fields" class="view-stack hidden" style="gap:10px;"></div>
 <div id="vault-modal-result" class="small"></div>
 <div class="flex" style="gap:8px;justify-content:flex-end;flex-wrap:wrap;">
-<button id="vault-test-stored-btn" class="btn sm hidden" type="button" onclick="testStoredVaultSecret()">Test Stored</button>
-<button class="btn" type="button" onclick="submitVaultSecret(false)">Save</button>
-<button id="vault-save-test-btn" class="btn primary" type="button" onclick="submitVaultSecret(true)">Save &amp; Test Live</button>
+<button id="vault-test-stored-btn" class="btn sm hidden" type="button" onclick="testStoredVaultSecret(this)">Test Stored</button>
+<button class="btn" type="button" onclick="submitVaultSecret(false, this)">Save</button>
+<button id="vault-save-test-btn" class="btn primary" type="button" onclick="submitVaultSecret(true, this)">Save &amp; Test Live</button>
 </div>
 </div>
 <div id="vault-modal-next" class="tmdb-walkthrough"></div>

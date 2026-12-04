@@ -1035,7 +1035,7 @@
     }
 
     unproject2D(cssX, cssY) {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._cachedRect || (this._cachedRect = this.canvas.getBoundingClientRect());
       const { cx, cy, scale } = this._mapLayout(rect.width, rect.height);
       const nx = (cssX - cx) / scale;
       const ny = (cy - cssY) / scale;
@@ -1280,6 +1280,52 @@
       this.c2dRenderer = null;
       this.use2DFallback = false;
       this._mountPromise = null;
+      this._stageRect = null;
+      this._overlayRect = null;
+      this._stageObserver = null;
+      this._hoverRaf = 0;
+      this._pendingHover = null;
+      this._labelWidthCache = new Map();
+      this._dirty = true;
+      this._hasActivePulses = false;
+      this._lastThemeLight = null;
+      this._lastTermBucket = -1;
+    }
+
+    _markDirty() {
+      this._dirty = true;
+    }
+
+    _invalidateRects() {
+      this._stageRect = null;
+      this._overlayRect = null;
+      if (this.c2dRenderer) this.c2dRenderer._cachedRect = null;
+    }
+
+    _getStageRect() {
+      if (this._stageRect) return this._stageRect;
+      const stage = document.getElementById('globe-stage');
+      if (!stage) return { left: 0, top: 0, width: 0, height: 0 };
+      this._stageRect = stage.getBoundingClientRect();
+      return this._stageRect;
+    }
+
+    _getOverlayRect() {
+      if (this._overlayRect) return this._overlayRect;
+      const overlay = document.getElementById('globe-label-canvas');
+      if (!overlay) return { left: 0, top: 0, width: 0, height: 0 };
+      this._overlayRect = overlay.getBoundingClientRect();
+      return this._overlayRect;
+    }
+
+    _measureTextWidth(ctx, font, text) {
+      const key = `${font}\0${text}`;
+      const cached = this._labelWidthCache.get(key);
+      if (cached !== undefined) return cached;
+      const w = ctx.measureText(text).width;
+      if (this._labelWidthCache.size >= 2048) this._labelWidthCache.clear();
+      this._labelWidthCache.set(key, w);
+      return w;
     }
 
     _authHeader() {
@@ -1322,9 +1368,8 @@
     }
 
     _idealDefaultDist() {
-      const host = document.getElementById('globe-stage');
-      if (!host) return 3.2;
-      const rect = host.getBoundingClientRect();
+      const rect = this._getStageRect();
+      if (!rect.width) return 3.2;
       const aspect = rect.width / Math.max(1, rect.height);
       return aspect < 1.15 ? 3.65 : 3.22;
     }
@@ -1352,6 +1397,7 @@
         this.dist = this._idealDefaultDist();
       }
       this.running = true;
+      this._markDirty();
       this._startLoop();
 
       if (this.mode === 'live') {
@@ -1370,6 +1416,11 @@
         cancelAnimationFrame(this.rafId);
         this.rafId = 0;
       }
+      if (this._hoverRaf) {
+        cancelAnimationFrame(this._hoverRaf);
+        this._hoverRaf = 0;
+      }
+      this._pendingHover = null;
       this._disconnectWs();
     }
 
@@ -1377,6 +1428,7 @@
       this.hashFilter = (hash || '').trim().toLowerCase();
       const sel = document.getElementById('globe-torrent-select');
       if (sel) sel.value = this.hashFilter;
+      this._markDirty();
       this._pushWsFilterOrReload();
     }
 
@@ -1385,6 +1437,7 @@
       this.backendFilter = norm || 'all';
       this.hashFilter = '';
       this.selectedKey = null;
+      this._markDirty();
       this._renderInspector();
       this._pushWsFilterOrReload();
       this._syncControls();
@@ -1447,12 +1500,13 @@
     }
 
     _resize() {
+      this._invalidateRects();
       const host = document.getElementById('globe-stage');
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
       const overlay = document.getElementById('globe-label-canvas');
       if (!host) return;
-      const rect = host.getBoundingClientRect();
+      const rect = this._getStageRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.floor(rect.width * dpr));
       const h = Math.max(1, Math.floor(rect.height * dpr));
@@ -1462,6 +1516,7 @@
           c.height = h;
         }
       }
+      this._markDirty();
     }
 
     _bindDom() {
@@ -1544,6 +1599,7 @@
       }
 
       window.addEventListener('resize', () => {
+        this._invalidateRects();
         if (this.running) this._resize();
       });
       document.addEventListener('visibilitychange', () => {
@@ -1553,13 +1609,25 @@
             cancelAnimationFrame(this.rafId);
             this.rafId = 0;
           }
+          if (this._hoverRaf) {
+            cancelAnimationFrame(this._hoverRaf);
+            this._hoverRaf = 0;
+          }
         } else if (this.running) {
+          this._markDirty();
           this._startLoop();
         }
       });
 
       const stage = document.getElementById('globe-stage');
       if (stage) {
+        if (typeof ResizeObserver === 'function' && !this._stageObserver) {
+          this._stageObserver = new ResizeObserver(() => {
+            this._invalidateRects();
+            if (this.running) this._resize();
+          });
+          this._stageObserver.observe(stage);
+        }
         let dragging = false;
         let moved = false;
         let lastX = 0, lastY = 0;
@@ -1580,7 +1648,7 @@
         });
 
         stage.addEventListener('pointermove', (e) => {
-          const rect = stage.getBoundingClientRect();
+          const rect = this._getStageRect();
           const cx = e.clientX - rect.left;
           const cy = e.clientY - rect.top;
           if (dragging && this.proj === '3d') {
@@ -1597,10 +1665,20 @@
             this.velLon = dLon;
             this.autoOrbit = false;
             this._syncOrbitBtn();
+            this._markDirty();
             return;
           }
           if (!dragging) {
-            this._handleHover(cx, cy, e.clientX, e.clientY);
+            this._pendingHover = { cx, cy, clientX: e.clientX, clientY: e.clientY };
+            if (!this._hoverRaf) {
+              this._hoverRaf = requestAnimationFrame(() => {
+                this._hoverRaf = 0;
+                if (!this.running || !this._pendingHover) return;
+                const h = this._pendingHover;
+                this._pendingHover = null;
+                this._handleHover(h.cx, h.cy, h.clientX, h.clientY);
+              });
+            }
           }
         });
 
@@ -1610,7 +1688,7 @@
           stage.style.cursor = 'grab';
           try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
           if (!moved) {
-            const rect = stage.getBoundingClientRect();
+            const rect = this._getStageRect();
             this._handleClick(e.clientX - rect.left, e.clientY - rect.top);
           }
         });
@@ -1621,6 +1699,7 @@
           if (this.proj === '3d') {
             const factor = Math.exp(e.deltaY * 0.0011);
             this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
+            this._markDirty();
           }
         }, { passive: false });
       }
@@ -1679,16 +1758,19 @@
       this.centerLat = GlobeMath.clamp(this.centerLat + dLat, -82, 82);
       this.centerLon = GlobeMath.wrapLon(this.centerLon + dLon);
       this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
+      this._markDirty();
     }
 
     zoomBy(factor) {
       if (this.proj !== '3d') return;
       this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
+      this._markDirty();
     }
 
     toggleOrbit() {
       this.autoOrbit = !this.autoOrbit;
       this._syncOrbitBtn();
+      this._markDirty();
     }
 
     _syncOrbitBtn() {
@@ -1700,6 +1782,7 @@
       if (this.proj !== '3d') return;
       const toLat = GlobeMath.clamp(lat, -82, 82);
       const toLon = GlobeMath.wrapLon(lon);
+      this._markDirty();
       if (this.reducedMotion) {
         this.centerLat = toLat;
         this.centerLon = toLon;
@@ -1753,6 +1836,7 @@
     setMode(mode) {
       this.mode = mode;
       this.selectedKey = null;
+      this._markDirty();
       this._renderInspector();
       if (mode === 'live') {
         this._connectWs();
@@ -1766,11 +1850,13 @@
     toggleProjection() {
       this.proj = this.proj === '3d' ? '2d' : '3d';
       if (this.proj === '2d') this.autoOrbit = false;
+      this._markDirty();
       this._syncControls();
     }
 
     togglePrivacy() {
       this.privacyMask = !this.privacyMask;
+      this._markDirty();
       this._syncControls();
       this._renderInspector();
       this._renderTable();
@@ -1779,6 +1865,7 @@
     toggleLivePause() {
       this.livePaused = !this.livePaused;
       if (!this.livePaused) this.replayIdx = -1;
+      this._markDirty();
       this._syncControls();
     }
 
@@ -1791,29 +1878,34 @@
         this.replayIdx = i;
         this.livePaused = true;
       }
+      this._markDirty();
       this._syncControls();
     }
 
     setDirFilter(dir) {
       this.dirFilter = dir;
+      this._markDirty();
       this._syncControls();
       this._renderTable();
     }
 
     setHistoryRange(range) {
       this.historyRange = range;
+      this._markDirty();
       this._syncControls();
       if (this.mode !== 'live') this.loadHistory(this.mode);
     }
 
     setCumLens(lens) {
       this.cumLens = lens;
+      this._markDirty();
       this._syncControls();
       this._renderLeaderboard();
     }
 
     toggleLayer(key) {
       this.layers[key] = !this.layers[key];
+      this._markDirty();
       this._syncControls();
     }
 
@@ -2051,6 +2143,7 @@
           });
         }
         this.selectItem(null);
+        this._markDirty();
       } catch (e) {
         this._toast('Ban failed: ' + e.message, 'bad');
       }
@@ -2061,6 +2154,7 @@
         const st = await this._apiJson('/api/v1/globe/status');
         if (st.home) this.home = st.home;
         if (st.atlas) this.atlas = st.atlas;
+        this._markDirty();
         this._syncControls();
       } catch (_) {}
     }
@@ -2082,6 +2176,7 @@
           this.cumulative = data;
           this._renderLeaderboard();
         }
+        this._markDirty();
         this._syncControls();
         this._renderTable();
       } catch (e) {
@@ -2096,6 +2191,7 @@
         this.tlIndex = 0;
       }
       this.tlLastStep = performance.now();
+      this._markDirty();
       this._syncControls();
     }
 
@@ -2108,6 +2204,7 @@
       if (!this.timelapse || !this.timelapse.buckets) return;
       this.tlIndex = GlobeMath.clamp(Number(idx), 0, Math.max(0, this.timelapse.buckets.length - 1));
       this.tlPlaying = false;
+      this._markDirty();
       this._syncControls();
       this._renderTable();
     }
@@ -2154,6 +2251,7 @@
           }
           this._pushPulses(s.pulses || []);
           this._recordReplayFrame();
+          this._markDirty();
           this._syncControls();
           this._renderTable();
           this._renderInspector();
@@ -2171,6 +2269,7 @@
           this._pushPulses(msg.pulses || []);
           this._recordReplayFrame();
           if (!this.livePaused) {
+            this._markDirty();
             this._syncStatsOnly();
             this._syncBackendPills();
             this._renderCallouts();
@@ -2437,6 +2536,7 @@
     }
 
     _frame(now) {
+      let tlStepped = false;
       if (this.mode === 'timelapse' && this.tlPlaying && this.timelapse?.buckets?.length) {
         const stepMs = 950 / this.tlSpeed;
         if (now - this.tlLastStep >= stepMs) {
@@ -2446,10 +2546,12 @@
             this.tlIndex = this.timelapse.buckets.length - 1;
             this.tlPlaying = false;
           }
+          tlStepped = true;
           this._syncControls();
         }
       }
 
+      let cameraMoved = false;
       if (this.proj === '3d') {
         if (this.flyAnim) {
           const t = GlobeMath.clamp((now - this.flyAnim.start) / this.flyAnim.dur, 0, 1);
@@ -2459,16 +2561,35 @@
           this.dist = this.flyAnim.fromD + (this.flyAnim.toD - this.flyAnim.fromD) * ease;
           this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
           if (t >= 1) this.flyAnim = null;
+          cameraMoved = true;
         } else if (Math.abs(this.velLat) > 1e-3 || Math.abs(this.velLon) > 1e-3) {
           this._panLatLon(this.velLat, this.velLon);
           this.velLat *= 0.91;
           this.velLon *= 0.91;
+          if (Math.abs(this.velLat) <= 1e-3) this.velLat = 0;
+          if (Math.abs(this.velLon) <= 1e-3) this.velLon = 0;
+          cameraMoved = true;
         } else if (this.autoOrbit && !this.reducedMotion && !this.selectedKey) {
           this._panLatLon(0, 0.04);
+          cameraMoved = true;
         }
       }
 
       const pal = themePalette();
+      const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
+      const termBucket = this.layers.terminator ? Math.floor(Date.now() / 15000) : -1;
+      const hasRipples = Boolean(this.layers.ripples && this.ripples.length > 0);
+      const hasPulses = Boolean(this.layers.pulses && !this.reducedMotion && this._hasActivePulses);
+      const envChanged = pal.light !== this._lastThemeLight || termBucket !== this._lastTermBucket;
+
+      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !envChanged) {
+        return;
+      }
+
+      this._lastThemeLight = pal.light;
+      this._lastTermBucket = termBucket;
+      this._dirty = false;
+
       const { items, sunEpoch } = this._buildDisplayItems();
       this.renderedItems = items;
 
@@ -2502,7 +2623,6 @@
         if (lbl) lbl.textContent = 'Snap to Home';
       }
 
-      const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
       if (glCanvas) glCanvas.style.display = use2D ? 'none' : 'block';
@@ -2548,6 +2668,7 @@
       const segs = 24;
       const nowSec = now * 0.001;
       const arcCap = Math.min(items.length, MAX_ARCS);
+      let anyActivePulses = false;
 
       for (let idx = 0; idx < items.length; idx++) {
         const it = items[idx];
@@ -2589,6 +2710,7 @@
             }
 
             if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
+              anyActivePulses = true;
               const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
               const numPulses = it.strength > 0.6 ? 2 : 1;
               for (let k = 0; k < numPulses; k++) {
@@ -2625,6 +2747,7 @@
         this.ripples = alive;
       }
 
+      this._hasActivePulses = anyActivePulses;
       scene.arcVerts = new Float32Array(arcFloats);
       scene.nodeData = new Float32Array(nodeFloats);
       this.glRenderer?.render(scene);
@@ -2633,7 +2756,7 @@
     _drawPillLabel(ctx, text, x, y, bgFill, borderCol, textCol) {
       const padX = 7;
       const boxH = 19;
-      const tw = ctx.measureText(text).width;
+      const tw = this._measureTextWidth(ctx, ctx.font, text);
       const boxW = tw + padX * 2;
       const bx = x + 10;
       const by = y - boxH * 0.5;
@@ -2732,7 +2855,7 @@
             const p = project(lat, lon);
             if (!p || p.y < 95 || p.y > h - 68) continue;
             if (!use2D && p.z < 0.22) continue;
-            const hw = ctx.measureText(cname).width * 0.5 + contPx * 0.6;
+            const hw = this._measureTextWidth(ctx, ctx.font, cname) * 0.5 + contPx * 0.6;
             const hh = contPx * 0.85;
             if (collides(p.x, p.y, hw, hh)) continue;
             geoPlaced.push({ x: p.x, y: p.y, hw, hh });
@@ -2760,7 +2883,7 @@
           const p = project(lat, lon);
           if (!p || p.y < 95 || p.y > h - 68) continue;
           if (!use2D && p.z < 0.22) continue;
-          const tw = ctx.measureText(name).width;
+          const tw = this._measureTextWidth(ctx, ctx.font, name);
           const hw = tw * 0.5 + fontPx * 0.55;
           const hh = fontPx * 0.82;
           if (collides(p.x, p.y, hw, hh)) continue;
@@ -2804,9 +2927,8 @@
     }
 
     _pickAt(cssX, cssY) {
-      const overlay = document.getElementById('globe-label-canvas');
-      if (!overlay) return null;
-      const rect = overlay.getBoundingClientRect();
+      const rect = this._getOverlayRect();
+      if (!rect.width) return null;
       const scene = { quat: this.quat, dist: this.dist };
       let best = null;
       let bestD = 20;
@@ -2832,7 +2954,11 @@
         return;
       }
       const hit = this._pickAt(cssX, cssY);
-      this.hoverKey = hit ? hit.key : null;
+      const nextHover = hit ? hit.key : null;
+      if (nextHover !== this.hoverKey) {
+        this.hoverKey = nextHover;
+        this._markDirty();
+      }
       const stage = document.getElementById('globe-stage');
       if (stage) stage.style.cursor = hit ? 'pointer' : 'grab';
       if (!tip) return;
@@ -2879,6 +3005,7 @@
 
     selectItem(key) {
       this.selectedKey = key;
+      this._markDirty();
       this._renderInspector();
       this._renderTable();
     }
