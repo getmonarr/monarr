@@ -1,8 +1,10 @@
+use crate::categories::{avistaz_newznab_to_type, avistaz_type_to_newznab};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery,
+    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, ResolvedDownloadSpec,
+    Result, SearchQuery, SecretString,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
@@ -287,6 +289,12 @@ impl AvistazAdapter {
                 .and_then(parse_val_string)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+            let categories = item
+                .get("type")
+                .and_then(parse_val_string)
+                .map(|t| avistaz_type_to_newznab(&t))
+                .unwrap_or_default();
+
             out.push(ReleaseCandidate {
                 id,
                 indexer_id: indexer_id.to_string(),
@@ -301,7 +309,7 @@ impl AvistazAdapter {
                 download_volume_factor: dl_factor,
                 upload_volume_factor: ul_factor,
                 published_at,
-                categories: Vec::new(),
+                categories,
                 imdb_id,
                 tmdb_id,
                 tvdb_id,
@@ -335,6 +343,14 @@ impl AvistazAdapter {
             }
             if let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
                 qp.append_pair("tmdb", &tmdb.to_string());
+            }
+            let cats = if !query.categories.is_empty() {
+                &query.categories
+            } else {
+                &self.cfg.categories
+            };
+            if let Some(avz_type) = avistaz_newznab_to_type(cats, query.kind) {
+                qp.append_pair("type", avz_type);
             }
         }
         Ok(parsed.to_string())
@@ -410,6 +426,25 @@ impl IndexerClient for AvistazAdapter {
     async fn test_connection(&self) -> Result<String> {
         let _ = self.get_bearer_token(true).await?;
         Ok("AvistaZ OK (token issued)".to_string())
+    }
+
+    async fn resolve_torrent_download(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let tid = torrent_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("invalid AvistaZ torrent_id '{torrent_id}'"),
+            })?;
+        let (_, _, pid) = self.credentials()?;
+        let base = self.base_url();
+        Ok(ResolvedDownloadSpec {
+            url: SecretString::new(format!("{base}/rss/download/{tid}/{pid}")),
+            headers: Vec::new(),
+            no_proxy: true,
+        })
     }
 }
 

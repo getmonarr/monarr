@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_url_secrets, IndexerClient, IndexerSearchIntent, MonarrError, ReleaseCandidate, Result,
-    SearchQuery, SecretString,
+    redact_url_secrets, IndexerClient, IndexerSearchIntent, MonarrError, ReleaseCandidate,
+    ResolvedDownloadSpec, Result, SearchQuery, SecretString,
 };
 use reqwest::Client;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1633,12 +1633,22 @@ impl BtnJsonRpcClient {
                 filter.imdb = Some(cleaned.to_string());
             }
         }
+        if query.season_pack == Some(true) {
+            filter.category = Some(BtnCategory::Season);
+        }
         if let (Some(season), Some(episode)) = (query.season, query.episode) {
-            filter.category = Some(BtnCategory::Episode);
-            filter.name = Some(format!("S{season:02}E{episode:02}"));
+            if query.season_pack != Some(true) {
+                filter.category = Some(BtnCategory::Episode);
+                filter.name = Some(format!("S{season:02}E{episode:02}"));
+            } else {
+                filter.name = Some(format!("Season {season}"));
+            }
         } else if let Some(season) = query.season {
             filter.category = Some(BtnCategory::Season);
             filter.name = Some(format!("Season {season}"));
+        } else if let Some(air_date) = query.air_date {
+            filter.category = Some(BtnCategory::Episode);
+            filter.name = Some(air_date.format("%Y.%m.%d").to_string());
         }
         if let Some(ref text) = query.text {
             let trimmed = text.trim();
@@ -1761,6 +1771,33 @@ impl IndexerClient for BtnJsonRpcClient {
             },
             info.lumens.or(info.bonus).unwrap_or(0)
         ))
+    }
+
+    async fn resolve_torrent_download(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let tid = torrent_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!("invalid BTN torrent_id '{torrent_id}'"),
+            })?;
+        let filter = BtnSearchFilter {
+            id: Some(tid),
+            ..Default::default()
+        };
+        let resp = self
+            .get_torrents(&filter, 1, 0, IndexerSearchIntent::RacerAnnounce)
+            .await?;
+        let (_, torrent) = resp.torrents.into_iter().next().ok_or_else(|| {
+            MonarrError::NotFound(format!("BTN torrent_id {tid} not found"))
+        })?;
+        Ok(ResolvedDownloadSpec {
+            url: torrent.download_url,
+            headers: Vec::new(),
+            no_proxy: true,
+        })
     }
 }
 

@@ -1,8 +1,10 @@
+use crate::categories::{hdbits_native_to_newznab, hdbits_newznab_to_native};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery,
+    redact_embedded_urls, IndexerClient, MonarrError, ReleaseCandidate, ResolvedDownloadSpec,
+    Result, SearchQuery, SecretString,
 };
 use reqwest::Client;
 use serde_json::Value;
@@ -226,6 +228,10 @@ impl HdbitsAdapter {
                 .and_then(|v| v.as_str())
                 .and_then(parse_hdbits_time);
 
+            let type_category = item.get("type_category").and_then(parse_val_u64);
+            let type_medium = item.get("type_medium").and_then(parse_val_u64);
+            let categories = hdbits_native_to_newznab(type_category, type_medium, &title);
+
             out.push(ReleaseCandidate {
                 id: tid.to_string(),
                 indexer_id: indexer_id.to_string(),
@@ -240,7 +246,7 @@ impl HdbitsAdapter {
                 download_volume_factor: if is_freeleech { 0.0 } else { 1.0 },
                 upload_volume_factor: 1.0,
                 published_at,
-                categories: Vec::new(),
+                categories,
                 imdb_id,
                 tmdb_id: None,
                 tvdb_id,
@@ -282,11 +288,12 @@ impl HdbitsAdapter {
             body.insert("tvdb".to_string(), Value::Object(tvdb_obj));
         }
 
-        let cats = if !query.categories.is_empty() {
+        let raw_cats = if !query.categories.is_empty() {
             &query.categories
         } else {
             &self.cfg.categories
         };
+        let cats = hdbits_newznab_to_native(raw_cats);
         if !cats.is_empty() {
             body.insert("category".to_string(), serde_json::json!(cats));
         }
@@ -365,6 +372,25 @@ impl IndexerClient for HdbitsAdapter {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         Ok(format!("HDBits OK ({count} sample torrents)"))
+    }
+
+    async fn resolve_torrent_download(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let tid = torrent_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("invalid HDBits torrent_id '{torrent_id}'"),
+            })?;
+        let (_, passkey) = self.credentials()?;
+        let base = self.base_url();
+        Ok(ResolvedDownloadSpec {
+            url: SecretString::new(format!("{base}/download.php?id={tid}&passkey={passkey}")),
+            headers: Vec::new(),
+            no_proxy: true,
+        })
     }
 }
 
