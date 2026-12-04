@@ -202,7 +202,6 @@ pub fn validate_btn_upload_preflight(
             }
         }
 
-        let mut is_disc_layout = false;
         for entry in WalkDir::new(input_path)
             .min_depth(1)
             .into_iter()
@@ -216,17 +215,12 @@ pub fn validate_btn_upload_preflight(
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().to_string())
                 .collect();
-            if parts.iter().any(|p| p == "VIDEO_TS" || p == "BDMV") {
-                is_disc_layout = true;
-            }
-            if entry.file_type().is_dir() && !is_disc_layout {
-                let top = parts.first().map(|s| s.as_str()).unwrap_or("");
-                if top != "VIDEO_TS" && top != "BDMV" {
-                    errors.push(format!(
-                        "nested folder '{}' is forbidden on BTN season packs (except VIDEO_TS/BDMV)",
-                        rel.display()
-                    ));
-                }
+            let in_disc_subtree = parts.iter().any(|p| p == "VIDEO_TS" || p == "BDMV");
+            if entry.file_type().is_dir() && !in_disc_subtree {
+                errors.push(format!(
+                    "nested folder '{}' is forbidden on BTN season packs (except VIDEO_TS/BDMV)",
+                    rel.display()
+                ));
             } else if entry.file_type().is_file() {
                 check_btn_forbidden_file(entry.path(), &mut errors);
             }
@@ -648,5 +642,51 @@ mod tests {
         )
         .unwrap();
         assert!(rep_ok.ok, "unexpected errors: {:?}", rep_ok.errors);
+    }
+
+    #[test]
+    fn btn_upload_preflight_scopes_disc_layout_to_disc_subtree_only() {
+        let dir = tempdir().unwrap();
+        let pack = dir
+            .path()
+            .join("Show.S01.1080p.BluRay.AVC-Grp");
+        // BDMV (valid disc layout) + sibling Extras folder (must still be rejected!).
+        std::fs::create_dir_all(pack.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(pack.join("BDMV").join("STREAM").join("00000.m2ts"), b"stream").unwrap();
+        std::fs::create_dir_all(pack.join("Extras")).unwrap();
+        std::fs::write(pack.join("Extras").join("extra.mkv"), b"vid").unwrap();
+
+        let rep = validate_btn_upload_preflight(
+            &pack,
+            "Show.S01.1080p.BluRay.AVC-Grp",
+            true,
+        )
+        .unwrap();
+        assert!(!rep.ok, "sibling Extras folder beside BDMV must fail preflight");
+        assert_eq!(
+            rep.errors.len(),
+            1,
+            "expected only Extras to be flagged, got: {:?}",
+            rep.errors
+        );
+        assert!(
+            rep.errors[0].contains("nested folder") && rep.errors[0].contains("Extras"),
+            "expected nested folder error for Extras, got: {:?}",
+            rep.errors
+        );
+
+        // Pure BDMV layout without sibling non-disc folders passes cleanly.
+        let clean_disc = dir
+            .path()
+            .join("Show.S02.1080p.BluRay.AVC-Grp");
+        std::fs::create_dir_all(clean_disc.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(clean_disc.join("BDMV").join("STREAM").join("00000.m2ts"), b"stream").unwrap();
+        let rep_clean = validate_btn_upload_preflight(
+            &clean_disc,
+            "Show.S02.1080p.BluRay.AVC-Grp",
+            true,
+        )
+        .unwrap();
+        assert!(rep_clean.ok, "unexpected errors for pure BDMV pack: {:?}", rep_clean.errors);
     }
 }

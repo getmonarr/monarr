@@ -23,6 +23,7 @@ const BTN_DEFAULT_TTL_SECS: u64 = 120;
 const BTN_MAX_CACHE_ENTRIES: usize = 32;
 const BTN_INTEL_CACHE_TTL_SECS: u64 = 600;
 const BTN_INTEL_ERROR_CACHE_TTL_SECS: u64 = 60;
+const BTN_INTEL_FETCH_TIMEOUT_SECS: u64 = 15;
 
 /// Environment variables checked so private-tracker HTTP clients warn when proxy env vars exist
 /// while `.no_proxy()` bypasses them.
@@ -904,7 +905,7 @@ impl BtnHourlyBudget {
     fn try_acquire(&self, intent: IndexerSearchIntent) -> std::result::Result<(), String> {
         let now = Instant::now();
         let window = Duration::from_secs(3600);
-        let mut guard = self.timestamps.lock().expect("btn hourly budget lock");
+        let mut guard = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(&front) = guard.front() {
             if now.duration_since(front) >= window {
                 guard.pop_front();
@@ -931,13 +932,14 @@ impl BtnHourlyBudget {
     }
 }
 
+#[derive(Clone)]
 pub struct BtnJsonRpcClient {
     indexer_id: String,
     indexer_name: String,
     endpoint: String,
     api_key: SecretString,
     http: Client,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     cache_ttl: Duration,
     cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
     intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
@@ -948,10 +950,10 @@ pub struct BtnJsonRpcClient {
 impl BtnJsonRpcClient {
     pub fn from_config(cfg: &IndexerConfig) -> Result<Self> {
         let http = build_no_proxy_http_client(&cfg.id)?;
-        Self::new_with_client(cfg, http)
+        Ok(Self::from_parts(cfg, http))
     }
 
-    pub fn new_with_client(cfg: &IndexerConfig, http: Client) -> Result<Self> {
+    pub fn from_parts(cfg: &IndexerConfig, http: Client) -> Self {
         let endpoint = if cfg.url.trim().is_empty() {
             BTN_DEFAULT_API_URL.to_string()
         } else {
@@ -963,19 +965,23 @@ impl BtnJsonRpcClient {
             .unwrap_or(BTN_DEFAULT_HOURLY_CAP)
             .min(BTN_DEFAULT_HOURLY_CAP);
         let reserve = cfg.interactive_reserve.unwrap_or(BTN_DEFAULT_RESERVE);
-        Ok(Self {
+        Self {
             indexer_id: cfg.id.clone(),
             indexer_name: cfg.name.clone(),
             endpoint,
             api_key,
             http,
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             cache_ttl: Duration::from_secs(BTN_DEFAULT_TTL_SECS),
             cache: Arc::new(RwLock::new(HashMap::new())),
             intel_cache: Arc::new(RwLock::new(None)),
             intel_lock: Arc::new(tokio::sync::Mutex::new(())),
             budget: BtnHourlyBudget::new(cap, reserve),
-        })
+        }
+    }
+
+    pub fn new_with_client(cfg: &IndexerConfig, http: Client) -> Result<Self> {
+        Ok(Self::from_parts(cfg, http))
     }
 
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
@@ -1452,7 +1458,8 @@ impl BtnJsonRpcClient {
 
     /// Aggregate read-only BTN site feeds (`getNews`, `getTVNews`, `getBlog`, `getUserStats`, `getInbox`),
     /// isolating individual method errors so healthy feeds still return while short-circuiting fatal
-    /// BTN errors (`-32001..-32004`). Single-flight and cached for 10 minutes (60s when degraded).
+    /// BTN errors (`-32001..-32004`). Uses non-blocking stale-while-revalidate when a cached snapshot
+    /// exists past TTL (spawning at most one background refresh task), and bounds cold fetches cleanly.
     pub async fn fetch_intel_snapshot(&self) -> BtnIntelSnapshot {
         {
             let guard = self.intel_cache.read().await;
@@ -1460,17 +1467,78 @@ impl BtnJsonRpcClient {
                 if cached_at.elapsed() < Self::intel_cache_ttl(snap) {
                     return snap.clone();
                 }
+                let stale = snap.clone();
+                drop(guard);
+                self.spawn_intel_background_refresh();
+                return stale;
             }
         }
         let _sf = self.intel_lock.lock().await;
         {
             let guard = self.intel_cache.read().await;
+            if let Some((_, snap)) = guard.as_ref() {
+                return snap.clone();
+            }
+        }
+
+        let snap = self.fetch_intel_snapshot_bounded().await;
+        *self.intel_cache.write().await = Some((Instant::now(), snap.clone()));
+        snap
+    }
+
+    fn spawn_intel_background_refresh(&self) {
+        if let Ok(owned_guard) = Arc::clone(&self.intel_lock).try_lock_owned() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let client = self.clone();
+                handle.spawn(async move {
+                    let _sf = owned_guard;
+                    client.refresh_intel_snapshot_into_cache().await;
+                });
+            }
+        }
+    }
+
+    async fn refresh_intel_snapshot_into_cache(&self) {
+        {
+            let guard = self.intel_cache.read().await;
             if let Some((cached_at, snap)) = guard.as_ref() {
                 if cached_at.elapsed() < Self::intel_cache_ttl(snap) {
-                    return snap.clone();
+                    return;
                 }
             }
         }
+        let snap = self.fetch_intel_snapshot_bounded().await;
+        *self.intel_cache.write().await = Some((Instant::now(), snap));
+    }
+
+    async fn fetch_intel_snapshot_bounded(&self) -> BtnIntelSnapshot {
+        match tokio::time::timeout(
+            Duration::from_secs(BTN_INTEL_FETCH_TIMEOUT_SECS),
+            self.fetch_intel_snapshot_uncached(),
+        )
+        .await
+        {
+            Ok(snap) => snap,
+            Err(_) => {
+                let mut errors = BTreeMap::new();
+                errors.insert(
+                    "timeout".to_string(),
+                    format!("BTN intel snapshot timed out after {BTN_INTEL_FETCH_TIMEOUT_SECS}s"),
+                );
+                BtnIntelSnapshot {
+                    news: Vec::new(),
+                    tv_news: Vec::new(),
+                    blog: Vec::new(),
+                    user_stats: Vec::new(),
+                    inbox: BtnInboxResult::default(),
+                    errors,
+                    fetched_at: Utc::now(),
+                }
+            }
+        }
+    }
+
+    async fn fetch_intel_snapshot_uncached(&self) -> BtnIntelSnapshot {
 
         let mut errors = BTreeMap::new();
         let mut fatal_msg: Option<String> = None;
@@ -1543,7 +1611,7 @@ impl BtnJsonRpcClient {
             }
         };
 
-        let snap = BtnIntelSnapshot {
+        BtnIntelSnapshot {
             news,
             tv_news,
             blog,
@@ -1551,9 +1619,7 @@ impl BtnJsonRpcClient {
             inbox,
             errors,
             fetched_at: Utc::now(),
-        };
-        *self.intel_cache.write().await = Some((Instant::now(), snap.clone()));
-        snap
+        }
     }
 
     fn build_filter_from_query(query: &SearchQuery) -> BtnSearchFilter {
@@ -2330,5 +2396,107 @@ mod tests {
             .budget
             .try_acquire(IndexerSearchIntent::Interactive)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_intel_snapshot_stale_while_revalidate_is_non_blocking_and_single_flight() {
+        use std::sync::atomic::AtomicUsize;
+        let get_news_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&get_news_calls);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    if method == "getNews" {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        return Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "1": { "ID": "1", "Title": "Fresh News", "Body": "fresh", "Time": "1737000000" }
+                            },
+                            "error": null
+                        }));
+                    }
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {},
+                        "error": null
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
+        let stale_snap = BtnIntelSnapshot {
+            news: vec![BtnPostRecord {
+                id: "0".into(),
+                title: "Stale News".into(),
+                excerpt: "stale".into(),
+                time_unix: None,
+                author: None,
+            }],
+            tv_news: Vec::new(),
+            blog: Vec::new(),
+            user_stats: Vec::new(),
+            inbox: BtnInboxResult::default(),
+            errors: BTreeMap::new(),
+            fetched_at: Utc::now(),
+        };
+        *client.intel_cache.write().await = Some((
+            Instant::now() - Duration::from_secs(BTN_INTEL_CACHE_TTL_SECS + 10),
+            stale_snap,
+        ));
+
+        let start = Instant::now();
+        let snaps = tokio::join!(
+            client.fetch_intel_snapshot(),
+            client.fetch_intel_snapshot(),
+            client.fetch_intel_snapshot(),
+            client.fetch_intel_snapshot(),
+            client.fetch_intel_snapshot(),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(80),
+            "stale-while-revalidate must return immediately without awaiting slow RPC refresh"
+        );
+        for s in [&snaps.0, &snaps.1, &snaps.2, &snaps.3, &snaps.4] {
+            assert_eq!(s.news[0].title, "Stale News");
+        }
+
+        // Wait for background single-flight refresh to finish.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let cur = client.fetch_intel_snapshot().await;
+            if cur.news.first().is_some_and(|n| n.title == "Fresh News") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "background refresh did not complete");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            get_news_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent stale reads must trigger only a single-flight background refresh"
+        );
+    }
+
+    #[test]
+    fn btn_hourly_budget_recovers_from_poisoned_mutex() {
+        let budget = BtnHourlyBudget::new(10, 2);
+        let ts = Arc::clone(&budget.timestamps);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ts.lock().unwrap();
+            panic!("poison lock intentionally");
+        }));
+        assert!(budget.try_acquire(IndexerSearchIntent::Interactive).is_ok());
     }
 }

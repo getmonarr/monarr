@@ -261,8 +261,8 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             setup_hint: "Generate ApiUser and ApiKey in PTP Profile -> Security -> API Keys.",
             verifies_live: true,
             fields: vec![
-                field_api_user("ApiUser", "PTP ApiUser header token", Some("ptp_api_user")),
-                field_api_key("ApiKey", "PTP ApiKey header token", Some("ptp_api_key")),
+                field_api_user("ApiUser", "PTP ApiUser header token", Some("ptp.api_user")),
+                field_api_key("ApiKey", "PTP ApiKey header token", Some("ptp.api_key")),
             ],
         },
         IndexerPresetSpec {
@@ -282,7 +282,7 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             setup_hint: "Create an API key in BTN User Settings and ensure this server's static IP is authorized.",
             verifies_live: true,
             fields: vec![
-                field_api_key("API Key", "BTN JSON-RPC API key", Some("btn_api_key")),
+                field_api_key("API Key", "BTN JSON-RPC API key", Some("btn.api_key")),
             ],
         },
         IndexerPresetSpec {
@@ -302,8 +302,8 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             setup_hint: "Enter your HDBits username and passkey from Profile -> Security.",
             verifies_live: true,
             fields: vec![
-                field_api_user("Username", "HDBits username", Some("hdbits_username")),
-                field_passkey("Passkey", "HDBits passkey", true, Some("hdbits_passkey")),
+                field_api_user("Username", "HDBits username", Some("hdbits.username")),
+                field_passkey("Passkey", "HDBits passkey", true, Some("hdbits.passkey")),
             ],
         },
         IndexerPresetSpec {
@@ -323,8 +323,8 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             setup_hint: "Copy your API Key and RSS Key from BeyondHD -> My Security.",
             verifies_live: true,
             fields: vec![
-                field_api_key("API Key", "BeyondHD API key", Some("bhd_api_key")),
-                field_passkey("RSS Key", "BeyondHD RSS key (required for download URLs)", false, Some("bhd_rss_key")),
+                field_api_key("API Key", "BeyondHD API key", Some("bhd.api_key")),
+                field_passkey("RSS Key", "BeyondHD RSS key (required for download URLs)", false, Some("bhd.rss_key")),
             ],
         },
         IndexerPresetSpec {
@@ -344,8 +344,8 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             setup_hint: "Enter your FileList username and passkey from your profile security settings.",
             verifies_live: true,
             fields: vec![
-                field_api_user("Username", "FileList username", Some("filelist_username")),
-                field_passkey("Passkey", "FileList API passkey", true, Some("filelist_passkey")),
+                field_api_user("Username", "FileList username", Some("filelist.username")),
+                field_passkey("Passkey", "FileList API passkey", true, Some("filelist.passkey")),
             ],
         },
 
@@ -684,6 +684,29 @@ mod tests {
                 find_preset(expected_id).is_some(),
                 "missing preset {expected_id}"
             );
+        }
+    }
+
+    #[test]
+    fn elite_private_preset_vault_slots_use_canonical_dot_keys() {
+        let expected = [
+            ("btn", vec![Some("btn.api_key")]),
+            ("ptp", vec![Some("ptp.api_user"), Some("ptp.api_key")]),
+            ("hdbits", vec![Some("hdbits.username"), Some("hdbits.passkey")]),
+            ("bhd", vec![Some("bhd.api_key"), Some("bhd.rss_key")]),
+            ("filelist", vec![Some("filelist.username"), Some("filelist.passkey")]),
+        ];
+        for (preset_id, expected_slots) in expected {
+            let preset = find_preset(preset_id).expect("preset must exist");
+            let actual_slots: Vec<Option<&'static str>> =
+                preset.fields.iter().map(|f| f.vault_slot_default).collect();
+            assert_eq!(actual_slots, expected_slots, "preset {preset_id} vault slots mismatch");
+            for slot in actual_slots.into_iter().flatten() {
+                assert!(
+                    monarr_core::vault::lookup_known_secret(slot).is_some(),
+                    "vault slot {slot} on preset {preset_id} must exist in KNOWN_SECRETS"
+                );
+            }
         }
     }
 }

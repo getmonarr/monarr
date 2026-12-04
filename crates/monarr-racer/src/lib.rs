@@ -217,6 +217,88 @@ fn extract_torrent_id(body: &str) -> Option<String> {
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
 }
 
+fn is_non_torrent_url(url_lower: &str) -> bool {
+    const NON_TORRENT_PATHS: &[&str] = &[
+        "requests.php",
+        "forums.php",
+        "collages.php",
+        "user.php",
+        "wiki.php",
+        "staff.php",
+        "blog.php",
+        "rules.php",
+        "kb.php",
+        "inbox.php",
+        "comments.php",
+        "reports.php",
+    ];
+    NON_TORRENT_PATHS.iter().any(|p| url_lower.contains(p))
+}
+
+fn is_non_release_irc_message(clean: &str) -> bool {
+    static NOTICE_RE: OnceLock<Regex> = OnceLock::new();
+    let notice_re = NOTICE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[\[\|\s:])(?:new\s+request|filled\s+request|request\s+filled|new\s+collage|new\s+forum(?:\s+(?:post|thread|topic))?|forum\s+(?:post|thread|topic))\b|(?i)^forum(?:\s*[:!\[|]|\s+)|(?i)\[\s*(?:request|forum|collage)\s*\]",
+        )
+        .unwrap()
+    });
+    if notice_re.is_match(clean.trim()) {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    is_non_torrent_url(&lower)
+}
+
+fn extract_valid_torrent_url(clean: &str) -> Option<String> {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
+    for m in url_re.find_iter(clean) {
+        let candidate = m.as_str().trim_end_matches([',', ';', ')', ']', '\'', '"']);
+        let lower = candidate.to_ascii_lowercase();
+        if is_non_torrent_url(&lower) {
+            continue;
+        }
+        let is_torrent_link = (lower.contains("torrents.php")
+            && (lower.contains("torrentid=")
+                || lower.contains("action=download")
+                || lower.contains("id=")))
+            || (lower.contains("download.php") && (lower.contains("id=") || lower.contains("tid=")))
+            || (lower.contains("details.php") && (lower.contains("id=") || lower.contains("tid=")))
+            || lower.contains("/torrent/")
+            || lower.contains("/torrents/")
+            || lower.contains("/download/")
+            || lower.contains("/dl/")
+            || lower.contains(".torrent")
+            || lower.contains("torrentid=")
+            || lower.contains("action=download");
+        if is_torrent_link {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn extract_btn_torrent_id(clean: &str) -> Option<String> {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
+    let has_btn_torrent_url = url_re.find_iter(clean).any(|m| {
+        let lower = m
+            .as_str()
+            .trim_end_matches([',', ';', ')', ']', '\'', '"'])
+            .to_ascii_lowercase();
+        !is_non_torrent_url(&lower)
+            && lower.contains("torrents.php")
+            && (lower.contains("torrentid=")
+                || lower.contains("action=download")
+                || lower.contains("id="))
+    });
+    if !has_btn_torrent_url {
+        return None;
+    }
+    extract_torrent_id(clean)
+}
+
 #[derive(Debug, Clone)]
 struct PendingBtnAnnounce {
     tracker: String,
@@ -393,25 +475,24 @@ impl BtnMultiLineAssembler {
                 enrich_btn_metadata(&mut p.metadata, clean);
                 return emitted;
             }
-            if clean.contains("torrents.php")
-                || clean.contains("action=download")
-                || clean.contains("torrentid=")
+            if !is_non_release_irc_message(clean)
+                && (clean.contains("torrents.php")
+                    || clean.contains("action=download")
+                    || clean.contains("torrentid="))
             {
                 enrich_btn_metadata(&mut p.metadata, clean);
-                let tid = extract_torrent_id(clean);
-                let finished = self.pending.take().unwrap();
-                emitted.push(IrcAnnounce {
-                    tracker: finished.tracker,
-                    title: finished.release_name,
-                    download_url: match tid {
-                        Some(id) => format!("irc://btn/torrent/{id}"),
-                        None => "irc://btn/announce".to_string(),
-                    },
-                    size_bytes: finished.size_bytes,
-                    is_freeleech: true,
-                    metadata: Some(finished.metadata),
-                });
-                return emitted;
+                if let Some(id) = extract_torrent_id(clean) {
+                    let finished = self.pending.take().unwrap();
+                    emitted.push(IrcAnnounce {
+                        tracker: finished.tracker,
+                        title: finished.release_name,
+                        download_url: format!("irc://btn/torrent/{id}"),
+                        size_bytes: finished.size_bytes,
+                        is_freeleech: true,
+                        metadata: Some(finished.metadata),
+                    });
+                    return emitted;
+                }
             }
             enrich_btn_metadata(&mut p.metadata, clean);
             let sz = parse_size_to_bytes(clean);
@@ -421,8 +502,9 @@ impl BtnMultiLineAssembler {
             return emitted;
         }
 
-        if clean.contains(" | ")
-            && (clean.contains("broadcasthe.net") || clean.contains("torrentid="))
+        if !is_non_release_irc_message(clean)
+            && clean.contains(" | ")
+            && clean.to_ascii_lowercase().contains("torrents.php")
         {
             if let Some(ann) = parse_btn_announce(&net.name, clean) {
                 emitted.push(ann);
@@ -462,6 +544,54 @@ pub fn message_mentions_nick(clean_msg: &str, nick: &str) -> bool {
         }
     }
     false
+}
+
+fn known_tracker_network(net: &IrcNetworkConfig) -> Option<&'static str> {
+    let preset = net
+        .tracker_preset
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let name = net.name.trim().to_ascii_lowercase();
+    for candidate in [preset.as_str(), name.as_str()] {
+        match candidate {
+            "btn" | "broadcasthenet" => return Some("btn"),
+            "ptp" | "passthepopcorn" => return Some("ptp"),
+            "hdbits" | "hdb" => return Some("hdbits"),
+            "bhd" | "beyondhd" => return Some("bhd"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_announce_sender_allowed(net: &IrcNetworkConfig, nick: &str) -> bool {
+    if nick.eq_ignore_ascii_case(&net.nick) {
+        return false;
+    }
+    if let Some(bot) = net
+        .announce_bot
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        return bot.eq_ignore_ascii_case(nick);
+    }
+    if net.announce_regex.is_some() {
+        return true;
+    }
+    match known_tracker_network(net) {
+        Some("btn") => nick.eq_ignore_ascii_case("Barney") || nick.eq_ignore_ascii_case("BroBot"),
+        Some("ptp") => nick.eq_ignore_ascii_case("Hummingbird"),
+        Some("hdbits") => nick.eq_ignore_ascii_case("HDBits") || nick.eq_ignore_ascii_case("Announce"),
+        Some("bhd") => {
+            nick.eq_ignore_ascii_case("BHD")
+                || nick.eq_ignore_ascii_case("BeyondHD")
+                || nick.eq_ignore_ascii_case("Announce")
+        }
+        _ => true,
+    }
 }
 
 fn is_ignored_mention_sender(sender: &str, net: &IrcNetworkConfig) -> bool {
@@ -524,21 +654,12 @@ fn redact_irc_line(line: &str, net: &IrcNetworkConfig) -> String {
 }
 
 fn parse_btn_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
-    if clean.trim().is_empty() {
+    if clean.trim().is_empty() || is_non_release_irc_message(clean) {
         return None;
     }
-    let tid = extract_torrent_id(clean).or_else(|| {
-        clean
-            .split('|')
-            .map(str::trim)
-            .find(|seg| seg.len() >= 4 && seg.chars().all(|c| c.is_ascii_digit()))
-            .map(ToOwned::to_owned)
-    });
-    let download_url = match tid {
-        Some(ref id) => format!("irc://btn/torrent/{id}"),
-        None => "irc://btn/announce".to_string(),
-    };
-    let is_freeleech = true; // BTN is ratio-less / freeleech
+    let tid = extract_btn_torrent_id(clean)?;
+    let download_url = format!("irc://btn/torrent/{tid}");
+    let is_freeleech = true; // Verified BTN torrent release (BTN is ratio-less / freeleech)
     let size_bytes = parse_size_to_bytes(clean);
 
     // Pick the release-title segment from BTN's pipe-delimited announce line.
@@ -596,7 +717,7 @@ fn parse_btn_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
 }
 
 fn parse_ptp_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
-    if clean.trim().is_empty() {
+    if clean.trim().is_empty() || is_non_release_irc_message(clean) {
         return None;
     }
     static FL_RE: OnceLock<Regex> = OnceLock::new();
@@ -604,10 +725,15 @@ fn parse_ptp_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
     let fl_re = FL_RE.get_or_init(|| Regex::new(r"(?i)\b(fl|freeleech)\b").unwrap());
     let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
 
+    let valid_url = extract_valid_torrent_url(clean);
+    if url_re.is_match(clean) && valid_url.is_none() {
+        return None;
+    }
     let tid = extract_torrent_id(clean);
-    let download_url = match tid {
-        Some(ref id) => format!("irc://ptp/torrent/{id}"),
-        None => "irc://ptp/announce".to_string(),
+    let download_url = match (tid, valid_url) {
+        (Some(ref id), _) => format!("irc://ptp/torrent/{id}"),
+        (None, Some(url)) => url,
+        (None, None) => return None,
     };
     let size_bytes = parse_size_to_bytes(clean);
     let is_freeleech = fl_re.is_match(clean);
@@ -641,6 +767,9 @@ fn parse_ptp_announce(tracker: &str, clean: &str) -> Option<IrcAnnounce> {
 /// (`"btn"`, `"ptp"`, or `"generic"`). Strips mIRC color codes before parsing.
 pub fn parse_announce_for_network(net: &IrcNetworkConfig, raw_body: &str) -> Option<IrcAnnounce> {
     let clean = strip_irc_formatting(raw_body);
+    if is_non_release_irc_message(&clean) {
+        return None;
+    }
     if net.announce_regex.is_some() {
         return parse_announce_body(&net.name, &clean, net.announce_regex.as_deref());
     }
@@ -666,14 +795,23 @@ pub fn parse_announce_body(
     custom_regex: Option<&str>,
 ) -> Option<IrcAnnounce> {
     let clean = strip_irc_formatting(body);
+    if clean.trim().is_empty() || is_non_release_irc_message(&clean) {
+        return None;
+    }
     if let Some(pat) = custom_regex {
         let re = Regex::new(pat).ok()?;
         let caps = re.captures(&clean)?;
         let title = caps.name("title")?.as_str().trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
         let download_url = caps
             .name("url")
             .map(|m| m.as_str().trim().to_string())
             .unwrap_or_else(|| format!("irc://{tracker}/announce"));
+        if is_non_torrent_url(&download_url.to_ascii_lowercase()) {
+            return None;
+        }
         let size_bytes = caps
             .name("size")
             .map(|m| parse_size_to_bytes(m.as_str()))
@@ -705,11 +843,16 @@ pub fn parse_announce_body(
     let prefix_re =
         PREFIX_RE.get_or_init(|| Regex::new(r"(?i)^(?:new|uploaded|torrent):\s*").unwrap());
 
-    let download_url = url_re
-        .find(&clean)?
-        .as_str()
-        .trim_end_matches([',', ';', ')'])
-        .to_string();
+    let valid_url = extract_valid_torrent_url(&clean);
+    if url_re.is_match(&clean) && valid_url.is_none() {
+        return None;
+    }
+    let tid = extract_torrent_id(&clean);
+    let download_url = match (valid_url, tid) {
+        (Some(url), _) => url,
+        (None, Some(id)) => format!("irc://{tracker}/torrent/{id}"),
+        (None, None) => return None,
+    };
     let size_bytes = parse_size_to_bytes(&clean);
     let is_freeleech = fl_re.is_match(&clean);
 
@@ -2434,13 +2577,10 @@ where
                 );
             }
 
-            let bot_ok = net
-                .announce_bot
-                .as_deref()
-                .map(|b| b.eq_ignore_ascii_case(&nick))
-                .unwrap_or(true);
-            let chan_ok = net.channels.is_empty()
-                || net.channels.iter().any(|c| c.eq_ignore_ascii_case(&chan));
+            let bot_ok = is_announce_sender_allowed(net, &nick);
+            let chan_ok = chan.starts_with('#')
+                && (net.channels.is_empty()
+                    || net.channels.iter().any(|c| c.eq_ignore_ascii_case(&chan)));
             if bot_ok && chan_ok {
                 for ann in assembler.feed(net, &msg) {
                     let _ = engine.process_announce(ann);
@@ -3649,5 +3789,178 @@ mod tests {
         assert!(sent
             .iter()
             .any(|l| l == "PRIVMSG NickServ :IDENTIFY pwPRIVMSG #evil :injected"));
+    }
+
+    #[test]
+    fn f044_rejects_non_release_notices_non_torrent_urls_and_chat_while_parsing_valid_releases() {
+        let btn_net = IrcNetworkConfig {
+            name: "btn".into(),
+            tracker_preset: Some("btn".into()),
+            ..Default::default()
+        };
+        let ptp_net = IrcNetworkConfig {
+            name: "ptp".into(),
+            tracker_preset: Some("ptp".into()),
+            ..Default::default()
+        };
+        let generic_net = IrcNetworkConfig {
+            name: "hdbits".into(),
+            tracker_preset: Some("generic".into()),
+            ..Default::default()
+        };
+
+        // 1. Non-release notices & non-torrent URLs must return None across BTN/PTP/generic.
+        let bad_lines = [
+            "NEW REQUEST! | Severance S03 | 2026 | https://broadcasthe.net/requests.php?action=view&id=1234",
+            "FILLED REQUEST: Movie [2025] Freeleech https://passthepopcorn.me/requests.php?id=5678",
+            "NEW COLLAGE: Sci-Fi Classics [FL] https://passthepopcorn.me/collages.php?id=99",
+            "FORUM: Rules Update Freeleech https://broadcasthe.net/forums.php?action=viewthread&threadid=42",
+            "Check profile https://broadcasthe.net/user.php?id=777",
+            "Wiki guide https://broadcasthe.net/wiki.php?action=article&id=12",
+            "Show Name | 2026 | random chat with 4-digit year and no torrent url",
+            "hey everyone is freeleech active right now?",
+            "check out this video https://example.com/news Freeleech",
+        ];
+
+        let mut asm = BtnMultiLineAssembler::new();
+        for line in bad_lines {
+            assert!(
+                asm.feed(&btn_net, line).is_empty(),
+                "BTN assembler should reject non-release line: {line}"
+            );
+            assert!(
+                parse_announce_for_network(&btn_net, line).is_none(),
+                "BTN parser should reject non-release line: {line}"
+            );
+            assert!(
+                parse_announce_for_network(&ptp_net, line).is_none(),
+                "PTP parser should reject non-release line: {line}"
+            );
+            assert!(
+                parse_announce_for_network(&generic_net, line).is_none(),
+                "Generic parser should reject non-release line: {line}"
+            );
+            assert!(
+                parse_announce_body("custom", line, None).is_none(),
+                "parse_announce_body should reject non-release line: {line}"
+            );
+        }
+
+        // 2. Valid BTN release parses cleanly with is_freeleech = true.
+        let valid_btn = "Abbott Elementary | S06E07 | Abbott.Elementary.S06E07.1080p.WEB-DL-NTb | 1.80 GiB | https://broadcasthe.net/torrents.php?id=500&torrentid=991122";
+        let btn_ann = parse_announce_for_network(&btn_net, valid_btn).unwrap();
+        assert_eq!(btn_ann.download_url, "irc://btn/torrent/991122");
+        assert!(btn_ann.is_freeleech);
+
+        // 3. Valid PTP releases preserve accurate is_freeleech (both true and false).
+        let valid_ptp_fl = "Heat [1995] - H.264 / MKV / BluRay / 1080p - Freeleech - https://passthepopcorn.me/torrents.php?id=100&torrentid=2001 - 12.5 GiB";
+        let ptp_fl = parse_announce_for_network(&ptp_net, valid_ptp_fl).unwrap();
+        assert_eq!(ptp_fl.download_url, "irc://ptp/torrent/2001");
+        assert!(ptp_fl.is_freeleech);
+
+        let valid_ptp_non_fl = "Heat [1995] - H.264 / MKV / BluRay / 1080p - https://passthepopcorn.me/torrents.php?id=100&torrentid=2002 - 12.5 GiB";
+        let ptp_non_fl = parse_announce_for_network(&ptp_net, valid_ptp_non_fl).unwrap();
+        assert_eq!(ptp_non_fl.download_url, "irc://ptp/torrent/2002");
+        assert!(!ptp_non_fl.is_freeleech);
+
+        // 4. Known tracker networks with announce_bot = None reject random user nicks.
+        assert!(!is_announce_sender_allowed(&btn_net, "alice"));
+        assert!(is_announce_sender_allowed(&btn_net, "Barney"));
+        assert!(!is_announce_sender_allowed(&ptp_net, "random_user"));
+        assert!(is_announce_sender_allowed(&ptp_net, "Hummingbird"));
+        let bhd_net = IrcNetworkConfig {
+            name: "bhd".into(),
+            tracker_preset: Some("bhd".into()),
+            ..Default::default()
+        };
+        assert!(!is_announce_sender_allowed(&bhd_net, "chat_user"));
+        assert!(is_announce_sender_allowed(&bhd_net, "BHD"));
+    }
+
+    #[tokio::test]
+    async fn f044_live_irc_with_unset_announce_bot_ignores_user_chat_and_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(socket);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.starts_with("USER ") {
+                    w.write_all(b":irc.test 001 monarr :Welcome\r\n").await.unwrap();
+                    w.write_all(b":monarr!u@h JOIN :#BTN-Announce\r\n").await.unwrap();
+                    // Random user chatting with a torrent link must be ignored when announce_bot is None.
+                    w.write_all(
+                        b":alice!u@h PRIVMSG #BTN-Announce :Show.S01E01.1080p | https://broadcasthe.net/torrents.php?id=1&torrentid=11111\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    // Bot posting a NEW REQUEST! with requests.php must also be ignored.
+                    w.write_all(
+                        b":Barney!b@h PRIVMSG #BTN-Announce :NEW REQUEST! | Show S02 | 2026 | https://broadcasthe.net/requests.php?id=22222\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    // Valid Barney release must pass through.
+                    w.write_all(
+                        b":Barney!b@h PRIVMSG #BTN-Announce :Valid.Show.S01E02.1080p.WEB-DL-NTb | 1.2 GiB | https://broadcasthe.net/torrents.php?id=2&torrentid=33333\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    w.flush().await.unwrap();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let cfg = RacerConfig {
+            listen_only: true,
+            irc_networks: vec![IrcNetworkConfig {
+                name: "btn".into(),
+                tracker_preset: Some("btn".into()),
+                server: "127.0.0.1".into(),
+                port: addr.port(),
+                use_tls: false,
+                nick: "monarr".into(),
+                channels: vec!["#BTN-Announce".into()],
+                announce_bot: None,
+                reconnect_delay_secs: 1,
+                max_reconnect_delay_secs: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let eng = RacerEngine::new(cfg, events);
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = eng.run(cancel_c).await;
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected valid Barney release")
+            .unwrap();
+        match ev {
+            MonarrEvent::ReleaseAnnounced {
+                title,
+                download_url,
+                is_freeleech,
+                ..
+            } => {
+                assert_eq!(title, "Valid.Show.S01E02.1080p.WEB-DL-NTb");
+                assert_eq!(download_url, "irc://btn/torrent/33333");
+                assert!(is_freeleech);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "no spurious announcements should be emitted");
+        cancel.cancel();
+        let _ = task.await;
     }
 }
