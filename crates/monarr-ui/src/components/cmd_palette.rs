@@ -1,10 +1,13 @@
-use crate::api::{api_get, arr_field, s_field};
+use crate::api::{api_get, arr_field, b_field, f_field, s_field, url_encode, window};
 use crate::components::icons::{Icon, IconKind};
 use crate::state::{
-    AppState, DetailTarget, LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab,
+    AppState, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
+    SettingsTab,
 };
 use leptos::prelude::*;
 use serde_json::Value;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone)]
@@ -19,6 +22,7 @@ struct CmdEntry {
 enum CmdAction {
     Nav(Route),
     Detail(String),
+    LiveTvChannel(String),
     ToggleTheme,
     ToggleDensity,
     ToggleIncognito,
@@ -31,11 +35,14 @@ pub fn CmdPalette() -> impl IntoView {
     let selected = RwSignal::new(0usize);
     let catalog_cache = RwSignal::new(Vec::<Value>::new());
     let transfer_cache = RwSignal::new(Vec::<Value>::new());
+    let livetv_channels = RwSignal::new(Vec::<Value>::new());
+    let livetv_search_seq = RwSignal::new(0u64);
 
     Effect::new(move |_| {
         if app.cmd_open.get() {
             query.set(String::new());
             selected.set(0);
+            livetv_channels.set(Vec::new());
             if app.auth.get_untracked().is_admin {
                 spawn_local(async move {
                     if let Ok(v) = api_get("/api/v1/library").await {
@@ -47,6 +54,41 @@ pub fn CmdPalette() -> impl IntoView {
                 });
             }
         }
+    });
+
+    // Debounced live channel search when typing in Command Palette
+    Effect::new(move |_| {
+        let open = app.cmd_open.get();
+        let q = query.get().trim().to_string();
+        let incog = app.incognito.get();
+        if !open || !app.auth.get_untracked().is_admin || q.len() < 2 {
+            livetv_channels.set(Vec::new());
+            return;
+        }
+        let seq = livetv_search_seq.get_untracked().wrapping_add(1);
+        livetv_search_seq.set(seq);
+        let cb = Closure::once(move || {
+            if livetv_search_seq.get_untracked() != seq || !app.cmd_open.get_untracked() {
+                return;
+            }
+            let include_adult = if incog { "false" } else { "true" };
+            let url = format!(
+                "/api/v1/livetv/channels/page?q={}&limit=8&include_adult={include_adult}",
+                url_encode(&q)
+            );
+            spawn_local(async move {
+                if let Ok(v) = api_get(&url).await {
+                    if livetv_search_seq.get_untracked() == seq {
+                        livetv_channels.set(arr_field(&v, &["items", "channels"]).to_vec());
+                    }
+                }
+            });
+        });
+        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            180,
+        );
+        cb.forget();
     });
 
     let entries = move || -> Vec<CmdEntry> {
@@ -135,6 +177,26 @@ pub fn CmdPalette() -> impl IntoView {
                     "Operations · Plex Server",
                     "PIN OAuth, Drift Audit, Sessions",
                     Route::Ops(OpsTab::Plex),
+                ),
+                (
+                    "Operations · Live TV Dashboard",
+                    "g v · Active Channels, Viewers, Slots & Live Sessions",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
+                ),
+                (
+                    "Operations · Live TV Channel & Stream Studio",
+                    "Virtualized 10k+ Streams, Failover Priority & Curation Rules",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)),
+                ),
+                (
+                    "Operations · Live TV EPG Guide & Matcher",
+                    "3h/6h/12h Grid, Confidence Auto-Match & Timeshift",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)),
+                ),
+                (
+                    "Operations · Live TV Sources & Client Endpoints",
+                    "M3U/Xtream Vault, Profiles, Tokens & HDHR/XC Copy Cards",
+                    Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)),
                 ),
                 (
                     "Settings · Indexers & Scorer",
@@ -242,6 +304,34 @@ pub fn CmdPalette() -> impl IntoView {
                     });
                 }
             }
+            let incog = app.incognito.get();
+            for ch in livetv_channels.get().iter().take(8) {
+                if incog && b_field(ch, &["is_adult", "adult"]) {
+                    continue;
+                }
+                let name = s_field(ch, &["name", "title"]);
+                let id = s_field(ch, &["id"]).to_string();
+                if name.is_empty() || id.is_empty() {
+                    continue;
+                }
+                let chno = f_field(ch, &["channel_number", "number"]);
+                let grp = s_field(ch, &["group_name", "group_title"]);
+                let sub = if chno > 0.0 && !grp.is_empty() {
+                    format!("Ch {chno} · {grp}")
+                } else if chno > 0.0 {
+                    format!("Ch {chno} · Live TV Studio")
+                } else if !grp.is_empty() {
+                    format!("{grp} · Live TV Studio")
+                } else {
+                    "Live TV Channel".to_string()
+                };
+                all.push(CmdEntry {
+                    group: "Live TV",
+                    title: name.to_string(),
+                    subtitle: sub,
+                    action: CmdAction::LiveTvChannel(id),
+                });
+            }
         }
 
         all.into_iter()
@@ -263,6 +353,10 @@ pub fn CmdPalette() -> impl IntoView {
                 item_id: id,
                 initial_tab: "overview".to_string(),
             })),
+            CmdAction::LiveTvChannel(id) => {
+                app.livetv_focus_channel.set(Some(id));
+                app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)));
+            }
             CmdAction::ToggleTheme => app.toggle_theme(),
             CmdAction::ToggleDensity => app.toggle_density(),
             CmdAction::ToggleIncognito => app.toggle_incognito(),
@@ -373,6 +467,7 @@ pub fn CmdPalette() -> impl IntoView {
                                     <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
                                     <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
                                     <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
+                                    <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr>
                                     <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
                                     <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
                                     <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
