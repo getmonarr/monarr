@@ -129,6 +129,11 @@ pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) ->
                 modules_obj.insert(module_config_key(ModuleId::Plex).into(), json!(true));
                 patch.insert("plex".into(), json!({ "enabled": true }));
             }
+            CutoverDomain::LiveTv => {
+                enable_modules.insert(ModuleId::LiveTv);
+                modules_obj.insert(module_config_key(ModuleId::LiveTv).into(), json!(true));
+                patch.insert("live_tv".into(), json!({ "enabled": true }));
+            }
         }
     }
 
@@ -220,6 +225,9 @@ fn infer_domains_from_discovery(
             }
             UpstreamAppKind::Plex => {
                 set.insert(CutoverDomain::Plex);
+            }
+            UpstreamAppKind::Dispatcharr => {
+                set.insert(CutoverDomain::LiveTv);
             }
             UpstreamAppKind::Qbittorrent | UpstreamAppKind::Transmission => {
                 set.insert(CutoverDomain::Transfers);

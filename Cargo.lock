@@ -1862,6 +1862,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "flate2",
+ "futures",
  "monarr-core",
  "monarr-kernel",
  "monarr-mcp",

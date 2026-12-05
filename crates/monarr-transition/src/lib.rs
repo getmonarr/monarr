@@ -1,5 +1,6 @@
 pub mod cutover;
 pub mod discover;
+pub mod dispatcharr;
 pub mod harvesters;
 pub mod parity;
 pub mod plan;
@@ -8,6 +9,11 @@ pub mod types;
 
 pub use cutover::build_cutover_patch;
 pub use discover::{discover_raw_stack, infer_app_kind, parse_compose_file, parse_unraid_template};
+pub use dispatcharr::{
+    apply_dispatcharr_import, diff_dispatcharr_import, harvest_dispatcharr_api,
+    new_dispatcharr_discovered_app, rollback_dispatcharr_import, DispatcharrCredentials,
+    DispatcharrImportDiff, DispatcharrImportOutcome, DispatcharrRollbackOutcome,
+};
 pub use harvesters::{harvest_all_apps, is_strict_whitelist_domain, open_sqlite_snapshot};
 pub use parity::{collect_unresolved_secrets, compute_parity_scorecard};
 pub use plan::{

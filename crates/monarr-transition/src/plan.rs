@@ -70,6 +70,12 @@ pub fn build_transition_plan(
     if !discovery.ecosystem.retention_rules.is_empty() {
         rec_modules.insert(ModuleId::Retention);
     }
+    if !discovery.ecosystem.livetv_sources.is_empty()
+        || !discovery.ecosystem.livetv_channels.is_empty()
+        || !discovery.ecosystem.livetv_epg_sources.is_empty()
+    {
+        rec_modules.insert(ModuleId::LiveTv);
+    }
 
     let recommended_modules: Vec<ModuleId> = rec_modules.iter().copied().collect();
 
@@ -373,10 +379,26 @@ pub fn build_transition_plan(
         ));
     }
 
+    let livetv_plan = if !discovery.ecosystem.livetv_sources.is_empty()
+        || !discovery.ecosystem.livetv_groups.is_empty()
+        || !discovery.ecosystem.livetv_channels.is_empty()
+        || !discovery.ecosystem.livetv_epg_sources.is_empty()
+    {
+        Some(crate::types::LiveTvTransitionPlan {
+            sources: discovery.ecosystem.livetv_sources.clone(),
+            groups: discovery.ecosystem.livetv_groups.clone(),
+            channels: discovery.ecosystem.livetv_channels.clone(),
+            epg_sources: discovery.ecosystem.livetv_epg_sources.clone(),
+        })
+    } else {
+        None
+    };
+
     TransitionPlan {
         recommended_modules,
         shadow_config_patch,
         native_indexers,
+        livetv_plan,
         artifacts,
         summary_notes,
     }
@@ -476,6 +498,7 @@ pub fn build_runbooks(apps: &[DiscoveredApp]) -> (Vec<AppCommandRunbook>, Vec<Ap
                 "requests"
             }
             UpstreamAppKind::Maintainerr => "retention",
+            UpstreamAppKind::Dispatcharr => "live_tv",
             UpstreamAppKind::Qbittorrent
             | UpstreamAppKind::Transmission
             | UpstreamAppKind::Sabnzbd
