@@ -3,8 +3,7 @@
 
 use crate::{
     check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
-    WebAppState,
-    INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
+    WebAppState, INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -941,9 +940,7 @@ async fn api_auth_invites_list(
     }
     match st.control.seerr_list_invites().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.is_module_unavailable() => {
-            json_control_result(st.control.list_invites().await)
-        }
+        Err(e) if e.is_module_unavailable() => json_control_result(st.control.list_invites().await),
         Err(e) => monarr_err_response(&e),
     }
 }

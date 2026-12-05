@@ -23,11 +23,13 @@ use monarr_db::{
 ))]
 use monarr_kernel::ControlPlane;
 use monarr_transition::{
-    analyze_topology, build_cutover_patch, build_runbooks, build_transition_plan,
-    collect_unresolved_secrets, compute_parity_scorecard, discover_and_harvest, CutoverDomain,
+    analyze_topology, build_artifacts_with_options, build_cutover_patch_with_options,
+    build_proxy_snippets_for_target, build_runbooks, build_transition_plan_with_options,
+    collect_unresolved_secrets, compute_parity_scorecard, discover_and_harvest,
+    is_running_in_container, preferred_default_backend, CutoverDomain, CutoverOptions,
     CutoverReadiness, CutoverRequest, CutoverResult, DiscoverRequest, DiscoveryReport,
     MonarrLiveSnapshot, RollbackResult, TopologyReport, TransitionArtifacts, TransitionPhase,
-    TransitionPlan,
+    TransitionPlan, TransitionPlanOptions,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -82,14 +84,26 @@ async fn open_vault_secret(db: &Database, vault: &SecretVault, key: &str) -> Opt
 }
 
 fn is_allowed_transition_secret_key(key: &str) -> bool {
-    if matches!(key, "web.auth_token" | "mcp.auth_token") {
+    let Ok(validated) = validate_secret_key(key) else {
+        return false;
+    };
+    let low = validated.to_ascii_lowercase();
+    // Explicitly allow only compat-shim / Torznab keys under `web.*` while blocking auth/admin tokens.
+    if matches!(
+        low.as_str(),
+        "web.sonarr_compat_api_key" | "web.radarr_compat_api_key" | "web.torznab_api_key"
+    ) {
+        return validated == low;
+    }
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "web.", "mcp.", "auth.", "admin.", "system.", "vault.", "ssh.", "tls.", "secret.", "root.",
+    ];
+    if BLOCKED_PREFIXES.iter().any(|p| low.starts_with(p)) {
         return false;
     }
     if matches!(
-        key,
-        "web.sonarr_compat_api_key"
-            | "web.radarr_compat_api_key"
-            | "plex.token"
+        validated.as_str(),
+        "plex.token"
             | "jellyfin.api_key"
             | "qbit.password"
             | "prowlarr.api_key"
@@ -98,28 +112,49 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
         return true;
     }
     const ALLOWED_PREFIXES: &[&str] = &[
+        "arr.",
         "arr_sync.",
-        "clients.",
-        "native_idx.",
-        "indexer.",
-        "usenet.",
-        "racer.",
-        "media.",
-        "notif.",
-        "btn.",
-        "ptp.",
-        "hdbits.",
+        "autobrr.",
+        "bazarr.",
         "bhd.",
-        "filelist.",
-        "crossseed.",
-        "notifications.",
-        "rss.",
         "bt.",
+        "btn.",
+        "client.",
+        "clients.",
+        "crossseed.",
+        "filelist.",
+        "hdbits.",
+        "indexer.",
+        "irc.",
+        "jellyfin.",
+        "jellyseerr.",
+        "kometa.",
+        "maintainerr.",
+        "media.",
+        "native_idx.",
+        "notif.",
+        "notifiarr.",
+        "notifications.",
+        "nzbget.",
+        "overseerr.",
+        "plex.",
+        "policy.",
+        "prowlarr.",
+        "ptp.",
+        "qbit.",
+        "racer.",
+        "recyclarr.",
+        "rss.",
+        "sabnzbd.",
+        "seerr.",
+        "tautulli.",
         "transition.",
+        "transmission.",
+        "usenet.",
     ];
     ALLOWED_PREFIXES
         .iter()
-        .any(|p| key.starts_with(p) && key.len() > p.len())
+        .any(|p| validated.starts_with(p) && validated.len() > p.len())
 }
 
 fn should_force_key(force_keys: Option<&HashSet<String>>, keys: &[&str]) -> bool {
@@ -352,6 +387,13 @@ pub(crate) async fn rehydrate_vault_secrets_with_keys(
             cfg.web.radarr_compat_api_key = Some(s);
         }
     }
+    if is_empty_opt_secret(&cfg.web.torznab_api_key)
+        || should_force_key(force_keys, &["web.torznab_api_key"])
+    {
+        if let Some(s) = open_vault_secret(db, vault, "web.torznab_api_key").await {
+            cfg.web.torznab_api_key = Some(s);
+        }
+    }
     if (is_empty_opt_secret(&cfg.plex.token) && is_empty_opt_secret(&cfg.media.plex_token))
         || should_force_key(force_keys, &["plex.token"])
     {
@@ -467,7 +509,10 @@ pub(crate) async fn rehydrate_vault_secrets_with_keys(
     }
 }
 
-fn default_compiled_transfer_backend(cfg: &MonarrConfig) -> TransferBackendKind {
+fn default_compiled_transfer_backend_with_discovery(
+    cfg: &MonarrConfig,
+    discovery: Option<&DiscoveryReport>,
+) -> TransferBackendKind {
     if cfg!(feature = "bt-native") {
         return cfg.clients.default_backend;
     }
@@ -477,9 +522,20 @@ fn default_compiled_transfer_backend(cfg: &MonarrConfig) -> TransferBackendKind 
         TransferBackendKind::Transmission
     } else if cfg!(feature = "usenet") && !cfg.usenet.servers.is_empty() {
         TransferBackendKind::Usenet
+    } else if let Some(disc) = discovery {
+        let inferred = preferred_default_backend(disc, false);
+        if inferred == TransferBackendKind::Usenet && !cfg!(feature = "usenet") {
+            TransferBackendKind::Qbittorrent
+        } else {
+            inferred
+        }
     } else {
         TransferBackendKind::Qbittorrent
     }
+}
+
+fn default_compiled_transfer_backend(cfg: &MonarrConfig) -> TransferBackendKind {
+    default_compiled_transfer_backend_with_discovery(cfg, None)
 }
 
 fn normalize_cutover_domain_list(domains: &[String]) -> Vec<String> {
@@ -538,6 +594,33 @@ fn default_true_flag() -> bool {
 }
 
 impl MonarrRuntime {
+    async fn compiled_module_ids(&self) -> Vec<ModuleId> {
+        self.registry
+            .list()
+            .await
+            .into_iter()
+            .filter(|m| m.compiled)
+            .map(|m| m.id)
+            .collect()
+    }
+
+    async fn transition_plan_options(&self) -> TransitionPlanOptions {
+        let bind_addr = self.config.read().await.web.bind_addr.clone();
+        TransitionPlanOptions {
+            bt_native_compiled: cfg!(feature = "bt-native"),
+            compiled_modules: Some(self.compiled_module_ids().await),
+            bind_addr: Some(bind_addr),
+            container_mode: Some(is_running_in_container()),
+        }
+    }
+
+    async fn transition_cutover_options(&self) -> CutoverOptions {
+        CutoverOptions {
+            bt_native_compiled: cfg!(feature = "bt-native"),
+            compiled_modules: Some(self.compiled_module_ids().await),
+        }
+    }
+
     async fn list_decryptable_vault_keys(&self) -> Result<Vec<String>> {
         let metas = self.db.list_vault_secrets_meta().await?;
         let mut keys = Vec::new();
@@ -584,16 +667,8 @@ impl MonarrRuntime {
             Vec::new()
         };
         let vault_count = self.db.list_vault_secrets_meta().await?.len();
-        // TODO(integrator): replace inline COUNT(*) with `self.db.count_catalog_items().await?` once transition-core/monarr-db lands it.
-        let catalog_count = self
-            .db
-            .with_conn(|conn| {
-                let cnt: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM catalog_items", [], |r| r.get(0))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok(usize::try_from(cnt.max(0)).unwrap_or(0))
-            })
-            .await?;
+        let catalog_count =
+            usize::try_from(self.db.count_all_catalog_items().await?.max(0)).unwrap_or(0);
         let native_idx_count = self.db.list_native_indexers().await?.len();
         let has_configured_subsystems = {
             let cfg = self.config.read().await;
@@ -701,32 +776,8 @@ impl MonarrRuntime {
         bundle.report.unresolved_secrets = collect_unresolved_secrets(&bundle.report, &sealed_keys);
 
         let topology = analyze_topology(&bundle.report);
-        #[cfg_attr(feature = "bt-native", allow(unused_mut))]
-        let mut plan = build_transition_plan(&bundle.report, &topology);
-
-        // TODO(integrator): wire compiled `default_backend` into `build_transition_plan` when monarr-transition adds feature-aware plan support.
-        #[cfg(not(feature = "bt-native"))]
-        {
-            let has_usenet_patch = plan.shadow_config_patch.get("usenet").is_some();
-            if let Some(clients_map) = plan
-                .shadow_config_patch
-                .get_mut("clients")
-                .and_then(Value::as_object_mut)
-            {
-                if clients_map.get("default_backend").and_then(Value::as_str) == Some("native_bt") {
-                    let fallback = if clients_map.contains_key("qbittorrent") {
-                        TransferBackendKind::Qbittorrent
-                    } else if clients_map.contains_key("transmission") {
-                        TransferBackendKind::Transmission
-                    } else if cfg!(feature = "usenet") && has_usenet_patch {
-                        TransferBackendKind::Usenet
-                    } else {
-                        TransferBackendKind::Qbittorrent
-                    };
-                    clients_map.insert("default_backend".into(), json!(fallback));
-                }
-            }
-        }
+        let plan_opts = self.transition_plan_options().await;
+        let plan = build_transition_plan_with_options(&bundle.report, &topology, &plan_opts);
 
         let now = Utc::now();
         let (session_id, created_at) = existing
@@ -826,6 +877,16 @@ impl MonarrRuntime {
                 disc.unresolved_secrets = collect_unresolved_secrets(&disc, &sealed_keys);
                 remaining_unresolved = disc.unresolved_secrets.clone();
                 sess.discovery_json = serde_json::to_value(&disc).unwrap_or_default();
+                if sess.parity_json.get("dimensions").is_some() {
+                    if let Ok(topo) =
+                        serde_json::from_value::<TopologyReport>(sess.topology_json.clone())
+                    {
+                        if let Ok(live) = self.collect_live_snapshot().await {
+                            let scorecard = compute_parity_scorecard(&disc, &topo, &live);
+                            sess.parity_json = serde_json::to_value(&scorecard).unwrap_or_default();
+                        }
+                    }
+                }
                 sess.updated_at = Utc::now();
                 self.db.upsert_transition_session(&sess).await?;
             }
@@ -900,7 +961,8 @@ impl MonarrRuntime {
             if !cfg!(feature = "bt-native")
                 && cfg.clients.default_backend == TransferBackendKind::NativeBt
             {
-                let compiled_default = default_compiled_transfer_backend(&cfg);
+                let compiled_default =
+                    default_compiled_transfer_backend_with_discovery(&cfg, Some(&discovery));
                 cfg.clients.default_backend = compiled_default;
                 if let Some(clients_map) = effective_shadow_patch
                     .get_mut("clients")
@@ -1132,7 +1194,19 @@ impl MonarrRuntime {
             }
         }
 
-        let mut cut_plan = build_cutover_patch(&discovery, &req);
+        let cut_opts = self.transition_cutover_options().await;
+        let mut cut_plan = build_cutover_patch_with_options(&discovery, &req, &cut_opts);
+        let bind_port = self
+            .config
+            .read()
+            .await
+            .web
+            .bind_addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(8787);
+        cut_plan.proxy_snippets =
+            build_proxy_snippets_for_target(&format!("127.0.0.1:{bind_port}"));
 
         if req.dry_run {
             let res = CutoverResult {
@@ -1212,6 +1286,13 @@ impl MonarrRuntime {
         for &m in &cut_plan.enable_modules {
             match self.registry.set_enabled(m, true).await {
                 Ok(_) => enabled_modules.push(m),
+                Err(MonarrError::ModuleNotCompiled(id)) => {
+                    unavailable_modules.push(m);
+                    cut_plan.warnings.push(format!(
+                        "Module '{}' not compiled in this build ({id}); skipped.",
+                        m.as_str()
+                    ));
+                }
                 Err(MonarrError::ModuleUnavailable(msg)) => {
                     unavailable_modules.push(m);
                     cut_plan.warnings.push(format!(
@@ -1547,7 +1628,22 @@ impl MonarrRuntime {
             })?;
         let plan: TransitionPlan = serde_json::from_value(sess.plan_json)
             .map_err(|e| MonarrError::Parse(format!("corrupt plan_json: {e}")))?;
-        let artifacts: TransitionArtifacts = plan.artifacts;
+        let artifacts: TransitionArtifacts = match (
+            serde_json::from_value::<DiscoveryReport>(sess.discovery_json),
+            serde_json::from_value::<TopologyReport>(sess.topology_json),
+        ) {
+            (Ok(discovery), Ok(topology)) => {
+                let opts = self.transition_plan_options().await;
+                build_artifacts_with_options(
+                    &discovery,
+                    &topology,
+                    &plan.recommended_modules,
+                    &plan.shadow_config_patch,
+                    &opts,
+                )
+            }
+            _ => plan.artifacts,
+        };
         serde_json::to_value(artifacts).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -1878,40 +1974,11 @@ impl MonarrRuntime {
     }
 
     async fn collect_live_snapshot(&self) -> Result<MonarrLiveSnapshot> {
-        // TODO(integrator): replace inline SQL GROUP BY count with dedicated helper on Database once monarr-db lands it.
-        let (catalog_items, tv_items, movie_items) = self
-            .db
-            .with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare("SELECT kind, COUNT(*) FROM catalog_items GROUP BY kind")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut rows = stmt
-                    .query([])
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut total = 0usize;
-                let mut tv = 0usize;
-                let mut movies = 0usize;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                {
-                    let kind: String = row
-                        .get(0)
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let cnt: i64 = row
-                        .get(1)
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let c = usize::try_from(cnt.max(0)).unwrap_or(0);
-                    total += c;
-                    if kind.eq_ignore_ascii_case("tv") {
-                        tv += c;
-                    } else if kind.eq_ignore_ascii_case("movie") {
-                        movies += c;
-                    }
-                }
-                Ok((total, tv, movies))
-            })
-            .await?;
+        let (tv_cnt, movie_cnt) = self.db.count_catalog_items().await?;
+        let total_cnt = self.db.count_all_catalog_items().await?;
+        let catalog_items = usize::try_from(total_cnt.max(0)).unwrap_or(0);
+        let tv_items = usize::try_from(tv_cnt.max(0)).unwrap_or(0);
+        let movie_items = usize::try_from(movie_cnt.max(0)).unwrap_or(0);
 
         let quality_profiles = self.db.list_quality_profiles(None).await?.len();
         let custom_formats = self.db.list_custom_formats(None).await?.len();
@@ -2512,5 +2579,387 @@ mod tests {
             .unwrap()
             .into_iter()
             .all(|r| r.id != "post-shadow-rule"));
+    }
+
+    #[test]
+    fn transition_secret_key_allowlist_covers_all_harvester_and_transition_keys_and_blocks_auth() {
+        // 1. Every KNOWN_SECRETS entry except explicit admin/auth tokens must be allowed.
+        for spec in monarr_core::KNOWN_SECRETS {
+            let valid = validate_secret_key(spec.key).is_ok();
+            assert!(
+                valid,
+                "KNOWN_SECRETS key '{}' must pass validate_secret_key",
+                spec.key
+            );
+            if matches!(spec.key, "web.auth_token" | "mcp.auth_token") {
+                assert!(
+                    !is_allowed_transition_secret_key(spec.key),
+                    "auth token '{}' must be blocked",
+                    spec.key
+                );
+            } else {
+                assert!(
+                    is_allowed_transition_secret_key(spec.key),
+                    "KNOWN_SECRETS key '{}' must be allowed via transition intake",
+                    spec.key
+                );
+            }
+        }
+
+        // 2. Every key family emitted by harvesters.rs / plan.rs / parity.rs + Cardigann extraFieldData + autobrr SASL/NickServ
+        let valid_keys = [
+            "arr_sync.sonarr.api_key",
+            "arr_sync.sonarr-4k.api_key",
+            "arr_sync.radarr.api_key",
+            "arr_sync.prowlarr.api_key",
+            "arr_sync.jackett.api_key",
+            "arr_sync.cross-seed.api_key",
+            "arr_sync.kapowarr.api_key",
+            "arr_sync.maintainerr.api_key",
+            "arr_sync.tautulli.api_key",
+            "arr_sync.overseerr.api_key",
+            "arr.sonarr.api_key",
+            "client.qbittorrent.password",
+            "clients.qbittorrent.password",
+            "clients.qbittorrent.qbit-4k.password",
+            "clients.transmission.password",
+            "clients.nzbget.password",
+            "native_idx.prowlarr-btn-1.api_key",
+            "native_idx.prowlarr-ptp-2.api_user",
+            "native_idx.prowlarr-hdb-3.passkey",
+            "native_idx.prowlarr-avistaz-4.cookie",
+            "native_idx.prowlarr-cardigann-5.totp_secret",
+            "native_idx.prowlarr-cardigann-5.extra_token",
+            "indexer.custom.api_key",
+            "prowlarr.api_key",
+            "prowlarr.extra.api_key",
+            "irc.nickserv_password",
+            "irc.btn.sasl_password",
+            "racer.btn.nickserv_password",
+            "racer.btn.sasl_password",
+            "usenet.news-example-com.password",
+            "plex.token",
+            "plex.secondary_token",
+            "jellyfin.api_key",
+            "qbit.password",
+            "media.opensubtitles_api_key",
+            "media.tmdb_api_key",
+            "web.sonarr_compat_api_key",
+            "web.radarr_compat_api_key",
+            "web.torznab_api_key",
+            "notif.discord.webhook",
+            "notifiarr.api_key",
+            "notifications.slack.webhook",
+            "sabnzbd.api_key",
+            "nzbget.password",
+            "autobrr.api_key",
+            "seerr.api_key",
+            "bazarr.api_key",
+            "maintainerr.api_key",
+            "tautulli.api_key",
+            "transition.custom_slot",
+        ];
+        for key in valid_keys {
+            assert!(
+                validate_secret_key(key).is_ok(),
+                "transition key '{key}' must pass validate_secret_key"
+            );
+            assert!(
+                is_allowed_transition_secret_key(key),
+                "transition key '{key}' must pass is_allowed_transition_secret_key"
+            );
+        }
+
+        // 3. Harvest real fixture directories (Sonarr, Radarr, SABnzbd, NZBGet, Plex, cross-seed)
+        let base_tmp = std::env::temp_dir().join(format!("monarr-tx-keys-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let _cleanup = TempCleanup(base_tmp.clone());
+
+        let sonarr_dir = base_tmp.join("sonarr");
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            "<Config><Port>8989</Port><ApiKey>sonarr-k1</ApiKey></Config>",
+        )
+        .unwrap();
+
+        let sab_dir = base_tmp.join("sabnzbd");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        std::fs::write(
+            sab_dir.join("sabnzbd.ini"),
+            "[misc]\napi_key = sab-k1\n[servers]\n[[news.example.com]]\nhost = news.example.com\nport = 563\npassword = nzb-pw\n",
+        )
+        .unwrap();
+
+        let nzb_dir = base_tmp.join("nzbget");
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+        std::fs::write(
+            nzb_dir.join("nzbget.conf"),
+            "ControlPassword=ctrl-pw\nServer1.Host=usenet.example.org\nServer1.Password=srv-pw\n",
+        )
+        .unwrap();
+
+        let cs_dir = base_tmp.join("cross-seed");
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        std::fs::write(
+            cs_dir.join("config.js"),
+            "module.exports = { apiKey: \"cs-api-1\" };",
+        )
+        .unwrap();
+
+        let mk_app = |id: &str, kind: monarr_transition::UpstreamAppKind, dir: PathBuf| {
+            monarr_transition::DiscoveredApp {
+                id: id.into(),
+                kind,
+                name: id.into(),
+                family: kind.family(),
+                sources: vec![monarr_transition::DiscoverySource::LocalFilesystem],
+                url: None,
+                candidate_urls: Vec::new(),
+                url_base: None,
+                port: Some(kind.default_port()),
+                reachable: false,
+                container_id: None,
+                container_name: None,
+                container_image: None,
+                container_running: None,
+                compose_file: None,
+                compose_service: None,
+                unraid_template: None,
+                config_dir: Some(dir),
+                config_file: None,
+                db_file: None,
+                mounts: Vec::new(),
+                root_folders: Vec::new(),
+                download_dirs: Vec::new(),
+                username: None,
+                vault_slots: Vec::new(),
+                auth_status: monarr_transition::AuthHarvestStatus::NoAuthRequired,
+                recommended_modules: kind.recommended_modules().to_vec(),
+                notes: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+            }
+        };
+        let mut apps = vec![
+            mk_app(
+                "sonarr",
+                monarr_transition::UpstreamAppKind::Sonarr,
+                sonarr_dir,
+            ),
+            mk_app(
+                "sabnzbd",
+                monarr_transition::UpstreamAppKind::Sabnzbd,
+                sab_dir,
+            ),
+            mk_app(
+                "nzbget",
+                monarr_transition::UpstreamAppKind::Nzbget,
+                nzb_dir,
+            ),
+            mk_app(
+                "cross_seed",
+                monarr_transition::UpstreamAppKind::CrossSeed,
+                cs_dir,
+            ),
+        ];
+        let harvest = monarr_transition::harvesters::harvest_all_apps(&mut apps);
+        assert!(!harvest.secrets.is_empty());
+        for entry in &harvest.secrets {
+            assert!(
+                validate_secret_key(&entry.vault_key).is_ok(),
+                "harvested key '{}' must pass validate_secret_key",
+                entry.vault_key
+            );
+            assert!(
+                is_allowed_transition_secret_key(&entry.vault_key),
+                "harvested key '{}' must pass is_allowed_transition_secret_key",
+                entry.vault_key
+            );
+        }
+
+        // 4. Auth/admin/arbitrary/case-bypass/prefix-only keys MUST be rejected
+        for blocked in [
+            "web.auth_token",
+            "WEB.auth_token",
+            "web.sonarr_compat_api_key.extra",
+            "WEB.sonarr_compat_api_key",
+            "web.arbitrary",
+            "mcp.auth_token",
+            "MCP.auth_token",
+            "mcp.secret",
+            "auth.jwt_secret",
+            "admin.password",
+            "system.root_password",
+            "vault.master_key",
+            "ssh.private_key",
+            "tls.private_key",
+            "arbitrary_unprefixed",
+            "irc.",
+            "indexer.",
+            "arr_sync.",
+            "bad:colon",
+            "",
+        ] {
+            assert!(
+                !is_allowed_transition_secret_key(blocked),
+                "key '{blocked}' must be rejected by is_allowed_transition_secret_key"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transition_wiring_uses_catalog_counts_options_bind_addr_and_docker_bootstrap_contract()
+    {
+        let base_tmp = std::env::temp_dir().join(format!("monarr-tx-wire-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let _cleanup = TempCleanup(base_tmp.clone());
+
+        let data_dir = base_tmp.join("config");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Contract C: verify Dockerfile's 64-hex vault.key + bootstrap TOML work seamlessly
+        let vault_key_path = data_dir.join("vault.key");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(&vault_key_path, format!("{hex_key}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&vault_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let (vault_loaded, src) = crate::runtime::init_persistent_vault(
+            &data_dir,
+            Some(vault_key_path.to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(src, "env:MONARR_VAULT_KEY_FILE");
+        let (ct, nonce) = vault_loaded.seal("plex.token", "tx-contract-c").unwrap();
+        assert_eq!(
+            vault_loaded
+                .open("plex.token", &ct, &nonce)
+                .unwrap()
+                .expose_secret(),
+            "tx-contract-c"
+        );
+
+        let bootstrap_toml = format!(
+            r#"
+[general]
+data_dir = "{data}"
+shutdown_timeout_secs = 15
+
+[web]
+bind_addr = "0.0.0.0:9797"
+enable_ui = true
+enable_mcp_http = true
+auth_bypass_local_lan = false
+allow_unauthenticated_non_loopback = true
+
+[storage]
+download_roots = ["/data/downloads"]
+media_roots = ["/data/media"]
+staging_dir = "{data}/staging"
+
+[bt_native]
+download_dir = "/data/downloads/bt"
+resume_dir = "{data}/bt-resume"
+
+[usenet]
+download_dir = "/data/downloads/usenet"
+
+[unpack]
+staging_dir = "{data}/unpack-staging"
+
+[crossseed]
+link_dir = "/data/cross-seeds"
+
+[media]
+tv_root = "/data/media/tv"
+movie_root = "/data/media/movies"
+music_root = "/data/media/music"
+book_root = "/data/media/books"
+
+[arr.adult]
+root_path = "/data/media/adult"
+
+[arr.comics]
+root_path = "/data/media/comics"
+
+[arr.manga]
+root_path = "/data/media/manga"
+
+[arr.feeds]
+root_path = "/data/media/feeds"
+"#,
+            data = data_dir.display()
+        );
+        let cfg_path = data_dir.join("monarr.toml");
+        std::fs::write(&cfg_path, &bootstrap_toml).unwrap();
+        let cfg =
+            MonarrConfig::load_from_path(&cfg_path).expect("Dockerfile bootstrap TOML parses");
+        assert_eq!(cfg.web.bind_addr, "0.0.0.0:9797");
+        assert!(cfg.web.allow_unauthenticated_non_loopback);
+
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+
+        // Empty catalog -> first_boot_recommended = true
+        let st_empty = rt.transition_status().await.unwrap();
+        assert_eq!(st_empty["first_boot_recommended"], true);
+
+        // Non-TV/Movie catalog item (Music) still clears first_boot_recommended via count_all_catalog_items()
+        let now = Utc::now();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "music-1".into(),
+                kind: MediaKind::Music,
+                title: "Discovery".into(),
+                year: Some(2001),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: PathBuf::from("/data/media/music"),
+                status: "wanted".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let st_populated = rt.transition_status().await.unwrap();
+        assert_eq!(st_populated["first_boot_recommended"], false);
+
+        // Discover & Artifacts wire live web.bind_addr (9797) and Contract C vault.key path
+        let sonarr_dir = base_tmp.join("apps/sonarr");
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            "<Config><Port>8989</Port><ApiKey>wire-key</ApiKey></Config>",
+        )
+        .unwrap();
+        let disc = rt
+            .transition_discover(json!({
+                "search_roots": [base_tmp.join("apps")],
+                "probe_localhost": false,
+                "use_default_paths": false
+            }))
+            .await
+            .unwrap();
+        assert!(disc["plan"]["artifacts"]["docker_compose_yml"]
+            .as_str()
+            .unwrap()
+            .contains("9797:9797"));
+        let artifacts = rt.transition_artifacts().await.unwrap();
+        let compose = artifacts["docker_compose_yml"].as_str().unwrap();
+        assert!(compose.contains("9797:9797"));
+        assert!(compose.contains("/config/vault.key"));
+        assert!(artifacts["caddy_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1:9797"));
+        assert!(artifacts["monarr_toml"]
+            .as_str()
+            .unwrap()
+            .contains("bind_addr = \"0.0.0.0:9797\""));
     }
 }

@@ -2971,8 +2971,9 @@ async fn api_indexer_test(
     }
     match st.control.test_indexer(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) if matches!(e, MonarrError::NotFound(_) | MonarrError::Policy(_))
-            || e.is_module_unavailable() =>
+        Err(e)
+            if matches!(e, MonarrError::NotFound(_) | MonarrError::Policy(_))
+                || e.is_module_unavailable() =>
         {
             monarr_err_response(&e)
         }
@@ -5617,9 +5618,7 @@ async fn api_collections_sync_plex(
         Err(resp) => return resp,
     };
     let res = match st.control.kometa_sync_plex(payload.clone()).await {
-        Err(e) if e.is_module_unavailable() => {
-            st.control.sync_collections_to_plex(payload).await
-        }
+        Err(e) if e.is_module_unavailable() => st.control.sync_collections_to_plex(payload).await,
         other => other,
     };
     json_control_result(res)

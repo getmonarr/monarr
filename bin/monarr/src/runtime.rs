@@ -267,7 +267,8 @@ pub struct MonarrRuntime {
     #[cfg(feature = "notifications")]
     pub notifiarr: NotificationsEngine,
     #[cfg(feature = "invites")]
-    #[allow(dead_code)] // Retired in Phase 2; invite ControlPlane routes now delegate to auth_service.
+    #[allow(dead_code)]
+    // Retired in Phase 2; invite ControlPlane routes now delegate to auth_service.
     pub wizarr: InvitesEngine,
     #[cfg(feature = "live-tv")]
     pub dispatcharr: LiveTvEngine,
@@ -2942,9 +2943,7 @@ impl MonarrRuntime {
                 Some(inv) if inv.expires_at.is_some_and(|e| e <= now) => {
                     Err(MonarrError::Policy("invite code has expired".into()))
                 }
-                Some(_) => Err(MonarrError::Policy(
-                    "invite code max uses exhausted".into(),
-                )),
+                Some(_) => Err(MonarrError::Policy("invite code max uses exhausted".into())),
             };
         }
         existing.ok_or_else(|| MonarrError::NotFound(format!("invite code '{trimmed}' not found")))
@@ -5689,13 +5688,14 @@ impl ControlPlane for MonarrRuntime {
             watched_at: chrono::Utc::now(),
         };
         self.db.insert_watch_event(&ev).await?;
-        self.events.publish(monarr_core::MonarrEvent::WatchEventRecorded {
-            catalog_item_id: ev.catalog_item_id.clone(),
-            media_file_id: ev.media_file_id.clone(),
-            profile_name: ev.profile_name.clone(),
-            completed: ev.completed,
-            at: ev.watched_at,
-        });
+        self.events
+            .publish(monarr_core::MonarrEvent::WatchEventRecorded {
+                catalog_item_id: ev.catalog_item_id.clone(),
+                media_file_id: ev.media_file_id.clone(),
+                profile_name: ev.profile_name.clone(),
+                completed: ev.completed,
+                at: ev.watched_at,
+            });
         serde_json::to_value(ev).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 

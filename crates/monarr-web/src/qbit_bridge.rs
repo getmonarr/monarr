@@ -4,8 +4,7 @@
 use crate::qbit_compat::{QbitCategoryDto, QbitCompatBridge, QbitQueueOp};
 use crate::{
     check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
-    WebAppState,
-    WebReadCache,
+    WebAppState, WebReadCache,
 };
 use async_trait::async_trait;
 use axum::body::Bytes;
