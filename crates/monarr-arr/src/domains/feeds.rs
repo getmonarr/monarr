@@ -2151,4 +2151,12 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[test]
+    fn add_rss_feed_req_accepts_url_alias() {
+        let req: AddRssFeedReq =
+            serde_json::from_value(serde_json::json!({"url": "https://example.com/feed.xml"}))
+                .expect("deserialize AddRssFeedReq with url alias");
+        assert_eq!(req.feed_url, "https://example.com/feed.xml");
+    }
 }

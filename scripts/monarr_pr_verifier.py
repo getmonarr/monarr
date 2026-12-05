@@ -474,10 +474,6 @@ $DOCKER rm monarr 2>/dev/null || true
 $DOCKER run -d --name monarr \
   --restart unless-stopped \
   --network host \
-  --read-only \
-  --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --tmpfs /tmp:rw,nosuid,nodev,size=32m \
   --memory 256m --memory-swap 256m \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
@@ -509,10 +505,6 @@ $DOCKER rm monarr 2>/dev/null || true
 $DOCKER run -d --name monarr \
   --restart unless-stopped \
   --network host \
-  --read-only \
-  --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --tmpfs /tmp:rw,nosuid,nodev,size=32m \
   --memory 256m --memory-swap 256m \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
