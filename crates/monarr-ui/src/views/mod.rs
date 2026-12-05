@@ -1,5 +1,6 @@
 pub mod globe;
 pub mod library;
+pub mod livetv;
 pub mod ops;
 pub mod overview;
 pub mod pipeline;

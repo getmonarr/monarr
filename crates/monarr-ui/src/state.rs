@@ -41,10 +41,19 @@ pub enum PipelineTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveTvSubTab {
+    Dashboard,
+    Studio,
+    Guide,
+    Endpoints,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpsTab {
     Guardian,
     Automation,
     Plex,
+    LiveTv(LiveTvSubTab),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,10 @@ impl Route {
                 OpsTab::Guardian => "/ops/guardian",
                 OpsTab::Automation => "/ops/automation",
                 OpsTab::Plex => "/ops/plex",
+                OpsTab::LiveTv(LiveTvSubTab::Dashboard) => "/ops/livetv",
+                OpsTab::LiveTv(LiveTvSubTab::Studio) => "/ops/livetv/studio",
+                OpsTab::LiveTv(LiveTvSubTab::Guide) => "/ops/livetv/guide",
+                OpsTab::LiveTv(LiveTvSubTab::Endpoints) => "/ops/livetv/endpoints",
             }
             .to_string(),
             Route::Settings(t) => match t {
@@ -124,6 +137,7 @@ impl Route {
                 "guardian" => Route::Ops(OpsTab::Guardian),
                 "automation" => Route::Ops(OpsTab::Automation),
                 "plex" => Route::Ops(OpsTab::Plex),
+                "livetv" => Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)),
                 "indexers" => Route::Settings(SettingsTab::Indexers),
                 "rules" => Route::Settings(SettingsTab::Profiles),
                 "vault" => Route::Settings(SettingsTab::Vault),
@@ -171,6 +185,14 @@ impl Route {
             Route::Ops(OpsTab::Automation)
         } else if p == "/ops/plex" {
             Route::Ops(OpsTab::Plex)
+        } else if p == "/ops/livetv/studio" {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio))
+        } else if p == "/ops/livetv/guide" {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide))
+        } else if p == "/ops/livetv/endpoints" {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints))
+        } else if p == "/ops/livetv" || p.starts_with("/ops/livetv/") {
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard))
         } else if p.starts_with("/ops") {
             Route::Ops(OpsTab::Guardian)
         } else if p == "/settings/profiles" {
@@ -206,6 +228,12 @@ impl Route {
             Route::Ops(OpsTab::Guardian) => "Operations · HnR Guardian & BTN",
             Route::Ops(OpsTab::Automation) => "Operations · Automation & IRC",
             Route::Ops(OpsTab::Plex) => "Operations · Plex Server",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)) => "Operations · Live TV Dashboard",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)) => "Operations · Live TV Studio",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Guide)) => "Operations · Live TV EPG Guide",
+            Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Endpoints)) => {
+                "Operations · Live TV Sources & Endpoints"
+            }
             Route::Settings(SettingsTab::Indexers) => "Settings · Indexers & Scorer",
             Route::Settings(SettingsTab::Profiles) => "Settings · Profiles & Naming",
             Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
@@ -315,6 +343,9 @@ pub struct AppState {
     pub globe_backend_filter: RwSignal<Option<String>>,
     pub dl_rate_bps: RwSignal<u64>,
     pub ul_rate_bps: RwSignal<u64>,
+    pub livetv_telemetry: RwSignal<Value>,
+    pub livetv_event_tick: RwSignal<u64>,
+    pub livetv_focus_channel: RwSignal<Option<String>>,
     pub refresh_tick: RwSignal<u64>,
 }
 
@@ -360,6 +391,9 @@ impl AppState {
             globe_backend_filter: RwSignal::new(None),
             dl_rate_bps: RwSignal::new(0),
             ul_rate_bps: RwSignal::new(0),
+            livetv_telemetry: RwSignal::new(Value::Null),
+            livetv_event_tick: RwSignal::new(0),
+            livetv_focus_channel: RwSignal::new(None),
             refresh_tick: RwSignal::new(0),
         }
     }
